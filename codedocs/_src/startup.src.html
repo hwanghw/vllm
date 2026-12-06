@@ -1,0 +1,252 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="code-base" content="https://github.com/vllm-project/vllm/blob/6d779a4ff1f8d1e5dd4c7990bb8c314f40b9cba5/">
+<title>Start-up: From vllm serve to the First Token</title>
+<link rel="stylesheet" href="/home/wangh/.claude/skills/html-design/runtime/htmlplan.css">
+<link rel="stylesheet" href="/home/wangh/.claude/skills/html-design/runtime/htmldesign.css">
+<script src="/home/wangh/.claude/skills/html-design/runtime/htmlplan.js" defer></script>
+<script src="/home/wangh/.claude/skills/html-design/runtime/htmldesign.js" defer></script>
+<style>
+.su-tab td, .su-tab th { font-size: 14px; }
+.su-tab td.hi { background: var(--accent-soft); font-weight: 600; }
+</style>
+<body class="design">
+
+<header>
+  <p class="kicker">vLLM inference · deep dive 13 of 15</p>
+  <h1>Start-up: From vllm serve to the First Token</h1>
+  <p class="dek">Before serving, every worker loads its slice of the weights, measures how much memory one maximal step needs, gives everything else to the KV cache, compiles the model and records CUDA graphs. This page follows that sequence for Llama-3-8B on one H100, with the memory budget it produces.</p>
+  <p class="meta">Code as of <code>b2c69fecae</code> · <code>vllm/v1/engine/core.py</code>, <code>vllm/v1/worker/gpu_worker.py</code>, <code>vllm/model_executor/model_loader/</code> · part of <a href="vllm-inference.html">How vLLM Does Inference</a></p>
+</header>
+
+<main>
+
+<div class="overview">
+  <h4>In one screen</h4>
+  <p>The <span class="tip">EngineCore<template><h5>EngineCore</h5><p>The process that owns the scheduler, the key/value (KV) cache manager and the executor. It loops schedule → execute → update; the front end talks to it over ZMQ.</p><p class="tip-more"><a href="../arch-overview-tutorial/arch-overview-tutorial.html#the-processes-and-who-does-what">More ›</a></p></template></span> drives start-up; each step is one call to all workers:</p>
+  <ol>
+    <li><b>Start workers</b> — one process per GPU: set the device, join the <span class="tip">process groups<template><h5>Process group</h5><p>A set of ranks that run collectives together, for example the tensor-parallel (TP) group of ranks 0–3.</p></template></span> (§1).</li>
+    <li><b>Load weights</b> — build the model on the GPU and copy in this rank's slice of every tensor (§2).</li>
+    <li><b>Profile</b> — run one dummy step with the largest batch and measure the memory it peaks at (§3).</li>
+    <li><b>Size and allocate the KV cache</b> — everything left inside <span class="tip"><code>gpu_memory_utilization</code><template><h5>gpu_memory_utilization</h5><p>The share of GPU memory vLLM may use. Left unset (the default), it is 1.0 with the extensible key/value (KV) cache (the default on CUDA and ROCm) and 0.92 otherwise. The KV cache gets what is left after weights and the profiled peak; with the extensible cache its final size is set after warm-up.</p><p class="tip-more"><a href="#memory">More ›</a></p></template></span>, rounded to whole blocks. By default on CUDA the cache reserves address space here and gets its final size after warm-up (§3).</li>
+    <li><b>Compile and capture</b> — <span class="tip">torch.compile<template><h5>torch.compile</h5><p>PyTorch's compiler. It traces the model into a graph, fuses small operations and generates Triton kernels. vLLM compiles once at start-up and cuts the graph at attention.</p><p class="tip-more"><a href="model-execution.html#how-torch-compile-cuts-the-model-into-pieces">More ›</a></p></template></span> per range, <span class="tip">CUDA graphs<template><h5>CUDA graph</h5><p>A recording of a fixed sequence of GPU kernel launches with fixed shapes and memory addresses. Replaying it costs one launch instead of hundreds, which matters for small decode steps.</p><p class="tip-more"><a href="model-execution.html#capture-once-replay-every-step">More ›</a></p></template></span> per batch size, kernel warm-ups (§4). Then the scheduler is built and the API server opens.</li>
+  </ol>
+  <doc-seq caption="The EngineCore drives; workers do the work. Each arrow is one collective call to all workers.">
+<script type="text/plain">
+participants: core "EngineCore" exec "Executor" w "Workers"
+core -> exec : start workers
+exec -> w : init_device, load_model
+core -> w : determine_available_memory
+w --> core : bytes free for KV
+core -> core : bytes → blocks
+core -> w : initialize_from_config
+core -> w : compile_or_warm_up_model
+core -> core : build the Scheduler
+</script>
+  </doc-seq>
+</div>
+
+<!-- ═════════════════════ 1 ═════════════════════ -->
+<h2 id="workers">Starting the workers</h2>
+<p class="lead">The executor starts one worker process per GPU (or runs the worker in-process for a single GPU). Each binds to its device, snapshots free memory, and joins the <span class="tip">TP<template><h5>TP (tensor parallelism)</h5><p>Every layer's weights are split across GPUs; each GPU computes a slice, and an all-reduce adds the partial results. It needs fast links such as NVLink.</p><p class="tip-more"><a href="distributed.html#tensor-parallelism-slicing-every-layer">More ›</a></p></template></span>, <span class="tip">PP<template><h5>PP (pipeline parallelism)</h5><p>Consecutive layers go to different GPUs (stages), and hidden states pass from stage to stage. Little communication, so it works across nodes.</p><p class="tip-more"><a href="distributed.html#pipeline-parallelism-layers-in-stages">More ›</a></p></template></span> and <span class="tip">DP<template><h5>DP (data parallelism)</h5><p>Several full copies of the model (replicas), each serving different requests.</p><p class="tip-more"><a href="distributed.html#data-parallelism-more-copies">More ›</a></p></template></span> groups before touching any weights.</p>
+<p><code>init_device()</code> sets the CUDA device, checks the dtype is supported, and initializes the distributed environment: rank grid, process groups and communicators (<a href="distributed-vllm.html">deep dive 6</a>). The free-memory snapshot taken here is the baseline for the profile in §3, so other processes on the same GPU must not change their usage during start-up.</p>
+<div class="why"><p><b>Why the parent must not touch CUDA.</b> Workers are usually started with <code>fork</code>. A parent process that has already initialized CUDA cannot safely fork, so vLLM falls back to the slower <code>spawn</code> and warns. Several bugs were an import that initialized CUDA too early (<a href="fusion-passes.html#bugs">deep dive 10, bug 4</a>).</p></div>
+
+<!-- ═════════════════════ 2 ═════════════════════ -->
+<h2 id="weights">Loading the weights</h2>
+<p class="lead">The loader builds the model directly on the GPU in the checkpoint's dtype, then streams the checkpoint files and copies each tensor into the matching parameter. Fused layers take several checkpoint tensors; tensor-parallel layers take only their slice.</p>
+<div class="example" data-label="Example · loading Llama-3-8B layer 0's attention, TP = 2">
+  <table class="su-tab">
+    <tr><th>checkpoint tensor</th><th>vLLM parameter</th><th>rank 0 keeps</th></tr>
+    <tr><td><code>q_proj.weight</code> [4096, 4096]</td><td><span class="tip"><code>qkv_proj</code><template><h5>qkv_proj</h5><p>One layer's q, k and v projection as one matmul: [n, 4096] → [n, 6144] for Llama-3-8B (4,096 for q, 1,024 each for k and v).</p></template></span>, shard "q"</td><td>rows 0–2047</td></tr>
+    <tr><td><code>k_proj.weight</code> [1024, 4096]</td><td><code>qkv_proj</code>, shard "k"</td><td>rows 0–511</td></tr>
+    <tr><td><code>v_proj.weight</code> [1024, 4096]</td><td><code>qkv_proj</code>, shard "v"</td><td>rows 0–511</td></tr>
+    <tr><td><code>o_proj.weight</code> [4096, 4096]</td><td><span class="tip"><code>o_proj</code><template><h5>o_proj</h5><p>The attention output projection, [n, 4096] → [n, 4096]. It mixes the heads; under tensor parallelism (TP) it ends with an all-reduce.</p></template></span> (row-parallel)</td><td>columns 0–2047</td></tr>
+  </table>
+  <p>The model's <code>packed_modules_mapping</code> says which checkpoint names go into which fused layer (<code>vllm/model_executor/models/llama.py:472</code>); each parallel layer's <code>weight_loader</code> copies its slice.</p>
+</div>
+<p>After loading, <code>process_weights_after_loading()</code> lets each quantization method repack weights for its kernel. For example, <span class="tip">Marlin<template><h5>Marlin</h5><p>A mixed-input GEMM kernel: 4- or 8-bit weights expanded to bf16 or fp16 on the fly. Built for Ampere, runs from SM75 (compute capability 7.5, Turing); vLLM's default W4A16 (4-bit weights, 16-bit activations) kernel on GPUs other than Hopper, and its W8A16 (8-bit weights, 16-bit activations) path for FP8 (8-bit floating point) on an A100.</p><p class="tip-more"><a href="quantization.html#int4-kernels">More ›</a></p></template></span> and <span class="tip">FP8<template><h5>FP8</h5><p>8-bit floating point, 1 byte per number. Weights, activations or the key/value (KV) cache can be stored in it, with a scale factor that keeps values in range.</p><p class="tip-more"><a href="quantization.html#fmt-fp8">More ›</a></p></template></span> block layouts are built once here, not at every step.</p>
+<p>16 GB of <span class="tip">bf16<template><h5>bf16</h5><p>16-bit floating point with float32's exponent range: 2 bytes per number. Most models are served in it.</p></template></span> weights load in seconds from a fast local disk; from a network filesystem or the Hugging Face Hub, download dominates. Other loaders (<code>--load-format</code>): <code>runai_streamer</code>, <code>tensorizer</code>, <code>sharded_state</code>, and <code>dummy</code> for random weights in tests.</p>
+<p><b>Code walk:</b> <a href="#suw-load">Appendix S3</a> loads the model. <a href="quantization.html#loading">Deep dive 15, §4</a> follows one FP8 layer through <code>create_weights()</code>, the loader and <code>process_weights_after_loading()</code>.</p>
+
+<!-- ═════════════════════ 3 ═════════════════════ -->
+<h2 id="memory">Profiling, and sizing the KV cache <span class="eli5-tag">ELI5</span></h2>
+<p class="lead">vLLM does not compute activation memory from formulas. It runs one dummy step with the largest batch the scheduler may send, measures the peak, and gives every remaining byte inside <code>gpu_memory_utilization</code> (0.92 in this mode) to the KV cache. The table shows this estimate. The default on CUDA then corrects it after warm-up (<a href="#extensible">below</a>).</p>
+<details class="eli5"><summary>Like packing a moving van</summary>
+  <p>First load the furniture you must take (the weights). Then try the biggest box you will ever need to carry inside the van (the dummy step) and leave room for it. Fill all the rest with small identical boxes (KV blocks), leaving a bit of slack by the door (the 8% not requested).</p>
+  <p>Where the picture stops being true: the "biggest box" really is moved through the van once, during start-up, to measure it.</p>
+</details>
+<div class="example" data-label="Example · Llama-3-8B, bf16, one H100 80 GB, estimate-based sizing (illustrative round numbers; the log prints yours)">
+  <table class="su-tab">
+    <tr><th>item</th><th>GiB</th><th>how it is found</th></tr>
+    <tr><td>GPU total</td><td>79.2</td><td>device query</td></tr>
+    <tr><td>requested = 0.92 × total</td><td>72.9</td><td><code>gpu_memory_utilization</code></td></tr>
+    <tr><td>weights</td><td>15.0</td><td>measured after loading (8.03 B params × 2 bytes)</td></tr>
+    <tr><td>activation peak of the dummy step (8,192 tokens)</td><td>≈ 3.0</td><td>measured during <span class="tip"><code>profile_run()</code><template><h5>Profile run</h5><p>One dummy forward pass with the largest batch at start-up. Its measured peak memory decides how much is left for the key/value (KV) cache.</p><p class="tip-more"><a href="#memory">More ›</a></p></template></span></td></tr>
+    <tr><td>other (cuBLAS, <span class="tip">NCCL<template><h5>NCCL</h5><p>NVIDIA's collective communication library: all-reduce, all-gather and the rest, over NVLink, PCIe or the network. vLLM wraps it as <code>PyNcclCommunicator</code>.</p><p class="tip-more"><a href="distributed-vllm.html#communicators-picking-the-fastest-all-reduce">More ›</a></p></template></span>, allocator)</td><td>≈ 0.5</td><td>measured</td></tr>
+    <tr><td>CUDA graphs</td><td>≈ 0.5</td><td>estimated by a capture pass</td></tr>
+    <tr><td class="hi">KV cache</td><td class="hi">≈ 53.9</td><td>the rest</td></tr>
+  </table>
+  <p>At 128 KiB per token (32 layers × 8 <span class="tip">KV heads<template><h5>KV head</h5><p>A key/value head. With grouped-query attention (GQA) there are fewer KV heads than query heads: Llama-3-8B stores 8 KV heads of 128 numbers per token per layer.</p></template></span> × 128 × 2 × 2 bytes) that is about 441,000 tokens: 6,900 blocks of 64 tokens. If one request of <span class="tip"><code>max_model_len</code><template><h5>max_model_len</h5><p>The longest a request may grow, prompt plus output, in tokens.</p></template></span> tokens could not fit, start-up would lower <code>max_model_len</code> or fail with a message saying so.</p>
+</div>
+<p>The block count is fixed for the life of the server: the scheduler is built with it and never asks again. To change it, change <code>--gpu-memory-utilization</code>, <code>--max-num-batched-tokens</code> (a smaller dummy step leaves more for KV) or set <code>--kv-cache-memory-bytes</code> directly.</p>
+<h3 id="extensible">The default on CUDA: measure again after warm-up</h3>
+<p>The profile cannot see everything: CUDA graphs, warm-up shapes and allocator growth come later. So on CUDA and ROCm vLLM enables the <b>extensible KV cache</b> unless something rules it out (<code>vllm/config/vllm.py:3403</code>). The profile result above becomes only an upper bound. The workers reserve that much virtual address space and back just a few blocks with memory.</p>
+<p>After compile, warm-up and graph capture, each worker measures what is really free. It keeps the measured transient peak free, plus a margin of max(1 GiB, 0.75 × peak). The rest goes to the KV cache (<code>measure_kv_cache_bytes()</code>, <code>vllm/v1/worker/extensible_kv_cache.py:599-625</code>). The smallest count over all ranks becomes <code>num_gpu_blocks</code> (<code>vllm/v1/core/kv_cache_planning.py:1634</code>).</p>
+<div class="example" data-label="Example · the same H100, extensible KV cache (rough)">
+  <table class="su-tab">
+    <tr><th>item</th><th>GiB</th></tr>
+    <tr><td>budget: 1.0 × total</td><td>79.2</td></tr>
+    <tr><td>reserved address space at profile time: 79.2 − 15 − 3.5 − 0.5</td><td>60.2</td></tr>
+    <tr><td>used after warm-up: weights, other, graphs</td><td>16.0</td></tr>
+    <tr><td>kept free: peak 3.0 + margin max(1, 0.75 × 3.0)</td><td>5.25</td></tr>
+    <tr><td class="hi">committed KV cache: 79.2 − 16.0 − 5.25</td><td class="hi">≈ 58</td></tr>
+  </table>
+  <p>About 7,400 blocks of 64 tokens, roughly 475,000 tokens. That is about 4 GiB more than the estimate, because the measured margin replaces the 8% slack. Set <code>gpu_memory_utilization</code> only to leave room for memory vLLM cannot see, such as another process on the GPU (<code>vllm/config/cache.py:220-238</code>).</p>
+</div>
+<doc-seq caption="Start-up with the extensible KV cache: the block count is settled only after warm-up.">
+<script type="text/plain">
+participants: core "EngineCore" w "Workers"
+core -> w : determine_available_memory
+w --> core : ≈ 60.2 GiB (upper bound)
+core -> w : initialize_from_config: reserve 7,705 blocks of address space
+core -> w : compile_or_warm_up_model
+w -> w : warm up, measure peak, capture graphs
+w --> core : ≈ 7,400 blocks fit (per rank)
+core -> core : min over ranks
+core -> w : extend_kv_cache(≈ 7,400)
+</script>
+</doc-seq>
+<p><b>Code walks:</b> <a href="#suw-mem">Appendix S2</a> measures; <a href="#suw-kv">S1</a> turns bytes into blocks.</p>
+<doc-note tone="info"><strong>Host memory for KV cache offloading.</strong> This sizing covers GPU memory only. An offloading connector sizes its CPU tier from its own budget, <code>--kv-offloading-size</code> in GiB: the budget divided by the bytes of one block over all layers gives the number of CPU blocks. The buffer is allocated, pre-faulted and pinned when the workers register their KV caches, right after the GPU cache is allocated, so a large buffer adds start-up time. <a href="kv-offloading-simple.html#host-buffer">Deep dive 11A, §7</a> works the numbers; <a href="kv-offloading.html#worker-side">11B, §8</a> covers the <code>/dev/shm</code> region and background pinning (<code>async_init</code>).</doc-note>
+
+<!-- ═════════════════════ 4 ═════════════════════ -->
+<h2 id="compile">Compile, capture, warm up</h2>
+<p class="lead">With the KV cache allocated, the workers run dummy steps to compile every graph piece for every <span class="tip">compile range<template><h5>Compile range</h5><p>A span of token counts, such as 1–512, for which each graph piece is compiled separately; a pass may apply to some ranges only.</p><p class="tip-more"><a href="fusion-passes.html#ranges">More ›</a></p></template></span>, record CUDA graphs for the <span class="tip">capture sizes<template><h5>Capture size</h5><p>A batch size, in tokens, for which a CUDA graph was recorded at start-up. A batch is padded up to the next one.</p></template></span>, and warm kernels that tune themselves. All of this happens before the first request, so the first user does not pay for it.</p>
+<table class="su-tab">
+  <tr><th>work</th><th>for which sizes</th><th>first start</th><th>next start</th></tr>
+  <tr><td>torch.compile (Dynamo + <span class="tip">Inductor<template><h5>Inductor</h5><p>PyTorch's compiler back end. It turns each graph piece into fused Triton kernels; vLLM adds its own passes inside it.</p><p class="tip-more"><a href="fusion-passes.html#free-fusion">More ›</a></p></template></span>)</td><td>each compile range: just [1, 8192] here; more when a pass needs them (<a href="fusion-passes.html#ranges">deep dive 10, §5</a>)</td><td>tens of seconds</td><td>seconds: loaded from <code>~/.cache/vllm/torch_compile_cache</code></td></tr>
+  <tr><td>CUDA graph capture</td><td>each capture size, 1 … 512 tokens (§ <a href="model-execution.html">deep dive 3</a>)</td><td>several seconds</td><td>the same: graphs are not cached on disk</td></tr>
+  <tr><td>kernel warm-ups (<span class="tip">FlashInfer<template><h5>FlashInfer</h5><p>A library of attention and sampling kernels, and one of vLLM's attention backends (<code>--attention-backend FLASHINFER</code>).</p></template></span> autotune, DeepGEMM, JIT)</td><td>shapes the first steps will use</td><td>seconds</td><td>mostly cached</td></tr>
+</table>
+<p>Sizes run largest first. With estimate-based sizing, warm-up must fit in the memory left after the KV cache, so the profile in §3 includes a CUDA-graph estimate. The extensible cache instead measures after warm-up. Several bugs were warm-ups that used more than the profile saw (bugs 1–3).</p>
+<p><span class="tip"><code>--enforce-eager</code><template><h5>--enforce-eager</h5><p>Start-up flag: no torch.compile and no CUDA graphs. Every step runs op by op: easier to debug, slower.</p></template></span> skips both compilation and graphs: start-up takes seconds, steps run slower. <code>-O0</code> turns compilation off but can keep graphs.</p>
+<p><b>Code walk:</b> <a href="#suw-warm">Appendix S4</a> compiles and warms up.</p>
+
+<!-- ═════════════════════ 5 (bugs) ═════════════════════ -->
+<h2 id="bugs">When start-up goes wrong: real bugs and their fixes</h2>
+<p class="lead">Start-up bugs are mostly memory accounting: something allocated after the profile that the profile did not see, or something counted that was not really used.</p>
+<table class="su-tab">
+  <tr><th>#</th><th>bug</th><th>fix</th></tr>
+  <tr><td>1</td><td>A warm-up kept KV blocks, then sizing ran out of memory</td><td><a href="https://github.com/vllm-project/vllm/pull/67485">#67485</a> · <a href="https://github.com/vllm-project/vllm/commit/b73d37629f66290cf0c40f68b3b4db2ce248d31c">b73d37629f</a></td></tr>
+  <tr><td>2</td><td>Warm-up batches bigger than any real batch</td><td><a href="https://github.com/vllm-project/vllm/pull/67469">#67469</a> · <a href="https://github.com/vllm-project/vllm/commit/e22287df5035af6919663c37171b57f827151b87">e22287df50</a></td></tr>
+  <tr><td>3</td><td>Capture-stream memory counted as CUDA graph memory</td><td><a href="https://github.com/vllm-project/vllm/pull/63154">#63154</a> · <a href="https://github.com/vllm-project/vllm/commit/5b7742a13f7a53a42f4d14c2b843f166f02dac57">5b7742a13f</a></td></tr>
+  <tr><td>4</td><td>SIGTERM during start-up was ignored</td><td><a href="https://github.com/vllm-project/vllm/pull/67096">#67096</a> · <a href="https://github.com/vllm-project/vllm/commit/5120e70e181a9801f4a2e1299de4e0a94ce374f2">5120e70e18</a></td></tr>
+</table>
+<h3>1 · A warm-up kept KV blocks, then sizing ran out of memory</h3>
+<p><b>Symptom.</b> A large model on 4 × B200 died with CUDA out-of-memory during start-up unless <code>gpu_memory_utilization</code> was lowered to 0.90. <b>Cause.</b> A kernel warm-up allocated KV blocks for its dummy requests and did not release them before the extensible cache's KV-sizing warm-up ran. <b>Fix</b> (<a href="https://github.com/vllm-project/vllm/pull/67485">#67485</a>, <a href="https://github.com/vllm-project/vllm/commit/b73d37629f66290cf0c40f68b3b4db2ce248d31c">b73d37629f</a>): release them. With the default setting the rank then got 629 blocks (25.9 GiB) instead of 402.</p>
+<h3>2 · Warm-up batches bigger than any real batch</h3>
+<p><b>Symptom.</b> Start-up out-of-memory with a small <code>max_model_len</code> and a large <span class="tip">token budget<template><h5>Token budget (max_num_batched_tokens)</h5><p>The most tokens one step may process across all requests: 8,192 by default for <code>vllm serve</code> on an H100. Decodes take 1 each; prefill chunks take the rest.</p><p class="tip-more"><a href="continuous-batching.html#the-budget-in-real-numbers">More ›</a></p></template></span>. <b>Cause.</b> When <code>max_num_batched_tokens</code> &gt; <span class="tip"><code>max_num_seqs</code><template><h5>max_num_seqs</h5><p>The most requests that may run in one step: 1,024 by default on large GPUs.</p></template></span> × <code>max_model_len</code>, dummy steps and graph captures were sized for batches the scheduler can never form. <b>Fix</b> (<a href="https://github.com/vllm-project/vllm/pull/67469">#67469</a>, <a href="https://github.com/vllm-project/vllm/commit/e22287df5035af6919663c37171b57f827151b87">e22287df50</a>): cap warm-up and capture sizes at that product.</p>
+<h3>3 · Capture-stream memory counted as CUDA graph memory</h3>
+<p><b>Symptom.</b> With piecewise-only graphs, gigabytes were reported as CUDA-graph memory and lost to the KV cache. <b>Cause.</b> Warm-up activations stayed cached on the discarded capture streams. <b>Fix</b> (<a href="https://github.com/vllm-project/vllm/pull/63154">#63154</a>, <a href="https://github.com/vllm-project/vllm/commit/5b7742a13f7a53a42f4d14c2b843f166f02dac57">5b7742a13f</a>): empty the allocator cache once at the end of capture, before reading free memory.</p>
+<h3>4 · SIGTERM during start-up was ignored</h3>
+<p><b>Symptom.</b> A Kubernetes pod deleted during start-up finished starting and served traffic until killed. <b>Cause.</b> While waiting for the engine, the API server's socket helper swallowed the interrupt. <b>Fix</b> (<a href="https://github.com/vllm-project/vllm/pull/67096">#67096</a>, <a href="https://github.com/vllm-project/vllm/commit/5120e70e181a9801f4a2e1299de4e0a94ce374f2">5120e70e18</a>): re-raise it, so the server stops within seconds.</p>
+
+<!-- ═════════════════════ 6 (code walks) ═════════════════════ -->
+<h2 id="appendix">Appendix: code walks, line by line</h2>
+<p class="lead">The walks use Llama-3-8B in bf16 on one <span class="tip">H100<template><h5>H100</h5><p>NVIDIA Hopper data-center GPU: 80 GB of high-bandwidth memory (HBM) at 3.35 TB/s and about 990 TFLOPS of dense bf16.</p></template></span> with the default settings.</p>
+<doc-calls title="Start-up, in order" caption="Tap a row to see its code.">
+<script type="text/plain">
+  EngineCore.__init__()                       @ vllm/v1/engine/core.py:135
+    executor_class(vllm_config)               @ vllm/v1/engine/core.py:167   -- start workers
+      Worker.init_device()                    @ vllm/v1/worker/gpu_worker.py:498
+      Worker.load_model()                     @ vllm/v1/worker/gpu_worker.py:653
+        BaseModelLoader.load_model()          @ vllm/model_executor/model_loader/base_loader.py:130  -- S3
+    EngineCore._initialize_kv_caches()        @ vllm/v1/engine/core.py:297   -- S1
+      Worker.determine_available_memory()     @ vllm/v1/worker/gpu_worker.py:740  -- S2
+      Worker.initialize_from_config()         @ vllm/v1/worker/gpu_worker.py:954
+      Worker.compile_or_warm_up_model()       @ vllm/v1/worker/gpu_worker.py:1072  -- S4
+    Scheduler(...)                            @ vllm/v1/engine/core.py:205
+</script>
+</doc-calls>
+<h3 id="suw-kv">S1 · Sizing the KV cache</h3>
+<doc-anim id="suw-kv-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): EngineCore._initialize_kv_caches(): from free memory to a block count, then compile.">
+<doc-code src="vllm/v1/engine/core.py" lines="297-422"></doc-code>
+  <div data-line="301" data-step="Ask the workers which layers need KV, and how much per token."><div class="walk-vars"><span class="tok acc">32 layers × 8 KV heads × 128</span></div></div>
+  <div data-line="330-343" data-step="Ask each worker how much memory is left for KV after a profile run (next walk)."><div class="walk-vars"><span class="tok acc">≈ 54 GiB</span></div></div>
+  <div data-line="353-355" data-step="Turn bytes into blocks: 54 GiB ÷ 8 MiB per 64-token block."><div class="walk-vars"><span class="tok acc">≈ 6,900 blocks</span></div></div>
+  <div data-line="362-364" data-step="If even one max-length request cannot fit, max_model_len was lowered: tell the workers."></div>
+  <div data-line="366-367" data-step="One block count for the scheduler. With the extensible cache it is only the reserved upper bound until line 413."><div class="walk-vars"><span class="tok">num_gpu_blocks 6,900</span></div></div>
+  <div data-line="408" data-step="Workers allocate the KV tensors now."><div class="walk-vars"><span class="tok acc">≈ 54 GiB allocated</span></div></div>
+  <div data-line="411" data-step="Then compile and capture CUDA graphs (walk S4)."><div class="walk-vars"><span class="tok">compile_or_warm_up_model()</span></div></div>
+  <div data-line="412-418" data-step="Extensible cache (the CUDA default): take the smallest block count the workers measured after warm-up."><div class="walk-vars"><span class="tok acc">≈ 7,400 blocks</span></div></div>
+  <div data-line="419-422" data-step="Refit max_model_len if needed, then back that many blocks with memory. The count is now fixed for the server's life."><div class="walk-vars"><span class="tok acc">extend_kv_cache()</span></div></div>
+</doc-anim>
+<h3 id="suw-mem">S2 · Measuring free memory</h3>
+<doc-anim id="suw-mem-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): Worker.determine_available_memory(): measure, do not guess.">
+<doc-code src="vllm/v1/worker/gpu_worker.py" lines="753-865"></doc-code>
+  <div data-line="755-780" data-step="kv_cache_memory_bytes given? Then trust it: one profile run still compiles, but nothing is measured."></div>
+  <div data-line="784-799" data-step="Run one dummy forward pass with the largest batch (max_num_batched_tokens) and watch the memory."><div class="walk-vars"><span class="tok acc">8,192 tokens</span><span class="tok">peak ≈ 3 GiB</span></div></div>
+  <div data-line="809-814" data-step="Estimate what CUDA graphs will take."><div class="walk-vars"><span class="tok">≈ 0.5 GiB</span></div></div>
+  <div data-line="816-830" data-step="Free memory must not have grown: another process freeing GPU memory would spoil the measurement."></div>
+  <div data-line="843-847" data-step="KV memory = requested (utilization × total) − everything else measured − graphs. Here 0.92; the extensible cache uses 1.0 and re-measures later."><div class="walk-vars"><span class="tok acc">72.9 − 15 − 3.5 − 0.5</span></div></div>
+  <div data-line="862-865" data-step="Log it. The &quot;Available KV cache memory&quot; line in the start-up log comes from here."><div class="walk-vars"><span class="tok acc">≈ 54 GiB</span></div></div>
+</doc-anim>
+<h3 id="suw-load">S3 · Loading the model</h3>
+<doc-anim id="suw-load-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): BaseModelLoader.load_model(): build the model, then fill it.">
+<doc-code src="vllm/model_executor/model_loader/base_loader.py" lines="130-192"></doc-code>
+  <div data-line="136-139" data-step="Load straight onto the GPU unless told otherwise."><div class="walk-vars"><span class="tok">cuda:0</span></div></div>
+  <div data-line="140-147" data-step="Create the model with the checkpoint's dtype as default: every layer's weights are allocated, uninitialized."><div class="walk-vars"><span class="tok acc">bf16, 16 GB</span></div></div>
+  <div data-line="154-158" data-step="Stream the safetensors files and copy each tensor into its parameter (TP rank's slice only)."><div class="walk-vars"><span class="tok acc">q_proj → qkv_proj["q"]</span></div></div>
+  <div data-line="162-172" data-step="Release temporary memory; log the peak."></div>
+  <div data-line="176-180" data-step="Post-process: repack or quantize weights for the chosen kernels (for example FP8 or Marlin layouts)."><div class="walk-vars"><span class="tok">process_weights_after_loading</span></div></div>
+  <div data-line="190-192" data-step="Eval mode; remember the loader for reloads."></div>
+</doc-anim>
+<h3 id="suw-warm">S4 · Compiling and warming up</h3>
+<doc-anim id="suw-warm-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): Worker._compile_or_warm_up_model(): compile per range, capture graphs, warm kernels.">
+<doc-code src="vllm/v1/worker/gpu_worker.py" lines="1077-1134"></doc-code>
+  <div data-line="1083" data-step="Extensible cache only: reset peak-memory stats, so the warm-up's own peak can be kept free when the cache is sized."></div>
+  <div data-line="1086-1094" data-step="With torch.compile on, the compile sizes need a run each."></div>
+  <div data-line="1097-1100" data-step="Sizes that will be captured as CUDA graphs are compiled during capture instead."><div class="walk-vars"><span class="tok">capture 1 … 512</span></div></div>
+  <div data-line="1102-1110" data-step="Every compile range needs at least one run so its code exists before traffic arrives."><div class="walk-vars"><span class="tok acc">[1, 8192]: capture sizes already in it</span></div></div>
+  <div data-line="1113-1120" data-step="Largest first: a dummy forward per size compiles that range (cached on disk for next time)."><div class="walk-vars"><span class="tok acc">first start ≈ 30–60 s</span></div></div>
+  <div data-line="1125" data-step="Kernel warm-ups, for example FlashInfer autotuning."></div>
+  <div data-line="1129-1134" data-step="Optionally warm the JIT kernels the first real steps will hit."></div>
+</doc-anim>
+
+<!-- ═════════════════════ refs ═════════════════════ -->
+<h2>References</h2>
+<p class="lead">The start-up sequence is vLLM's own; its knobs are documented in the configuration guides.</p>
+<ul>
+  <li>In this repo: <code>docs/configuration/conserving_memory.md</code> and <code>docs/configuration/optimization.md</code>; <code>vllm/config/cache.py</code> (<code>gpu_memory_utilization</code>, <code>kv_cache_memory_bytes</code>).</li>
+  <li><a href="https://pytorch.org/docs/stable/notes/cuda.html#memory-management">PyTorch CUDA memory management</a>: the caching allocator whose numbers the profile reads.</li>
+  <li>Related pages: <a href="model-execution.html">deep dive 3</a> (CUDA graphs), <a href="fusion-passes.html">deep dive 10</a> (compilation), <a href="distributed-vllm.html">deep dive 6</a> (worker processes).</li>
+  <li>The fixes in §5: <a href="https://github.com/vllm-project/vllm/pull/67485">#67485</a>, <a href="https://github.com/vllm-project/vllm/pull/67469">#67469</a>, <a href="https://github.com/vllm-project/vllm/pull/63154">#63154</a>, <a href="https://github.com/vllm-project/vllm/pull/67096">#67096</a>.</li>
+</ul>
+
+<!-- ═════════════════════ glossary ═════════════════════ -->
+<h2>Glossary</h2>
+<dl class="glossary">
+  <dt>profile run</dt><dd>One dummy forward pass with the largest batch, run at start-up to measure peak activation memory.</dd>
+  <dt><code>gpu_memory_utilization</code></dt><dd>The share of total GPU memory vLLM may use: unset by default, meaning 1.0 with the extensible KV cache and 0.92 otherwise.</dd>
+  <dt><code>num_gpu_blocks</code></dt><dd>The KV cache size in blocks, fixed at start-up.</dd>
+  <dt>warm-up</dt><dd>Dummy steps that compile code, capture graphs and tune kernels before serving.</dd>
+  <dt>compile cache</dt><dd>Compiled graph pieces saved on disk and reused by the next start with the same configuration.</dd>
+</dl>
+
+<!-- ═════════════════════ read the code ═════════════════════ -->
+<h2>Read the code</h2>
+<ol class="read-path">
+  <li><code>vllm/v1/engine/core.py:135</code> — <code>EngineCore.__init__</code>: the order of start-up.</li>
+  <li><code>vllm/v1/engine/core.py:297</code> — <code>_initialize_kv_caches()</code>.</li>
+  <li><code>vllm/v1/worker/gpu_worker.py:740</code> — <code>determine_available_memory()</code>.</li>
+  <li><code>vllm/model_executor/model_loader/base_loader.py:130</code> — <code>load_model()</code>.</li>
+  <li><code>vllm/v1/worker/gpu_worker.py:1077</code> — compile and warm-up.</li>
+  <li><code>vllm/v1/core/kv_cache_planning.py:1339</code> — <code>get_kv_cache_configs()</code>: bytes to blocks.</li>
+</ol>
+<p class="page-nav">← Previous: <a href="pooling.html">12 · Pooling and embedding models</a> · Next: <a href="lora.html">14 · LoRA serving</a> →</p>
+
+</main>
+</body>
+</html>

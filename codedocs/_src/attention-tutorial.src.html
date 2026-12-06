@@ -1,0 +1,1446 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="code-base" content="https://github.com/vllm-project/vllm/blob/6d779a4ff1f8d1e5dd4c7990bb8c314f40b9cba5/">
+<title>Attention From Zero</title>
+<link rel="stylesheet" href="/home/wangh/.claude/skills/html-design/runtime/htmlplan.css">
+<link rel="stylesheet" href="/home/wangh/.claude/skills/html-design/runtime/htmldesign.css">
+<script src="/home/wangh/.claude/skills/html-design/runtime/htmlplan.js" defer></script>
+<script src="/home/wangh/.claude/skills/html-design/runtime/htmldesign.js" defer></script>
+<style>
+.shape-map { margin: 18px 0 22px; overflow-x: auto; }
+.shape-map-svg { width: 100%; min-width: 640px; height: auto; display: block; }
+.shape-map-svg text { font: 430 19px var(--sans); fill: var(--ink-2); }
+.shape-map-svg .sm-name { font-weight: 600; fill: var(--ink); }
+.shape-map-svg .sm-mono { font: 16px var(--mono); fill: var(--ink-2); }
+.shape-map-svg .sm-note { font-size: 16px; fill: var(--ink-3); }
+.shape-map-svg .sm-leg { font-size: 16px; fill: var(--ink-2); }
+.shape-map-svg .sm-op { font-size: 26px; font-weight: 600; fill: var(--ink-2); }
+.shape-map-svg .sm-rowtxt { font: 13px var(--mono); fill: var(--ink-2); }
+.shape-map-svg .sm-vocab-t { fill: var(--accent); font-weight: 550; }
+.shape-map-svg .sm-feat-t { fill: var(--blue); font-weight: 550; }
+.shape-map-svg .sm-tok-t { fill: var(--green); font-weight: 550; }
+.shape-map-svg .sm-out-t { fill: var(--purple); font-weight: 550; }
+.shape-map-svg .sm-mat { fill: var(--card); stroke: var(--ink-3); stroke-width: 1; }
+.shape-map-svg .sm-hl { fill: var(--accent-soft); }
+.shape-map-svg .sm-rowline { stroke: var(--line); stroke-width: 1; }
+.shape-map-svg .sm-ax { stroke-width: 5; stroke-linecap: round; }
+.shape-map-svg .sm-vocab { stroke: var(--accent); } .shape-map-svg .sm-feat { stroke: var(--blue); }
+.shape-map-svg .sm-tok { stroke: var(--green); } .shape-map-svg .sm-out { stroke: var(--purple); }
+.shape-map-svg .sm-box { fill: var(--sunk); stroke: var(--line); }
+.shape-map-svg .sm-layer { fill: none; stroke: var(--ink-3); stroke-dasharray: 6 5; }
+.shape-map-svg .sm-arrow, .shape-map-svg .sm-bus { fill: none; stroke: var(--ink-3); stroke-width: 1.5; }
+.shape-map-svg .sm-headfill { fill: var(--ink-3); }
+.pt-series { font: 13px/1.5 var(--mono); margin: 10px 0 0; padding: 6px 10px; border-left: 3px solid var(--accent); }
+.pt-series b { color: var(--accent); }
+.attn-steps li { scroll-margin-top: 80px; }
+.attn-steps li:target { background: var(--accent-soft); border-radius: 4px; outline: 4px solid var(--accent-soft); }
+</style>
+<style>
+.rs-fig { margin: 18px 0 22px; overflow-x: auto; }
+.rs-svg { width: 100%; min-width: 640px; height: auto; display: block; }
+.rs-svg text { font: 430 16px var(--sans); fill: var(--ink-2); }
+.rs-svg .rs-note { font-size: 16px; fill: var(--ink-2); }
+.rs-svg .rs-small { font-size: 15px; fill: var(--ink-3); }
+.rs-svg .rs-tok { font-weight: 600; font-size: 17px; fill: var(--ink); }
+.rs-svg .rs-mono { font: 15px var(--mono); fill: var(--ink); }
+.rs-svg .rs-blk-t { font-weight: 600; fill: var(--ink); }
+.rs-svg .rs-band-t { font-weight: 600; font-size: 17px; fill: var(--ink-3); }
+.rs-svg .rs-plus { font-weight: 700; font-size: 20px; fill: var(--accent); }
+.rs-svg .rs-band { fill: none; stroke: var(--ink-3); stroke-dasharray: 6 5; }
+.rs-svg .rs-attn { fill: var(--blue-soft); stroke: var(--blue); opacity: .85; }
+.rs-svg .rs-ffn { fill: var(--purple-soft); stroke: var(--purple); }
+.rs-svg .rs-lane { stroke: var(--accent); stroke-width: 9; stroke-opacity: .35; stroke-linecap: round; }
+.rs-svg .rs-add { fill: var(--card); stroke: var(--accent); stroke-width: 2; }
+.rs-svg .rs-chip { fill: var(--card); stroke: var(--line); }
+.rs-svg .rs-out { fill: var(--accent-soft); stroke: var(--accent); }
+.rs-svg .rs-read { fill: none; stroke: var(--blue); stroke-width: 2; }
+.rs-svg .rs-self { fill: none; stroke: var(--blue); stroke-width: 1.6; stroke-dasharray: 4 3; }
+.rs-svg .rs-branch { fill: none; stroke: var(--ink-3); stroke-width: 1.6; }
+.rs-svg .rs-headfill { fill: var(--ink-3); }
+</style>
+<body class="design">
+
+<header>
+  <p class="kicker">vLLM · attention tutorial</p>
+  <h1>Attention, From Zero to How vLLM Uses It</h1>
+  <p class="dek">No prior knowledge assumed. Build attention by hand with small numbers, see why generation needs a KV cache, how FlashAttention makes it fast and PagedAttention makes it fit — then find each idea in vLLM's real code.</p>
+  <p class="meta">Code as of <code>b2c69fecae</code> (main merged into <code>codedocs</code>, 2026-11-29) · from the markdown series in <code>codedocs/attention-tutorial/</code>, re-checked against the code and the arithmetic (see §8) · part 2: <a href="flash-attention-in-vllm.html">FlashAttention in vLLM</a> · how vLLM uses all this: <a href="../vllm-inference/vllm-inference.html">How vLLM Does Inference</a></p>
+  <nav class="pt-series" aria-label="Paper tutorials">Paper tutorials: <a href="flashattention-1-explained.html">FlashAttention-1</a> · <a href="flashattention-2-explained.html">FlashAttention-2</a> · <a href="flashattention-3-explained.html">FlashAttention-3</a> · <a href="flashattention-4-explained.html">FlashAttention-4</a> · <a href="pagedattention-explained.html">PagedAttention</a> · <a href="vllm-blog-2023-explained.html">vLLM launch blog</a></nav>
+</header>
+
+<main>
+
+<div class="overview">
+  <h4>In one screen</h4>
+  <p><b>Attention</b> lets every word build its meaning from the other words that matter to it. Running it for text generation creates two problems — it is slow and its memory grows — and vLLM is built around the answers.</p>
+  <ol>
+    <li><b>Q, K, V</b> — each word makes a query, a key and a value; attention = <span class="tip"><code>softmax(Q·Kᵀ/√d_k)·V</code><template><h5>The attention formula, symbol by symbol</h5><p><code>Q</code>, <code>K</code>, <code>V</code>: every word's query, key and value vector, one per row. <code>Q·Kᵀ</code>: every query dotted with every key, one score per pair. <code>d_k</code>: how many numbers each query and key has, so <code>√d_k</code> is its square root. <code>softmax</code>: turns a row of scores into positive weights that add up to 1. <code>· V</code>: blends the values with those weights.</p><p>Example (§2): the query <code>[2, 0]</code> scores 2, 0 and 1 against three keys; d_k = 2, so the scores are divided by 1.414 before softmax.</p></template></span> (§2).</li>
+    <li><b>Where they come from</b> — three learned matrices: <code>Q = X·W_Q</code>, <code>K = X·W_K</code>, <code>V = X·W_V</code> (§3).</li>
+    <li><b>Decoder-only + KV cache</b> — a generator only looks back, so each token's K and V are computed once and cached (§4).</li>
+    <li><b>Position and context</b> — why K and V can be cached only per running sequence, and how <a href="#rope">RoPE</a> puts position into q and k by rotating them (§5).</li>
+    <li><b>FlashAttention</b> — computes the same answer in fast on-chip memory, never storing the n×n score matrix of n tokens (§6).</li>
+    <li><b>PagedAttention</b> — stores the KV cache in small blocks, like OS memory pages (§7).</li>
+    <li><b>Inside vLLM</b> — the kernels that run all of this on the GPU are part 2: <a href="flash-attention-in-vllm.html">FlashAttention in vLLM</a>.</li>
+  </ol>
+  <doc-flow id="path" caption="How the ideas build on each other: what attention computes, where its inputs come from, why generation caches K and V, then the two ways vLLM makes that fast and compact.">
+<script type="text/plain">
+qkv  = Q, K, V / §2 · the formula
+src  = X · W / §3 · where Q, K, V come from
+kv   = KV cache / §4 · decoder-only
+ctx  = position, context / §5 · cache per sequence
+fa   = FlashAttention / §6 · fast kernel
+pa   = PagedAttention / §7 · block storage
+vllm = Attention in vLLM / part 2 [accent]
+| qkv  | .   |
+| src  | .   |
+| kv   | ctx |
+| fa   | pa  |
+| vllm | .   |
+qkv -> src
+src -> kv
+kv -> ctx
+kv -> fa
+kv -> pa
+fa -> vllm
+pa -> vllm
+</script>
+  </doc-flow>
+</div>
+
+<!-- ═════════════════════ 1 ═════════════════════ -->
+<h2>Why attention <span class="eli5-tag">ELI5</span></h2>
+<p class="lead">A word only means something in context. Attention lets every word look directly at every other word and borrow information from the ones that matter — in one parallel step, with no fading memory.</p>
+
+<details class="eli5"><summary>Like reading with a highlighter</summary>
+  <p>When you read "The animal didn't cross the street because <b>it</b> was too tired", you glance back and highlight "animal" for "it". You hardly highlight "street", because streets do not get tired.</p>
+  <p>The highlight strength is the <b>attention weight</b>. Where the picture stops being true: the model highlights for every word at once, and it learned what to highlight during training.</p>
+</details>
+
+<doc-flow id="itflow" dashed="small weight" caption="Attention weights for the word &quot;it&quot;: most of its new meaning comes from &quot;animal&quot;.">
+<script type="text/plain">
+animal = animal [accent]
+the    = The [muted]
+street = street [muted]
+tired  = tired
+it     = it [pill]
+| the   | animal | street |
+| tired | it     | .      |
+animal => it : 0.71
+tired -> it : 0.14
+street --> it : 0.05
+the --> it : 0.02
+</script>
+</doc-flow>
+
+<p>Older models (recurrent neural networks, RNNs) read left to right and squeezed everything into one memory <b>vector</b> — a list of numbers, such as <code>[2, 0]</code>. They <b>forgot</b> far-back words, and word <i>n</i> had to wait for word <i>n−1</i>, which is slow on a GPU. Attention fixes both: "it" reaches "animal" directly at any distance, and every word computes its blend at the same time.</p>
+<p>A model reads text as <b>tokens</b>: words or pieces of words, each with a number (its token id). In the small examples on this page one word is one token, so "word" and "token" mean the same thing.</p>
+
+<!-- ═════════════════════ 2 ═════════════════════ -->
+<h2>Q, K and V, with a worked example <span class="eli5-tag">ELI5</span></h2>
+<p class="lead">Each word makes three vectors: a <b>query</b> (what am I looking for), a <b>key</b> (what do I offer) and a <b>value</b> (what I hand over). A word's query is scored against every key; the scores become weights; the output is the weighted blend of the values.</p>
+
+<details class="eli5"><summary>Like a video search</summary>
+  <p>You type a <b>query</b> ("how to poach an egg"). The site compares it with every video's <b>key</b> (title and tags). The best matches give you their <b>value</b> (the video itself).</p>
+  <p>Where the picture stops being true: attention does not pick one result. It blends <i>all</i> values, weighted by how well each key matched.</p>
+</details>
+
+<p>Why three vectors and not the word itself? <b>Similarity is not relevance.</b> "it" is not similar to "animal", but "animal" is highly relevant to "it". Learned matrices <code>W_Q</code>, <code>W_K</code>, <code>W_V</code> (tables of numbers found in training) turn a word's <span class="tip">embedding<template><h5>Embedding</h5><p>The vector a model starts from for each token: one row of a learned table, looked up by token id. Example (§3): "sat" starts as <code>[1, 0, 0, 1]</code>; Llama-3-8B gives every token 4,096 numbers.</p></template></span> into these three roles. This section computes attention from ready-made vectors; §3 shows where the vectors come from.</p>
+
+<h3>What a dot product does <span class="eli5-tag">ELI5</span></h3>
+<p>A <b>dot product</b> takes two vectors of the same length and gives one number: it <b>multiplies matching entries, then adds them up</b>. For two vectors of <code>d</code> numbers each:</p>
+<pre><code>a · b = a₁×b₁ + a₂×b₂ + … + a_d×b_d        (d products, added up)</code></pre>
+
+<details class="eli5"><summary>Like scoring how well a movie fits your taste</summary>
+  <p>Rate your taste and a movie on the same three features — action, romance, comedy. You are <code>[5, 0, 2]</code>. An action film is <code>[4, 1, 0]</code>: <code>5×4 + 0×1 + 2×0 = 20</code>, a great match. A romance film is <code>[0, 5, 1]</code>: <code>5×0 + 0×5 + 2×1 = 2</code>, a poor match.</p>
+  <p>Each product asks "do we agree on this feature?". Both big → a big contribution. Either one 0 → nothing added. Opposite signs (you <i>dislike</i> romance, −3, and the film is very romantic, 5) → −15 is subtracted. In attention the <b>query</b> is the taste, each <b>key</b> is a movie, and the features are learned in training. Where the picture stops being true: the model's features are not named; they are just whatever helps it predict.</p>
+</details>
+<div class="example" data-label="Worked example · the query of &quot;sat&quot; against two keys">
+  <p>The vectors are from running example A below: the query of "sat" and the keys of "cat" and "mat".</p>
+  <p><code>Q_sat · K_cat = [2, 0] · [1, 0] = 2×1 + 0×0 = 2</code></p>
+  <p><code>Q_sat · K_mat = [2, 0] · [0.5, 1] = 2×0.5 + 0×1 = 1</code></p>
+</div>
+<p>The number says <b>how much two vectors point the same way</b>:</p>
+<table>
+  <tr><th>Vectors</th><th>Dot product</th><th>Meaning</th></tr>
+  <tr><td><code>[1, 0] · [1, 0]</code></td><td>1×1 + 0×0 = <b>1</b></td><td>same direction → strong match</td></tr>
+  <tr><td><code>[1, 0] · [0, 1]</code></td><td>1×0 + 0×1 = <b>0</b></td><td>at right angles → nothing in common</td></tr>
+  <tr><td><code>[1, 0] · [−1, 0]</code></td><td>1×(−1) + 0×0 = <b>−1</b></td><td>opposite directions → anti-match</td></tr>
+  <tr><td><code>[2, 0] · [1, 0]</code></td><td>2×1 + 0×0 = <b>2</b></td><td>same direction, but longer → bigger number</td></tr>
+</table>
+<p id="dot-size">Compare the first and last rows. Both pairs point the same way. In the last row, though, the first vector <code>[2, 0]</code> is twice as long as <code>[1, 0]</code>, and the dot product doubles from 1 to 2. So a dot product measures direction <i>and</i> size: bigger entries give a bigger number.</p>
+<p>Adding more entries does the same, because every extra entry adds one more product to the sum. Attention corrects for that second effect in <a href="#step-scale">step 2</a> of the formula below: it shrinks every score by a factor that grows with the number of entries. <a href="#why-scale">The section after the example</a> works through why.</p>
+
+<p>Geometrically, <code>a · b = |a| × |b| × cos(angle)</code>, where <code>|a|</code> is the length of <code>a</code>. <code>cos(angle)</code> is 1 when the two point the same way, 0 at a right angle and −1 when they point opposite ways. Shine a light straight down onto <code>a</code>: the dot product is the length of <code>b</code>'s <b>shadow</b> on <code>a</code>, times the length of <code>a</code>. Only the angle decides the sign.</p>
+<doc-anim id="dotangle" caption="Press play: the key k (length 1) turns away from the query q = [2, 0]. The green or red bar is k's shadow on q; the dot product is 2 × that shadow.">
+  <div data-step="0° — k points the same way as q. Shadow = 1, so q·k = 2×1 + 0×0 = 2: the biggest score.">
+    <svg viewBox="0 0 240 125" width="360" style="max-width:100%;display:block;margin:0 auto" role="img" aria-label="k along q">
+      <line x1="100" y1="100" x2="220" y2="100" style="stroke:var(--ink);stroke-width:3"/><circle cx="220" cy="100" r="4" style="fill:var(--ink)"/><text x="214" y="90" style="font:12px var(--mono);fill:var(--ink)">q</text>
+      <line x1="100" y1="100" x2="160" y2="100" style="stroke:var(--accent);stroke-width:4"/><circle cx="160" cy="100" r="4" style="fill:var(--accent)"/><text x="154" y="90" style="font:12px var(--mono);fill:var(--accent)">k</text>
+      <line x1="100" y1="110" x2="160" y2="110" style="stroke:var(--green);stroke-width:6"/>
+    </svg>
+    <p class="frame-note"><code>k = [1, 0]</code> · <b>q·k = 2</b> · strong match</p>
+  </div>
+  <div data-step="45° — k leans away. Its shadow shrinks to 0.71, so q·k = 2×0.71 + 0×0.71 = 1.41.">
+    <svg viewBox="0 0 240 125" width="360" style="max-width:100%;display:block;margin:0 auto" role="img" aria-label="k at 45 degrees">
+      <line x1="100" y1="100" x2="220" y2="100" style="stroke:var(--ink);stroke-width:3"/><circle cx="220" cy="100" r="4" style="fill:var(--ink)"/><text x="214" y="90" style="font:12px var(--mono);fill:var(--ink)">q</text>
+      <line x1="100" y1="100" x2="142" y2="58" style="stroke:var(--accent);stroke-width:4"/><circle cx="142" cy="58" r="4" style="fill:var(--accent)"/><text x="148" y="56" style="font:12px var(--mono);fill:var(--accent)">k</text>
+      <line x1="142" y1="58" x2="142" y2="104" style="stroke:var(--ink-3);stroke-dasharray:3 3"/>
+      <line x1="100" y1="110" x2="142" y2="110" style="stroke:var(--green);stroke-width:6"/>
+    </svg>
+    <p class="frame-note"><code>k = [0.71, 0.71]</code> · <b>q·k = 1.41</b> · partial match</p>
+  </div>
+  <div data-step="90° — k is at right angles to q. It casts no shadow, so q·k = 2×0 + 0×1 = 0: nothing in common.">
+    <svg viewBox="0 0 240 125" width="360" style="max-width:100%;display:block;margin:0 auto" role="img" aria-label="k at 90 degrees">
+      <line x1="100" y1="100" x2="220" y2="100" style="stroke:var(--ink);stroke-width:3"/><circle cx="220" cy="100" r="4" style="fill:var(--ink)"/><text x="214" y="90" style="font:12px var(--mono);fill:var(--ink)">q</text>
+      <line x1="100" y1="100" x2="100" y2="40" style="stroke:var(--accent);stroke-width:4"/><circle cx="100" cy="40" r="4" style="fill:var(--accent)"/><text x="108" y="42" style="font:12px var(--mono);fill:var(--accent)">k</text>
+      <circle cx="100" cy="110" r="3" style="fill:var(--ink-3)"/>
+    </svg>
+    <p class="frame-note"><code>k = [0, 1]</code> · <b>q·k = 0</b> · unrelated</p>
+  </div>
+  <div data-step="135° — k points partly backwards. Its shadow falls behind q, so q·k = 2×(−0.71) + 0×0.71 = −1.41.">
+    <svg viewBox="0 0 240 125" width="360" style="max-width:100%;display:block;margin:0 auto" role="img" aria-label="k at 135 degrees">
+      <line x1="100" y1="100" x2="220" y2="100" style="stroke:var(--ink);stroke-width:3"/><circle cx="220" cy="100" r="4" style="fill:var(--ink)"/><text x="214" y="90" style="font:12px var(--mono);fill:var(--ink)">q</text>
+      <line x1="100" y1="100" x2="58" y2="58" style="stroke:var(--accent);stroke-width:4"/><circle cx="58" cy="58" r="4" style="fill:var(--accent)"/><text x="40" y="56" style="font:12px var(--mono);fill:var(--accent)">k</text>
+      <line x1="58" y1="58" x2="58" y2="104" style="stroke:var(--ink-3);stroke-dasharray:3 3"/>
+      <line x1="58" y1="110" x2="100" y2="110" style="stroke:var(--red);stroke-width:6"/>
+    </svg>
+    <p class="frame-note"><code>k = [−0.71, 0.71]</code> · <b>q·k = −1.41</b> · mild anti-match</p>
+  </div>
+  <div data-step="180° — k points the opposite way. The whole shadow is behind q, so q·k = 2×(−1) + 0×0 = −2: the lowest score.">
+    <svg viewBox="0 0 240 125" width="360" style="max-width:100%;display:block;margin:0 auto" role="img" aria-label="k opposite to q">
+      <line x1="100" y1="100" x2="220" y2="100" style="stroke:var(--ink);stroke-width:3"/><circle cx="220" cy="100" r="4" style="fill:var(--ink)"/><text x="214" y="90" style="font:12px var(--mono);fill:var(--ink)">q</text>
+      <line x1="100" y1="100" x2="40" y2="100" style="stroke:var(--accent);stroke-width:4"/><circle cx="40" cy="100" r="4" style="fill:var(--accent)"/><text x="34" y="90" style="font:12px var(--mono);fill:var(--accent)">k</text>
+      <line x1="40" y1="110" x2="100" y2="110" style="stroke:var(--red);stroke-width:6"/>
+    </svg>
+    <p class="frame-note"><code>k = [−1, 0]</code> · <b>q·k = −2</b> · strong anti-match</p>
+  </div>
+</doc-anim>
+<p><b>Why attention uses it:</b> one query must be compared with thousands of keys, so the comparison has to be cheap. A dot product is only multiplies and adds, which GPUs do millions of at once. It also gives exactly the scores attention needs: big for keys that point the way the query wants, near zero for unrelated ones, negative for opposites.</p>
+<p>Attention then turns the scores into weights with softmax, <a href="#step-softmax">step 3</a> of the formula below. A negative score still gets a weight there, just a small one.</p>
+
+<h3 id="attention-steps">The attention formula, step by step</h3>
+<p>With a query, keys and values in hand, attention takes four steps. The rest of the page refers to them by these numbers:</p>
+<ol class="attn-steps">
+  <li id="step-score"><b>Score.</b> Dot the query with every key: one number per key, saying how well that key matches.</li>
+  <li id="step-scale"><b>Scale.</b> Divide every score by <span class="tip"><code>√d_k</code><template><h5>d_k and √d_k</h5><p><code>d_k</code> is how many numbers each query and each key has; one score adds up <code>d_k</code> products. <code>√d_k</code> is its square root.</p><p>Example: in running example A every key is 2 numbers long, so <code>d_k = 2</code> and <code>√d_k ≈ 1.414</code>. In Llama-3-8B each head's keys are 128 numbers long, so <code>√d_k ≈ 11.3</code>.</p><p class="tip-more"><a href="#why-scale">Why divide by it ›</a></p></template></span>, where <code>d_k</code> is the number of entries in each query and key vector. In running example A below <code>d_k = 2</code>, so the divisor is <code>√2 ≈ 1.414</code>. <a href="#why-scale">Why divide by √d_k</a> explains the reason after the example.</li>
+  <li id="step-softmax"><b>Softmax.</b> Turn the scores into weights: raise <code>e</code> (≈ 2.718) to the power of each score, then divide each result by their sum. Every weight is positive, the weights add up to 1, and a bigger score gets a bigger share.</li>
+  <li id="step-blend"><b>Blend.</b> Multiply each key's value vector by its weight and add them up. The result is the word's new vector.</li>
+</ol>
+<p>For all words at once, stack the queries as the rows of a <b>matrix</b> (a table of numbers) <code>Q</code>. The keys become the rows of <code>K</code>, and the values the rows of <code>V</code>. <code>Kᵀ</code>, "K transposed", is <code>K</code> flipped so its rows become columns. Then <code>Q · Kᵀ</code> is the table of every query · key dot product: row <i>i</i>, column <i>j</i> holds query <i>i</i> · key <i>j</i>. The four steps become one formula:</p>
+<pre><code>Attention(Q, K, V) = softmax( Q · Kᵀ / √d_k ) · V</code></pre>
+<p>Read it inside out: <code>Q · Kᵀ</code> is <a href="#step-score">step 1</a>, <code>/ √d_k</code> <a href="#step-scale">step 2</a>, <code>softmax</code> <a href="#step-softmax">step 3</a> and <code>· V</code> <a href="#step-blend">step 4</a>.</p>
+
+<div class="example" data-label="Running example A · &quot;cat sat mat&quot;, d_k = 2">
+  <table>
+    <tr><th>word</th><th>key K</th><th>value V</th></tr>
+    <tr><td>cat</td><td><code>[1.0, 0.0]</code></td><td><code>[10, 0]</code></td></tr>
+    <tr><td>sat</td><td><code>[0.0, 1.0]</code></td><td><code>[0, 10]</code></td></tr>
+    <tr><td>mat</td><td><code>[0.5, 1.0]</code></td><td><code>[5, 5]</code></td></tr>
+  </table>
+  <p>The query of "sat" is <code>Q = [2.0, 0.0]</code>. Every query and key here has 2 numbers, so <code>d_k = 2</code>. What should "sat" pay attention to?</p>
+</div>
+
+<doc-anim id="qkvsteps" caption="Press play: the four steps of attention for the word &quot;sat&quot;.">
+  <div data-step="1 · Score: dot the query with every key. sat matches cat most.">
+    <div class="tok-row"><span class="tok-label">Q·K</span><span class="tok acc">cat 2.0</span><span class="tok">sat 0.0</span><span class="tok">mat 1.0</span></div>
+    <p class="frame-note"><code>[2,0]·[1,0] = 2×1 + 0×0 = 2</code> · <code>[2,0]·[0,1] = 2×0 + 0×1 = 0</code> · <code>[2,0]·[0.5,1] = 2×0.5 + 0×1 = 1</code></p>
+  </div>
+  <div data-step="2 · Scale: divide by √d_k = √2 ≈ 1.414, because each vector has d_k = 2 numbers. “Why divide by √d_k”, below, explains it.">
+    <div class="tok-row"><span class="tok-label">÷ 1.414</span><span class="tok acc">cat 1.414</span><span class="tok">sat 0.000</span><span class="tok">mat 0.707</span></div>
+  </div>
+  <div data-step="3 · Softmax: raise e to each scaled score and divide by the sum, so the weights are positive and add up to 1.">
+    <div class="tok-row"><span class="tok-label">eˣ</span><span class="tok">4.11</span><span class="tok">1.00</span><span class="tok">2.03</span><span class="tok-label">sum 7.14</span></div>
+    <div class="tok-row"><span class="tok-label">weights</span><span class="tok acc">cat 0.576</span><span class="tok">sat 0.140</span><span class="tok">mat 0.284</span></div>
+  </div>
+  <div data-step="4 · Blend: the weighted sum of the values is sat's new, context-aware vector.">
+    <div class="tok-row"><span class="tok-label">output</span><span class="tok new">0.576·[10,0] + 0.140·[0,10] + 0.284·[5,5] = [7.18, 2.82]</span></div>
+    <p class="frame-note">sat is now mostly "cat-flavoured": it knows its subject.</p>
+  </div>
+</doc-anim>
+
+<p>With <code>n</code> tokens, <code>Q·Kᵀ</code> is an <b>n × n attention matrix</b>: one row per query, one column per key, each row summing to 1 after softmax. For 10,000 tokens it has 100,000,000 entries — the problem §6 solves.</p>
+
+<h3 id="why-scale">Why divide by √d_k</h3>
+<p><a href="#step-scale">Step 2</a> divides every score by <code>√d_k</code>. The reason is the effect noted under the <a href="#dot-size">dot-product table</a>: a score is a sum of <code>d_k</code> products, so the more numbers each vector has, the bigger the scores get. Real models use <code>d_k</code> = 64 or 128, not 2.</p>
+<p><b>Scores grow like √d_k.</b> Take a query and a key whose entries are +1 or −1 with no relation between them. Each product is then +1 or −1, and adding <code>d_k</code> of them partly cancels: the sum's typical distance from 0 (its standard deviation) is <code>√d_k</code>. If the two vectors agree on every entry, the sum is <code>d_k</code> itself.</p>
+<table>
+  <tr><th><code>d_k</code> (products per score)</th><th>typical size if entries are unrelated: <code>√d_k</code></th><th>size if every entry agrees: <code>d_k</code></th></tr>
+  <tr><td>2 (running example A)</td><td>1.41</td><td>2</td></tr>
+  <tr><td>128 (one Llama-3-8B head)</td><td>11.3</td><td>128</td></tr>
+</table>
+<p><b>Big scores make softmax spiky.</b> Softmax depends on the <i>gaps</i> between scores: a gap of 1 makes one weight <code>e ≈ 2.7</code> times the other, a gap of 8 makes it about 3,000 times.</p>
+<p>Take sat's scores from <a href="#step-score">step 1</a>, <code>[2, 0, 1]</code> for cat, sat, mat. Now picture the same words with <code>d_k = 128</code>. Each score adds 128 products instead of 2. With entries of the same size it comes out about <code>√(128 / 2) = 8</code> times bigger: <code>[16, 0, 8]</code>.</p>
+<table>
+  <tr><th>Scores for cat, sat, mat</th><th>Softmax weights</th><th>Output (blend of the values)</th></tr>
+  <tr><td><code>d_k = 2</code>, not scaled:<br><code>[2, 0, 1]</code></td><td>0.665, 0.090, 0.245</td><td><code>[7.88, 2.12]</code></td></tr>
+  <tr><td><code>d_k = 128</code>, not scaled:<br><code>[16, 0, 8]</code></td><td><b>0.9997, 0.0000, 0.0003</b></td><td><code>[10.00, 0.00]</code>: cat's value alone</td></tr>
+  <tr><td><code>d_k = 2</code>, ÷ √2 = 1.414:<br><code>[1.414, 0, 0.707]</code></td><td>0.576, 0.140, 0.284</td><td><code>[7.18, 2.82]</code></td></tr>
+  <tr><td><code>d_k = 128</code>, ÷ √128 = 11.3:<br><code>[1.414, 0, 0.707]</code></td><td>0.576, 0.140, 0.284</td><td><code>[7.18, 2.82]</code></td></tr>
+</table>
+<p><b>Spiky weights stop attention from blending and stop it from learning.</b> With weights <code>0.9997, 0, 0.0003</code>, "sat" copies cat's value and ignores everything else. Training also gets stuck.</p>
+<p>Training improves <code>W_Q</code> and <code>W_K</code> by asking how much a small change in a score would change the weights: the <b>gradient</b>. For a weight <code>w</code>, that change is <code>w × (1 − w)</code> per unit of score. For cat's weight it is <code>0.665 × 0.335 = 0.22</code> in the first row of the table, but <code>0.9997 × 0.0003 = 0.0003</code> in the second. That is about 660 times less signal: the model can hardly learn to look elsewhere.</p>
+<p><b>Dividing by √d_k undoes the growth.</b> Scores that grow like <code>√d_k</code>, divided by <code>√d_k</code>, end up about the same size whatever <code>d_k</code> is. The last two rows show it: at both sizes the scaled scores are <code>[1.414, 0, 0.707]</code>, so softmax gives the same soft weights.</p>
+<p>In the tiny example the scaling changes little (0.665 → 0.576); at real sizes it is the difference between a blend and a copy.</p>
+
+<h3 id="multi-head-attention">Multi-head attention</h3>
+<p>One attention captures one kind of relationship. A model runs several in parallel — <b>heads</b> — each with its own <code>W_Q/W_K/W_V</code>, then concatenates and mixes them. The original Transformer base model had 8 heads of size 64: each head's q, k and v have 64 numbers, so <code>d_k = 64</code> per head.</p>
+<p>The 8 heads together fill the <code>d_model = 512</code> numbers of each token's vector. Many newer models let several query heads share one key/value head (<b>grouped-query attention</b>, <span class="tip">GQA<template><h5>GQA (grouped-query attention)</h5><p>Several query heads share one key/value (KV) head. Llama-3-8B has 32 query heads and 8 KV heads, so its KV cache is 4 times smaller.</p><p class="tip-more"><a href="#multi-head-attention">More ›</a></p></template></span>, §4). The number of <span class="tip">KV heads<template><h5>KV head</h5><p>A key/value head. With grouped-query attention (GQA) there are fewer KV heads than query heads: Llama-3-8B stores 8 KV heads of 128 numbers per token per layer.</p></template></span> and the head size reappear directly in vLLM's KV-cache shape (part 2).</p>
+
+<!-- ═════════════════════ 3 ═════════════════════ -->
+<h2>Where Q, K and V come from <span class="eli5-tag">ELI5</span></h2>
+<p class="lead">Q, K and V are not stored anywhere. A model is a stack of <b>layers</b> (Llama-3-8B has 32), each with its own attention. Each attention layer computes them from every token's vector with three learned matrices: <code>Q = X·W_Q</code>, <code>K = X·W_K</code> and <code>V = X·W_V</code>. This section works that through with running example B, shows why it produces attention, and then looks at the matrices of a real model.</p>
+
+<h3>Computed while the model runs, not stored</h3>
+<p>Q, K and V are <b>not stored anywhere ahead of time</b>. Each time a token passes through an attention layer, the layer computes them from the token's current vector <code>x</code> with three matrix multiplications:</p>
+<doc-flow id="qkvsource" caption="Only the matrices are precalculated (by training). q, k and v are computed while the model runs.">
+<script type="text/plain">
+tok = token id / "sat"
+x   = x / embed + pos
+q   = q / query [accent]
+k   = k / key [accent]
+v   = v / value [accent]
+| .   | tok | .  |
+| .   | x   | .  |
+| q   | k   | v  |
+tok -> x : look up
+x -> q : × W_Q
+x -> k : × W_K
+x -> v : × W_V
+</script>
+</doc-flow>
+<p>Each entry of <code>q</code> is one dot product of <code>x</code> with one column of <code>W_Q</code>, and the same goes for <code>k</code> and <code>v</code>. In a deeper layer, <code>x</code> is no longer the raw embedding: it is the <span class="tip">hidden state<template><h5>Hidden state</h5><p>The vector that carries one token through the layers: 4,096 numbers for Llama-3-8B. Each layer reads it and adds its result back.</p><p class="tip-more"><a href="../vllm-inference/model-execution.html#hidden-states-and-the-kv-cache-across-the-layers">More ›</a></p></template></span> from the layer below, which already mixes in earlier tokens (§5).</p>
+<table>
+  <tr><th>Thing</th><th>Precalculated?</th><th>When it gets its values</th></tr>
+  <tr><td><span class="tip">embedding table<template><h5>Embedding table</h5><p>A [vocabulary, d_model] matrix. Row t is the starting vector of token id t.</p></template></span>, <code>W_Q</code>, <code>W_K</code>, <code>W_V</code></td><td><b>yes</b></td><td>learned once during training, frozen, loaded from the model file at start-up</td></tr>
+  <tr><td><code>q</code> of a token</td><td>no</td><td>computed in the <span class="tip">step<template><h5>Step</h5><p>One run of the model over a batch of tokens. A prompt is processed in one step (or a few); after that, each step adds one new token to each running request.</p></template></span> the token is processed, used once, then thrown away</td></tr>
+  <tr><td><code>k</code>, <code>v</code> of a token</td><td>no</td><td>computed once in the step the token is processed, then kept in the KV cache and reused by later tokens of the same <span class="tip">request<template><h5>Request</h5><p>One prompt sent to the model, plus the answer it generates token by token. Example: the prompt "The cat sat" and the answer " on the mat".</p></template></span> (§4)</td></tr>
+</table>
+<p>They cannot be precomputed for every word, because <code>x</code> depends on the token's position and on every earlier token (§5). Running example A in §2 handed out the vectors ready-made to keep the attention math short; running example B below computes them from embeddings with real numbers. In vLLM one fused layer, <span class="tip"><code>QKVParallelLinear</code><template><h5>QKVParallelLinear</h5><p>vLLM's fused q, k, v projection: one weight [4096 → 6144] for Llama-3-8B, split by heads across tensor-parallel (TP) ranks.</p></template></span> (<code>vllm/model_executor/layers/linear.py:1093</code>), computes q, k and v for all tokens of a step at once.</p>
+
+<h3>The formula with the weights written in</h3>
+<p>Stack the vectors <code>x</code> of all <code>n</code> tokens as the rows of a matrix <code>X</code>. Then expand <code>Attention(Q, K, V)</code> one level at a time. From here on the page writes <code>d_k</code> as <code>d_head</code>, the size of one head. With several heads, each head's q, k and v have <code>d_head</code> numbers, and each score sums that many products.</p>
+<pre><code>Q = X · W_Q        K = X · W_K        V = X · W_V
+
+Attention = softmax( Q · Kᵀ / √d_head  + mask ) · V
+
+          = softmax( (X·W_Q) · (X·W_K)ᵀ / √d_head  + mask ) · (X·W_V)
+
+with H heads, each with its own W_Q^h, W_K^h, W_V^h:
+  head_h    = softmax( (X·W_Q^h) · (X·W_K^h)ᵀ / √d_head + mask ) · (X·W_V^h)
+  MultiHead = concat(head_1, …, head_H) · W_O</code></pre>
+<p><code>mask</code> adds −∞ above the diagonal so no token sees the future (§4). <code>W_O</code> is one more learned matrix that mixes the heads back into a <span class="tip"><code>d_model</code><template><h5>d_model</h5><p>The hidden size: the length of each token's vector between layers. 4,096 for Llama-3-8B.</p></template></span>-long vector.</p>
+<p>Running example B makes this concrete. It is reused in §4, §5 and in part 2.</p>
+<div class="example" data-label="Running example B · &quot;The cat sat&quot;, Q, K and V made from embeddings (d_model = 4, d_head = 2)">
+<pre><code>        W_Q          W_K          W_V
+      [ 1  0 ]     [ 1  1 ]     [ 2  0 ]
+      [ 0  1 ]     [ 0  1 ]     [ 0  1 ]
+      [ 0  1 ]     [ 1  1 ]     [ 0  2 ]
+      [ 1  1 ]     [ 1  0 ]     [ 1  0 ]</code></pre>
+  <p>"sat" has embedding <code>x = [1,0,0,1]</code>. Dot <code>x</code> with each column: <code>q = x·W_Q = [2, 1]</code>, <code>k = x·W_K = [2, 1]</code>, <code>v = x·W_V = [3, 0]</code>.</p>
+  <p>Shapes, written <code>[rows, columns]</code>: one token, <code>x [1, 4] · W_Q [4, 2] → q [1, 2]</code>. <span class="tip">All three tokens at once<template><h5>X · W_Q: one row per token</h5><div class="mx-eq"><span class="lbl"><table class="mx"><tr><td>1</td><td>0</td><td>1</td><td>0</td></tr><tr><td>0</td><td>2</td><td>0</td><td>1</td></tr><tr><td class="hl">1</td><td class="hl">0</td><td class="hl">0</td><td class="hl">1</td></tr></table><small>X [3, 4]</small></span><span class="op">·</span><span class="lbl"><table class="mx"><tr><td class="hl">1</td><td>0</td></tr><tr><td class="hl">0</td><td>1</td></tr><tr><td class="hl">0</td><td>1</td></tr><tr><td class="hl">1</td><td>1</td></tr></table><small>W_Q [4, 2]</small></span><span class="op">=</span><span class="lbl"><table class="mx"><tr><td>1</td><td>1</td></tr><tr><td>1</td><td>3</td></tr><tr><td class="hl">2</td><td>1</td></tr></table><small>Q [3, 2]</small></span></div><p>Row 3 (sat) · column 1 = <code>1×1 + 0×0 + 0×0 + 1×1 = 2</code>. The inner size 4 (d_model) disappears; the 3 rows (tokens) and 2 columns (d_head) stay.</p></template></span>: <code>X [3, 4] · W_Q [4, 2] → Q [3, 2]</code>. Row <i>i</i> of <code>Q</code> is token <i>i</i>'s q.</p>
+  <table>
+    <tr><th>token</th><th>embedding x</th><th>q</th><th>k</th><th>v</th></tr>
+    <tr><td>The</td><td><code>[1,0,1,0]</code></td><td><code>[1,1]</code></td><td><code>[2,2]</code></td><td><code>[2,2]</code></td></tr>
+    <tr><td>cat</td><td><code>[0,2,0,1]</code></td><td><code>[1,3]</code></td><td><code>[1,2]</code></td><td><code>[1,2]</code></td></tr>
+    <tr><td>sat</td><td><code>[1,0,0,1]</code></td><td><code>[2,1]</code></td><td><code>[2,1]</code></td><td><code>[3,0]</code></td></tr>
+  </table>
+  <p>Attention for "sat": scores <code>6, 4, 5</code> → ÷√2 → <code>4.24, 2.83, 3.54</code> → weights <code>0.576, 0.140, 0.284</code> → output <code>[2.14, 1.43]</code>. (The same weights as running example A: the scaled scores again differ by 1.414 and 0.707.)</p>
+</div>
+<div class="example" data-label="Shapes · running example B (n = 3 tokens, d_model = 4, d_head = 2)">
+  <table>
+    <tr><th>Step</th><th>Shapes</th><th>Result</th></tr>
+    <tr><td><code>X</code></td><td></td><td><code>3 × 4</code> — one row per token</td></tr>
+    <tr><td><code>Q = X · W_Q</code></td><td><code>(3 × 4) · (4 × 2)</code></td><td><code>3 × 2</code> — one query per token</td></tr>
+    <tr><td><code>Q · Kᵀ</code></td><td><code>(3 × 2) · (2 × 3)</code></td><td><code>3 × 3</code> — every query · every key</td></tr>
+    <tr><td><code>softmax(…) · V</code></td><td><code>(3 × 3) · (3 × 2)</code></td><td><code>3 × 2</code> — one output per token</td></tr>
+  </table>
+</div>
+
+
+<h3>Q, K and V as a video search <span class="eli5-tag">ELI5</span></h3>
+<p>The video search from §2 can also explain the three multiplications. Each <code>W</code> is a <b>helper</b> that reads the same raw description <code>x</code> and writes a different thing from it.</p>
+
+<details class="eli5"><summary>Like a video site with three helpers</summary>
+  <p>The site keeps one raw description of every video: what is in it (<code>x</code>). Three helpers read it. The <b>query writer</b> (<code>W_Q</code>) turns what a viewer is like into a search query. The <b>tagger</b> (<code>W_K</code>) turns each video into search tags. The <b>packer</b> (<code>W_V</code>) decides what a viewer takes away from watching.</p>
+  <p>A search matches the query against every video's tags, splits the viewer's time by how well they match, and the viewer leaves with a blend of what each video gave.</p>
+  <p>Where the picture stops being true: attention has no separate viewer. Every token is a viewer and a video at once, so <code>Q</code>, <code>K</code> and <code>V</code> all come from the same <code>X</code>, and every token runs its own search.</p>
+</details>
+
+<div class="example" data-label="Worked example D · a beginner who wants eggs">
+  <p>Each row of <code>X</code> is one item; in attention, one token. Here each row has 4 readable features, <code>[eggs, pasta, beginner, short]</code>. In a real model the row has <code>d_model</code> learned features (see <a href="#row-meaning">What one row means in each table</a>, below).</p>
+  <table>
+    <tr><th>Row</th><th>What it is</th><th><code>x</code></th></tr>
+    <tr><td>viewer</td><td>a beginner cook who likes eggs</td><td><code>[1, 0, 1, 0]</code></td></tr>
+    <tr><td>video 1</td><td>"Poached egg in 3 minutes"</td><td><code>[1, 0, 1, 1]</code></td></tr>
+    <tr><td>video 2</td><td>"Pasta masterclass"</td><td><code>[0, 1, 0, 0]</code></td></tr>
+    <tr><td>video 3</td><td>"Easy egg carbonara"</td><td><code>[1, 1, 1, 0]</code></td></tr>
+  </table>
+  <p>The three helpers. A <code>W</code> has one row per input feature (eggs, pasta, beginner, short) and one column per output. For example, row 3 of <code>W_Q</code> (beginner) is <code>[0, 1]</code>: "being a beginner adds 1 to <i>want easy</i>". Training would learn these numbers; here they are picked by hand so you can read them.</p>
+  <div class="mx-eq">
+    <span class="lbl"><table class="mx"><tr><td>1</td><td>0</td></tr><tr><td>0</td><td>0</td></tr><tr><td>0</td><td>1</td></tr><tr><td>0</td><td>0</td></tr></table><small>W_Q: [want eggs, want easy]</small></span>
+    <span class="lbl"><table class="mx"><tr><td>1</td><td>0</td></tr><tr><td>0</td><td>0</td></tr><tr><td>0</td><td>1</td></tr><tr><td>0</td><td>1</td></tr></table><small>W_K: [tag eggs, tag easy]</small></span>
+    <span class="lbl"><table class="mx"><tr><td>1</td><td>0</td></tr><tr><td>0</td><td>1</td></tr><tr><td>0</td><td>0</td></tr><tr><td>0</td><td>0</td></tr></table><small>W_V: [egg skill, pasta skill]</small></span>
+  </div>
+  <ul>
+    <li><b>Query writer <code>W_Q</code></b>: a viewer who likes eggs wants eggs; a beginner wants easy videos.</li>
+    <li><b>Tagger <code>W_K</code></b>: an egg video gets the tag "eggs". A beginner video gets the tag "easy", and so does a short video.</li>
+    <li><b>Packer <code>W_V</code></b>: an egg video teaches egg skill, a pasta video pasta skill. "Beginner" and "short" help you <i>find</i> a video but teach nothing.</li>
+  </ul>
+</div>
+
+<doc-anim id="videosearch" caption="Press play: worked example D, one multiplication at a time.">
+  <div data-step="Q = x · W_Q: the query writer reads the viewer. likes eggs → want eggs = 1; beginner → want easy = 1.">
+    <div class="tok-row"><span class="tok-label">q</span><span class="tok acc">viewer [1, 1]</span></div>
+    <p class="frame-note"><span class="tip"><code>[1, 4] · [4, 2] → [1, 2]</code><template><h5>q = x_viewer · W_Q</h5><div class="mx-eq"><span class="lbl"><table class="mx"><tr><td class="hl">1</td><td>0</td><td class="hl">1</td><td>0</td></tr></table><small>x [1, 4]</small></span><span class="op">·</span><span class="lbl"><table class="mx"><tr><td class="hl">1</td><td>0</td></tr><tr><td>0</td><td>0</td></tr><tr><td>0</td><td class="hl">1</td></tr><tr><td>0</td><td>0</td></tr></table><small>W_Q [4, 2]</small></span><span class="op">=</span><span class="lbl"><table class="mx"><tr><td>1</td><td>1</td></tr></table><small>q [1, 2]</small></span></div><p>Column 1: <code>1×1 + 0×0 + 1×0 + 0×0 = 1</code>. Column 2: <code>1×0 + 0×0 + 1×1 + 0×0 = 1</code>.</p></template></span></p>
+  </div>
+  <div data-step="K = X · W_K: the tagger reads every video. Video 1 is tagged &quot;easy&quot; twice (beginner and short); video 2 gets no tag that this search uses.">
+    <div class="tok-row"><span class="tok-label">k</span><span class="tok acc">video 1 [1, 2]</span><span class="tok">video 2 [0, 0]</span><span class="tok">video 3 [1, 1]</span></div>
+    <p class="frame-note"><span class="tip"><code>[3, 4] · [4, 2] → [3, 2]</code><template><h5>K = X · W_K, one row per video</h5><div class="mx-eq"><span class="lbl"><table class="mx"><tr><td class="hl">1</td><td class="hl">0</td><td class="hl">1</td><td class="hl">1</td></tr><tr><td>0</td><td>1</td><td>0</td><td>0</td></tr><tr><td>1</td><td>1</td><td>1</td><td>0</td></tr></table><small>X [3, 4]</small></span><span class="op">·</span><span class="lbl"><table class="mx"><tr><td>1</td><td class="hl">0</td></tr><tr><td>0</td><td class="hl">0</td></tr><tr><td>0</td><td class="hl">1</td></tr><tr><td>0</td><td class="hl">1</td></tr></table><small>W_K [4, 2]</small></span><span class="op">=</span><span class="lbl"><table class="mx"><tr><td>1</td><td class="hl">2</td></tr><tr><td>0</td><td>0</td></tr><tr><td>1</td><td>1</td></tr></table><small>K [3, 2]</small></span></div><p>Video 1, "tag easy": <code>1×0 + 0×0 + 1×1 + 1×1 = 2</code>.</p></template></span></p>
+  </div>
+  <div data-step="V = X · W_V: the packer reads every video too, with different rules. Video 1 gives egg skill only, even though its tags say &quot;easy&quot;.">
+    <div class="tok-row"><span class="tok-label">v</span><span class="tok">video 1 [1, 0]</span><span class="tok">video 2 [0, 1]</span><span class="tok">video 3 [1, 1]</span></div>
+    <p class="frame-note"><span class="tip"><code>[3, 4] · [4, 2] → [3, 2]</code><template><h5>V = X · W_V</h5><div class="mx-eq"><span class="lbl"><table class="mx"><tr><td>1</td><td>0</td><td>1</td><td>1</td></tr><tr><td>0</td><td>1</td><td>0</td><td>0</td></tr><tr><td>1</td><td>1</td><td>1</td><td>0</td></tr></table><small>X [3, 4]</small></span><span class="op">·</span><span class="lbl"><table class="mx"><tr><td>1</td><td>0</td></tr><tr><td>0</td><td>1</td></tr><tr><td>0</td><td>0</td></tr><tr><td>0</td><td>0</td></tr></table><small>W_V [4, 2]</small></span><span class="op">=</span><span class="lbl"><table class="mx"><tr><td>1</td><td>0</td></tr><tr><td>0</td><td>1</td></tr><tr><td>1</td><td>1</td></tr></table><small>V [3, 2]</small></span></div><p>Same <code>X</code> as for K, different helper, different result.</p></template></span></p>
+  </div>
+  <div data-step="q · Kᵀ: match the query with every video's tags. Video 1 matches on eggs and twice on easy.">
+    <div class="tok-row"><span class="tok-label">q · k</span><span class="tok acc">video 1: 1×1 + 1×2 = 3</span><span class="tok">video 2: 0</span><span class="tok">video 3: 1×1 + 1×1 = 2</span></div>
+    <p class="frame-note"><code>[1, 2] · [2, 3] → [1, 3]</code>: one score per video</p>
+  </div>
+  <div data-step="÷ √2, then softmax: the scores become how the viewer splits their watching time. The shares add up to 1.">
+    <div class="tok-row"><span class="tok-label">÷ √2</span><span class="tok">2.12</span><span class="tok">0</span><span class="tok">1.41</span></div>
+    <div class="tok-row"><span class="tok-label">time</span><span class="tok acc">video 1: 0.620</span><span class="tok">video 2: 0.074</span><span class="tok">video 3: 0.306</span></div>
+  </div>
+  <div data-step="· V: the viewer leaves with a blend of what each video gave: mostly egg skill, some pasta skill (mainly from the carbonara).">
+    <div class="tok-row"><span class="tok-label">out</span><span class="tok new">0.620·[1,0] + 0.074·[0,1] + 0.306·[1,1] = [0.926, 0.380]</span></div>
+    <p class="frame-note"><code>[1, 3] · [3, 2] → [1, 2]</code>: [egg skill, pasta skill]</p>
+  </div>
+</doc-anim>
+
+<table>
+  <tr><th>Formula</th><th>Video search</th><th>Example D</th></tr>
+  <tr><td><code>X</code></td><td>raw description of each item</td><td>4 features per row</td></tr>
+  <tr><td><code>Q = X · W_Q</code></td><td>the query writer: what am I looking for?</td><td>viewer → <code>[want eggs 1, want easy 1]</code></td></tr>
+  <tr><td><code>K = X · W_K</code></td><td>the tagger: how can I be found?</td><td>video 1 → <code>[eggs 1, easy 2]</code></td></tr>
+  <tr><td><code>V = X · W_V</code></td><td>the packer: what do I give if chosen?</td><td>video 1 → <code>[egg skill 1, pasta skill 0]</code></td></tr>
+  <tr><td><code>Q · Kᵀ / √d_head</code></td><td>how well each video's tags match the query</td><td><code>2.12, 0, 1.41</code></td></tr>
+  <tr><td><code>softmax</code></td><td>how the viewer splits their time</td><td><code>0.620, 0.074, 0.306</code></td></tr>
+  <tr><td><code>· V</code></td><td>what the viewer leaves with</td><td><code>[0.926, 0.380]</code></td></tr>
+</table>
+<div class="why"><ul>
+  <li><b>Why three helpers and not one?</b> Being found and being useful are different jobs. Video 1's tags shout "easy", which gets it chosen, but what you take from it is egg skill. With one matrix, a token's tags and its content would have to be the same thing.</li>
+  <li><b>Why the query writer differs from the tagger.</b> The tagger counts "short" as "easy", but the query writer never asks for short videos. What a token looks for can differ from what it advertises, as "it" looks for nouns without being one.</li>
+</ul></div>
+
+<h3>Why this formula means "attention" <span class="eli5-tag">ELI5</span></h3>
+<p>Knowing how to compute the formula is not the same as seeing why it works. The short answer: it is a <b>soft dictionary lookup</b> whose matching rules are learned.</p>
+
+<details class="eli5"><summary>Like a networking event with name badges</summary>
+  <p>Everyone wears a <b>badge</b> saying what they are about (the key), and has something to <b>tell</b> if you talk to them (the value). You walk in with a <b>question</b> in mind (the query). You glance at every badge, spend most of your time with the people whose badges match your question, and leave with a blend of what they told you.</p>
+  <p>Where the picture stops being true: everyone asks and answers at the same time, and the badges, questions and answers are all learned in training — nobody wrote them by hand.</p>
+</details>
+
+<p>A Python dictionary does <code>value = d[key]</code>: an <b>exact</b> key match returns <b>one</b> value. Attention is the fuzzy, blended version:</p>
+<table>
+  <tr><th></th><th>Python dict</th><th>Attention</th></tr>
+  <tr><td>match</td><td>key equals the lookup key</td><td>dot product: how well a key matches the query</td></tr>
+  <tr><td>result</td><td>one value</td><td>a weighted mix of <i>all</i> values</td></tr>
+  <tr><td>rules</td><td>written by a programmer</td><td>learned: smooth, so training can tune them</td></tr>
+</table>
+
+<h4>What each <code>X · W</code> means</h4>
+<p>Entry <code>j</code> of <code>x · W</code> is the dot product of <code>x</code> with column <code>j</code> of <code>W</code>. So <b>each column of <code>W</code> is a detector</b>: "how much of pattern <i>j</i> does this token have?". Multiplying by <code>W</code> asks <span class="tip"><code>d_head</code><template><h5>d_head</h5><p>The size of one attention head's q, k and v vectors: 128 for Llama-3-8B.</p></template></span> such questions of every token at once. The three matrices ask three different sets of questions about the same token:</p>
+<table>
+  <tr><th></th><th>The token's role</th><th>At the networking event</th></tr>
+  <tr><td><code>Q = X · W_Q</code></td><td>what am I <b>looking for</b>?</td><td>your question</td></tr>
+  <tr><td><code>K = X · W_K</code></td><td>what do I <b>advertise</b>?</td><td>your name badge</td></tr>
+  <tr><td><code>V = X · W_V</code></td><td>what do I <b>hand over</b> if chosen?</td><td>what you tell people</td></tr>
+</table>
+
+<div class="example" data-label="Worked example C · features you can read">
+  <p>Three tokens, <code>animal street it</code>. Each <code>x</code> has 4 readable features <code>[noun, alive, pronoun, paved]</code>:</p>
+  <pre><code>animal = [1, 1, 0, 0]     street = [1, 0, 0, 1]     it = [0, 0, 1, 0]</code></pre>
+  <p>Weights that training could produce, picked by hand so you can read them:</p>
+  <ul>
+    <li><code>W_Q</code> turns <b>pronoun</b> into the question <code>[want noun, want alive] = [1, 1]</code>; other features ask nothing.</li>
+    <li><code>W_K</code> turns <b>noun</b> into the badge "I'm a noun" and <b>alive</b> into "I'm alive".</li>
+    <li><code>W_V</code> hands over <b>content</b>: <code>[alive-ness, paved-ness]</code>.</li>
+  </ul>
+</div>
+
+<doc-anim id="whyattn" caption="Press play: worked example C. Watch &quot;it&quot; find out what it refers to.">
+  <div data-step="Q = X·W_Q: only &quot;it&quot; is searching. Its question is [want noun, want alive] = [1, 1].">
+    <div class="tok-row"><span class="tok-label">q</span><span class="tok">animal [0, 0]</span><span class="tok">street [0, 0]</span><span class="tok acc">it [1, 1]</span></div>
+    <p class="frame-note">nouns ask nothing here; a pronoun asks "which living noun am I?"</p>
+  </div>
+  <div data-step="K = X·W_K: every token wears a badge. animal says &quot;noun, alive&quot;; street says only &quot;noun&quot;; it says nothing.">
+    <div class="tok-row"><span class="tok-label">k</span><span class="tok acc">animal [1, 1]</span><span class="tok">street [1, 0]</span><span class="tok">it [0, 0]</span></div>
+  </div>
+  <div data-step="Q·Kᵀ: dot the question of &quot;it&quot; with every badge. animal matches on both features, street on one.">
+    <div class="tok-row"><span class="tok-label">q_it · k</span><span class="tok acc">animal 1+1 = 2</span><span class="tok">street 1+0 = 1</span><span class="tok">it 0</span></div>
+  </div>
+  <div data-step="÷ √2, then softmax: the scores become an attention budget that adds up to 1.">
+    <div class="tok-row"><span class="tok-label">÷ √2</span><span class="tok">1.41</span><span class="tok">0.71</span><span class="tok">0</span></div>
+    <div class="tok-row"><span class="tok-label">weights</span><span class="tok acc">animal 0.576</span><span class="tok">street 0.284</span><span class="tok">it 0.140</span></div>
+  </div>
+  <div data-step="Multiply by V: blend the values. &quot;it&quot; now carries mostly &quot;alive&quot; — it has worked out that it means the animal.">
+    <div class="tok-row"><span class="tok-label">v</span><span class="tok">animal [1, 0]</span><span class="tok">street [0, 1]</span><span class="tok">it [0, 0]</span></div>
+    <div class="tok-row"><span class="tok-label">out_it</span><span class="tok new">0.576·[1,0] + 0.284·[0,1] + 0.140·[0,0] = [0.576, 0.284]</span></div>
+    <p class="frame-note">the <span class="tip">residual connection<template><h5>Residual connection</h5><p>The layer adds its output to its input instead of replacing it: here <code>x_it + [0.576, 0.284]</code>. The running sum is the residual stream of §5.</p><p class="tip-more"><a href="#what-the-residual-stream-is">More ›</a></p></template></span> adds this to <code>x_it</code>, so the next layer sees an "it" that knows its meaning</p>
+  </div>
+</doc-anim>
+
+<p>Notice that <b>a token's key and value differ</b>. street's key says "I'm a noun", which is useful for matching. Its value says "I'm paved", which is the content handed over. Matching and content are separate jobs, so they get separate matrices.</p>
+
+<h4>Why <code>Q · Kᵀ</code> is a learned "who looks at whom" rule</h4>
+<p>Write one score out in full:</p>
+<pre><code>score(i, j) = (x_i · W_Q) · (x_j · W_K) = x_i · (W_Q · W_Kᵀ) · x_jᵀ</code></pre>
+<p><code>W_Q · W_Kᵀ</code> is one <code>d_model × d_model</code> table. Its entry in row <i>a</i>, column <i>b</i> means "<b>an asker with feature a is drawn to a candidate with feature b</b>". In example C the only non-zero entries are:</p>
+<table>
+  <tr><th>asker feature ↓ · candidate feature →</th><th>noun</th><th>alive</th><th>pronoun</th><th>paved</th></tr>
+  <tr><td><b>pronoun</b></td><td>+1</td><td>+1</td><td>0</td><td>0</td></tr>
+  <tr><td>every other feature</td><td>0</td><td>0</td><td>0</td><td>0</td></tr>
+</table>
+<p>That is the rule "a pronoun is drawn to nouns and to living things". Real models learn thousands of such rules — a verb looks for its subject, a closing bracket for an opening one — spread across heads and layers.</p>
+
+<div class="why"><ul>
+  <li><b>Why not just compare <code>x_i · x_j</code>?</b> That only asks "are we similar?". It is symmetric, and every token would match itself best. <code>W_Q · W_Kᵀ</code> can be <b>asymmetric</b>: "it" looks for "animal", but "animal" does not look for "it".</li>
+  <li><b>Why <code>/ √d_head</code>?</b> A dot product adds up <code>d_head</code> products, so its typical size grows like <code>√d_head</code>. Dividing keeps scores in a range where softmax still spreads its weight, which training needs (worked through in <a href="#why-scale">Why divide by √d_k</a>).</li>
+  <li><b>Why <code>+ mask</code>?</b> Adding −∞ to future positions makes their weight <code>e^−∞ = 0</code>, so no token sees ahead.</li>
+  <li><b>Why softmax?</b> It turns match scores into an attention budget that adds up to 1: mostly the best match, but still a blend. It is a soft, smooth version of argmax (picking only the single best match), so training can adjust it.</li>
+  <li><b>Why <code>· V</code>?</b> Each output row is a weighted average of values: information flows <i>from</i> the tokens attended to <i>into</i> the asking token.</li>
+  <li><b>Why it works at all:</b> every step is smooth in <code>W_Q</code>, <code>W_K</code> and <code>W_V</code>. If pulling the right information helps predict the next word, training strengthens those entries. Nobody programs the rules — the formula is flexible enough to <i>learn</i> them.</li>
+</ul></div>
+
+<h3>In a real model: where the embedding table and the W matrices come from</h3>
+<p>They are <b>weights</b>: numbers the model's creators found by <b>training</b>, saved in the model's files. vLLM only reads them.</p>
+<ol>
+  <li><b>Start random.</b> Every weight — the embedding table and every layer's <code>W_Q</code>, <code>W_K</code>, <code>W_V</code> — starts as small random numbers.</li>
+  <li><b>Predict.</b> Feed in real text and let the model predict each next token.</li>
+  <li><b>Measure the error.</b> Compare the prediction with the token that really came next.</li>
+  <li><b>Nudge.</b> Change every weight a tiny bit in the direction that makes the error smaller (gradient descent).</li>
+  <li><b>Repeat</b> over trillions of tokens. The weights slowly settle on values that predict text well, and that is when <code>W_Q</code> "learns" what to look for and <code>W_K</code> what to advertise.</li>
+</ol>
+<p>The result is saved as checkpoint files (usually <code>*.safetensors</code> on Hugging Face) with names like <code>model.layers.0.self_attn.q_proj.weight</code>. At start-up each vLLM worker loads them; a worker is the process that drives one GPU. <code>GPUModelRunner.load_model()</code> (<code>vllm/v1/worker/gpu/model_runner.py:407</code>) asks a model loader to read the files and copy every tensor into the matching layer. The file keeps <code>q_proj</code>, <code>k_proj</code> and <code>v_proj</code> separate, and vLLM stacks them into one <span class="tip"><code>qkv_proj</code><template><h5>qkv_proj</h5><p>One layer's q, k and v projection as one matmul: [n, 4096] → [n, 6144] for Llama-3-8B (4,096 for q, 1,024 each for k and v).</p></template></span> so one matrix multiply makes q, k and v together:</p>
+<doc-code src="vllm/model_executor/models/llama.py" lines="348-353" caption="LlamaModel.hf_to_vllm_mapper: three checkpoint weights become three slices of one vLLM weight.">
+  <doc-pin line="351" tone="info" title="W_Q">loaded into the &quot;q&quot; slice of qkv_proj</doc-pin>
+</doc-code>
+<h4 id="row-meaning">What one row means in each table</h4>
+<p>"Row" means something different in each table, and only two of them have one row per token of the <b>vocabulary</b>. The vocabulary is the fixed list of every token the model knows: 128,256 for Llama-3-8B.</p>
+<table>
+  <tr><th>Table</th><th>Shape in the math</th><th>One row is</th><th>One column is</th></tr>
+  <tr><td>embedding table</td><td><code>[vocab_size, d_model]</code></td><td>one <b>vocabulary token</b> (looked up by id)</td><td>one feature</td></tr>
+  <tr><td><code>X</code>, the input of a layer</td><td><code>[num_tokens, d_model]</code></td><td>one <b>token of this step</b>, e.g. "sat" at position 2</td><td>one feature</td></tr>
+  <tr><td><code>W_Q</code>, <code>W_K</code>, <code>W_V</code></td><td><code>[d_model, d_head × heads]</code></td><td>one <b>input feature</b></td><td>one output number</td></tr>
+  <tr><td><span class="tip"><code>lm_head</code><template><h5>lm_head</h5><p>The last linear layer: hidden state [4096] → logits [128,256] for Llama-3-8B. vLLM runs it only on the rows that need a token.</p><p class="tip-more"><a href="../vllm-inference/model-execution.html#logits-and-sampling">More ›</a></p></template></span> (§4)</td><td><code>[d_model, vocab_size]</code></td><td>one input feature</td><td>one <b>vocabulary token</b>'s score</td></tr>
+</table>
+<figure class="shape-map">
+<svg viewBox="0 0 1040 1345" class="shape-map-svg" role="img" aria-label="Transformer data flow with every matrix's rows and columns labelled">
+<defs><marker id="sm-head" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="sm-headfill"/></marker></defs>
+<line x1="20" y1="22" x2="54" y2="22" class="sm-ax sm-vocab"/>
+<text x="64" y="28" class="sm-leg" text-anchor="start">one per vocabulary token</text>
+<line x1="520" y1="22" x2="554" y2="22" class="sm-ax sm-feat"/>
+<text x="564" y="28" class="sm-leg" text-anchor="start">one per feature (d_model)</text>
+<line x1="20" y1="50" x2="54" y2="50" class="sm-ax sm-tok"/>
+<text x="64" y="56" class="sm-leg" text-anchor="start">one per token of this step (n)</text>
+<line x1="520" y1="50" x2="554" y2="50" class="sm-ax sm-out"/>
+<text x="564" y="56" class="sm-leg" text-anchor="start">one per output number</text>
+<text x="20" y="80" class="sm-note" text-anchor="start">Coloured edges: left edge = what one row is, top edge = what one column is. Sizes are not to scale.</text>
+<rect x="20" y="92" width="250" height="60" rx="8" class="sm-box"/>
+<text x="145" y="116" class="sm-name" text-anchor="middle">token ids</text>
+<text x="145" y="140" class="sm-mono" text-anchor="middle">"The cat sat" → [0, 1, 2]</text>
+<rect x="420" y="100" width="200" height="300" class="sm-mat"/>
+<rect x="420" y="100" width="200" height="18" class="sm-hl"/>
+<text x="428" y="113" class="sm-rowtxt" text-anchor="start">0 The</text>
+<rect x="420" y="118" width="200" height="18" class="sm-hl"/>
+<line x1="420" y1="118" x2="620" y2="118" class="sm-rowline"/>
+<text x="428" y="131" class="sm-rowtxt" text-anchor="start">1 cat</text>
+<rect x="420" y="136" width="200" height="18" class="sm-hl"/>
+<line x1="420" y1="136" x2="620" y2="136" class="sm-rowline"/>
+<text x="428" y="149" class="sm-rowtxt" text-anchor="start">2 sat</text>
+<line x1="415" y1="100" x2="415" y2="400" class="sm-ax sm-vocab"/>
+<line x1="420" y1="95" x2="620" y2="95" class="sm-ax sm-feat"/>
+<text x="520" y="255" class="sm-name" text-anchor="middle">embedding table</text>
+<polyline points="270,120 413,120" class="sm-arrow" marker-end="url(#sm-head)"/>
+<text x="280" y="110" class="sm-note" text-anchor="start">pick rows by id</text>
+<text x="650" y="150" class="sm-name" text-anchor="start">embedding table</text>
+<text x="650" y="173" class="sm-mono" text-anchor="start">[vocab_size, d_model]</text>
+<text x="650" y="196" class="sm-vocab-t" text-anchor="start">rows: one per vocabulary token</text>
+<text x="650" y="219" class="sm-note" text-anchor="start">  128,256 in Llama-3-8B</text>
+<text x="650" y="242" class="sm-feat-t" text-anchor="start">cols: features</text>
+<text x="650" y="265" class="sm-note" text-anchor="start">  d_model = 4,096</text>
+<text x="650" y="288" class="sm-note" text-anchor="start">learned in training, frozen</text>
+<polyline points="520,402 520,437" class="sm-arrow" marker-end="url(#sm-head)"/>
+<text x="532" y="425" class="sm-note" text-anchor="start">copy rows 0, 1, 2</text>
+<rect x="420" y="445" width="200" height="54" class="sm-mat"/>
+<text x="428" y="458" class="sm-rowtxt" text-anchor="start">The</text>
+<line x1="420" y1="463" x2="620" y2="463" class="sm-rowline"/>
+<text x="428" y="476" class="sm-rowtxt" text-anchor="start">cat</text>
+<line x1="420" y1="481" x2="620" y2="481" class="sm-rowline"/>
+<text x="428" y="494" class="sm-rowtxt" text-anchor="start">sat</text>
+<line x1="415" y1="445" x2="415" y2="499" class="sm-ax sm-tok"/>
+<line x1="420" y1="440" x2="620" y2="440" class="sm-ax sm-feat"/>
+<text x="650" y="458" class="sm-name" text-anchor="start">X  [n, d_model]</text>
+<text x="650" y="481" class="sm-tok-t" text-anchor="start">rows: tokens of this step</text>
+<text x="650" y="504" class="sm-feat-t" text-anchor="start">cols: features</text>
+<rect x="40" y="535" width="960" height="490" rx="12" class="sm-layer"/>
+<text x="60" y="566" class="sm-name" text-anchor="start">one transformer layer</text>
+<text x="545" y="566" class="sm-note" text-anchor="start">repeated L times (L = 32 in Llama-3-8B)</text>
+<polyline points="520,501 520,580" class="sm-arrow" marker-end="url(#sm-head)"/>
+<line x1="200" y1="586" x2="725" y2="586" class="sm-bus"/>
+<polyline points="200,586 200,617" class="sm-arrow" marker-end="url(#sm-head)"/>
+<polyline points="635,586 635,617" class="sm-arrow" marker-end="url(#sm-head)"/>
+<polyline points="725,586 725,617" class="sm-arrow" marker-end="url(#sm-head)"/>
+<text x="232" y="606" class="sm-note" text-anchor="start">X · W</text>
+<rect x="100" y="625" width="200" height="200" class="sm-mat"/>
+<line x1="95" y1="625" x2="95" y2="825" class="sm-ax sm-feat"/>
+<line x1="100" y1="620" x2="300" y2="620" class="sm-ax sm-out"/>
+<text x="200" y="730" class="sm-name" text-anchor="middle">W_Q</text>
+<text x="318" y="660" class="sm-mono" text-anchor="start">[d_model, d_head × heads]</text>
+<text x="318" y="683" class="sm-feat-t" text-anchor="start">rows: input features</text>
+<text x="318" y="706" class="sm-note" text-anchor="start">  4,096</text>
+<text x="318" y="729" class="sm-out-t" text-anchor="start">cols: outputs</text>
+<text x="318" y="752" class="sm-note" text-anchor="start">  32 heads × 128 = 4,096</text>
+<rect x="610" y="625" width="50" height="200" class="sm-mat"/>
+<line x1="605" y1="625" x2="605" y2="825" class="sm-ax sm-feat"/>
+<line x1="610" y1="620" x2="660" y2="620" class="sm-ax sm-out"/>
+<text x="635" y="730" class="sm-name" text-anchor="middle">W_K</text>
+<rect x="700" y="625" width="50" height="200" class="sm-mat"/>
+<line x1="695" y1="625" x2="695" y2="825" class="sm-ax sm-feat"/>
+<line x1="700" y1="620" x2="750" y2="620" class="sm-ax sm-out"/>
+<text x="725" y="730" class="sm-name" text-anchor="middle">W_V</text>
+<text x="770" y="660" class="sm-mono" text-anchor="start">[d_model, 1,024] each</text>
+<text x="770" y="683" class="sm-feat-t" text-anchor="start">rows: input features</text>
+<text x="770" y="706" class="sm-out-t" text-anchor="start">cols: outputs</text>
+<text x="770" y="729" class="sm-note" text-anchor="start">  8 KV heads × 128</text>
+<polyline points="200,827 200,852" class="sm-arrow" marker-end="url(#sm-head)"/>
+<polyline points="635,827 635,852" class="sm-arrow" marker-end="url(#sm-head)"/>
+<polyline points="725,827 725,852" class="sm-arrow" marker-end="url(#sm-head)"/>
+<rect x="100" y="860" width="200" height="36" class="sm-mat"/>
+<line x1="100" y1="872" x2="300" y2="872" class="sm-rowline"/>
+<line x1="100" y1="884" x2="300" y2="884" class="sm-rowline"/>
+<line x1="95" y1="860" x2="95" y2="896" class="sm-ax sm-tok"/>
+<line x1="100" y1="855" x2="300" y2="855" class="sm-ax sm-out"/>
+<text x="200" y="916" class="sm-mono" text-anchor="middle">Q = X·W_Q  [n, 4,096]</text>
+<rect x="610" y="860" width="50" height="36" class="sm-mat"/>
+<line x1="610" y1="872" x2="660" y2="872" class="sm-rowline"/>
+<line x1="610" y1="884" x2="660" y2="884" class="sm-rowline"/>
+<line x1="605" y1="860" x2="605" y2="896" class="sm-ax sm-tok"/>
+<line x1="610" y1="855" x2="660" y2="855" class="sm-ax sm-out"/>
+<rect x="700" y="860" width="50" height="36" class="sm-mat"/>
+<line x1="700" y1="872" x2="750" y2="872" class="sm-rowline"/>
+<line x1="700" y1="884" x2="750" y2="884" class="sm-rowline"/>
+<line x1="695" y1="860" x2="695" y2="896" class="sm-ax sm-tok"/>
+<line x1="700" y1="855" x2="750" y2="855" class="sm-ax sm-out"/>
+<text x="770" y="875" class="sm-mono" text-anchor="start">K, V  [n, 1,024] each</text>
+<text x="770" y="898" class="sm-note" text-anchor="start">= 8 KV heads × 128</text>
+<rect x="60" y="938" width="920" height="80" rx="8" class="sm-box"/>
+<text x="520" y="959" class="sm-mono" text-anchor="middle">split into heads: Q → 32 × [n, 128]   K, V → 8 × [n, 128]</text>
+<text x="520" y="982" class="sm-mono" text-anchor="middle">per query head h, KV head g = h // 4:  softmax(Q_h·K_gᵀ / √128 + mask) · V_g → [n, 128]</text>
+<text x="520" y="1005" class="sm-mono" text-anchor="middle">join 32 heads → [n, 4,096] · W_O, + X, feed-forward, + residual → next layer's X</text>
+<polyline points="302,880 330,936" class="sm-arrow" marker-end="url(#sm-head)"/>
+<polyline points="635,898 635,936" class="sm-arrow" marker-end="url(#sm-head)"/>
+<polyline points="725,898 725,936" class="sm-arrow" marker-end="url(#sm-head)"/>
+<polyline points="520,1027 520,1060" class="sm-arrow" marker-end="url(#sm-head)"/>
+<text x="532" y="1048" class="sm-note" text-anchor="start">after the last layer</text>
+<rect x="40" y="1140" width="200" height="54" class="sm-mat"/>
+<text x="48" y="1153" class="sm-rowtxt" text-anchor="start">The</text>
+<line x1="40" y1="1158" x2="240" y2="1158" class="sm-rowline"/>
+<text x="48" y="1171" class="sm-rowtxt" text-anchor="start">cat</text>
+<line x1="40" y1="1176" x2="240" y2="1176" class="sm-rowline"/>
+<text x="48" y="1189" class="sm-rowtxt" text-anchor="start">sat</text>
+<line x1="35" y1="1140" x2="35" y2="1194" class="sm-ax sm-tok"/>
+<line x1="40" y1="1135" x2="240" y2="1135" class="sm-ax sm-feat"/>
+<text x="40" y="1222" class="sm-name" text-anchor="start">h  [n, d_model]</text>
+<text x="40" y="1245" class="sm-note" text-anchor="start">final hidden state</text>
+<text x="262" y="1172" class="sm-op" text-anchor="middle">·</text>
+<rect x="290" y="1075" width="330" height="200" class="sm-mat"/>
+<line x1="285" y1="1075" x2="285" y2="1275" class="sm-ax sm-feat"/>
+<line x1="290" y1="1070" x2="620" y2="1070" class="sm-ax sm-vocab"/>
+<text x="455" y="1170" class="sm-name" text-anchor="middle">lm_head</text>
+<text x="455" y="1192" class="sm-mono" text-anchor="middle">[d_model, vocab_size]</text>
+<text x="290" y="1300" class="sm-feat-t" text-anchor="start">rows: input features</text>
+<text x="290" y="1323" class="sm-vocab-t" text-anchor="start">cols: one per vocabulary token</text>
+<text x="645" y="1172" class="sm-op" text-anchor="middle">=</text>
+<rect x="670" y="1140" width="330" height="54" class="sm-mat"/>
+<line x1="670" y1="1158" x2="1000" y2="1158" class="sm-rowline"/>
+<line x1="670" y1="1176" x2="1000" y2="1176" class="sm-rowline"/>
+<text x="678" y="1189" class="sm-rowtxt" text-anchor="start">sat → score for every word</text>
+<line x1="665" y1="1140" x2="665" y2="1194" class="sm-ax sm-tok"/>
+<line x1="670" y1="1135" x2="1000" y2="1135" class="sm-ax sm-vocab"/>
+<text x="670" y="1222" class="sm-name" text-anchor="start">logits  [n, vocab_size]</text>
+<text x="670" y="1245" class="sm-note" text-anchor="start">last row → softmax → sample "on"</text>
+</svg>
+<figcaption>The same table as a picture of one forward pass. Follow the colours: the vocabulary (orange) appears only in the embedding table at the top and in <code>lm_head</code> at the bottom. Every matrix in between has rows and columns of features (blue), tokens (green) or outputs (purple). Q (4,096 wide) and K (1,024 wide) are never multiplied whole: attention runs per head, where both are 128 wide.</figcaption>
+</figure>
+<ul>
+  <li><b><code>d_model</code> is a design choice, not the vocabulary size.</b> It is <code>hidden_size</code> in the model's <code>config.json</code>: 4,096 for Llama-3-8B, while its vocabulary has 128,256 tokens. Its features are learned and not readable like "eggs" or "noun".</li>
+  <li><b>The vocabulary is used only at the two ends:</b> the embedding table turns an id into a row of <code>X</code>. At the end, <code>lm_head</code> turns the final vector into one score per vocabulary token. <code>W_Q</code>, <code>W_K</code> and <code>W_V</code> never see the vocabulary; they see only the <code>d_model</code> features.</li>
+  <li><b>What a row of <code>X</code> holds.</b> In Llama's first layer it is the token's embedding only; position is added later by <span class="tip">RoPE<template><h5>RoPE (rotary position embedding)</h5><p>q and k are rotated by an angle that grows with the token's position. Then q·k depends on how far apart two tokens are, not on where they sit.</p><p class="tip-more"><a href="#rope">More ›</a></p></template></span>, which rotates q and k (§5). In later layers it is the hidden state from the layer before, which already mixes in earlier tokens.</li>
+</ul>
+<div class="example" data-label="Example · from token id to q, with a 5-word vocabulary and d_model = 4">
+  <div class="mx-eq">
+    <span class="lbl"><table class="mx"><tr><td><b>0</b> The</td><td>1</td><td>0</td><td>1</td><td>0</td></tr><tr><td><b>1</b> cat</td><td>0</td><td>2</td><td>0</td><td>1</td></tr><tr><td class="hl"><b>2</b> sat</td><td class="hl">1</td><td class="hl">0</td><td class="hl">0</td><td class="hl">1</td></tr><tr><td><b>3</b> on</td><td>0</td><td>1</td><td>1</td><td>0</td></tr><tr><td><b>4</b> mat</td><td>1</td><td>1</td><td>0</td><td>0</td></tr></table><small>embedding [5, 4]</small></span>
+    <span class="op">→ id 2 →</span>
+    <span class="lbl"><table class="mx"><tr><td class="hl">1</td><td>0</td><td>0</td><td class="hl">1</td></tr></table><small>x_sat [1, 4]</small></span>
+    <span class="op">·</span>
+    <span class="lbl"><table class="mx"><tr><td class="hl">1</td><td>0</td></tr><tr><td>0</td><td>1</td></tr><tr><td>0</td><td>1</td></tr><tr><td class="hl">1</td><td>1</td></tr></table><small>W_Q [4, 2]</small></span>
+    <span class="op">=</span>
+    <span class="lbl"><table class="mx"><tr><td class="hl">2</td><td>1</td></tr></table><small>q_sat [1, 2]</small></span>
+  </div>
+  <p>The embedding table has a row per word; <code>W_Q</code> has a row per feature. The lookup picks row 2 of the embedding table, because "sat" has id 2. Then <code>q[0] = x[0]·W_Q[0][0] + x[1]·W_Q[1][0] + x[2]·W_Q[2][0] + x[3]·W_Q[3][0] = 1·1 + 0·0 + 0·0 + 1·1 = 2</code>. Feature <i>k</i> of <code>x</code> is always multiplied by row <i>k</i> of <code>W_Q</code>. So <code>W_Q</code> needs one row per feature (4), however many words the vocabulary has.</p>
+</div>
+<doc-note tone="info"><strong>In vLLM's code the weight is stored transposed.</strong> Linear layers keep <code>weight</code> as <code>[output, input]</code> (<code>vllm/model_executor/layers/linear.py:197</code>) and compute <code>x · weightᵀ</code>, as <code>torch.nn.Linear</code> does. So <code>q_proj.weight</code> in the checkpoint is <code>[4096 outputs, 4096 inputs]</code>: one row per <i>output</i>. The math is the same. The embedding table is stored as <code>[vocab_size, d_model]</code>, one row per token.</doc-note>
+
+<div class="example" data-label="Real sizes · Llama-3-8B (d_model 4096, 32 query heads, 8 KV heads, head size 128)">
+  <table>
+    <tr><th>Weight</th><th>Shape</th><th>How many per model</th></tr>
+    <tr><td>embedding table</td><td><code>128,256 × 4,096</code> (one row per token in the vocabulary)</td><td>1</td></tr>
+    <tr><td><code>W_Q</code></td><td><code>4,096 × 4,096</code> (32 heads × 128)</td><td>1 per layer × 32 layers</td></tr>
+    <tr><td><code>W_K</code>, <code>W_V</code></td><td><code>4,096 × 1,024</code> each (8 KV heads × 128)</td><td>1 each per layer × 32 layers</td></tr>
+  </table>
+  <p><code>W_K</code> and <code>W_V</code> are 4× narrower than <code>W_Q</code> because of grouped-query attention (§4): 32 query heads share 8 KV heads.</p>
+</div>
+
+
+<div class="example" data-label="Shapes · Llama-3-8B (n tokens, d_model 4096, 32 query heads, 8 KV heads, head size 128)">
+  <table>
+    <tr><th>Step</th><th>Shapes</th><th>Result</th></tr>
+    <tr><td><code>X</code></td><td></td><td><code>[n, 4096]</code></td></tr>
+    <tr><td><code>X · [W_Q | W_K | W_V]</code> (vLLM's fused <code>qkv_proj</code>)</td><td><code>[n, 4096] · [4096, 6144]</code></td><td><code>[n, 6144]</code>, split into 4096 + 1024 + 1024</td></tr>
+    <tr><td><code>Q</code></td><td><span class="tip"><code>[n, 4096]</code> viewed as <code>[n, 32, 128]</code><template><h5>a view regroups, it does not compute</h5><p>Each row's 4,096 numbers are read as 32 chunks of 128: chunk <i>h</i> is head <i>h</i>'s query. Toy: a row <code>[1, 1, 1, 3]</code> with 2 heads of size 2 becomes <code>[[1, 1], [1, 3]]</code>.</p></template></span></td><td>32 heads × 128</td></tr>
+    <tr><td><code>K</code>, <code>V</code></td><td><code>[n, 1024]</code> viewed as <code>[n, 8, 128]</code></td><td>8 KV heads × 128</td></tr>
+    <tr><td><code>Q_h · K_gᵀ</code> for one head</td><td><code>[n, 128] · [128, n]</code></td><td><code>[n, n]</code> — query heads 4g…4g+3 share KV head g</td></tr>
+    <tr><td><code>softmax(…) · V_g</code></td><td><code>[n, n] · [n, 128]</code></td><td><code>[n, 128]</code> per head</td></tr>
+    <tr><td><code>concat</code> 32 heads</td><td><code>32 × [n, 128]</code></td><td><code>[n, 4096]</code></td></tr>
+    <tr><td><code>· W_O</code> (<span class="tip"><code>o_proj</code><template><h5>o_proj</h5><p>The attention output projection, [n, 4096] → [n, 4096]. It mixes the heads; under tensor parallelism (TP) it ends with an all-reduce.</p></template></span>)</td><td><code>[n, 4096] · [4096, 4096]</code></td><td><code>[n, 4096]</code>, the same shape as <code>X</code></td></tr>
+  </table>
+  <p>Attention returns a tensor of the same shape it was given, which is why layers can be stacked.</p>
+</div>
+<p>The same chain in vLLM's Llama model, one line per step:</p>
+<doc-code src="vllm/model_executor/models/llama.py" lines="229-233" caption="LlamaAttention.forward(): X·[W_Q | W_K | W_V], split, add position, attention, W_O.">
+  <doc-pin line="229" tone="info" title="X · [W_Q | W_K | W_V]">one matrix multiply for all three</doc-pin>
+  <doc-pin line="231" tone="info" title="Position (RoPE)">rotates q and k (§5)</doc-pin>
+  <doc-pin line="232" tone="info" title="softmax(Q·Kᵀ/√d_head)·V">writes k, v to the cache, then reads</doc-pin>
+  <doc-pin line="233" tone="info" title="· W_O">mixes the heads</doc-pin>
+</doc-code>
+
+<!-- ═════════════════════ 4 ═════════════════════ -->
+<h2>Decoder-only models and the KV cache</h2>
+<p class="lead">A text generator may only look at the past, so its attention is <b>causal</b>. Because each past token's K and V never change, generation computes them once and caches them — and that cache is big and grows every step.</p>
+<p class="pt-go">In vLLM: how the cache is split into blocks is in <a href="pagedattention-explained.html">PagedAttention Explained</a>; how the FlashAttention kernel writes and reads it at <span class="tip">prefill<template><h5>Prefill</h5><p>Computing the keys and values (K/V) for the prompt's tokens, many in one step. Decode then adds one token per step. vLLM runs both in one batch.</p><p class="tip-more"><a href="../vllm-inference/continuous-batching.html#prefill-decode">More ›</a></p></template></span> and <span class="tip">decode<template><h5>Decode</h5><p>Generating one new token per request per step, attending to all the request's cached keys and values (K/V).</p><p class="tip-more"><a href="../vllm-inference/continuous-batching.html#prefill-decode">More ›</a></p></template></span> is in <a href="flash-attention-in-vllm.html#fa-kv">Part 2, §10</a>.</p>
+
+<table>
+  <tr><th>Type</th><th>Attention pattern</th><th>Good at</th><th>Examples</th></tr>
+  <tr><td>Encoder-only</td><td>each token sees all tokens</td><td>embeddings, classification</td><td>BERT</td></tr>
+  <tr><td><b>Decoder-only</b></td><td>each token sees only earlier tokens</td><td><b>generating text</b></td><td>GPT, Llama, Qwen, Mistral</td></tr>
+  <tr><td>Encoder-decoder</td><td>decoder attends to its past and to the encoder</td><td>translation, speech-to-text</td><td>T5, Whisper</td></tr>
+</table>
+
+<h3 id="causal-masking">Causal masking</h3>
+<div class="example" data-label="Running example A · sat in a decoder">
+  <p>"sat", the second word, may attend to "cat" and itself but not "mat" (the future). The mask sets the future score to −∞ before softmax:</p>
+  <table>
+    <tr><th></th><th>cat</th><th>sat</th><th>mat</th></tr>
+    <tr><td>scaled scores</td><td>1.414</td><td>0.000</td><td>0.707</td></tr>
+    <tr><td>after mask</td><td>1.414</td><td>0.000</td><td>−∞</td></tr>
+    <tr><td>softmax</td><td><b>0.80</b></td><td>0.20</td><td>0.00</td></tr>
+  </table>
+  <p>The whole n × n matrix becomes lower-triangular: everything above the diagonal is blocked.</p>
+</div>
+
+<h3>Why generation needs a KV cache</h3>
+<p>Each new token's query needs the keys and values of <i>every</i> earlier token. Those K and V never change once computed, so vLLM computes each token's K and V <b>once</b> and stores them: the <b>KV cache</b>. Two facts make it hard:</p>
+<ul>
+  <li><b>Large</b> — about 800 KiB per token for a 13B model (13 billion weights): <code>2 × 40 layers × 5120 × 2 bytes</code>. The vLLM blog puts one LLaMA-13B sequence at up to 1.7 GB.</li>
+  <li><b>Dynamic</b> — it grows one token per step, and the final length is unknown.</li>
+</ul>
+<table>
+  <tr><th>Phase</th><th>What</th><th>Attention shape</th></tr>
+  <tr><td><b>Prefill</b></td><td>process the whole prompt, fill the cache</td><td>many queries × many keys</td></tr>
+  <tr><td><b>Decode</b></td><td>generate one token</td><td>one query × all cached keys</td></tr>
+</table>
+
+<h3>Why K and V are cached but Q is not</h3>
+<p>Look at the attention matrix: <b>a row is one token's query</b>, <b>a column is one token's key and value</b>. Each decode step adds exactly one new row and one new column. The new row needs every column — but no step ever goes back to an old row.</p>
+<doc-anim id="kvwhy" caption="Press play: the attention matrix of &quot;The cat sat on …&quot;, one step at a time. Green = computed this step, blue = read from the KV cache, grey = done in an earlier step and never needed again.">
+  <div data-step="Prefill &quot;The cat sat&quot;: all three rows at once. Then k1–k3 and v1–v3 go into the cache; q1–q3 are thrown away.">
+    <table>
+      <tr><th></th><th>k1 · The</th><th>k2 · cat</th><th>k3 · sat</th></tr>
+      <tr><th>q1 · The</th><td><span class="tok new">q1·k1</span></td><td>·</td><td>·</td></tr>
+      <tr><th>q2 · cat</th><td><span class="tok new">q2·k1</span></td><td><span class="tok new">q2·k2</span></td><td>·</td></tr>
+      <tr><th>q3 · sat</th><td><span class="tok new">q3·k1</span></td><td><span class="tok new">q3·k2</span></td><td><span class="tok new">q3·k3</span></td></tr>
+    </table>
+    <p class="frame-note">cache after: <code>k1 k2 k3</code>, <code>v1 v2 v3</code> · "·" = masked (the future)</p>
+  </div>
+  <div data-step="Decode &quot;on&quot;: only the new row 4 is computed. It needs q4 (new) and ALL keys: k1–k3 from the cache plus the new k4.">
+    <table>
+      <tr><th></th><th>k1 · The</th><th>k2 · cat</th><th>k3 · sat</th><th>k4 · on</th></tr>
+      <tr><th>q1 · The</th><td><span class="tok free">done</span></td><td>·</td><td>·</td><td>·</td></tr>
+      <tr><th>q2 · cat</th><td><span class="tok free">done</span></td><td><span class="tok free">done</span></td><td>·</td><td>·</td></tr>
+      <tr><th>q3 · sat</th><td><span class="tok free">done</span></td><td><span class="tok free">done</span></td><td><span class="tok free">done</span></td><td>·</td></tr>
+      <tr><th>q4 · on</th><td><span class="tok hit">q4·k1</span></td><td><span class="tok hit">q4·k2</span></td><td><span class="tok hit">q4·k3</span></td><td><span class="tok new">q4·k4</span></td></tr>
+    </table>
+    <p class="frame-note">needed this step: <b>q4 only</b> · k1–k4 and v1–v4 · q1–q3 are not needed</p>
+  </div>
+  <div data-step="Decode the next token: again one new row, which reads every column. Each old row still ends at its own diagonal: q3 at k3, q4 at k4.">
+    <table>
+      <tr><th></th><th>k1</th><th>k2</th><th>k3</th><th>k4</th><th>k5</th></tr>
+      <tr><th>q1</th><td><span class="tok free">done</span></td><td>·</td><td>·</td><td>·</td><td>·</td></tr>
+      <tr><th>q2</th><td><span class="tok free">done</span></td><td><span class="tok free">done</span></td><td>·</td><td>·</td><td>·</td></tr>
+      <tr><th>q3</th><td><span class="tok free">done</span></td><td><span class="tok free">done</span></td><td><span class="tok free">done</span></td><td>·</td><td>·</td></tr>
+      <tr><th>q4</th><td><span class="tok free">done</span></td><td><span class="tok free">done</span></td><td><span class="tok free">done</span></td><td><span class="tok free">done</span></td><td>·</td></tr>
+      <tr><th>q5</th><td><span class="tok hit">q5·k1</span></td><td><span class="tok hit">q5·k2</span></td><td><span class="tok hit">q5·k3</span></td><td><span class="tok hit">q5·k4</span></td><td><span class="tok new">q5·k5</span></td></tr>
+    </table>
+    <p class="frame-note">columns (K, V) are read again and again → keep them · rows (Q) are used once → drop them</p>
+  </div>
+</doc-anim>
+<p>The same thing as a formula for one decode step of token <code>t</code>:</p>
+<pre><code>q_t = x_t · W_Q      k_t = x_t · W_K      v_t = x_t · W_V
+K_cache ← append k_t           V_cache ← append v_t
+out_t   = softmax( q_t · K_cacheᵀ / √d_head ) · V_cache</code></pre>
+<table>
+  <tr><th>Term at step t (one head)</th><th>Shape</th><th>Decoding "on" (t = 4, d_head = 2)</th></tr>
+  <tr><td><code>q_t</code></td><td><code>[1, d_head]</code></td><td><code>[1, 2]</code></td></tr>
+  <tr><td><code>K_cache</code>, <code>V_cache</code></td><td><code>[t, d_head]</code> — one row per token so far</td><td><code>[4, 2]</code></td></tr>
+  <tr><td><code>q_t · K_cacheᵀ</code></td><td><code>[1, d_head] · [d_head, t] → [1, t]</code></td><td><code>[1, 4]</code>: 4 scores</td></tr>
+  <tr><td><code>softmax(…) · V_cache</code></td><td><code>[1, t] · [t, d_head] → [1, d_head]</code></td><td><code>[1, 2]</code> = <code>out_on</code></td></tr>
+</table>
+<p>Prefill builds an <code>[n, n]</code> score matrix; a decode step builds only one <code>[1, t]</code> row of it.</p>
+<div class="example" data-label="Worked example · decoding &quot;on&quot; after &quot;The cat sat&quot; (running example B from §3)">
+  <p><b>1 · Project the new token only.</b> <code>x_on = [0, 1, 1, 0]</code>:</p>
+  <pre><code>q_on = x_on · W_Q = [0, 2]      k_on = x_on · W_K = [1, 2]      v_on = x_on · W_V = [0, 3]</code></pre>
+  <p><b>2 · Append to the cache.</b> Rows 1–3 were stored during prefill; row 4 is new:</p>
+  <table>
+    <tr><th>pos</th><th>K_cache</th><th>V_cache</th></tr>
+    <tr><td>1 · The</td><td><code>[2, 2]</code></td><td><code>[2, 2]</code></td></tr>
+    <tr><td>2 · cat</td><td><code>[1, 2]</code></td><td><code>[1, 2]</code></td></tr>
+    <tr><td>3 · sat</td><td><code>[2, 1]</code></td><td><code>[3, 0]</code></td></tr>
+    <tr><td><b>4 · on</b></td><td><b><code>[1, 2]</code></b></td><td><b><code>[0, 3]</code></b></td></tr>
+  </table>
+  <p><b>3 · Score <code>q_on</code> against every cached key</b>, scale and softmax:</p>
+  <table>
+    <tr><th></th><th>The</th><th>cat</th><th>sat</th><th>on</th></tr>
+    <tr><td><code>q_on · k</code></td><td>0×2+2×2 = 4</td><td>0×1+2×2 = 4</td><td>0×2+2×1 = 2</td><td>0×1+2×2 = 4</td></tr>
+    <tr><td>÷ √2</td><td>2.83</td><td>2.83</td><td>1.41</td><td>2.83</td></tr>
+    <tr><td>softmax</td><td>0.308</td><td>0.308</td><td>0.075</td><td>0.308</td></tr>
+  </table>
+  <p><b>4 · Blend the cached values:</b></p>
+  <pre><code>out_on = 0.308·[2,2] + 0.308·[1,2] + 0.075·[3,0] + 0.308·[0,3] = [1.15, 2.16]</code></pre>
+</div>
+
+<h4>Is <code>out_t</code> one row of the attention matrix?</h4>
+<p>There are two matrices, and <code>out_t</code> is a row of the second:</p>
+<table>
+  <tr><th>Matrix</th><th>Shape</th><th>Row 4 in the example</th></tr>
+  <tr><td>attention <b>weights</b> <code>A = softmax(Q·Kᵀ/√d_head + mask)</code> — the matrix in the animation above</td><td><code>n × n</code></td><td><code>[0.308, 0.308, 0.075, 0.308]</code>: how much "on" looks at each token</td></tr>
+  <tr><td>attention <b>output</b> <code>O = A · V</code></td><td><code>n × d_head</code></td><td><code>out_on = [1.15, 2.16]</code>: what "on" takes away</td></tr>
+</table>
+<p>So <code>out_t</code> is row <code>t</code> of the output <code>A · V</code>, and it equals (row <code>t</code> of the weights) · <code>V</code>. In a decode step vLLM computes only that one row of each.</p>
+
+<h4>From <code>out_t</code> to the next word</h4>
+<p>Attention does not pick the word itself. It updates the newest token's vector, and that vector is read out at the end:</p>
+<doc-flow id="nextword" caption="Only the newest token's vector is used to choose the next word. Every layer repeats the middle steps with its own weights and its own KV cache.">
+<script type="text/plain">
+att  = out_t / every head, this layer [accent]
+res  = × W_O, add to x_t / back to d_model, residual
+mlp  = feed-forward / also added to x_t
+deep = next layer / × L layers in all
+h    = final vector h_t / after the last layer
+lg   = × lm_head = logits / one score per vocab token
+smp  = sample / next token id [green]
+| att  |
+| res  |
+| mlp  |
+| deep |
+| h    |
+| lg   |
+| smp  |
+att -> res
+res -> mlp
+mlp -> deep
+deep -> h
+h -> lg
+lg -> smp
+</script>
+</doc-flow>
+<div class="example" data-label="Worked example (sketch) · picking the word after &quot;on&quot;">
+  <p>Pretend the toy model has one layer and skip <code>W_O</code> and the <span class="tip">feed-forward network<template><h5>Feed-forward network (FFN, MLP)</h5><p>The second block of every layer, after attention: two matrix multiplies with a non-linearity between them, applied to each token's vector on its own. Llama-3-8B widens 4,096 numbers to 14,336 and back. vLLM's code calls it the MLP; §5 shows where it sits.</p></template></span>, so the final vector is <code>h_on = out_on = [1.15, 2.16]</code>. Give it a 3-word vocabulary, whose <code>lm_head</code> has one column per word: <code>the = [1, 1]</code>, <code>mat = [0, 1]</code>, <code>run = [1, −1]</code>.</p>
+  <table>
+    <tr><th></th><th>the</th><th>mat</th><th>run</th></tr>
+    <tr><td>logit <code>h_on · column</code></td><td>1.15 + 2.16 = 3.31</td><td>2.16</td><td>1.15 − 2.16 = −1.01</td></tr>
+    <tr><td>softmax → probability</td><td><b>0.752</b></td><td>0.238</td><td>0.010</td></tr>
+  </table>
+  <p>Shapes: <code>h_on [1, 2] · lm_head [2, 3] → logits [1, 3]</code>, one score per vocabulary word. In Llama-3-8B it is <code>[1, 4096] · [4096, 128256] → [1, 128256]</code>.</p>
+  <p>Greedy decoding, which always takes the most likely token, picks <b>"the"</b>, giving "The cat sat on the". With sampling, which draws a token at random by these probabilities, "the" is chosen 75% of the time. The new token becomes the next step's <code>x_t</code>, and the loop repeats.</p>
+</div>
+<p>In vLLM's Llama, <code>compute_logits()</code> applies the <code>lm_head</code> (<code>vllm/model_executor/models/llama.py:543</code>). <code>lm_head</code> is a <code>d_model × vocab_size</code> weight, and some models share it with the embedding table (<code>tie_word_embeddings</code>, line 506). The sampler then picks one token per request (see §4 of the <i>How vLLM Does Inference</i> page in <code>codedocs/vllm-inference/</code>).</p>
+
+<p>Back to the formula: only the <b>newest</b> <code>q_t</code> appears; every <code>k</code> and <code>v</code> so far appears. Two facts make the cached values safe to reuse:</p>
+<ul>
+  <li><b>They never change.</b> With the <span class="tip">causal mask<template><h5>Causal mask</h5><p>Each token may attend only to itself and earlier tokens. Scores for later positions are set to −∞ before softmax.</p><p class="tip-more"><a href="#causal-masking">More ›</a></p></template></span>, token <i>i</i> never sees later tokens, so its <code>x</code> — and therefore its <code>k</code> and <code>v</code> — stay the same for the rest of the request (§5).</li>
+  <li><b>An old query has no future job.</b> A query is only "token <i>i</i> asking about the past" to compute token <i>i</i>'s own output, which is already done.</li>
+</ul>
+<p>Without the cache, step <code>t</code> would recompute <code>k</code> and <code>v</code> for all <code>t</code> earlier tokens. Over a 1,000-token answer that is 0 + 1 + … + 999 ≈ 500,000 recomputed (k, v) pairs per layer.</p>
+
+<h3>What the cache holds</h3>
+<doc-anim id="cachefill" caption="Press play: the KV cache of running example B for one layer and one head, from prefill to the blocks it lives in.">
+  <div data-step="Prefill computes k and v for all three prompt tokens and stores them. The q rows are used once and dropped.">
+    <table><tr><th>pos</th><th>K</th><th>V</th></tr><tr><td>0</td><td>The [2,2]</td><td>The [2,2]</td></tr><tr><td>1</td><td>cat [1,2]</td><td>cat [1,2]</td></tr><tr><td>2</td><td>sat [2,1]</td><td>sat [3,0]</td></tr></table>
+  </div>
+  <div data-step="Decoding &quot;on&quot; appends k_on and v_on: the cache grows by exactly one row. q_on is used once and dropped.">
+    <table><tr><th>pos</th><th>K</th><th>V</th></tr><tr><td>0</td><td>The [2,2]</td><td>The [2,2]</td></tr><tr><td>1</td><td>cat [1,2]</td><td>cat [1,2]</td></tr><tr><td>2</td><td>sat [2,1]</td><td>sat [3,0]</td></tr><tr><td><b>3</b></td><td><b>on [1,2]</b></td><td><b>on [0,3]</b></td></tr></table>
+  </div>
+  <div data-step="In vLLM the rows live in fixed-size blocks (§7). With block_size = 2 the 4 rows fill two blocks, and the request's block table is [7, 3].">
+    <div class="blocks"><div class="blk used"><b>#7 slot 0</b>The</div><div class="blk used"><b>#7 slot 1</b>cat</div><div class="blk used"><b>#3 slot 0</b>sat</div><div class="blk new"><b>#3 slot 1</b>on</div></div>
+    <p class="frame-note">part 2 follows a kernel reading exactly these two blocks</p>
+  </div>
+</doc-anim>
+<p>Every layer and every KV head has its own cache slice. Per token the cache costs about <code>2 × num_layers × num_kv_heads × head_size × bytes</code>. The 2 is one k and one v. Each holds <span class="tip"><code>head_size</code><template><h5>head_size</h5><p>Numbers per attention head: 128 for Llama-3-8B. The FlashAttention cache stores K and V side by side, 2 × 128 per head and token.</p></template></span> (= <code>d_head</code>) numbers of <code>bytes</code> bytes each. Many models use <b>grouped-query attention (GQA)</b>: many query heads share fewer KV heads, so the cache is smaller. That is why vLLM sizes it by <span class="tip"><code>num_kv_heads</code><template><h5>num_kv_heads</h5><p>Key/value heads per layer, per GPU under tensor parallelism (TP). 8 for Llama-3-8B, against 32 query heads.</p></template></span>.</p>
+
+<h3>Is vLLM decoder-only?</h3>
+<p>vLLM is <b>built and optimized</b> for decoder-only generation, but it also runs encoder-decoder models (for example Whisper, <code>vllm/model_executor/models/whisper.py</code>) and encoder-only embedding models (<code>runner_type == "pooling"</code>). The attention layer says so:</p>
+<doc-code src="vllm/v1/attention/backend.py" lines="34-46" caption="AttentionType: four kinds of attention. Every Attention module defaults to DECODER.">
+  <doc-pin line="39" tone="ok" title="The default">vllm/model_executor/layers/attention/attention.py:281</doc-pin>
+</doc-code>
+
+<details class="quiz"><summary>At decode step 100, which queries does attention need?</summary><p>Only <code>q100</code>, the newest one. It needs all 100 keys and values, which is why the KV cache keeps K and V for every token.</p></details>
+
+<p><b>Go deeper:</b> <a href="../vllm-inference/model-execution.html">One forward pass, §2–§4</a> shows these K and V being written and read in each of Llama-3-8B's 32 layers, with real tensor shapes.</p>
+
+<!-- ═════════════════════ 5 ═════════════════════ -->
+<h2 id="position-and-context-why-the-cache-is-per-sequen">Position and context: why the cache is per sequence <span class="eli5-tag">ELI5</span></h2>
+<p class="lead">If K and V depended only on the token, you could compute them once for the whole vocabulary. They do not: the input to each projection also carries the token's <b>position</b> and, after the first layer, its <b>context</b>. So K/V can only be cached per running sequence — and shared only between requests whose text starts with the same tokens (an identical prefix).</p>
+
+<details class="eli5"><summary>Like a running group-chat summary</summary>
+  <p>Each layer reads the chat summary so far and <i>adds</i> a note to it; it never erases. By the third layer, the note for "cat" already says "this cat follows <i>The</i>". The summary is the <b>residual stream</b>.</p>
+  <p>Where the picture stops being true: each token has its own running summary, and a token may read only the summaries of earlier tokens.</p>
+</details>
+
+<h3 id="what-the-residual-stream-is">What the residual stream is</h3>
+<p>Every token has <b>one vector that travels up through all the layers</b>. It starts as the token's embedding, <code>h⁰</code>, and after layer ℓ it is <code>hˡ</code>. In each layer, this vector is the token's row of <code>X</code>. It is called the <b>residual stream</b> because every block <b>adds</b> its result to it instead of replacing it. <code>norm</code> rescales a copy of the vector to a steady size first (RMSNorm in Llama, below):</p>
+<pre><code>h_mid = h     + Attention(norm(h))      # tokens exchange information
+h_out = h_mid + FFN(norm(h_mid))        # each token on its own</code></pre>
+<p>The two blocks do different jobs. <b>Attention</b> is the only place where a token reads other tokens. It makes q, k and v from the streams, then adds a blend of the values of itself and earlier tokens to its own stream. The <b>feed-forward network (FFN)</b> works on each token's stream alone; vLLM's code calls it the MLP, as in <code>LlamaMLP</code>.</p>
+<p>So after layer 1, the stream of "cat" no longer holds just "cat": it also holds what it read from "The".</p>
+<figure class="rs-fig">
+<svg viewBox="0 88 1095 728" class="rs-svg" role="img" aria-label="The residual stream of The, cat and sat: each token has one vector that rises through the layers; attention lets each token read itself and earlier tokens and adds the result to its own stream; the feed-forward block works on each token alone; only the last token's final vector picks the next word">
+<defs><marker id="rs-head" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="rs-headfill"/></marker></defs>
+<rect x="100" y="440" width="705" height="270" rx="12" class="rs-band"/>
+<text x="30" y="580" class="rs-band-t" text-anchor="start">layer 1</text>
+<rect x="100" y="250" width="705" height="170" rx="12" class="rs-band"/>
+<text x="30" y="342" class="rs-band-t" text-anchor="start">layers</text>
+<text x="30" y="364" class="rs-band-t" text-anchor="start">2 … L</text>
+<rect x="110" y="612" width="685" height="80" rx="10" class="rs-attn"/>
+<text x="122" y="636" class="rs-blk-t" text-anchor="start">attention</text>
+<rect x="110" y="340" width="685" height="60" rx="10" class="rs-attn"/>
+<text x="122" y="362" class="rs-blk-t" text-anchor="start">attention</text>
+<line x1="235" y1="732" x2="235" y2="206" class="rs-lane"/>
+<line x1="465" y1="732" x2="465" y2="206" class="rs-lane"/>
+<line x1="695" y1="732" x2="695" y2="206" class="rs-lane"/>
+<text x="235" y="800" class="rs-tok" text-anchor="middle">The · pos 0</text>
+<rect x="163" y="738" width="144" height="30" rx="6" class="rs-chip"/>
+<text x="235" y="759" class="rs-mono" text-anchor="middle">[1, 0, 1, 0]</text>
+<text x="465" y="800" class="rs-tok" text-anchor="middle">cat · pos 1</text>
+<rect x="393" y="738" width="144" height="30" rx="6" class="rs-chip"/>
+<text x="465" y="759" class="rs-mono" text-anchor="middle">[0, 2, 0, 1]</text>
+<text x="695" y="800" class="rs-tok" text-anchor="middle">sat · pos 2</text>
+<rect x="623" y="738" width="144" height="30" rx="6" class="rs-chip"/>
+<text x="695" y="759" class="rs-mono" text-anchor="middle">[1, 0, 0, 1]</text>
+<path d="M235,680 C295,680 395,614 453,590" class="rs-read" marker-end="url(#rs-head)"/>
+<path d="M235,686 C295,686 625,614 683,590" class="rs-read" marker-end="url(#rs-head)"/>
+<path d="M465,680 C525,680 625,614 683,590" class="rs-read" marker-end="url(#rs-head)"/>
+<polyline points="251,680 251,598" class="rs-self" marker-end="url(#rs-head)"/>
+<polyline points="481,680 481,598" class="rs-self" marker-end="url(#rs-head)"/>
+<polyline points="711,680 711,598" class="rs-self" marker-end="url(#rs-head)"/>
+<circle cx="235" cy="584" r="13" class="rs-add"/>
+<text x="235" y="590" class="rs-plus" text-anchor="middle">+</text>
+<circle cx="465" cy="584" r="13" class="rs-add"/>
+<text x="465" y="590" class="rs-plus" text-anchor="middle">+</text>
+<circle cx="695" cy="584" r="13" class="rs-add"/>
+<text x="695" y="590" class="rs-plus" text-anchor="middle">+</text>
+<polyline points="235,560 295,560 295,541" class="rs-branch" marker-end="url(#rs-head)"/>
+<rect x="263" y="500" width="64" height="40" rx="8" class="rs-ffn"/>
+<text x="295" y="526" class="rs-blk-t" text-anchor="middle">FFN</text>
+<polyline points="295,499 295,470 250,470" class="rs-branch" marker-end="url(#rs-head)"/>
+<circle cx="235" cy="470" r="13" class="rs-add"/>
+<text x="235" y="476" class="rs-plus" text-anchor="middle">+</text>
+<polyline points="465,560 525,560 525,541" class="rs-branch" marker-end="url(#rs-head)"/>
+<rect x="493" y="500" width="64" height="40" rx="8" class="rs-ffn"/>
+<text x="525" y="526" class="rs-blk-t" text-anchor="middle">FFN</text>
+<polyline points="525,499 525,470 480,470" class="rs-branch" marker-end="url(#rs-head)"/>
+<circle cx="465" cy="470" r="13" class="rs-add"/>
+<text x="465" y="476" class="rs-plus" text-anchor="middle">+</text>
+<polyline points="695,560 755,560 755,541" class="rs-branch" marker-end="url(#rs-head)"/>
+<rect x="723" y="500" width="64" height="40" rx="8" class="rs-ffn"/>
+<text x="755" y="526" class="rs-blk-t" text-anchor="middle">FFN</text>
+<polyline points="755,499 755,470 710,470" class="rs-branch" marker-end="url(#rs-head)"/>
+<circle cx="695" cy="470" r="13" class="rs-add"/>
+<text x="695" y="476" class="rs-plus" text-anchor="middle">+</text>
+<path d="M235,392 C295,392 395,342 453,318" class="rs-read" marker-end="url(#rs-head)"/>
+<path d="M235,398 C295,398 625,342 683,318" class="rs-read" marker-end="url(#rs-head)"/>
+<path d="M465,392 C525,392 625,342 683,318" class="rs-read" marker-end="url(#rs-head)"/>
+<polyline points="251,392 251,326" class="rs-self" marker-end="url(#rs-head)"/>
+<polyline points="481,392 481,326" class="rs-self" marker-end="url(#rs-head)"/>
+<polyline points="711,392 711,326" class="rs-self" marker-end="url(#rs-head)"/>
+<circle cx="235" cy="312" r="13" class="rs-add"/>
+<text x="235" y="318" class="rs-plus" text-anchor="middle">+</text>
+<circle cx="465" cy="312" r="13" class="rs-add"/>
+<text x="465" y="318" class="rs-plus" text-anchor="middle">+</text>
+<circle cx="695" cy="312" r="13" class="rs-add"/>
+<text x="695" y="318" class="rs-plus" text-anchor="middle">+</text>
+<rect x="195" y="180" width="80" height="28" rx="6" class="rs-chip"/>
+<text x="235" y="200" class="rs-mono" text-anchor="middle">h^L</text>
+<rect x="425" y="180" width="80" height="28" rx="6" class="rs-chip"/>
+<text x="465" y="200" class="rs-mono" text-anchor="middle">h^L</text>
+<rect x="655" y="180" width="80" height="28" rx="6" class="rs-chip"/>
+<text x="695" y="200" class="rs-mono" text-anchor="middle">h^L</text>
+<polyline points="695,178 695,140" class="rs-branch" marker-end="url(#rs-head)"/>
+<rect x="565" y="100" width="260" height="38" rx="8" class="rs-out"/>
+<text x="695" y="125" class="rs-mono" text-anchor="middle">lm_head → next token "on"</text>
+<text x="830" y="752" class="rs-note" text-anchor="start">h⁰ = the embedding.</text>
+<text x="830" y="773" class="rs-note" text-anchor="start">Llama adds position later,</text>
+<text x="830" y="794" class="rs-note" text-anchor="start">inside attention (RoPE).</text>
+<text x="830" y="630" class="rs-note" text-anchor="start">Attention: the only place</text>
+<text x="830" y="651" class="rs-note" text-anchor="start">where tokens exchange</text>
+<text x="830" y="672" class="rs-note" text-anchor="start">information. cat reads The</text>
+<text x="830" y="693" class="rs-note" text-anchor="start">and itself; sat reads all 3.</text>
+<text x="830" y="520" class="rs-note" text-anchor="start">FFN: each token alone.</text>
+<text x="830" y="462" class="rs-note" text-anchor="start">+ = added to the stream,</text>
+<text x="830" y="483" class="rs-note" text-anchor="start">never replacing it.</text>
+<text x="830" y="300" class="rs-note" text-anchor="start">Then FFN and +, as in layer 1.</text>
+<text x="830" y="346" class="rs-note" text-anchor="start">From layer 2 on, cat's k and v</text>
+<text x="830" y="367" class="rs-note" text-anchor="start">come from a stream that</text>
+<text x="830" y="388" class="rs-note" text-anchor="start">already holds "The".</text>
+<text x="830" y="196" class="rs-note" text-anchor="start">Only the last token's</text>
+<text x="830" y="217" class="rs-note" text-anchor="start">stream picks the next word.</text>
+</svg>
+<figcaption>The residual stream of "The cat sat". Each orange line is one token's vector rising through the layers. In each attention band the blue arrows show which tokens a token reads: itself (dashed) and every earlier token, never a later one. The result is added at ⊕. The FFN then adds its own update for each token separately. Only the last token's final vector goes to <code>lm_head</code>.</figcaption>
+</figure>
+<p>In vLLM's Llama the stream is the variable <code>residual</code>. Each <span class="tip">RMSNorm<template><h5>RMSNorm</h5><p>Root-mean-square normalisation: divide a vector by its root mean square, then multiply by learned weights. It keeps the hidden state's scale stable; Llama applies it before attention and before the MLP (multilayer perceptron).</p></template></span> call first adds the previous block's output to it, then normalises a copy for the next block:</p>
+<doc-code src="vllm/model_executor/models/llama.py" lines="313-330" caption="LlamaDecoderLayer.forward(): residual is the stream; the norm layers add into it.">
+  <doc-pin line="321" tone="info" title="First layer">the stream starts as the embedding</doc-pin>
+  <doc-pin line="324" tone="info" title="⊕ then norm">add the last block's output, normalise a copy</doc-pin>
+  <doc-pin line="325" tone="info" title="Attention">reads the streams of this and earlier tokens</doc-pin>
+  <doc-pin line="328" tone="info" title="⊕ then norm">add attention's output to the stream</doc-pin>
+  <doc-pin line="329" tone="info" title="FFN">works on each token alone</doc-pin>
+</doc-code>
+<p>This is why the KV cache has to be kept per sequence. From layer 2 on, a token's k and v are made from its stream, and that stream already contains every earlier token. The rest of this section shows the two things that make the same token's K and V differ: its position, and its context.</p>
+
+<h3>Position</h3>
+<p>Attention is a weighted average, and an average has no idea of order. So the model adds a <b>position vector</b> before layer 1: <code>h⁰ = embedding + p(position)</code>. The original Transformer builds <code>p</code> from sine and cosine waves; with <code>d_model = 4</code>, <code>p(1) = [0.841, 0.540, 0.010, 1.000]</code>.</p>
+<p>Modern models such as Llama use <b>RoPE</b>, which rotates q and k by a position-dependent angle inside attention instead (<a href="#rope">RoPE: position by rotation</a>, below). Either way, position changes k.</p>
+<div class="example" data-label="Running example B · the same token at two positions">
+  <table>
+    <tr><th>"cat" (e = <code>[0,2,0,1]</code>)</th><th>h⁰</th><th>k = h⁰·W_K</th><th>v = h⁰·W_V</th></tr>
+    <tr><td>no position</td><td><code>[0,2,0,1]</code></td><td><code>[1,2]</code></td><td><code>[1,2]</code></td></tr>
+    <tr><td>+ p = <code>[1,0,0,0]</code></td><td><code>[1,2,0,1]</code></td><td><code>[2,3]</code></td><td><code>[3,2]</code></td></tr>
+    <tr><td>+ p = <code>[0,1,0,0]</code></td><td><code>[0,3,0,1]</code></td><td><code>[1,3]</code></td><td><code>[1,3]</code></td></tr>
+  </table>
+  <p>(Simple position vectors chosen for clean arithmetic.)</p>
+</div>
+
+<h3 id="rope">RoPE: position by rotation <span class="eli5-tag">ELI5</span></h3>
+<p>Attention by itself cannot see order: shuffle the keys together with their values and every output stays the same.</p>
+<p>The original Transformer fixes this by adding a position vector to the input, as above. <b>RoPE</b> (rotary position embedding, used by Llama, Qwen, Mistral and most current models) instead turns each q and each k by an angle that grows with the token's position, just before attention. The score <code>q·k</code> then depends on how far apart two tokens are, not on where they sit.</p>
+
+<details class="eli5"><summary>Like clock hands that turn a fixed step per position</summary>
+<p>Give every token a clock hand. The token at position 3 has turned 3 steps, the token at position 1 has turned 1 step. Compare two hands by the angle between them, and you learn only that they are 2 steps apart: positions 3 and 1 look exactly like positions 12 and 10.</p>
+<p>Where the picture stops being true: a real head has 64 hands that turn at 64 different speeds (below). Each hand also has its own length and starting direction, which come from what the token is (its q or k before rotation). So the score mixes <i>what</i> the tokens are with <i>how far apart</i> they are.</p>
+</details>
+
+<figure class="rope-fig">
+  <svg viewBox="0 0 520 250" width="440" style="width:440px;max-width:100%;height:auto;display:block;margin:0 auto" role="img" aria-label="Two clocks: q at position 3 and k at position 1, then q at 12 and k at 10. The angle between them is 1 radian both times.">
+      <circle cx="130" cy="115" r="80" style="fill:none;stroke:var(--line);stroke-width:1.5"/><line x1="206.0" y1="115.0" x2="214.0" y2="115.0" style="stroke:var(--ink-3);stroke-width:1"/><line x1="196.7" y1="78.6" x2="203.7" y2="74.7" style="stroke:var(--ink-3);stroke-width:1"/><line x1="171.1" y1="51.0" x2="175.4" y2="44.3" style="stroke:var(--ink-3);stroke-width:1"/><line x1="135.4" y1="39.2" x2="135.9" y2="31.2" style="stroke:var(--ink-3);stroke-width:1"/><line x1="98.4" y1="45.9" x2="95.0" y2="38.6" style="stroke:var(--ink-3);stroke-width:1"/><line x1="69.1" y1="69.5" x2="62.7" y2="64.7" style="stroke:var(--ink-3);stroke-width:1"/><line x1="54.8" y1="104.3" x2="46.8" y2="103.1" style="stroke:var(--ink-3);stroke-width:1"/><line x1="58.8" y1="141.7" x2="51.3" y2="144.5" style="stroke:var(--ink-3);stroke-width:1"/><line x1="80.3" y1="172.5" x2="75.1" y2="178.6" style="stroke:var(--ink-3);stroke-width:1"/><line x1="114.0" y1="189.3" x2="112.3" y2="197.1" style="stroke:var(--ink-3);stroke-width:1"/><line x1="151.6" y1="187.9" x2="153.8" y2="195.5" style="stroke:var(--ink-3);stroke-width:1"/><line x1="183.9" y1="168.6" x2="189.5" y2="174.3" style="stroke:var(--ink-3);stroke-width:1"/><line x1="203.0" y1="136.2" x2="210.7" y2="138.5" style="stroke:var(--ink-3);stroke-width:1"/>
+      <line x1="44" y1="115" x2="216" y2="115" style="stroke:var(--line);stroke-dasharray:3 3"/>
+      <path d="M156.3 100.6 A30 30 0 0 0 132.1 85.1" style="fill:none;stroke:var(--green);stroke-width:2.5"/>
+      <line x1="130" y1="115" x2="200.2" y2="76.6" style="stroke:var(--blue);stroke-width:4"/><circle cx="200.2" cy="76.6" r="4" style="fill:var(--blue)"/>
+      <line x1="130" y1="115" x2="135.7" y2="35.2" style="stroke:var(--accent);stroke-width:4"/><circle cx="135.7" cy="35.2" r="4" style="fill:var(--accent)"/>
+      <text x="136.6" y="25.2" text-anchor="middle" style="font:600 12px var(--mono);fill:var(--accent)">q·3</text>
+      <text x="212.5" y="73.9" text-anchor="middle" style="font:600 12px var(--mono);fill:var(--blue)">k·1</text>
+      <text x="130" y="233" text-anchor="middle" style="font:12px var(--sans);fill:var(--ink-2)">positions 3 and 1 → 0.540</text>
+      <circle cx="390" cy="115" r="80" style="fill:none;stroke:var(--line);stroke-width:1.5"/><line x1="466.0" y1="115.0" x2="474.0" y2="115.0" style="stroke:var(--ink-3);stroke-width:1"/><line x1="456.7" y1="78.6" x2="463.7" y2="74.7" style="stroke:var(--ink-3);stroke-width:1"/><line x1="431.1" y1="51.0" x2="435.4" y2="44.3" style="stroke:var(--ink-3);stroke-width:1"/><line x1="395.4" y1="39.2" x2="395.9" y2="31.2" style="stroke:var(--ink-3);stroke-width:1"/><line x1="358.4" y1="45.9" x2="355.0" y2="38.6" style="stroke:var(--ink-3);stroke-width:1"/><line x1="329.1" y1="69.5" x2="322.7" y2="64.7" style="stroke:var(--ink-3);stroke-width:1"/><line x1="314.8" y1="104.3" x2="306.8" y2="103.1" style="stroke:var(--ink-3);stroke-width:1"/><line x1="318.8" y1="141.7" x2="311.3" y2="144.5" style="stroke:var(--ink-3);stroke-width:1"/><line x1="340.3" y1="172.5" x2="335.1" y2="178.6" style="stroke:var(--ink-3);stroke-width:1"/><line x1="374.0" y1="189.3" x2="372.3" y2="197.1" style="stroke:var(--ink-3);stroke-width:1"/><line x1="411.6" y1="187.9" x2="413.8" y2="195.5" style="stroke:var(--ink-3);stroke-width:1"/><line x1="443.9" y1="168.6" x2="449.5" y2="174.3" style="stroke:var(--ink-3);stroke-width:1"/><line x1="463.0" y1="136.2" x2="470.7" y2="138.5" style="stroke:var(--ink-3);stroke-width:1"/>
+      <line x1="304" y1="115" x2="476" y2="115" style="stroke:var(--line);stroke-dasharray:3 3"/>
+      <path d="M398.5 143.8 A30 30 0 0 0 418.8 123.4" style="fill:none;stroke:var(--green);stroke-width:2.5"/>
+      <line x1="390" y1="115" x2="412.7" y2="191.7" style="stroke:var(--blue);stroke-width:4"/><circle cx="412.7" cy="191.7" r="4" style="fill:var(--blue)"/>
+      <line x1="390" y1="115" x2="466.8" y2="137.4" style="stroke:var(--accent);stroke-width:4"/><circle cx="466.8" cy="137.4" r="4" style="fill:var(--accent)"/>
+      <text x="480.3" y="145.3" text-anchor="middle" style="font:600 12px var(--mono);fill:var(--accent)">q·12</text>
+      <text x="416.7" y="209.1" text-anchor="middle" style="font:600 12px var(--mono);fill:var(--blue)">k·10</text>
+      <text x="390" y="233" text-anchor="middle" style="font:12px var(--sans);fill:var(--ink-2)">positions 12 and 10 → 0.540</text>
+  </svg>
+  <figcaption>q = k = [1, 0] before rotation, θ = 0.5 rad per position; ticks mark positions 0–12. The orange hand is q, the blue hand is k, and the green arc is the angle between them: 1.5 − 0.5 = 6.0 − 5.0 = 1.0 rad. Both pictures give the same score.</figcaption>
+</figure>
+
+<h4>The 2-D case with numbers</h4>
+<p>Take one pair of numbers and a <span class="tip">θ<template><h5>θ (theta): turn per position</h5><p>How many radians a pair is turned for each position. The toy uses θ = 0.5, so position 3 turns 1.5 rad. In a real head every pair has its own θ_i = base^(−2i/d), from 1 rad per position down to a few millionths.</p></template></span> of 0.5 rad per position. A token at position <code>m</code> is turned by <code>φ = m·θ</code>. Turning a pair <code>[a, b]</code> by <code>φ</code> multiplies it by the 2 × 2 rotation matrix:</p>
+<pre><code>R(φ) = [ cos φ   −sin φ ]        R(φ) · [a, b]ᵀ = [ a·cos φ − b·sin φ ,  a·sin φ + b·cos φ ]
+       [ sin φ    cos φ ]        (2 × 2) · (2 × 1) → 2 × 1, one pair at a time</code></pre>
+<div class="example" data-label="q = [1, 0] at position 3, k = [1, 0] at position 1, θ = 0.5">
+  <table>
+    <tr><th></th><th>position</th><th>angle φ</th><th>after rotation</th></tr>
+    <tr><td>q</td><td>3</td><td>1.5 rad</td><td><code>[cos 1.5, sin 1.5] = [0.071, 0.997]</code></td></tr>
+    <tr><td>k</td><td>1</td><td>0.5 rad</td><td><code>[cos 0.5, sin 0.5] = [0.878, 0.479]</code></td></tr>
+  </table>
+  <p><code>q·k = 0.071 × 0.878 + 0.997 × 0.479 = 0.062 + 0.478 = 0.540 = cos(1.5 − 0.5) = cos 1.0</code>. Move both tokens to positions 12 and 10: q becomes <code>[0.960, −0.279]</code>, k becomes <code>[0.284, −0.959]</code>, and <code>q·k = 0.273 + 0.268 = 0.540</code> again.</p>
+</div>
+<div class="example" data-label="Running example B: any q and k, not just [1, 0]">
+  <p>"sat" has <code>q = [2, 1]</code> at position 2 (φ = 1.0) and "cat" has <code>k = [1, 2]</code> at position 1 (φ = 0.5). Unrotated, <code>q·k = 4</code>.</p>
+  <table>
+    <tr><th></th><th>a·cos φ − b·sin φ</th><th>a·sin φ + b·cos φ</th><th>after rotation</th></tr>
+    <tr><td>q_sat, φ = 1.0</td><td><code>2 × 0.540 − 1 × 0.841</code></td><td><code>2 × 0.841 + 1 × 0.540</code></td><td><code>[0.239, 2.223]</code></td></tr>
+    <tr><td>k_cat, φ = 0.5</td><td><code>1 × 0.878 − 2 × 0.479</code></td><td><code>1 × 0.479 + 2 × 0.878</code></td><td><code>[−0.081, 2.235]</code></td></tr>
+  </table>
+  <p><code>q·k = 0.239 × (−0.081) + 2.223 × 2.235 = −0.019 + 4.968 = 4.949</code>. In general, with <code>Δ = θ·(m − n)</code> for q at <code>m</code> and k at <code>n</code>:</p>
+  <pre><code>rotated q · rotated k = (q·k)·cos Δ + (q₁·k₂ − q₂·k₁)·sin Δ  =  4 × 0.878 + 3 × 0.479 = 4.949</code></pre>
+  <p>Only <code>Δ</code> appears, never <code>m</code> or <code>n</code> alone.</p>
+</div>
+
+<h4>Same gap, same score</h4>
+<p>That formula is the <span class="tip">relative-position<template><h5>Relative position</h5><p>The gap m − n between the query's position and the key's position. With RoPE, the score of two given vectors depends only on this gap: positions 3 and 1 score the same as 12 and 10.</p></template></span> property. The table checks it with both examples, θ = 0.5:</p>
+<table>
+  <tr><th>q at</th><th>k at</th><th>gap</th><th><code>[1, 0]·[1, 0]</code></th><th>q_sat · k_cat</th></tr>
+  <tr><td>3</td><td>1</td><td>2</td><td>0.540</td><td>4.686</td></tr>
+  <tr><td>12</td><td>10</td><td>2</td><td>0.540</td><td>4.686</td></tr>
+  <tr><td>2</td><td>1</td><td>1</td><td>0.878</td><td>4.949</td></tr>
+  <tr><td>10</td><td>9</td><td>1</td><td>0.878</td><td>4.949</td></tr>
+  <tr><td>3</td><td>3</td><td>0</td><td>1.000</td><td>4.000</td></tr>
+  <tr><td>4</td><td>1</td><td>3</td><td>0.071</td><td>3.275</td></tr>
+  <tr><td>7</td><td>1</td><td>6</td><td>−0.990</td><td>−3.537</td></tr>
+</table>
+<p>Equal gaps give equal scores; a different gap gives a different score. The last row shows the limit of a single pair. At a gap of 6 it has turned 3 rad and points almost backwards; after 2π / 0.5 ≈ 12.6 positions it comes round again.</p>
+
+<doc-anim id="rope-anim" caption="Press play: q (orange) and k (blue) start as [1, 0] and turn 0.5 rad per position. The score q·k follows the angle between them, which depends only on the gap between the two positions.">
+  <div data-step="Before any rotation, at position 0, q = k = [1, 0]. They point the same way, so q·k = 1.">
+    <svg viewBox="0 0 260 235" width="300" style="width:300px;max-width:100%;height:auto;display:block;margin:0 auto" role="img" aria-label="q at position 0, k at position 0">
+      <circle cx="130" cy="112" r="80" style="fill:none;stroke:var(--line);stroke-width:1.5"/><line x1="206.0" y1="112.0" x2="214.0" y2="112.0" style="stroke:var(--ink-3);stroke-width:1"/><line x1="196.7" y1="75.6" x2="203.7" y2="71.7" style="stroke:var(--ink-3);stroke-width:1"/><line x1="171.1" y1="48.0" x2="175.4" y2="41.3" style="stroke:var(--ink-3);stroke-width:1"/><line x1="135.4" y1="36.2" x2="135.9" y2="28.2" style="stroke:var(--ink-3);stroke-width:1"/><line x1="98.4" y1="42.9" x2="95.0" y2="35.6" style="stroke:var(--ink-3);stroke-width:1"/><line x1="69.1" y1="66.5" x2="62.7" y2="61.7" style="stroke:var(--ink-3);stroke-width:1"/><line x1="54.8" y1="101.3" x2="46.8" y2="100.1" style="stroke:var(--ink-3);stroke-width:1"/><line x1="58.8" y1="138.7" x2="51.3" y2="141.5" style="stroke:var(--ink-3);stroke-width:1"/><line x1="80.3" y1="169.5" x2="75.1" y2="175.6" style="stroke:var(--ink-3);stroke-width:1"/><line x1="114.0" y1="186.3" x2="112.3" y2="194.1" style="stroke:var(--ink-3);stroke-width:1"/><line x1="151.6" y1="184.9" x2="153.8" y2="192.5" style="stroke:var(--ink-3);stroke-width:1"/><line x1="183.9" y1="165.6" x2="189.5" y2="171.3" style="stroke:var(--ink-3);stroke-width:1"/><line x1="203.0" y1="133.2" x2="210.7" y2="135.5" style="stroke:var(--ink-3);stroke-width:1"/>
+      <line x1="44" y1="112" x2="216" y2="112" style="stroke:var(--line);stroke-dasharray:3 3"/>
+      
+      <line x1="130" y1="112" x2="210.0" y2="112.0" style="stroke:var(--blue);stroke-width:4"/><circle cx="210.0" cy="112.0" r="4" style="fill:var(--blue)"/>
+      <line x1="130" y1="112" x2="210.0" y2="112.0" style="stroke:var(--accent);stroke-width:4"/><circle cx="210.0" cy="112.0" r="4" style="fill:var(--accent)"/>
+      <text x="224.0" y="116.0" text-anchor="middle" style="font:600 12px var(--mono);fill:var(--accent)">q·0</text>
+      <text x="240.0" y="116.0" text-anchor="middle" style="font:600 12px var(--mono);fill:var(--blue)">k·0</text>
+      
+    </svg>
+    <p class="frame-note">q at 0: <code>[1.000, 0.000]</code> · k at 0: <code>[1.000, 0.000]</code> · gap 0 · <b>q·k = 1.000</b></p>
+  </div>
+  <div data-step="q is at position 3 and turns 3 × 0.5 = 1.5 rad to [0.071, 0.997]. k is at position 1 and turns 0.5 rad to [0.878, 0.479]. The angle between them is 1.0 rad, so q·k = cos 1.0 = 0.540.">
+    <svg viewBox="0 0 260 235" width="300" style="width:300px;max-width:100%;height:auto;display:block;margin:0 auto" role="img" aria-label="q at position 3, k at position 1">
+      <circle cx="130" cy="112" r="80" style="fill:none;stroke:var(--line);stroke-width:1.5"/><line x1="206.0" y1="112.0" x2="214.0" y2="112.0" style="stroke:var(--ink-3);stroke-width:1"/><line x1="196.7" y1="75.6" x2="203.7" y2="71.7" style="stroke:var(--ink-3);stroke-width:1"/><line x1="171.1" y1="48.0" x2="175.4" y2="41.3" style="stroke:var(--ink-3);stroke-width:1"/><line x1="135.4" y1="36.2" x2="135.9" y2="28.2" style="stroke:var(--ink-3);stroke-width:1"/><line x1="98.4" y1="42.9" x2="95.0" y2="35.6" style="stroke:var(--ink-3);stroke-width:1"/><line x1="69.1" y1="66.5" x2="62.7" y2="61.7" style="stroke:var(--ink-3);stroke-width:1"/><line x1="54.8" y1="101.3" x2="46.8" y2="100.1" style="stroke:var(--ink-3);stroke-width:1"/><line x1="58.8" y1="138.7" x2="51.3" y2="141.5" style="stroke:var(--ink-3);stroke-width:1"/><line x1="80.3" y1="169.5" x2="75.1" y2="175.6" style="stroke:var(--ink-3);stroke-width:1"/><line x1="114.0" y1="186.3" x2="112.3" y2="194.1" style="stroke:var(--ink-3);stroke-width:1"/><line x1="151.6" y1="184.9" x2="153.8" y2="192.5" style="stroke:var(--ink-3);stroke-width:1"/><line x1="183.9" y1="165.6" x2="189.5" y2="171.3" style="stroke:var(--ink-3);stroke-width:1"/><line x1="203.0" y1="133.2" x2="210.7" y2="135.5" style="stroke:var(--ink-3);stroke-width:1"/>
+      <line x1="44" y1="112" x2="216" y2="112" style="stroke:var(--line);stroke-dasharray:3 3"/>
+      <path d="M156.3 97.6 A30 30 0 0 0 132.1 82.1" style="fill:none;stroke:var(--green);stroke-width:2.5"/>
+      <line x1="130" y1="112" x2="200.2" y2="73.6" style="stroke:var(--blue);stroke-width:4"/><circle cx="200.2" cy="73.6" r="4" style="fill:var(--blue)"/>
+      <line x1="130" y1="112" x2="135.7" y2="32.2" style="stroke:var(--accent);stroke-width:4"/><circle cx="135.7" cy="32.2" r="4" style="fill:var(--accent)"/>
+      <text x="136.6" y="22.2" text-anchor="middle" style="font:600 12px var(--mono);fill:var(--accent)">q·3</text>
+      <text x="212.5" y="70.9" text-anchor="middle" style="font:600 12px var(--mono);fill:var(--blue)">k·1</text>
+      
+    </svg>
+    <p class="frame-note">q at 3: <code>[0.071, 0.997]</code> · k at 1: <code>[0.878, 0.479]</code> · gap 2 · <b>q·k = 0.540</b></p>
+  </div>
+  <div data-step="Move both tokens 2 positions later. Each hand turns another 1.0 rad, the angle between them stays 1.0 rad, and q·k stays 0.540.">
+    <svg viewBox="0 0 260 235" width="300" style="width:300px;max-width:100%;height:auto;display:block;margin:0 auto" role="img" aria-label="q at position 5, k at position 3">
+      <circle cx="130" cy="112" r="80" style="fill:none;stroke:var(--line);stroke-width:1.5"/><line x1="206.0" y1="112.0" x2="214.0" y2="112.0" style="stroke:var(--ink-3);stroke-width:1"/><line x1="196.7" y1="75.6" x2="203.7" y2="71.7" style="stroke:var(--ink-3);stroke-width:1"/><line x1="171.1" y1="48.0" x2="175.4" y2="41.3" style="stroke:var(--ink-3);stroke-width:1"/><line x1="135.4" y1="36.2" x2="135.9" y2="28.2" style="stroke:var(--ink-3);stroke-width:1"/><line x1="98.4" y1="42.9" x2="95.0" y2="35.6" style="stroke:var(--ink-3);stroke-width:1"/><line x1="69.1" y1="66.5" x2="62.7" y2="61.7" style="stroke:var(--ink-3);stroke-width:1"/><line x1="54.8" y1="101.3" x2="46.8" y2="100.1" style="stroke:var(--ink-3);stroke-width:1"/><line x1="58.8" y1="138.7" x2="51.3" y2="141.5" style="stroke:var(--ink-3);stroke-width:1"/><line x1="80.3" y1="169.5" x2="75.1" y2="175.6" style="stroke:var(--ink-3);stroke-width:1"/><line x1="114.0" y1="186.3" x2="112.3" y2="194.1" style="stroke:var(--ink-3);stroke-width:1"/><line x1="151.6" y1="184.9" x2="153.8" y2="192.5" style="stroke:var(--ink-3);stroke-width:1"/><line x1="183.9" y1="165.6" x2="189.5" y2="171.3" style="stroke:var(--ink-3);stroke-width:1"/><line x1="203.0" y1="133.2" x2="210.7" y2="135.5" style="stroke:var(--ink-3);stroke-width:1"/>
+      <line x1="44" y1="112" x2="216" y2="112" style="stroke:var(--line);stroke-dasharray:3 3"/>
+      <path d="M132.1 82.1 A30 30 0 0 0 106.0 94.0" style="fill:none;stroke:var(--green);stroke-width:2.5"/>
+      <line x1="130" y1="112" x2="135.7" y2="32.2" style="stroke:var(--blue);stroke-width:4"/><circle cx="135.7" cy="32.2" r="4" style="fill:var(--blue)"/>
+      <line x1="130" y1="112" x2="65.9" y2="64.1" style="stroke:var(--accent);stroke-width:4"/><circle cx="65.9" cy="64.1" r="4" style="fill:var(--accent)"/>
+      <text x="54.7" y="59.7" text-anchor="middle" style="font:600 12px var(--mono);fill:var(--accent)">q·5</text>
+      <text x="136.6" y="22.2" text-anchor="middle" style="font:600 12px var(--mono);fill:var(--blue)">k·3</text>
+      
+    </svg>
+    <p class="frame-note">q at 5: <code>[−0.801, 0.598]</code> · k at 3: <code>[0.071, 0.997]</code> · gap 2 · <b>q·k = 0.540</b></p>
+  </div>
+  <div data-step="Positions 12 and 10: the hands are at 6.0 and 5.0 rad, almost a full turn. The gap is still 2, so q·k is still 0.540.">
+    <svg viewBox="0 0 260 235" width="300" style="width:300px;max-width:100%;height:auto;display:block;margin:0 auto" role="img" aria-label="q at position 12, k at position 10">
+      <circle cx="130" cy="112" r="80" style="fill:none;stroke:var(--line);stroke-width:1.5"/><line x1="206.0" y1="112.0" x2="214.0" y2="112.0" style="stroke:var(--ink-3);stroke-width:1"/><line x1="196.7" y1="75.6" x2="203.7" y2="71.7" style="stroke:var(--ink-3);stroke-width:1"/><line x1="171.1" y1="48.0" x2="175.4" y2="41.3" style="stroke:var(--ink-3);stroke-width:1"/><line x1="135.4" y1="36.2" x2="135.9" y2="28.2" style="stroke:var(--ink-3);stroke-width:1"/><line x1="98.4" y1="42.9" x2="95.0" y2="35.6" style="stroke:var(--ink-3);stroke-width:1"/><line x1="69.1" y1="66.5" x2="62.7" y2="61.7" style="stroke:var(--ink-3);stroke-width:1"/><line x1="54.8" y1="101.3" x2="46.8" y2="100.1" style="stroke:var(--ink-3);stroke-width:1"/><line x1="58.8" y1="138.7" x2="51.3" y2="141.5" style="stroke:var(--ink-3);stroke-width:1"/><line x1="80.3" y1="169.5" x2="75.1" y2="175.6" style="stroke:var(--ink-3);stroke-width:1"/><line x1="114.0" y1="186.3" x2="112.3" y2="194.1" style="stroke:var(--ink-3);stroke-width:1"/><line x1="151.6" y1="184.9" x2="153.8" y2="192.5" style="stroke:var(--ink-3);stroke-width:1"/><line x1="183.9" y1="165.6" x2="189.5" y2="171.3" style="stroke:var(--ink-3);stroke-width:1"/><line x1="203.0" y1="133.2" x2="210.7" y2="135.5" style="stroke:var(--ink-3);stroke-width:1"/>
+      <line x1="44" y1="112" x2="216" y2="112" style="stroke:var(--line);stroke-dasharray:3 3"/>
+      <path d="M138.5 140.8 A30 30 0 0 0 158.8 120.4" style="fill:none;stroke:var(--green);stroke-width:2.5"/>
+      <line x1="130" y1="112" x2="152.7" y2="188.7" style="stroke:var(--blue);stroke-width:4"/><circle cx="152.7" cy="188.7" r="4" style="fill:var(--blue)"/>
+      <line x1="130" y1="112" x2="206.8" y2="134.4" style="stroke:var(--accent);stroke-width:4"/><circle cx="206.8" cy="134.4" r="4" style="fill:var(--accent)"/>
+      <text x="220.3" y="142.3" text-anchor="middle" style="font:600 12px var(--mono);fill:var(--accent)">q·12</text>
+      <text x="156.7" y="206.1" text-anchor="middle" style="font:600 12px var(--mono);fill:var(--blue)">k·10</text>
+      
+    </svg>
+    <p class="frame-note">q at 12: <code>[0.960, −0.279]</code> · k at 10: <code>[0.284, −0.959]</code> · gap 2 · <b>q·k = 0.540</b></p>
+  </div>
+  <div data-step="A gap of 1: the angle is 0.5 rad, so q·k = cos 0.5 = 0.878. Closer tokens score higher here.">
+    <svg viewBox="0 0 260 235" width="300" style="width:300px;max-width:100%;height:auto;display:block;margin:0 auto" role="img" aria-label="q at position 3, k at position 2">
+      <circle cx="130" cy="112" r="80" style="fill:none;stroke:var(--line);stroke-width:1.5"/><line x1="206.0" y1="112.0" x2="214.0" y2="112.0" style="stroke:var(--ink-3);stroke-width:1"/><line x1="196.7" y1="75.6" x2="203.7" y2="71.7" style="stroke:var(--ink-3);stroke-width:1"/><line x1="171.1" y1="48.0" x2="175.4" y2="41.3" style="stroke:var(--ink-3);stroke-width:1"/><line x1="135.4" y1="36.2" x2="135.9" y2="28.2" style="stroke:var(--ink-3);stroke-width:1"/><line x1="98.4" y1="42.9" x2="95.0" y2="35.6" style="stroke:var(--ink-3);stroke-width:1"/><line x1="69.1" y1="66.5" x2="62.7" y2="61.7" style="stroke:var(--ink-3);stroke-width:1"/><line x1="54.8" y1="101.3" x2="46.8" y2="100.1" style="stroke:var(--ink-3);stroke-width:1"/><line x1="58.8" y1="138.7" x2="51.3" y2="141.5" style="stroke:var(--ink-3);stroke-width:1"/><line x1="80.3" y1="169.5" x2="75.1" y2="175.6" style="stroke:var(--ink-3);stroke-width:1"/><line x1="114.0" y1="186.3" x2="112.3" y2="194.1" style="stroke:var(--ink-3);stroke-width:1"/><line x1="151.6" y1="184.9" x2="153.8" y2="192.5" style="stroke:var(--ink-3);stroke-width:1"/><line x1="183.9" y1="165.6" x2="189.5" y2="171.3" style="stroke:var(--ink-3);stroke-width:1"/><line x1="203.0" y1="133.2" x2="210.7" y2="135.5" style="stroke:var(--ink-3);stroke-width:1"/>
+      <line x1="44" y1="112" x2="216" y2="112" style="stroke:var(--line);stroke-dasharray:3 3"/>
+      <path d="M146.2 86.8 A30 30 0 0 0 132.1 82.1" style="fill:none;stroke:var(--green);stroke-width:2.5"/>
+      <line x1="130" y1="112" x2="173.2" y2="44.7" style="stroke:var(--blue);stroke-width:4"/><circle cx="173.2" cy="44.7" r="4" style="fill:var(--blue)"/>
+      <line x1="130" y1="112" x2="135.7" y2="32.2" style="stroke:var(--accent);stroke-width:4"/><circle cx="135.7" cy="32.2" r="4" style="fill:var(--accent)"/>
+      <text x="136.6" y="22.2" text-anchor="middle" style="font:600 12px var(--mono);fill:var(--accent)">q·3</text>
+      <text x="180.8" y="36.9" text-anchor="middle" style="font:600 12px var(--mono);fill:var(--blue)">k·2</text>
+      
+    </svg>
+    <p class="frame-note">q at 3: <code>[0.071, 0.997]</code> · k at 2: <code>[0.540, 0.841]</code> · gap 1 · <b>q·k = 0.878</b></p>
+  </div>
+  <div data-step="A gap of 3: the angle is 1.5 rad, nearly a right angle, so q·k = cos 1.5 = 0.071.">
+    <svg viewBox="0 0 260 235" width="300" style="width:300px;max-width:100%;height:auto;display:block;margin:0 auto" role="img" aria-label="q at position 4, k at position 1">
+      <circle cx="130" cy="112" r="80" style="fill:none;stroke:var(--line);stroke-width:1.5"/><line x1="206.0" y1="112.0" x2="214.0" y2="112.0" style="stroke:var(--ink-3);stroke-width:1"/><line x1="196.7" y1="75.6" x2="203.7" y2="71.7" style="stroke:var(--ink-3);stroke-width:1"/><line x1="171.1" y1="48.0" x2="175.4" y2="41.3" style="stroke:var(--ink-3);stroke-width:1"/><line x1="135.4" y1="36.2" x2="135.9" y2="28.2" style="stroke:var(--ink-3);stroke-width:1"/><line x1="98.4" y1="42.9" x2="95.0" y2="35.6" style="stroke:var(--ink-3);stroke-width:1"/><line x1="69.1" y1="66.5" x2="62.7" y2="61.7" style="stroke:var(--ink-3);stroke-width:1"/><line x1="54.8" y1="101.3" x2="46.8" y2="100.1" style="stroke:var(--ink-3);stroke-width:1"/><line x1="58.8" y1="138.7" x2="51.3" y2="141.5" style="stroke:var(--ink-3);stroke-width:1"/><line x1="80.3" y1="169.5" x2="75.1" y2="175.6" style="stroke:var(--ink-3);stroke-width:1"/><line x1="114.0" y1="186.3" x2="112.3" y2="194.1" style="stroke:var(--ink-3);stroke-width:1"/><line x1="151.6" y1="184.9" x2="153.8" y2="192.5" style="stroke:var(--ink-3);stroke-width:1"/><line x1="183.9" y1="165.6" x2="189.5" y2="171.3" style="stroke:var(--ink-3);stroke-width:1"/><line x1="203.0" y1="133.2" x2="210.7" y2="135.5" style="stroke:var(--ink-3);stroke-width:1"/>
+      <line x1="44" y1="112" x2="216" y2="112" style="stroke:var(--line);stroke-dasharray:3 3"/>
+      <path d="M156.3 97.6 A30 30 0 0 0 117.5 84.7" style="fill:none;stroke:var(--green);stroke-width:2.5"/>
+      <line x1="130" y1="112" x2="200.2" y2="73.6" style="stroke:var(--blue);stroke-width:4"/><circle cx="200.2" cy="73.6" r="4" style="fill:var(--blue)"/>
+      <line x1="130" y1="112" x2="96.7" y2="39.3" style="stroke:var(--accent);stroke-width:4"/><circle cx="96.7" cy="39.3" r="4" style="fill:var(--accent)"/>
+      <text x="90.9" y="30.5" text-anchor="middle" style="font:600 12px var(--mono);fill:var(--accent)">q·4</text>
+      <text x="212.5" y="70.9" text-anchor="middle" style="font:600 12px var(--mono);fill:var(--blue)">k·1</text>
+      
+    </svg>
+    <p class="frame-note">q at 4: <code>[−0.416, 0.909]</code> · k at 1: <code>[0.878, 0.479]</code> · gap 3 · <b>q·k = 0.071</b></p>
+  </div>
+  <div data-step="A gap of 6: the angle is 3.0 rad, nearly opposite, so q·k = cos 3.0 = −0.990. One pair alone wraps round after 2π / 0.5 ≈ 12.6 positions, which is why a real head has 64 pairs at different speeds.">
+    <svg viewBox="0 0 260 235" width="300" style="width:300px;max-width:100%;height:auto;display:block;margin:0 auto" role="img" aria-label="q at position 7, k at position 1">
+      <circle cx="130" cy="112" r="80" style="fill:none;stroke:var(--line);stroke-width:1.5"/><line x1="206.0" y1="112.0" x2="214.0" y2="112.0" style="stroke:var(--ink-3);stroke-width:1"/><line x1="196.7" y1="75.6" x2="203.7" y2="71.7" style="stroke:var(--ink-3);stroke-width:1"/><line x1="171.1" y1="48.0" x2="175.4" y2="41.3" style="stroke:var(--ink-3);stroke-width:1"/><line x1="135.4" y1="36.2" x2="135.9" y2="28.2" style="stroke:var(--ink-3);stroke-width:1"/><line x1="98.4" y1="42.9" x2="95.0" y2="35.6" style="stroke:var(--ink-3);stroke-width:1"/><line x1="69.1" y1="66.5" x2="62.7" y2="61.7" style="stroke:var(--ink-3);stroke-width:1"/><line x1="54.8" y1="101.3" x2="46.8" y2="100.1" style="stroke:var(--ink-3);stroke-width:1"/><line x1="58.8" y1="138.7" x2="51.3" y2="141.5" style="stroke:var(--ink-3);stroke-width:1"/><line x1="80.3" y1="169.5" x2="75.1" y2="175.6" style="stroke:var(--ink-3);stroke-width:1"/><line x1="114.0" y1="186.3" x2="112.3" y2="194.1" style="stroke:var(--ink-3);stroke-width:1"/><line x1="151.6" y1="184.9" x2="153.8" y2="192.5" style="stroke:var(--ink-3);stroke-width:1"/><line x1="183.9" y1="165.6" x2="189.5" y2="171.3" style="stroke:var(--ink-3);stroke-width:1"/><line x1="203.0" y1="133.2" x2="210.7" y2="135.5" style="stroke:var(--ink-3);stroke-width:1"/>
+      <line x1="44" y1="112" x2="216" y2="112" style="stroke:var(--line);stroke-dasharray:3 3"/>
+      <path d="M156.3 97.6 A30 30 0 0 0 101.9 122.5" style="fill:none;stroke:var(--green);stroke-width:2.5"/>
+      <line x1="130" y1="112" x2="200.2" y2="73.6" style="stroke:var(--blue);stroke-width:4"/><circle cx="200.2" cy="73.6" r="4" style="fill:var(--blue)"/>
+      <line x1="130" y1="112" x2="55.1" y2="140.1" style="stroke:var(--accent);stroke-width:4"/><circle cx="55.1" cy="140.1" r="4" style="fill:var(--accent)"/>
+      <text x="42.0" y="149.0" text-anchor="middle" style="font:600 12px var(--mono);fill:var(--accent)">q·7</text>
+      <text x="212.5" y="70.9" text-anchor="middle" style="font:600 12px var(--mono);fill:var(--blue)">k·1</text>
+      
+    </svg>
+    <p class="frame-note">q at 7: <code>[−0.936, −0.351]</code> · k at 1: <code>[0.878, 0.479]</code> · gap 6 · <b>q·k = −0.990</b></p>
+  </div>
+</doc-anim>
+
+<h4>Many pairs, many speeds</h4>
+<p>A head of size <code>d</code> is cut into <code>d / 2</code> <span class="tip">rotation pairs<template><h5>Rotation pair</h5><p>Two entries of a q or k head that are turned together as one 2-D vector. A 128-wide head has 64 pairs. vLLM's Llama pairs entry i with entry i + 64 (the NeoX layout); GPT-J-style models pair neighbours 2i and 2i + 1.</p></template></span>, and pair <code>i</code> turns at its own speed:</p>
+<pre><code>θ_i = base^(−2i / d)        i = 0, 1, …, d/2 − 1        pair i at position m is turned by m · θ_i</code></pre>
+<p>Llama-3 uses <code>d = 128</code> (64 pairs) and a <span class="tip">base<template><h5>base (rope_theta)</h5><p>The constant that sets how slowly the slowest pairs turn: θ_i = base^(−2i/d). It is <code>rope_theta</code> in the model's config: 10,000 in the original RoPE and Llama-2, 500,000 in Llama-3. A bigger base lets the slow pairs count further before they wrap round.</p></template></span> of 500,000 (<code>rope_theta</code> in its config):</p>
+<table>
+  <tr><th>pair i</th><th>θ_i, rad per position</th><th>one full turn every</th></tr>
+  <tr><td>0</td><td>1</td><td>6.3 positions</td></tr>
+  <tr><td>8</td><td>0.194</td><td>32 positions</td></tr>
+  <tr><td>16</td><td>0.0376</td><td>167 positions</td></tr>
+  <tr><td>32</td><td>0.00141</td><td>4,443 positions</td></tr>
+  <tr><td>48</td><td>0.000053</td><td>about 118,000 positions</td></tr>
+  <tr><td>63 (slowest)</td><td>500,000^(−126/128) ≈ 0.0000025</td><td>about 2.56 million positions</td></tr>
+</table>
+<p>The fast pairs tell neighbours apart: in pair 0, positions 3 and 4 differ by a whole radian. But pair 0 repeats every 6.3 positions, so alone it cannot tell a gap of 1 from a gap of 7.3. The slow pairs barely move between neighbours, but they keep counting over thousands of tokens without wrapping. Together they work like a clock's second, minute and hour hands.</p>
+<p>With Llama-2's base of 10,000 the slowest pair turns once every 54,000 positions; Llama-3's bigger base pushes that to 2.56 million.</p>
+
+<div class="why"><ul>
+  <li><b>Why only q and k, not v?</b> Position should change <i>who matches whom</i>, which is the score <code>q·k</code>. The value is the content that gets handed over; turning it would mix the token's position into what the next layer receives. So RoPE rotates q and k and leaves v alone.</li>
+  <li><b>Why the KV cache holds rotated keys.</b> vLLM rotates k right after the projection, before the attention op writes it to the cache. A key's rotation depends only on its own position, which never changes, so the cache stores keys already rotated, and a cached key is never rotated again. At decode, only the new query is rotated for its position; the gap appears by itself in the dot product. <a href="flash-attention-in-vllm.html#fa-kv-flow">Part 2, §10</a> shows this order in the write-then-read flow.</li>
+  <li><b>Why not add a position vector, as the original Transformer did?</b> An added vector changes q and k in a way that depends on the absolute position, so the model must learn the gap indirectly. A rotation makes the gap appear in the score directly, and it does not change the vectors' lengths.</li>
+</ul></div>
+
+<h4>Longer contexts</h4>
+<p>A model is trained up to some length. Beyond it, the slow pairs reach angles the model has never seen. Several variants stretch the frequencies so a longer context still looks familiar, and each one is a class in <code>vllm/model_executor/layers/rotary_embedding/</code>. <code>get_rope()</code> (<code>__init__.py:30</code>) picks the class from the config's <code>rope_type</code>:</p>
+<ul>
+  <li><b>A bigger base</b>: no new class, just a larger <code>rope_theta</code>, as in Llama-3.</li>
+  <li><b>Linear position interpolation</b>: <code>LinearScalingRotaryEmbedding</code> (<code>rope_type</code> <code>"linear"</code>) divides every position by a factor.</li>
+  <li><b>NTK-aware and dynamic NTK scaling</b>: <code>NTKScalingRotaryEmbedding</code> (<code>"ntk"</code>) and <code>DynamicNTKScalingRotaryEmbedding</code> (<code>"dynamic"</code>) raise the base instead.</li>
+  <li><b>YaRN</b>: <code>YaRNScalingRotaryEmbedding</code> (<code>"yarn"</code>) stretches only the slow pairs and leaves the fast ones alone.</li>
+  <li><b>Llama 3.1's rule</b>: <code>Llama3RotaryEmbedding</code> (<code>"llama3"</code>, <code>llama3_rope.py:33</code>) divides the slow pairs' θ by a factor (8 for Llama 3.1), keeps the fast pairs and blends the ones in between.</li>
+  <li><b>LongRoPE</b>: <code>Phi3LongRoPEScaledRotaryEmbedding</code> (<code>"longrope"</code>), used by Phi-3, rescales each pair by its own factor.</li>
+</ul>
+
+<h4>RoPE in vLLM</h4>
+<p>In Llama, RoPE is one line between the projection and attention: <code>q, k = self.rotary_emb(positions, q, k)</code> (<code>vllm/model_executor/models/llama.py:231</code>, shown in §3). <code>rotary_emb</code> comes from <code>get_rope()</code> with <code>is_neox_style=True</code> (<code>llama.py:241-248</code>). At start-up the layer computes every θ_i and a table of cos and sin for every position up to <code>max_position_embeddings</code> (8,192 for Llama-3-8B):</p>
+<doc-code src="vllm/model_executor/layers/rotary_embedding/base.py" lines="81-104" caption="RotaryEmbeddingBase: the frequencies θ_i and the cos/sin table, computed once at start-up.">
+  <doc-pin line="87" tone="info" title="θ_i = base^(−2i/d)">inv_freq has rotary_dim / 2 entries: 64 for Llama-3</doc-pin>
+  <doc-pin line="100" tone="info" title="m · θ_i">one angle per (position, pair): [max_pos, rot_dim / 2]</doc-pin>
+  <doc-pin line="103" tone="ok" title="cos_sin_cache">cos and sin side by side: [max_pos, rot_dim] = [8192, 128] for Llama-3-8B</doc-pin>
+</doc-code>
+<p>Each step, <code>RotaryEmbedding.forward_native()</code> and <code>forward_cuda()</code> (<code>base.py:210</code>, <code>:236</code>) both call the <span class="tip">vLLM IR op<template><h5>vLLM IR op</h5><p>An operation declared once in <code>vllm/ir/</code> with a plain PyTorch definition. Faster implementations ("providers"), such as vLLM's C++ kernel, register for the same op, and vLLM picks one for the platform. Example: <code>rotary_embedding</code> has the Python definition walked below and a CUDA kernel.</p></template></span> <code>rotary_embedding</code>. On NVIDIA GPUs it runs a C++ kernel (<code>vllm/kernels/vllm_c.py:131</code>, <code>csrc/pos_encoding_kernels.cu</code>); the walk below steps through the op's Python definition, which computes the same thing.</p>
+<p>The toy has head_size 4, so two pairs, and a base of 4, so θ = [1, 0.5]: pair 1 is the clock above. Two tokens sit at positions 1 and 3, and both have q = k = <code>[1, 1, 0, 0]</code> before rotation.</p>
+<doc-anim id="rope-walk" bubble caption="Click the code or the bubble to step (Shift+click goes back): the rotary_embedding op on 2 tokens, head_size 4, θ = [1, 0.5].">
+<doc-code src="vllm/ir/ops/rotary_embedding.py" lines="16-71"></doc-code>
+  <div data-line="59-67" data-step="One position per token, q and k as flat rows, and the table. Llama-3-8B: query [n, 4096], key [n, 1024], table [8192, 128]."><div class="walk-vars"><span class="tok acc">positions [1, 3] · [2]</span><span class="tok">query [2, 4]</span><span class="tok">key [2, 4]</span><span class="tok">cos_sin_cache [max_pos, 4]</span></div></div>
+  <div data-line="68" data-step="First look up each token's cos and sin."><div class="walk-vars"><span class="tok">_lookup_cos_sin(positions, query, cache)</span></div></div>
+  <div data-line="53" data-step="index_select picks the table rows of positions 1 and 3. Row m is [cos m·θ₀, cos m·θ₁, sin m·θ₀, sin m·θ₁]."><div class="walk-vars"><span class="tok acc">row 1 [0.540, 0.878, 0.841, 0.479]</span><span class="tok acc">row 3 [−0.990, 0.071, 0.141, 0.997]</span></div></div>
+  <div data-line="54" data-step="Split each row into its cos half and its sin half: [num_tokens, rot_dim / 2] each."><div class="walk-vars"><span class="tok acc">cos [2, 2]</span><span class="tok acc">sin [2, 2]</span><span class="tok">position 3: cos [−0.990, 0.071], sin [0.141, 0.997]</span></div></div>
+  <div data-line="70" data-step="Rotate the query."><div class="walk-vars"><span class="tok">_apply_rope(query, cos, sin, 4, is_neox=True)</span></div></div>
+  <div data-line="38" data-step="rotary_dim is twice the cos width: 4, the whole head. Some models rotate only part of each head."><div class="walk-vars"><span class="tok acc">rotary_dim 4</span></div></div>
+  <div data-line="40" data-step="View the flat row as heads: [num_tokens, num_heads, head_size]. Llama-3-8B's query becomes [n, 32, 128]."><div class="walk-vars"><span class="tok acc">x [2, 1, 4]</span></div></div>
+  <div data-line="41" data-step="Rotate the first rotary_dim entries of every head."><div class="walk-vars"><span class="tok">_rotate(x[..., :4], cos, sin, True)</span></div></div>
+  <div data-line="18-19" data-step="Add a heads axis to cos and sin, so one token's angles apply to all its heads."><div class="walk-vars"><span class="tok acc">cos, sin [2, 1, 2]</span></div></div>
+  <div data-line="21-22" data-step="NeoX layout: the first half holds each pair's first entry, the second half its second. Pair 0 is (x[0], x[2]), pair 1 is (x[1], x[3])."><div class="walk-vars"><span class="tok acc">x1 [1, 1]</span><span class="tok acc">x2 [0, 0]</span></div></div>
+  <div data-line="27-28" data-step="The rotation matrix for all pairs at once. Position 3: o1 = [1, 1]·cos = [−0.990, 0.071], o2 = [1, 1]·sin = [0.141, 0.997]."><div class="walk-vars"><span class="tok acc">o1 [−0.990, 0.071]</span><span class="tok acc">o2 [0.141, 0.997]</span></div></div>
+  <div data-line="30-31" data-step="Put the halves back in place."><div class="walk-vars"><span class="tok acc">q at 3 [−0.990, 0.071, 0.141, 0.997]</span><span class="tok">q at 1 [0.540, 0.878, 0.841, 0.479]</span></div></div>
+  <div data-line="42" data-step="Append the entries that are not rotated (none here) and restore the flat shape."><div class="walk-vars"><span class="tok acc">query [2, 4]</span></div></div>
+  <div data-line="71" data-step="The same for the key. q at 3 · k at 1 = 0.124 = cos 2 (pair 0) + cos 1 (pair 1, the clock above)."><div class="walk-vars"><span class="tok acc">k at 1 [0.540, 0.878, 0.841, 0.479]</span><span class="tok acc">q·k 0.124</span></div></div>
+</doc-anim>
+
+<details class="quiz"><summary>With θ = 0.5 and q = k = [1, 0], what is the score of q at position 40 and k at position 37? And at positions 1,003 and 1,000?</summary><p>Both gaps are 3, so both scores are <code>cos(3 × 0.5) = cos 1.5 = 0.071</code>. RoPE never looks at 40 or 1,003 on their own.</p></details>
+<details class="quiz"><summary>A new token arrives at position 500. Why does vLLM not re-rotate the 500 keys already in the cache?</summary><p>Each cached key was rotated by its own position when it was written, and that position never changes. The new query is rotated by 500, and the dot product turns the two angles into the gap. Nothing about an old key depends on the new token.</p></details>
+
+<h3>Context: the same token gets different K and V</h3>
+<p>Layer ℓ projects its input stream into q, k and v, and only layer 1 sees raw embeddings. The animation follows "cat" at position 1 after two different first words. To keep the numbers small it skips the FFN and uses two toy matrices:</p>
+<ul>
+  <li><code>W_O = [[1,0,1,0], [0,1,0,1]]</code> turns the 2-number attention output into 4 numbers by writing it twice, so it can be added to the 4-number stream.</li>
+  <li>Layer 2's <code>W_K² = [[1,0], [0,0], [0,1], [0,0]]</code> keeps features 0 and 2 of the stream as the key.</li>
+</ul>
+
+<doc-anim id="context" caption="Press play: the same token &quot;cat&quot; at the same position, after &quot;The&quot; versus after &quot;a&quot;.">
+  <div data-step="After &quot;The&quot;: cat attends with weights The 0.67, cat 0.33. W_O writes the blend twice, and it is added to cat's stream.">
+    <div class="tok-row"><span class="tok-label">attn_out</span><span class="tok">0.67·[2,2] + 0.33·[1,2] = [1.67, 2.00]</span></div>
+    <div class="tok-row"><span class="tok-label">h¹(cat)</span><span class="tok acc">[0,2,0,1] + [1.67,2.00,1.67,2.00] = [1.67, 4.00, 1.67, 3.00]</span></div>
+  </div>
+  <div data-step="After &quot;a&quot; (v_a = [4,0]): same weights, but a different value is blended in.">
+    <div class="tok-row"><span class="tok-label">attn_out</span><span class="tok">0.67·[4,0] + 0.33·[1,2] = [3.01, 0.66]</span></div>
+    <div class="tok-row"><span class="tok-label">h¹(cat)</span><span class="tok acc">[0,2,0,1] + [3.01,0.66,3.01,0.66] = [3.01, 2.66, 3.01, 1.66]</span></div>
+  </div>
+  <div data-step="Layer 2 makes cat's key from its stream with W_K² (features 0 and 2): the two keys differ, so the cached K differs too.">
+    <div class="tok-row"><span class="tok-label">k²(cat)</span><span class="tok new">after The: [1.67, 1.67]</span><span class="tok new">after a: [3.01, 3.01]</span></div>
+    <p class="frame-note">same token, same position, different context → different K/V</p>
+  </div>
+</doc-anim>
+
+<div class="why"><ul>
+  <li><b>Why not precompute all K/V?</b> A deep-layer K/V depends on (token, position, entire preceding context). There are <code>vocab_size ^ length</code> contexts — no finite table.</li>
+  <li><b>Why caching still works.</b> Causal masking freezes each position's context, so once a running sequence has computed a k and v, they never change.</li>
+  <li><b>Why prefix caching works.</b> Two requests with an identical prefix have identical contexts, so their K/V really are equal and vLLM reuses them.</li>
+</ul></div>
+
+<!-- ═════════════════════ 6 ═════════════════════ -->
+<h2>FlashAttention: the same answer, much less memory traffic <span class="eli5-tag">ELI5</span></h2>
+<p class="lead">Naive attention is slow because it moves the huge n × n matrix in and out of slow GPU memory three times. FlashAttention cuts Q, K and V into tiles that fit in fast on-chip memory and fuses the steps. Score, softmax and blend run together in one GPU program, one tile at a time. An <b>online softmax</b> lets it skip storing the matrix and still get the exact answer.</p>
+<p class="pt-go">The paper, explained: <a href="flashattention-1-explained.html">FlashAttention-1</a>, then <a href="flashattention-2-explained.html">-2</a>, <a href="flashattention-3-explained.html">-3</a> and <a href="flashattention-4-explained.html">-4</a>.</p>
+
+<details class="eli5"><summary>Like working at your bench instead of driving to the warehouse</summary>
+  <p><span class="tip">HBM<template><h5>HBM</h5><p>The GPU's main memory: 80 GB on an H100, read at about 3.35 TB/s. Weights, activations and the key/value (KV) cache live here. CUDA calls it global memory; the vLLM pages often just say GPU memory.</p><p class="tip-more"><a href="flash-attention-in-vllm.html#the-gpu-words-you-need">More ›</a></p></template></span> (the GPU's main memory, "80 GB") is a big warehouse across town. <span class="tip">SRAM<template><h5>SRAM (shared memory)</h5><p>The FlashAttention papers' name for the small, fast on-chip memory inside each streaming multiprocessor, or SM (228 KiB on an H100). CUDA calls the part a thread block uses shared memory (SMEM). FlashAttention keeps its tiles here so they never travel back to high-bandwidth memory (HBM).</p><p class="tip-more"><a href="flash-attention-in-vllm.html#the-gpu-words-you-need">More ›</a></p></template></span> (on-chip, tens of MB) is the small workbench in front of you. Naive attention drives to the warehouse for every screw. FlashAttention brings one box of parts to the bench and finishes a whole sub-assembly before driving back.</p>
+  <p>Where the picture stops being true, in two ways:</p>
+  <ul>
+    <li><b>The "box" is a tile</b>: a slice of rows, not the whole matrix. In running example B a tile could be 2 keys, <code>K[0:2] = [[2,2],[1,2]]</code> for "The" and "cat". Real kernels use tiles of about 64–128 query rows and 64–128 keys, sized to fit the bench.</li>
+    <li><b>There are many benches.</b> The GPU has many compute units (<span class="tip">SMs<template><h5>SM (streaming multiprocessor)</h5><p>One of the GPU's compute units: an H100 has 132. Each SM runs several thread blocks at once and has its own shared memory (on-chip static RAM, SRAM).</p><p class="tip-more"><a href="flash-attention-in-vllm.html#the-gpu-words-you-need">More ›</a></p></template></span>; an <span class="tip">H100<template><h5>H100</h5><p>NVIDIA Hopper data-center GPU: 80 GB of high-bandwidth memory (HBM) at 3.35 TB/s and about 990 TFLOPS of dense bf16.</p></template></span> has 132), each with its own small fast memory. A <b>thread block</b> is a team of threads that runs on one SM. Each block takes one tile of queries for one head of one request, and loops over the K/V tiles on its own. Blocks for other Q tiles, heads and requests run at the same time on other SMs.</li>
+  </ul>
+  <p>Part 2 walks through these tiles and blocks in real code.</p>
+</details>
+
+<doc-flow id="tiling" caption="Only small tiles visit fast SRAM; only the small output goes back to HBM.">
+<script type="text/plain">
+q   = Q / in HBM [muted]
+k   = K, V / in HBM [muted]
+sm  = SRAM tile / score · softmax · ×V, fused [accent]
+out = output / in HBM [muted]
+| q  | k   |
+| sm | .   |
+| out | .  |
+q -> sm : Q tile
+k -> sm : K/V tiles
+sm -> out : write once
+</script>
+</doc-flow>
+
+<h3 id="online-softmax">Online softmax</h3>
+<p>Softmax needs the whole row (its sum), but tiles arrive one at a time. FlashAttention keeps a <b>running max</b> <code>m</code>, a <b>running sum</b> <code>l</code> and an unnormalized output <code>acc</code>. When a tile brings a bigger score, it rescales what it has so far.</p>
+<doc-anim id="online" caption="Press play: running example A computed in two tiles. The result equals the naive answer exactly.">
+  <div data-step="Tile 1 holds only sat (score 0). m = 0, l = e⁰ = 1, acc = 1·[0,10].">
+    <div class="tok-row"><span class="tok-label">m · l</span><span class="tok">m = 0</span><span class="tok">l = 1</span></div>
+    <div class="tok-row"><span class="tok-label">acc</span><span class="tok acc">[0, 10]</span></div>
+  </div>
+  <div data-step="Tile 2 brings cat (1.414) and mat (0.707). The max rises to 1.414, so the old part is rescaled by e^(0 − 1.414) = 0.243.">
+    <div class="tok-row"><span class="tok-label">m · l</span><span class="tok">m = 1.414</span><span class="tok">l = 0.243</span></div>
+    <div class="tok-row"><span class="tok-label">acc</span><span class="tok acc">[0, 2.43]</span></div>
+  </div>
+  <div data-step="Add tile 2: cat gets e⁰ = 1, mat gets e^(0.707 − 1.414) = 0.493.">
+    <div class="tok-row"><span class="tok-label">m · l</span><span class="tok">l = 0.243 + 1 + 0.493 = 1.736</span></div>
+    <div class="tok-row"><span class="tok-label">acc</span><span class="tok acc">[0,2.43] + 1·[10,0] + 0.493·[5,5] = [12.47, 4.90]</span></div>
+  </div>
+  <div data-step="Divide once at the end: acc / l = [7.18, 2.82] — exactly the answer of §2.">
+    <div class="tok-row"><span class="tok-label">output</span><span class="tok new">[12.47, 4.90] / 1.736 = [7.18, 2.82]</span></div>
+    <p class="frame-note">The 3 × 3 matrix was never stored. With n = 8,192 that saves 67 million numbers per head per layer.</p>
+  </div>
+</doc-anim>
+
+<p>The paper reports up to about 9× fewer HBM accesses than standard attention, which brings large speedups and much longer sequences. <b>FlashAttention-2</b> (2023) splits the work better across GPU threads. <b>FlashAttention-3</b> (2024) uses features of Hopper, the H100's GPU generation, and <span class="tip">FP8<template><h5>FP8</h5><p>8-bit floating point, 1 byte per number. Weights, activations or the key/value (KV) cache can be stored in it, with a scale factor that keeps values in range.</p><p class="tip-more"><a href="../vllm-inference/quantization.html#fmt-fp8">More ›</a></p></template></span>, and vLLM now also ships <b>FlashAttention-4</b>. <code>get_flash_attn_version()</code> (<code>vllm/v1/attention/backends/fa_utils.py:70</code>) picks 3 on Hopper, 4 on Blackwell (the B200 generation) and 2 elsewhere.</p>
+
+<!-- ═════════════════════ 7 ═════════════════════ -->
+<h2>PagedAttention: storing the cache in pages <span class="eli5-tag">ELI5</span></h2>
+<p class="lead">Reserving one contiguous slab per request for the maximum length wastes 60–80% of KV memory. PagedAttention stores each request's K/V in small fixed-size <b>blocks</b> anywhere in memory, mapped by a <b>block table</b> — like an operating system's virtual memory — so waste falls under 4%.</p>
+<p class="pt-go">The paper, explained: <a href="pagedattention-explained.html">PagedAttention Explained</a> and <a href="vllm-blog-2023-explained.html">the vLLM launch blog</a>.</p>
+
+<details class="eli5"><summary>Like seating groups in a restaurant</summary>
+  <p>The old way reserved a 20-seat table for every party, even a party of 3, because you never knew how many more would come. PagedAttention seats people at small 4-seat tables anywhere in the room, adding a table only when a party grows, and keeps a seating chart (the block table).</p>
+  <p>Where the picture stops being true: two parties can share a table here, if they started with the same words (the same prefix).</p>
+</details>
+
+<doc-anim id="paging" caption="Press play: contiguous reservation versus paged blocks for one request of 26 tokens.">
+  <div data-step="Contiguous: reserve 2048 slots, use 26. The rest is internal fragmentation; gaps between requests are external fragmentation.">
+    <div class="tok-row"><span class="tok-label">request A</span><span class="tok acc">26 used</span><span class="tok free">2,022 reserved but unused</span></div>
+    <p class="frame-note">"existing systems waste 60% – 80% of memory due to fragmentation and over-reservation." — vLLM blog</p>
+  </div>
+  <div data-step="Paged: split the sequence into 16-token blocks and place them anywhere. Block table [7, 0] — only the last block has spare slots.">
+    <div class="blocks"><div class="blk used"><b>#0</b>A 16–25</div><div class="blk free"><b>#1</b>free</div><div class="blk free"><b>#2</b>free</div><div class="blk free"><b>#5</b>free</div><div class="blk used"><b>#7</b>A 0–15</div></div>
+    <p class="frame-note">waste: 6 slots of the last block — "under 4%" in practice</p>
+  </div>
+  <div data-step="Sharing: two samples of the same prompt point at the same prompt blocks (reference count 2: two users). Only their new tokens need new blocks.">
+    <div class="blocks"><div class="blk cached"><b>#7 · ref 2</b>prompt</div><div class="blk new"><b>#2</b>sample 1</div><div class="blk new"><b>#5</b>sample 2</div></div>
+    <p class="frame-note">the blog reports up to 55% less memory and up to 2.2× throughput for parallel sampling and <span class="tip">beam search<template><h5>Beam search</h5><p>Keep the few most likely partial answers at every step instead of one, then return the best. The candidates share their common start, so their KV blocks can be shared too.</p></template></span></p>
+  </div>
+</doc-anim>
+
+<p>The blog's headline: <i>"up to 24× higher throughput compared to HuggingFace Transformers"</i> and <i>"up to 3.5× higher throughput than HuggingFace Text Generation Inference"</i>, with the same model outputs.</p>
+
+<doc-note tone="info"><strong>How sharing looks in vLLM's current engine (V1).</strong> Sharing happens through <b>prefix caching</b>: full blocks are found by a chained hash (each hash also covers the blocks before it) and reused with a <span class="tip">reference count<template><h5>Reference count (ref_cnt)</h5><p>How many running requests use a block. A shared prefix block has ref_cnt 2 or more; a block returns to the free queue only at 0.</p><p class="tip-more"><a href="../vllm-inference/kv-cache-manager.html#the-block-pool-a-free-queue-and-reference-counts">More ›</a></p></template></span>. Parallel sampling (<code>n &gt; 1</code>) fans out into child requests that share the prompt this way (<code>vllm/v1/engine/parallel_sampling.py:13</code>). Copy-on-write (copy a shared block before writing into it) remains for a <i>partial</i> hit on a shared tail block (<code>vllm/v1/core/single_type_kv_cache_manager.py:512</code>).</doc-note>
+
+<doc-note tone="info"><strong>Paged and flash work together.</strong> Paging decides <i>where</i> K and V are stored; FlashAttention decides <i>how</i> attention is computed over them. vLLM's FlashAttention kernel reads the paged cache through the block table. Part 2, <a href="flash-attention-in-vllm.html">FlashAttention in vLLM</a>, shows the code and the other backends. It also shows the cache shape <code>[B, H, N, C]</code>: blocks, KV heads, token slots per block, and bytes of one token's k and v. For FlashAttention it is <code>[num_blocks, num_kv_heads, block_size, 2·head_size]</code>.</doc-note>
+
+<p><b>Go deeper:</b> <a href="../vllm-inference/kv-cache-manager.html">The KV cache manager</a> shows how vLLM hands out these blocks, shares them between requests with the same prefix, and frees them. <a href="flash-attention-in-vllm.html#fa-kv">Part 2, §10</a> follows one request as the FlashAttention kernel writes and reads them, at prefill and at decode.</p>
+
+<!-- ═════════════════════ 8 ═════════════════════ -->
+<h2>Corrections to the markdown series</h2>
+<p class="lead">The concepts and the hand-worked numbers in the markdown chapters check out (every example was recomputed). The code references were written against an older tree; after the latest merge from main, these changed.</p>
+<table>
+  <tr><th>Ch.</th><th>The markdown says</th><th>The code now says</th></tr>
+  <tr><td>05, 06</td><td>KV shape <code>[num_blocks, 2, block_size, num_kv_heads, head_size]</code> from <code>get_kv_cache_shape</code> (<code>flash_attn.py:134</code>)</td><td>FlashAttention: <code>[num_blocks, num_kv_heads, block_size, 2·head_size]</code>; all backends share the logical <code>[B, H, N, C]</code> page</td></tr>
+  <tr><td>05, 06</td><td><code>FlashAttentionImpl.forward()</code> writes with <span class="tip"><code>reshape_and_cache_flash</code><template><h5>reshape_and_cache_flash</h5><p>The CUDA kernel that writes new key and value (K/V) rows into the paged cache, each at its slot from <code>slot_mapping</code>.</p><p class="tip-more"><a href="../vllm-inference/vllm-inference.html#scatter">More ›</a></p></template></span>, then reads with <span class="tip"><code>flash_attn_varlen_func</code><template><h5>flash_attn_varlen_func</h5><p>FlashAttention's entry point for a ragged batch. <code>cu_seqlens_q</code>, <code>seqused_k</code> and <code>block_table</code> describe each request.</p></template></span></td><td>The write is a separate op: <span class="tip"><code>unified_kv_cache_update</code><template><h5>The attention custom ops</h5><p><code>unified_kv_cache_update</code> writes this step's k and v into the cache; <code>unified_attention_with_output</code> then runs attention over the cache.</p><p class="tip-more"><a href="../vllm-inference/model-execution.html#ew-ops">More ›</a></p></template></span> → <code>do_kv_cache_update()</code> (<code>flash_attn.py:1524</code>). The read in <code>forward()</code> (line 1284) calls an FA kernel wrapper around <code>flash_attn_varlen_func</code></td></tr>
+  <tr><td>05</td><td><code>Attention</code> at <code>attention.py:223</code>, <code>forward</code> at 488, <code>attn_type</code> default at 248</td><td>Lines 256, 537 and 281</td></tr>
+  <tr><td>02, 05</td><td><code>AttentionType(str, Enum)</code> at <code>backend.py:33</code>; <code>AttentionImpl.forward</code> at 916; builder at 690</td><td><code>AttentionType(StrEnum)</code> at line 34 (same 4 members); <code>AttentionImpl</code> at 885; <code>build()</code> at 703</td></tr>
+  <tr><td>03</td><td>vLLM ships FlashAttention-2 and -3</td><td>Also FlashAttention-4: <code>fa_utils.py</code> picks 3 on Hopper, 4 on Blackwell, 2 elsewhere</td></tr>
+  <tr><td>04</td><td>Copy-on-write shares blocks between samples</td><td>In V1, sharing is prefix caching (full blocks, chained hashes); copy-on-write only for a partial hit on a shared tail block</td></tr>
+  <tr><td>04</td><td>Throughput chart: "HF TGI ~ up to 8×"</td><td>The blog gives no such number, only 24× vs HF Transformers and 3.5× vs TGI; this page uses only those two</td></tr>
+</table>
+<doc-note tone="warn"><strong>About <code>docs/design/paged_attention.md</code>.</strong> It now calls itself a historical document: the <span class="tip">CUDA kernel<template><h5>Kernel (GPU)</h5><p>A function that runs on the GPU across thousands of threads at once. One forward pass of Llama-3-8B launches several hundred of them.</p></template></span> it walks through no longer exists. PagedAttention lives inside the <span class="tip">attention backends<template><h5>Attention backend</h5><p>The class that runs attention for a layer: FlashAttention, FlashInfer, <code>TRITON_ATTN</code>, the MLA (multi-head latent attention) backends and others. Picked per GPU and model, or with <code>--attention-backend</code>.</p><p class="tip-more"><a href="flash-attention-in-vllm.html#is-it-only-paged-and-flash-attention">More ›</a></p></template></span>.</doc-note>
+<h3>Further reading</h3>
+<ul>
+  <li>Vaswani et al., <i>Attention Is All You Need</i> (arXiv 1706.03762); J. Alammar, <i>The Illustrated Transformer</i>.</li>
+  <li>Dao et al., <i>FlashAttention</i> (arXiv 2205.14135), and the FlashAttention-2 and -3 papers.</li>
+  <li>Kwon et al., <i>PagedAttention</i> (arXiv 2309.06180) and the vLLM launch blog (2023-06-20).</li>
+  <li>E. Pichka and M. Brenndoerfer on Q, K and V — local study copies in this folder.</li>
+</ul>
+
+<!-- ═════════════════════ glossary ═════════════════════ -->
+<h2>Glossary</h2>
+<dl class="glossary">
+  <dt>token</dt><dd>The unit of text a model reads: a word or a piece of one, with a numeric id.</dd>
+  <dt>embedding</dt><dd>A learned vector looked up for each token id.</dd>
+  <dt>d_k / d_head</dt><dd>How many numbers each query and key has (per head). Every score is divided by its square root, <code>√d_k</code>. 128 for Llama-3-8B.</dd>
+  <dt>query / key / value</dt><dd>What a token looks for / offers / hands over; made by <code>W_Q</code>, <code>W_K</code>, <code>W_V</code>.</dd>
+  <dt>attention weight</dt><dd>How much one token borrows from another; a row of weights sums to 1.</dd>
+  <dt>softmax</dt><dd>Turns scores into positive weights that sum to 1.</dd>
+  <dt>head</dt><dd>One of several attentions run in parallel, each with its own matrices.</dd>
+  <dt>causal mask</dt><dd>Blocks attention to future tokens; makes a model a generator.</dd>
+  <dt>decoder-only</dt><dd>A model whose layers all use causal attention (GPT, Llama).</dd>
+  <dt>KV cache</dt><dd>Stored keys and values of earlier tokens.</dd>
+  <dt>prefill / decode</dt><dd>Process the prompt's tokens, all at once or in chunks (vLLM's chunked prefill) / generate one token per step.</dd>
+  <dt>HBM / SRAM</dt><dd>The GPU's big, slower main memory / small, fast on-chip memory. CUDA calls the SRAM a thread block uses <i>shared memory</i>; part 2 uses that name.</dd>
+  <dt>online softmax</dt><dd>Exact softmax computed tile by tile with a running max and sum.</dd>
+  <dt>KV block / block table</dt><dd>A fixed slice of KV memory ("block" for short; the "page" of PagedAttention) / a request's list of block ids.</dd>
+  <dt>fragmentation</dt><dd>Reserved memory that holds nothing useful.</dd>
+  <dt>prefix caching</dt><dd>Reusing blocks of an identical earlier prefix.</dd>
+  <dt>GQA</dt><dd>Grouped-query attention: many query heads share fewer KV heads.</dd>
+  <dt>residual stream</dt><dd>The hidden state each layer adds to instead of replacing. The vLLM pages call the per-token vectors <i>hidden states</i>.</dd>
+  <dt>FFN / MLP</dt><dd>The feed-forward network after attention in each layer; vLLM's code calls it the MLP.</dd>
+  <dt>RoPE</dt><dd>Rotary position embedding: turns each pair of q and k entries by position × θ_i, with θ_i = base^(−2i/d) (base = <code>rope_theta</code>, 500,000 for Llama-3). Then <code>q·k</code> depends only on the gap between the two positions; v is not rotated. See <a href="#rope">RoPE: position by rotation</a>.</dd>
+</dl>
+
+<!-- ═════════════════════ read the code ═════════════════════ -->
+<h2>Read the code</h2>
+<ol class="read-path">
+  <li><a href="flash-attention-in-vllm.html">Part 2: FlashAttention in vLLM</a> — the kernel code, step by step, with these examples.</li>
+  <li><code>vllm/model_executor/layers/attention/attention.py:537</code> — <code>Attention.forward()</code>: the write op, then the attention op.</li>
+  <li><code>vllm/model_executor/layers/attention/attention.py:797</code> — <code>unified_kv_cache_update()</code>; then <code>unified_attention_with_output()</code> at line 840.</li>
+  <li><code>vllm/v1/attention/backends/flash_attn.py:1524</code> — <code>do_kv_cache_update()</code>: the write.</li>
+  <li><code>vllm/v1/attention/backends/flash_attn.py:1284</code> — <code>FlashAttentionImpl.forward()</code>: the paged read.</li>
+  <li><code>vllm/v1/attention/backends/flash_attn.py:614</code> — <code>FlashAttentionMetadata</code>: <code>query_start_loc</code>, <code>seq_lens</code>, <code>block_table</code>, <code>slot_mapping</code>.</li>
+  <li><code>vllm/v1/kv_cache_interface.py:299</code> — the <code>[B, H, N, C]</code> page shape.</li>
+  <li><code>vllm/model_executor/layers/rotary_embedding/base.py:81</code> — RoPE frequencies and the cos/sin table; the rotation itself is the IR op at <code>vllm/ir/ops/rotary_embedding.py:59</code>.</li>
+  <li><code>vllm/v1/attention/backends/fa_utils.py:70</code> — which FlashAttention version runs.</li>
+  <li><code>docs/design/attention_backends.md</code> — how backends are selected.</li>
+</ol>
+
+</main>
+</body>
+</html>

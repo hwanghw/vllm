@@ -1,0 +1,478 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="code-base" content="https://github.com/vllm-project/vllm/blob/6d779a4ff1f8d1e5dd4c7990bb8c314f40b9cba5/">
+<title>Distributed Inference in vLLM</title>
+<link rel="stylesheet" href="/home/wangh/.claude/skills/html-design/runtime/htmlplan.css">
+<link rel="stylesheet" href="/home/wangh/.claude/skills/html-design/runtime/htmldesign.css">
+<script src="/home/wangh/.claude/skills/html-design/runtime/htmlplan.js" defer></script>
+<script src="/home/wangh/.claude/skills/html-design/runtime/htmldesign.js" defer></script>
+<style>
+.ar-fig { margin: 18px 0 22px; overflow-x: auto; }
+.ar-svg { width: 100%; min-width: 600px; height: auto; display: block; }
+.ar-svg text { font: 430 14px var(--sans); fill: var(--ink-2); }
+.ar-svg .t-b { font-weight: 600; font-size: 15px; fill: var(--ink); }
+.ar-svg .t-n { font-size: 13px; fill: var(--ink-3); }
+.ar-svg .t-node { font-weight: 700; fill: var(--ink-3); }
+.ar-svg .t-zmq { fill: var(--blue); font-size: 13px; } .ar-svg .t-co { fill: var(--purple); font-size: 13px; }
+.ar-svg .t-shm { fill: var(--green); font-size: 13px; } .ar-svg .t-tp { fill: var(--accent); font-size: 12px; }
+.ar-svg .node { fill: none; stroke: var(--ink-3); stroke-dasharray: 6 5; }
+.ar-svg .cli, .ar-svg .api { fill: var(--card); stroke: var(--ink-3); }
+.ar-svg .coord { fill: var(--purple-soft); stroke: var(--purple); }
+.ar-svg .eng { fill: var(--accent-soft); stroke: var(--accent); }
+.ar-svg .gpu { fill: var(--green-soft); stroke: var(--green); }
+.ar-svg .tp { fill: none; stroke: var(--accent); stroke-width: 1.5; }
+.ar-svg .ep { fill: var(--blue-soft); stroke: var(--blue); }
+.ar-svg line { stroke-width: 1.6; } .ar-svg .l-http { stroke: var(--ink-3); } .ar-svg .l-zmq { stroke: var(--blue); }
+.ar-svg .l-co { stroke: var(--purple); stroke-dasharray: 4 3; } .ar-svg .l-shm { stroke: var(--green); }
+.ar-svg .ah { fill: var(--ink-3); }
+.ar-svg .dummy { fill: var(--amber-soft, var(--accent-soft)); stroke: var(--accent); }
+.ar-svg .sync { fill: var(--blue); }
+.ar-svg .l-bad { stroke: var(--red); stroke-width: 2; stroke-dasharray: 6 4; } .ar-svg .t-bad { fill: var(--red); font-size: 13px; font-weight: 600; }
+.lb-tab td, .lb-tab th { font-size: 14px; padding: 4px 10px; }
+.lb-tab tr.pick td { background: var(--green-soft); font-weight: 600; }
+.ring-tab td, .ring-tab th { font: 14px var(--mono); padding: 4px 10px; text-align: center; }
+.ring-tab td.ok { background: var(--green-soft); font-weight: 700; } .ring-tab td.part { background: var(--accent-soft); }
+.ar-svg .l-nv { stroke: var(--blue); stroke-width: 2; } .ar-svg .l-ib { stroke: var(--purple); stroke-width: 2.5; }
+</style>
+<body class="design">
+
+<header>
+  <p class="kicker">vLLM inference · deep dive 5 of 15</p>
+  <h1>Distributed Inference: the Core Concepts</h1>
+  <p class="dek">Why and how one model is split across many GPUs: the collectives that move data between them, the wires those collectives run on, the five ways to split a model (tensor, pipeline, data, expert and context parallelism), disaggregated prefill, and what each choice does to latency, throughput, cost and accuracy. Deep dive 6 shows how vLLM implements all of it.</p>
+  <p class="meta">Code as of <code>b2c69fecae</code> · part of <a href="vllm-inference.html">How vLLM Does Inference</a> · implementation: <a href="distributed-vllm.html">deep dive 6</a> · concepts cross-checked with <i>Distributed AI Systems</i> (F. Wu, G. Zhao, Packt 2026) and vLLM's blogs · memory numbers are round estimates in bf16 on H100 80 GB</p>
+</header>
+
+<main>
+
+<div class="overview">
+  <h4>In one screen</h4>
+  <p>You split a model across GPUs for two reasons: it does not fit in one GPU's memory, or one GPU is not fast enough. Every split is a choice of <i>what</i> to cut and <i>which <span class="tip">collective<template><h5>Collective</h5><p>An operation that every rank in a group calls together: all-reduce, all-gather, reduce-scatter, all-to-all, broadcast.</p><p class="tip-more"><a href="#ranks-groups-and-collectives">More ›</a></p></template></span></i> glues the pieces back together:</p>
+  <ol>
+    <li><b>Why and when</b> — do the memory math first; replicate before you split (§1).</li>
+    <li><b>Collectives and wires</b> — <span class="tip">all-reduce<template><h5>All-reduce</h5><p>Every rank contributes a tensor and every rank gets the sum. Tensor parallelism (TP) needs one after <code>o_proj</code> and one after <code>down_proj</code> in every layer.</p><p class="tip-more"><a href="#how-an-all-reduce-actually-runs-the-ring">More ›</a></p></template></span>, <span class="tip">all-gather<template><h5>All-gather</h5><p>Every rank contributes a slice, and every rank receives all slices joined together.</p></template></span>, <span class="tip">all-to-all<template><h5>All-to-all</h5><p>Every rank sends a different piece to every other rank. Expert parallelism (EP) uses it to send tokens to their experts and back.</p></template></span>, send/recv, and the <span class="tip">NVLink<template><h5>NVLink</h5><p>NVIDIA's GPU-to-GPU link inside a server: about 900 GB/s per H100. That is roughly 18 times a 400 Gb/s network port.</p><p class="tip-more"><a href="#the-wires-nvlink-pcie-and-infiniband">More ›</a></p></template></span> or <span class="tip">InfiniBand<template><h5>InfiniBand</h5><p>The network between servers in most GPU clusters: 400 Gb/s (about 50 GB/s) per port, with RDMA (remote direct memory access).</p><p class="tip-more"><a href="#the-wires-nvlink-pcie-and-infiniband">More ›</a></p></template></span> links they run on (§2, §3).</li>
+    <li><b>Five splits</b> — tensor (§4), pipeline (§5), data (§6), expert (§7) and <span class="tip">context parallelism<template><h5>CP (context parallelism)</h5><p>One long sequence's tokens or key/value (KV) cache are split across GPUs.</p><p class="tip-more"><a href="#context-parallelism-splitting-one-long-sequence">More ›</a></p></template></span> (§8).</li>
+    <li><b>Disaggregated prefill</b> — prefill and <span class="tip">decode<template><h5>Decode</h5><p>Generating one new token per request per step, attending to all the request's cached keys and values (K/V).</p><p class="tip-more"><a href="continuous-batching.html#prefill-decode">More ›</a></p></template></span> on different machines (§9).</li>
+    <li><b>Putting it together</b> — fast splits inside a node, slow ones across nodes; latency, throughput, cost and accuracy (§10, §11).</li>
+  </ol>
+  <doc-flow id="split" caption="What each kind of parallelism cuts, and the collective it needs. They nest: DP replicas, each made of PP stages, each made of TP GPUs.">
+<script type="text/plain">
+model = one model replica / weights + KV cache
+tp    = Tensor parallelism (TP) / inside a layer: slice matrices · all-reduce [accent]
+pp    = Pipeline parallelism (PP) / across layers: stages · send/recv
+dp    = Data parallelism (DP) / whole replicas · no traffic
+ep    = Expert parallelism (EP) / spread MoE experts · all-to-all
+cp    = Context parallelism (CP) / split the sequence · ring or all-to-all
+| tp | model | pp |
+| dp | ep    | cp |
+model -> tp
+model -> pp
+model -> dp
+model -> ep
+model -> cp
+</script>
+  </doc-flow>
+</div>
+
+<!-- ═════════════════════ 1 ═════════════════════ -->
+<h2>Why split: memory first</h2>
+<p class="lead">A GPU must hold the model's weights <i>and</i> a KV cache big enough for many requests at once. Llama-3-70B's weights alone are 141 GB in <span class="tip">bf16<template><h5>bf16</h5><p>16-bit floating point with float32's exponent range: 2 bytes per number. Most models are served in it.</p></template></span>, more than one 80 GB GPU. Splitting it over more GPUs leaves more memory for the KV cache, which means more requests per step and more throughput.</p>
+<div class="example" data-label="Example · Llama-3-70B (80 layers, 64 query heads, 8 KV heads, head size 128) on H100 80 GB">
+  <table>
+    <tr><th><span class="tip">TP<template><h5>TP (tensor parallelism)</h5><p>Every layer's weights are split across GPUs; each GPU computes a slice, and an all-reduce adds the partial results. It needs fast links such as NVLink.</p><p class="tip-more"><a href="#tensor-parallelism-slicing-every-layer">More ›</a></p></template></span></th><th>weights per GPU</th><th>KV per token per GPU</th><th>left for KV per GPU</th><th>tokens that fit</th></tr>
+    <tr><td>1</td><td>141 GB</td><td>320 KiB</td><td>none</td><td>does not fit</td></tr>
+    <tr><td>2</td><td>70.6 GB</td><td>160 KiB</td><td>3.0 GB</td><td>≈ 18,300</td></tr>
+    <tr><td>4</td><td>35.3 GB</td><td>80 KiB</td><td>38.3 GB</td><td>≈ 467,500</td></tr>
+    <tr><td>8</td><td>17.7 GB</td><td>40 KiB</td><td>55.9 GB</td><td>≈ 1,365,000</td></tr>
+  </table>
+  <p>Each GPU holds <code>1 / TP</code> of the <span class="tip">KV heads<template><h5>KV head</h5><p>A key/value head. With grouped-query attention (GQA) there are fewer KV heads than query heads: Llama-3-8B stores 8 KV heads of 128 numbers per token per layer.</p></template></span>, so both the weights <i>and</i> the per-token KV shrink. The table uses estimate-based sizing, where <span class="tip"><code>gpu_memory_utilization</code><template><h5>gpu_memory_utilization</h5><p>The share of GPU memory vLLM may use. Left unset (the default), it is 1.0 with the extensible key/value (KV) cache (the default on CUDA and ROCm) and 0.92 otherwise. The KV cache gets what is left after weights and the profiled peak; with the extensible cache its final size is set after warm-up.</p><p class="tip-more"><a href="startup.html#memory">More ›</a></p></template></span> is 0.92: 73.6 GB per GPU, before activations. The CUDA default, the <a href="startup.html#extensible">extensible KV cache</a>, uses 1.0 and sizes the cache after warm-up. TP = 2 technically fits but leaves room for only about four 4k-token conversations (about 14 with the default). TP = 4 is the practical minimum on H100s.</p>
+</div>
+<p>vLLM prints the real numbers at start-up, after measuring: look for <code>GPU KV cache size: … tokens</code> and <code>Maximum concurrency for … tokens per request</code> (<code>docs/serving/parallelism_scaling.md</code>).</p>
+
+
+<h3>Decide in this order</h3>
+<p>The cheapest fix comes first. Distributed inference adds communication to every step, so use it only when the simpler options run out (<i>Distributed AI Systems</i>, ch. 1, "Decision framework: when do you need distributed systems?"; <i>Distributed AI Systems</i>, ch. 2, "Inference strategy decision tree"):</p>
+<doc-flow id="decide" caption="A decision path for serving one model. Each step down adds communication and complexity.">
+<script type="text/plain">
+q1 = Many requests? / replicate + batch (DP)
+q2 = Fits on one GPU? / quantize, then 1 GPU
+q3 = Too big for a node? / TP inside the node [accent]
+q4 = Still too big? / add PP across nodes
+q5 = MoE model? / add EP for the experts
+q6 = Very long context? / add CP
+| q1 | q2 | q3 |
+| q6 | q5 | q4 |
+q1 -> q2
+q2 -> q3 : no
+q3 -> q4 : no
+q4 -> q5
+q5 -> q6
+</script>
+</doc-flow>
+
+<!-- ═════════════════════ 2 ═════════════════════ -->
+<h2 id="ranks-groups-and-collectives">Ranks, groups and collectives <span class="eli5-tag">ELI5</span></h2>
+<p class="lead">A distributed job is many copies of one program, one per GPU, each with a number: its <b>rank</b>. Ranks that work together form a <b>process group</b>, and they exchange data only through <b>collectives</b>: operations that every rank in the group calls at the same time. Five collectives cover all of distributed inference.</p>
+<details class="eli5"><summary>Like a team adding up a shared bill</summary>
+  <p>Four friends each wrote down part of a restaurant bill. An <i>all-reduce</i> is everyone ending up with the same total. An <i>all-gather</i> is everyone getting a copy of all four lists. An <i>all-to-all</i> is each friend handing a different page to each of the others, as when sorting receipts by who pays. Nobody leaves until all four have taken part: that is why a missing rank hangs the others.</p>
+  <p>Where the picture stops being true: the "friends" are GPUs exchanging tensors over NVLink or InfiniBand, and the library that runs the exchange is usually <span class="tip">NCCL<template><h5>NCCL</h5><p>NVIDIA's collective communication library: all-reduce, all-gather and the rest, over NVLink, PCIe or the network. vLLM wraps it as <code>PyNcclCommunicator</code>.</p><p class="tip-more"><a href="distributed-vllm.html#communicators-picking-the-fastest-all-reduce">More ›</a></p></template></span>.</p>
+</details>
+<table>
+  <tr><th>Collective</th><th>What every rank ends with</th><th>Where inference uses it</th></tr>
+  <tr><td>all-reduce</td><td>the element-wise sum of everyone's tensor</td><td>TP: adding the partial outputs of a sliced layer, twice per layer (§4)</td></tr>
+  <tr><td>all-gather</td><td>everyone's tensors, concatenated</td><td>TP: collecting the <span class="tip">logits<template><h5>Logits</h5><p>One raw score per vocabulary entry for the next token: 128,256 numbers for Llama-3. Softmax turns them into probabilities; the sampler picks from them.</p><p class="tip-more"><a href="model-execution.html#logits-and-sampling">More ›</a></p></template></span> of a vocabulary split across ranks; one way to dispatch <span class="tip">MoE<template><h5>MoE (mixture of experts)</h5><p>The MLP (multilayer perceptron) is replaced by many small MLPs (experts), and a router picks a few per token. Qwen3-30B-A3B has 128 experts per layer and uses 8 per token.</p><p class="tip-more"><a href="moe-vs-dense.html#dense-and-moe-in-one-layer">More ›</a></p></template></span> tokens</td></tr>
+  <tr><td><span class="tip">reduce-scatter<template><h5>Reduce-scatter</h5><p>Sum across ranks, but each rank keeps only its own slice of the sum: the first half of an all-reduce.</p></template></span></td><td>one slice of the sum</td><td>the first half of an all-reduce; the matching half of all-gather-based MoE dispatch</td></tr>
+  <tr><td>all-to-all</td><td>a different piece from every rank</td><td><span class="tip">EP<template><h5>EP (expert parallelism)</h5><p>A mixture-of-experts (MoE) layer's experts are spread over GPUs, and tokens travel to their experts' GPUs by all-to-all.</p><p class="tip-more"><a href="#expert-parallelism-for-moe-models">More ›</a></p></template></span>: sending tokens to the GPUs that hold their experts, and back (§7); Ulysses context parallelism (§8)</td></tr>
+  <tr><td>send / recv</td><td>(point to point) one rank's tensor, on one other rank</td><td><span class="tip">PP<template><h5>PP (pipeline parallelism)</h5><p>Consecutive layers go to different GPUs (stages), and hidden states pass from stage to stage. Little communication, so it works across nodes.</p><p class="tip-more"><a href="#pipeline-parallelism-layers-in-stages">More ›</a></p></template></span>: handing <span class="tip">hidden states<template><h5>Hidden state</h5><p>The vector that carries one token through the layers: 4,096 numbers for Llama-3-8B. Each layer reads it and adds its result back.</p><p class="tip-more"><a href="model-execution.html#hidden-states-and-the-kv-cache-across-the-layers">More ›</a></p></template></span> to the next stage (§5)</td></tr>
+  <tr><td>broadcast</td><td>a copy of one rank's tensor</td><td>sending one plan, or one set of weights, to every worker</td></tr>
+</table>
+<p>Two identities help. An all-reduce is a reduce-scatter followed by an all-gather. An all-to-all is the most expensive of all, because every rank sends a different chunk to every other rank (<i>Distributed AI Systems</i>, ch. 1, "Collective operations").</p>
+
+<h3 id="how-an-all-reduce-actually-runs-the-ring">How an all-reduce actually runs: the ring</h3>
+<p>NCCL's classic all-reduce arranges the N GPUs in a ring. In the first N − 1 steps (reduce-scatter) each GPU sends one chunk of 1/N of the data to its neighbour, which adds it. In the next N − 1 steps (all-gather) the finished chunks travel around the ring.</p>
+<doc-anim id="ring" caption="Press play: a ring all-reduce on 4 GPUs. Orange cells hold partial sums, green cells final sums. The numbers come from simulating the algorithm.">
+  <div data-step="Every GPU holds its own partial result, split into 4 chunks. Goal: every GPU ends with the element-wise sum [1111, 2222, 3333, 4444].">
+    <table class="ring-tab"><tr><th></th><th>chunk 0</th><th>chunk 1</th><th>chunk 2</th><th>chunk 3</th></tr><tr><td>GPU 0</td><td class="">1</td><td class="">2</td><td class="">3</td><td class="">4</td></tr><tr><td>GPU 1</td><td class="">10</td><td class="">20</td><td class="">30</td><td class="">40</td></tr><tr><td>GPU 2</td><td class="">100</td><td class="">200</td><td class="">300</td><td class="">400</td></tr><tr><td>GPU 3</td><td class="">1000</td><td class="">2000</td><td class="">3000</td><td class="">4000</td></tr></table>
+  </div>
+  <div data-step="Reduce-scatter, step 1: each GPU sends one chunk to its right-hand neighbour, which adds it to its own. Each GPU sends ¼ of the data.">
+    <table class="ring-tab"><tr><th></th><th>chunk 0</th><th>chunk 1</th><th>chunk 2</th><th>chunk 3</th></tr><tr><td>GPU 0</td><td class="">1</td><td class="">2</td><td class="">3</td><td class="part">4004</td></tr><tr><td>GPU 1</td><td class="part">11</td><td class="">20</td><td class="">30</td><td class="">40</td></tr><tr><td>GPU 2</td><td class="">100</td><td class="part">220</td><td class="">300</td><td class="">400</td></tr><tr><td>GPU 3</td><td class="">1000</td><td class="">2000</td><td class="part">3300</td><td class="">4000</td></tr></table>
+  </div>
+  <div data-step="Step 2: each GPU passes on the chunk it just added to, and the neighbour adds again. Partial sums grow around the ring.">
+    <table class="ring-tab"><tr><th></th><th>chunk 0</th><th>chunk 1</th><th>chunk 2</th><th>chunk 3</th></tr><tr><td>GPU 0</td><td class="">1</td><td class="">2</td><td class="part">3303</td><td class="part">4004</td></tr><tr><td>GPU 1</td><td class="part">11</td><td class="">20</td><td class="">30</td><td class="part">4044</td></tr><tr><td>GPU 2</td><td class="part">111</td><td class="part">220</td><td class="">300</td><td class="">400</td></tr><tr><td>GPU 3</td><td class="">1000</td><td class="part">2220</td><td class="part">3300</td><td class="">4000</td></tr></table>
+  </div>
+  <div data-step="Step 3: after N − 1 = 3 steps, each GPU owns one fully reduced chunk (green): GPU 0 has 2222, GPU 1 has 3333, GPU 2 has 4444, GPU 3 has 1111.">
+    <table class="ring-tab"><tr><th></th><th>chunk 0</th><th>chunk 1</th><th>chunk 2</th><th>chunk 3</th></tr><tr><td>GPU 0</td><td class="">1</td><td class="ok">2222</td><td class="part">3303</td><td class="part">4004</td></tr><tr><td>GPU 1</td><td class="part">11</td><td class="">20</td><td class="ok">3333</td><td class="part">4044</td></tr><tr><td>GPU 2</td><td class="part">111</td><td class="part">220</td><td class="">300</td><td class="ok">4444</td></tr><tr><td>GPU 3</td><td class="ok">1111</td><td class="part">2220</td><td class="part">3300</td><td class="">4000</td></tr></table>
+  </div>
+  <div data-step="All-gather, step 1: each GPU sends its finished chunk to the right, which simply copies it.">
+    <table class="ring-tab"><tr><th></th><th>chunk 0</th><th>chunk 1</th><th>chunk 2</th><th>chunk 3</th></tr><tr><td>GPU 0</td><td class="ok">1111</td><td class="ok">2222</td><td class="part">3303</td><td class="part">4004</td></tr><tr><td>GPU 1</td><td class="part">11</td><td class="ok">2222</td><td class="ok">3333</td><td class="part">4044</td></tr><tr><td>GPU 2</td><td class="part">111</td><td class="part">220</td><td class="ok">3333</td><td class="ok">4444</td></tr><tr><td>GPU 3</td><td class="ok">1111</td><td class="part">2220</td><td class="part">3300</td><td class="ok">4444</td></tr></table>
+  </div>
+  <div data-step="Step 2: finished chunks keep moving around the ring.">
+    <table class="ring-tab"><tr><th></th><th>chunk 0</th><th>chunk 1</th><th>chunk 2</th><th>chunk 3</th></tr><tr><td>GPU 0</td><td class="ok">1111</td><td class="ok">2222</td><td class="part">3303</td><td class="ok">4444</td></tr><tr><td>GPU 1</td><td class="ok">1111</td><td class="ok">2222</td><td class="ok">3333</td><td class="part">4044</td></tr><tr><td>GPU 2</td><td class="part">111</td><td class="ok">2222</td><td class="ok">3333</td><td class="ok">4444</td></tr><tr><td>GPU 3</td><td class="ok">1111</td><td class="part">2220</td><td class="ok">3333</td><td class="ok">4444</td></tr></table>
+  </div>
+  <div data-step="Step 3: every GPU has all four sums. Total: 2(N − 1) = 6 steps, and each GPU sent 2(N − 1)/N = 1.5 × its data — independent of N for large N.">
+    <table class="ring-tab"><tr><th></th><th>chunk 0</th><th>chunk 1</th><th>chunk 2</th><th>chunk 3</th></tr><tr><td>GPU 0</td><td class="ok">1111</td><td class="ok">2222</td><td class="ok">3333</td><td class="ok">4444</td></tr><tr><td>GPU 1</td><td class="ok">1111</td><td class="ok">2222</td><td class="ok">3333</td><td class="ok">4444</td></tr><tr><td>GPU 2</td><td class="ok">1111</td><td class="ok">2222</td><td class="ok">3333</td><td class="ok">4444</td></tr><tr><td>GPU 3</td><td class="ok">1111</td><td class="ok">2222</td><td class="ok">3333</td><td class="ok">4444</td></tr></table>
+  </div>
+</doc-anim>
+<div class="why"><ul>
+  <li><b>Why a ring?</b> Each GPU sends only 2(N − 1)/N × the data — 1.5× for 4 GPUs, under 2× for any N — and every link is busy at once. Sending everything to one GPU and back would make that GPU the bottleneck.</li>
+  <li><b>What it costs:</b> 2(N − 1) steps, each with a fixed start-up delay of microseconds. For the small tensors of a decode step, that delay dominates; NCCL then prefers a tree, and vLLM uses its own kernels (deep dive 6).</li>
+</ul></div>
+
+<!-- ═════════════════════ 3 ═════════════════════ -->
+<h2 id="the-wires-nvlink-pcie-and-infiniband">The wires: NVLink, PCIe and InfiniBand</h2>
+<p class="lead">A collective is only as fast as the links under it. Inside a server, GPUs talk over NVLink through an <span class="tip">NVSwitch<template><h5>NVSwitch</h5><p>The switch chip that joins all 8 GPUs of a server over NVLink, so every pair talks at full speed.</p><p class="tip-more"><a href="#the-wires-nvlink-pcie-and-infiniband">More ›</a></p></template></span> at hundreds of GB/s. Between servers they go through network cards over InfiniBand or <span class="tip">RoCE<template><h5>RoCE</h5><p>Remote direct memory access (RDMA) over Converged Ethernet: RDMA on ordinary Ethernet switches, an alternative to InfiniBand.</p></template></span> at tens of GB/s. That gap of 10–20× decides which split goes where.</p>
+<figure class="ar-fig"><svg viewBox="0 0 1000 360" class="ar-svg" role="img" aria-label="Two 8-GPU nodes. Inside each node, GPUs connect through NVSwitch at 900 GB/s each. Between nodes, NICs connect through an InfiniBand switch at about 50 GB/s per port.">
+<rect x="20" y="20" width="440" height="250" rx="12" class="node"/><text x="34" y="44" class="t-node">node 1 · HGX H100</text>
+<rect x="540" y="20" width="440" height="250" rx="12" class="node"/><text x="554" y="44" class="t-node">node 2 · HGX H100</text>
+<rect x="40" y="60" width="44" height="40" rx="5" class="gpu"/><text x="62" y="85" class="t-b" text-anchor="middle">0</text><rect x="560" y="60" width="44" height="40" rx="5" class="gpu"/><text x="582" y="85" class="t-b" text-anchor="middle">8</text><rect x="92" y="60" width="44" height="40" rx="5" class="gpu"/><text x="114" y="85" class="t-b" text-anchor="middle">1</text><rect x="612" y="60" width="44" height="40" rx="5" class="gpu"/><text x="634" y="85" class="t-b" text-anchor="middle">9</text><rect x="144" y="60" width="44" height="40" rx="5" class="gpu"/><text x="166" y="85" class="t-b" text-anchor="middle">2</text><rect x="664" y="60" width="44" height="40" rx="5" class="gpu"/><text x="686" y="85" class="t-b" text-anchor="middle">10</text><rect x="196" y="60" width="44" height="40" rx="5" class="gpu"/><text x="218" y="85" class="t-b" text-anchor="middle">3</text><rect x="716" y="60" width="44" height="40" rx="5" class="gpu"/><text x="738" y="85" class="t-b" text-anchor="middle">11</text><rect x="248" y="60" width="44" height="40" rx="5" class="gpu"/><text x="270" y="85" class="t-b" text-anchor="middle">4</text><rect x="768" y="60" width="44" height="40" rx="5" class="gpu"/><text x="790" y="85" class="t-b" text-anchor="middle">12</text><rect x="300" y="60" width="44" height="40" rx="5" class="gpu"/><text x="322" y="85" class="t-b" text-anchor="middle">5</text><rect x="820" y="60" width="44" height="40" rx="5" class="gpu"/><text x="842" y="85" class="t-b" text-anchor="middle">13</text><rect x="352" y="60" width="44" height="40" rx="5" class="gpu"/><text x="374" y="85" class="t-b" text-anchor="middle">6</text><rect x="872" y="60" width="44" height="40" rx="5" class="gpu"/><text x="894" y="85" class="t-b" text-anchor="middle">14</text><rect x="404" y="60" width="44" height="40" rx="5" class="gpu"/><text x="426" y="85" class="t-b" text-anchor="middle">7</text><rect x="924" y="60" width="44" height="40" rx="5" class="gpu"/><text x="946" y="85" class="t-b" text-anchor="middle">15</text>
+<line x1="62" y1="100" x2="62" y2="130" class="l-nv"/><line x1="582" y1="100" x2="582" y2="130" class="l-nv"/><line x1="114" y1="100" x2="114" y2="130" class="l-nv"/><line x1="634" y1="100" x2="634" y2="130" class="l-nv"/><line x1="166" y1="100" x2="166" y2="130" class="l-nv"/><line x1="686" y1="100" x2="686" y2="130" class="l-nv"/><line x1="218" y1="100" x2="218" y2="130" class="l-nv"/><line x1="738" y1="100" x2="738" y2="130" class="l-nv"/><line x1="270" y1="100" x2="270" y2="130" class="l-nv"/><line x1="790" y1="100" x2="790" y2="130" class="l-nv"/><line x1="322" y1="100" x2="322" y2="130" class="l-nv"/><line x1="842" y1="100" x2="842" y2="130" class="l-nv"/><line x1="374" y1="100" x2="374" y2="130" class="l-nv"/><line x1="894" y1="100" x2="894" y2="130" class="l-nv"/><line x1="426" y1="100" x2="426" y2="130" class="l-nv"/><line x1="946" y1="100" x2="946" y2="130" class="l-nv"/>
+<rect x="40" y="130" width="400" height="34" rx="6" class="ep"/><text x="240" y="152" class="t-b" text-anchor="middle">NVSwitch · 900 GB/s per GPU (NVLink 4)</text>
+<rect x="560" y="130" width="400" height="34" rx="6" class="ep"/><text x="760" y="152" class="t-b" text-anchor="middle">NVSwitch · 900 GB/s per GPU (NVLink 4)</text>
+<rect x="40" y="190" width="400" height="34" rx="6" class="cli"/><text x="240" y="212" class="t-n" text-anchor="middle">PCIe Gen5 · 8 NICs × 400 Gb/s (≈ 50 GB/s each)</text>
+<rect x="560" y="190" width="400" height="34" rx="6" class="cli"/><text x="760" y="212" class="t-n" text-anchor="middle">PCIe Gen5 · 8 NICs × 400 Gb/s (≈ 50 GB/s each)</text>
+<line x1="240" y1="224" x2="400" y2="300" class="l-ib"/><line x1="760" y1="224" x2="600" y2="300" class="l-ib"/>
+<rect x="400" y="290" width="200" height="40" rx="8" class="coord"/><text x="500" y="315" class="t-b" text-anchor="middle">InfiniBand switch</text>
+<text x="500" y="352" class="t-n" text-anchor="middle">GPU ↔ GPU inside a node: ~900 GB/s · across nodes: ~50 GB/s per GPU via GPUDirect RDMA — roughly 10–20× less</text>
+</svg><figcaption>A typical two-node <span class="tip">H100<template><h5>H100</h5><p>NVIDIA Hopper data-center GPU: 80 GB of high-bandwidth memory (HBM) at 3.35 TB/s and about 990 TFLOPS of dense bf16.</p></template></span> cluster. Communication-heavy splits (TP, EP inside a node) belong on the NVSwitch; light ones (PP, <span class="tip">DP<template><h5>DP (data parallelism)</h5><p>Several full copies of the model (replicas), each serving different requests.</p><p class="tip-more"><a href="#data-parallelism-more-copies">More ›</a></p></template></span>) can cross the InfiniBand fabric. Bandwidths are per-GPU, aggregate bidirectional for NVLink; real collective bandwidth is lower.</figcaption></figure>
+<table>
+  <tr><th>Link</th><th>Bandwidth (per GPU)</th><th>Used for</th></tr>
+  <tr><td><span class="tip">PCIe<template><h5>PCIe</h5><p>The bus that joins the CPU, GPUs and network cards in a server: about 64 GB/s each way for Gen5 ×16. Much slower than NVLink.</p><p class="tip-more"><a href="#the-wires-nvlink-pcie-and-infiniband">More ›</a></p></template></span> Gen4 / Gen5 x16</td><td>≈ 32 / 64 GB/s each way</td><td>CPU ↔ GPU, GPU ↔ network card; GPU ↔ GPU when there is no NVLink</td></tr>
+  <tr><td>NVLink 3 (A100) / 4 (H100) / 5 (B200)</td><td>600 GB/s / 900 GB/s / 1.8 TB/s, both directions together</td><td>GPU ↔ GPU inside a server, through an NVSwitch</td></tr>
+  <tr><td>InfiniBand NDR / RoCE v2</td><td>400 Gb/s ≈ 50 GB/s per port, usually one port per GPU</td><td>GPU ↔ GPU across servers, with GPUDirect <span class="tip">RDMA<template><h5>RDMA</h5><p>Remote direct memory access: one machine reads or writes another machine's memory, even GPU memory, without either CPU copying the data. NCCL and NIXL use it across nodes.</p></template></span> (no CPU copy)</td></tr>
+  <tr><td>multi-node NVLink (GB200 <span class="tip">NVL72<template><h5>NVL72</h5><p>A rack of 72 Blackwell GPUs (GB200 or GB300) joined by NVLink switches, so all 72 talk at NVLink speed.</p></template></span>)</td><td>1.8 TB/s across 72 GPUs in 18 trays</td><td>one NVLink fabric spanning several hosts</td></tr>
+</table>
+<p>Sources: <i>Distributed AI Systems</i>, ch. 2, "High-Speed interconnects: the network backbone". Note the units: InfiniBand speeds are quoted in gigabits, NVLink in gigabytes.</p>
+<div class="example" data-label="Example · the TP all-reduces of one decode step, Llama-3-70B, TP = 4, 64 tokens">
+  <p>Each all-reduce moves a <code>[64, 8192]</code> bf16 tensor, 1 MiB, and there are 2 per layer × 80 layers = 160 per step. In a ring of 4, each GPU sends 1.5 MiB per all-reduce, 240 MiB per step.</p>
+  <ul>
+    <li>Over NVLink at ≈ 450 GB/s each way: about <b>0.6 ms</b> of transfer per step.</li>
+    <li>Over InfiniBand at ≈ 50 GB/s: about <b>5 ms</b> per step — a large share of a decode step of a few tens of ms.</li>
+    <li>Plus a fixed start-up delay per collective, 160 times per step, on either link.</li>
+  </ul>
+  <p>Pipeline parallelism, by contrast, sends one <code>[64, 8192]</code> hidden state and its residual per stage boundary: 2 MiB per step, about 0.04 ms over InfiniBand. Hence the rule: <b>TP inside a node, PP across nodes.</b></p>
+</div>
+<p>The host side matters too: each GPU sits under one CPU socket and one PCIe switch. Pinning a worker process to the CPU cores and memory of its own socket (NUMA affinity) avoids slow cross-socket copies (<i>Distributed AI Systems</i>, ch. 2, "NUMA and CPU affinity").</p>
+
+<!-- ═════════════════════ 4 ═════════════════════ -->
+<h2 id="tensor-parallelism-slicing-every-layer">Tensor parallelism: slicing every layer <span class="eli5-tag">ELI5</span></h2>
+<p class="lead">Tensor parallelism splits each layer's big matrices across the GPUs of one node. The first matrix of a block is split by output columns, the second by input rows, so each GPU does its share with no communication in between. One all-reduce at the end of the block adds the partial results. A Llama layer has two such blocks, attention and <span class="tip">MLP<template><h5>MLP (FFN)</h5><p>The feed-forward block of each layer: up-project, activation, down-project. It works on each token alone and holds about two thirds of a dense model's weights.</p></template></span>, so two all-reduces.</p>
+<details class="eli5"><summary>Like four cooks each making part of every dish</summary>
+  <p>Instead of one cook making the whole meal, four cooks each prepare a quarter of every dish at the same time, then combine their parts before the next course. Each cook needs only a quarter of the ingredients (weights), but they must meet twice per course (the all-reduces), so they should stand close together (fast NVLink).</p>
+  <p>Where the picture stops being true: "combining" is adding numbers, and every GPU ends up with the full result.</p>
+</details>
+<doc-anim id="tp" caption="Press play: one Llama-3-70B layer with TP = 4 and a decode batch of 64 tokens. Every GPU does the same steps on its own slice.">
+  <div data-step="Every GPU starts with the full hidden states [64, 8192] and its own slice of the weights.">
+    <div class="tok-row"><span class="tok-label">GPU 0–3</span><span class="tok">hidden [64, 8192]</span></div>
+  </div>
+  <div data-step="qkv_proj, split by output: each GPU makes q for 16 of the 64 query heads and k, v for 2 of the 8 KV heads. Output (16 + 2 + 2) × 128 = 2560 per token.">
+    <div class="tok-row"><span class="tok-label">GPU 0</span><span class="tok acc">heads 0–15 · KV heads 0–1</span></div>
+    <div class="tok-row"><span class="tok-label">GPU 3</span><span class="tok acc">heads 48–63 · KV heads 6–7</span></div>
+  </div>
+  <div data-step="Attention runs per head, so each GPU attends with its own heads and writes only its own 2 KV heads into its own KV cache. No communication.">
+    <div class="tok-row"><span class="tok-label">each GPU</span><span class="tok">attention for its 16 heads</span><span class="tok">KV cache for its 2 KV heads</span></div>
+  </div>
+  <div data-step="o_proj, split by input rows: each GPU multiplies its 2048 head outputs and gets a partial [64, 8192]. All-reduce #1 sums the four partials.">
+    <div class="tok-row"><span class="tok-label">all-reduce</span><span class="tok new">Σ 4 partials → [64, 8192]</span></div>
+    <p class="frame-note">64 × 8192 × 2 bytes = 1 MiB per all-reduce · <code>vllm/model_executor/layers/linear.py:1888</code></p>
+  </div>
+  <div data-step="MLP: gate_up split by output (each GPU gets 7168 of the 28672 MLP width), down_proj split by input, then all-reduce #2.">
+    <div class="tok-row"><span class="tok-label">all-reduce</span><span class="tok new">Σ 4 partials → [64, 8192]</span></div>
+    <p class="frame-note">2 all-reduces × 80 layers = 160 per decode step</p>
+  </div>
+</doc-anim>
+<doc-code src="vllm/model_executor/layers/linear.py" lines="1880-1890" caption="RowParallelLinear.forward(): the second matrix of each block ends with the all-reduce.">
+  <doc-pin line="1888" tone="info" title="Sum the partials">NCCL, or vLLM's <span class="tip">custom all-reduce<template><h5>Custom all-reduce</h5><p>vLLM's own all-reduce for small tensors inside one machine. Ranks read each other's buffers directly over NVLink through CUDA inter-process communication (IPC), faster than NCCL for decode-sized messages.</p><p class="tip-more"><a href="distributed-vllm.html#communicators-picking-the-fastest-all-reduce">More ›</a></p></template></span> for small messages</doc-pin>
+</doc-code>
+<ul>
+  <li><b>Which layers split which way:</b> <span class="tip"><code>QKVParallelLinear</code><template><h5>QKVParallelLinear</h5><p>vLLM's fused q, k, v projection: one weight [4096 → 6144] for Llama-3-8B, split by heads across tensor-parallel (TP) ranks.</p></template></span> and <span class="tip"><code>MergedColumnParallelLinear</code><template><h5>MergedColumnParallelLinear</h5><p>Two column-parallel projections fused into one: the gate and up projections of the MLP (multilayer perceptron), [4096 → 28,672] for Llama-3-8B.</p></template></span> split outputs; <span class="tip"><code>RowParallelLinear</code><template><h5>RowParallelLinear</h5><p>A linear layer whose input rows are split over the tensor-parallel (TP) ranks. Each rank produces a partial sum, and an all-reduce adds them.</p><p class="tip-more"><a href="#tensor-parallelism-slicing-every-layer">More ›</a></p></template></span> splits inputs and all-reduces. The class diagram is in the <a href="vllm-inference.html">inference tour, §6</a>.</li>
+  <li><b>More GPUs than KV heads:</b> with 8 KV heads and TP = 16, each KV head is copied to 2 GPUs (<code>num_kv_head_replicas</code>, <code>vllm/model_executor/layers/linear.py:1150</code>). The KV cache per GPU then stops shrinking.</li>
+  <li><b>Fast all-reduce:</b> small decode all-reduces use vLLM's own kernels over NVLink (<code>vllm/distributed/device_communicators/custom_all_reduce.py</code>); large ones use NCCL.</li>
+</ul>
+
+
+<h3 id="tp-worked">A worked example: why no communication is needed in between</h3>
+<p>Take a two-matrix block on 2 GPUs with tiny numbers: input x = [1, 2], first matrix A (2 × 4), second matrix B (4 × 2). A is split by columns, B by rows.</p>
+<div class="example" data-label="Example · column-parallel A, then row-parallel B, TP = 2">
+  <table>
+    <tr><th></th><th>GPU 0</th><th>GPU 1</th></tr>
+    <tr><td>its slice of A</td><td>columns 0–1: [[1, 0], [0, 1]]</td><td>columns 2–3: [[1, 2], [1, −1]]</td></tr>
+    <tr><td>x · slice = its half of h</td><td>[1, 2]</td><td>[3, 0]</td></tr>
+    <tr><td>its slice of B</td><td>rows 0–1: [[1, 0], [0, 1]]</td><td>rows 2–3: [[1, 1], [2, −1]]</td></tr>
+    <tr><td>half of h · slice = partial y</td><td>[1, 2]</td><td>[3, 3]</td></tr>
+    <tr><td>after the all-reduce</td><td colspan="2">[1, 2] + [3, 3] = <b>[4, 5]</b></td></tr>
+  </table>
+  <p>On one GPU, h = x · A = [1, 2, 3, 0] and h · B = [4, 5]: the same answer. Each GPU's half of h is exactly the input its rows of B need, so nothing moves between the two matrices. An element-wise function such as <span class="tip">SiLU<template><h5>SiLU</h5><p>The activation x · sigmoid(x). Llama's MLP (multilayer perceptron) computes SiLU(gate) × up before its down projection.</p></template></span> can be applied to each half on its own. Only the final sum needs the all-reduce.</p>
+</div>
+
+<!-- ═════════════════════ 5 ═════════════════════ -->
+<h2 id="pipeline-parallelism-layers-in-stages">Pipeline parallelism: layers in stages</h2>
+<p class="lead">Pipeline parallelism gives each GPU or node a consecutive block of layers. A batch flows through the stages in order, and only the hidden states cross between them. To keep every stage busy, <span class="tip">EngineCore<template><h5>EngineCore</h5><p>The process that owns the scheduler, the key/value (KV) cache manager and the executor. It loops schedule → execute → update; the front end talks to it over ZMQ.</p><p class="tip-more"><a href="../arch-overview-tutorial/arch-overview-tutorial.html#the-processes-and-who-does-what">More ›</a></p></template></span> keeps as many batches in flight as there are stages.</p>
+<div class="example" data-label="Example · Llama-3-70B on 2 nodes × 4 GPUs: TP = 4 inside each node, PP = 2 across nodes">
+  <ul>
+    <li>Stage 0 (node 1) holds layers 0–39; stage 1 (node 2) holds layers 40–79 (<code>get_pp_indices()</code>, <code>vllm/distributed/utils.py:211</code>).</li>
+    <li>Between stages, stage 0 sends <code>hidden_states</code> and <code>residual</code>: for a 64-token decode batch, 2 × 64 × 8192 × 2 bytes = <b>2 MiB per step</b>. TP inside a node sends far more, 160 all-reduces of 1 MiB.</li>
+    <li>That is why the usual layout is TP inside a node (fast NVLink) and PP across nodes (slower network).</li>
+  </ul>
+</div>
+<doc-anim id="pp" caption="Press play: 2 pipeline stages and 2 batches in flight. Without the second batch, each stage would be idle half the time.">
+  <div data-step="Step 1: stage 0 runs batch 1 through layers 0–39. Stage 1 has nothing yet.">
+    <div class="tok-row"><span class="tok-label">stage 0</span><span class="tok acc">batch 1</span></div>
+    <div class="tok-row"><span class="tok-label">stage 1</span><span class="tok free">idle</span></div>
+  </div>
+  <div data-step="Step 2: batch 1's hidden states move to stage 1 (layers 40–79). Stage 0 starts batch 2 at the same time.">
+    <div class="tok-row"><span class="tok-label">stage 0</span><span class="tok acc">batch 2</span></div>
+    <div class="tok-row"><span class="tok-label">stage 1</span><span class="tok acc">batch 1</span></div>
+  </div>
+  <div data-step="Step 3: batch 1 is sampled; its next decode step re-enters stage 0 while batch 2 is in stage 1. Both stages stay busy.">
+    <div class="tok-row"><span class="tok-label">stage 0</span><span class="tok acc">batch 1, next token</span></div>
+    <div class="tok-row"><span class="tok-label">stage 1</span><span class="tok acc">batch 2</span></div>
+    <p class="frame-note">in-flight batches = <code>pp_size + async_scheduling_depth − 1</code> (<code>vllm/config/vllm.py:655</code>)</p>
+  </div>
+</doc-anim>
+<div class="why"><ul>
+  <li><b>Trade-off:</b> PP needs little bandwidth and allows uneven splits, but one token still passes every stage in turn, so per-token latency does not improve; it only adds capacity and throughput.</li>
+  <li>Non-last stages return <span class="tip"><code>IntermediateTensors</code><template><h5>IntermediateTensors</h5><p>What a pipeline stage other than the last returns: hidden states and residual for the next stage, instead of logits.</p></template></span> instead of hidden states (<code>vllm/model_executor/models/llama.py:441</code>); the next stage's worker receives them before its forward pass (<code>vllm/v1/worker/gpu_worker.py:1529</code>).</li>
+</ul></div>
+
+
+<p><b>How big is the bubble?</b> With p stages and one batch in flight, each stage is busy 1/p of the time. With m batches in flight, the idle fraction drops to (p − 1)/(m + p − 1) (the GPipe result). Inference keeps m ≥ p batches in flight to stay busy (<i>Distributed AI Systems</i>, ch. 5, "Pipeline Parallelism: sharding the depth").</p>
+<table>
+  <tr><th>stages p</th><th>batches in flight m</th><th>idle share (p − 1) / (m + p − 1)</th></tr>
+  <tr><td>2</td><td>1 / 2 / 4</td><td>50% / 33% / 20%</td></tr>
+  <tr><td>4</td><td>1 / 4 / 8</td><td>75% / 43% / 27%</td></tr>
+</table>
+
+<!-- ═════════════════════ 6 ═════════════════════ -->
+<h2 id="data-parallelism-more-copies">Data parallelism: more copies</h2>
+<p class="lead">Data parallelism runs several complete engines, each with its own scheduler, KV cache and requests. For a dense model the copies never talk to each other, so throughput grows almost linearly with the number of copies. It is the simplest way to scale a model that already fits.</p>
+<table>
+  <tr><th>Llama-3-8B on 8 GPUs</th><th>TP = 8, DP = 1</th><th>TP = 1, DP = 8</th></tr>
+  <tr><td>engines</td><td>1</td><td>8 (<code>--data-parallel-size 8</code>)</td></tr>
+  <tr><td>communication</td><td>2 all-reduces per layer per step</td><td>none for a dense model</td></tr>
+  <tr><td>latency per token</td><td>lowest: each GPU does 1/8 of the math</td><td>one GPU per request</td></tr>
+  <tr><td>throughput</td><td>limited by all-reduce overhead</td><td>about 8× one GPU</td></tr>
+  <tr><td>best for</td><td>a latency target one GPU cannot meet</td><td>many users, cost per token</td></tr>
+</table>
+<ul>
+  <li>For a dense model each DP rank is an ordinary, independent engine. You can equally run 8 separate <span class="tip"><code>vllm serve</code><template><h5>vllm serve</h5><p>The command that starts vLLM's OpenAI-compatible HTTP server: API server, EngineCore and GPU workers.</p><p class="tip-more"><a href="../arch-overview-tutorial/arch-overview-tutorial.html#online-vllm-serve">More ›</a></p></template></span> processes behind your own load balancer.</li>
+</ul>
+
+
+<h3>Choosing a replica: load-balancing strategies</h3>
+<p>With several replicas, something must pick one for each request. LLM requests vary 100× in cost, and a replica's KV cache holds prefixes that later requests could reuse, so simple rules lose a lot (<i>Distributed AI Systems</i>, ch. 7, "Router policies and load balancing"; <i>Distributed AI Systems</i>, ch. 9, "Load balancing"):</p>
+<table>
+  <tr><th>Strategy</th><th>Picks</th><th>Good at</th><th>Blind to</th></tr>
+  <tr><td>round robin</td><td>the next replica in turn</td><td>uniform, short requests</td><td>load, cache contents</td></tr>
+  <tr><td>least load / shortest queue</td><td>fewest running or waiting requests</td><td>requests of very different lengths</td><td>cache contents</td></tr>
+  <tr><td>power of two choices</td><td>the less loaded of two random replicas</td><td>near-best balance at low cost</td><td>cache contents</td></tr>
+  <tr><td>cache-aware (prefix)</td><td>the replica holding the longest matching prefix, unless it is overloaded</td><td>shared system prompts, RAG, multi-turn</td><td>—, if it falls back to load</td></tr>
+  <tr><td>session affinity</td><td>the replica that served this conversation before</td><td>multi-turn chat: its KV is still warm</td><td>load spikes</td></tr>
+</table>
+<p>vLLM's built-in DP balancer is a least-load rule with a KV-cache-pressure penalty (deep dive 6, §6). Prefix-aware routing across replicas lives in external routers such as llm-d's gateway.</p>
+
+<!-- ═════════════════════ 7 ═════════════════════ -->
+<h2 id="expert-parallelism-for-moe-models">Expert parallelism, for MoE models</h2>
+<p class="lead">For an MoE model the experts are most of the weights. Expert parallelism places whole experts on different GPUs and sends each token to the GPUs that hold its experts, with an all-to-all exchange in every MoE layer. Attention is often run data-parallel at the same time.</p>
+<ul>
+  <li>Example: Qwen3-30B-A3B on 4 GPUs with <code>--enable-expert-parallel</code>: 32 of the 128 experts per GPU per layer.</li>
+  <li>Because every MoE layer exchanges tokens, all DP ranks must step together; an idle rank runs a <span class="tip">dummy batch<template><h5>Dummy batch</h5><p>A tiny fake forward pass that an idle data-parallel (DP) rank runs, so the collectives of the busy ranks still have a partner.</p><p class="tip-more"><a href="distributed-vllm.html#padding-every-rank-runs-the-same-batch-size">More ›</a></p></template></span> (<code>vllm/v1/engine/core.py:1921</code>).</li>
+  <li>Details, with the routing walk-through and a worked dispatch of 4 tokens over 4 GPUs: <a href="moe-vs-dense.html#ep-worked">deep dive 4, §5</a>; deployment guide: <code>docs/serving/expert_parallel_deployment.md</code>.</li>
+</ul>
+
+
+<h3 id="wide-ep-data-parallel-attention-expert-parallel-">Wide EP: data-parallel attention, expert-parallel MoE</h3>
+<p>For DeepSeek-style models with multi-head latent attention (<span class="tip">MLA<template><h5>MLA (multi-head latent attention)</h5><p>DeepSeek's attention: K and V are compressed into one small latent vector per token (512 + 64 numbers), so the key/value (KV) cache is far smaller. It has its own attention backends.</p></template></span>), TP is a poor fit. The compressed KV latent is shared by all heads, so TP would store a copy of it on every TP rank. Instead each GPU runs attention for its own requests (DP), and all GPUs share the experts (EP). This "<span class="tip">wide EP<template><h5>Wide EP</h5><p>Data-parallel attention with expert-parallel mixture-of-experts (MoE) layers over many GPUs (16 to 72). Each GPU holds a few experts, so each expert sees many tokens.</p><p class="tip-more"><a href="#wide-ep-data-parallel-attention-expert-parallel-">More ›</a></p></template></span>" layout is what vLLM uses for large MoE serving (<a href="https://vllm.ai/blog/large-scale-serving">vLLM blog: Large Scale Serving</a>).</p>
+<table>
+  <tr><th>Problem</th><th>Technique</th></tr>
+  <tr><td>every MoE layer waits for the all-to-all</td><td>split the batch in two <span class="tip">micro-batches<template><h5>Micro-batch</h5><p>A slice of a batch processed as a unit, so the communication of one slice overlaps the computation of another.</p></template></span> and overlap one's communication with the other's compute (dual batch overlap)</td></tr>
+  <tr><td>some experts get many more tokens than others</td><td>measure expert load and replicate hot experts on spare GPUs (<span class="tip">EPLB<template><h5>EPLB (expert-parallel load balancer)</h5><p>Counts the tokens each expert receives and periodically moves or copies hot experts, so every GPU does similar work.</p><p class="tip-more"><a href="distributed-vllm.html#eplb-moving-hot-experts">More ›</a></p></template></span>, from DeepSeek)</td></tr>
+  <tr><td>an idle DP rank must still join every all-to-all</td><td>it runs <b>dummy batches</b> (forward passes over placeholder tokens); ranks pause and wake together</td></tr>
+</table>
+
+<!-- ═════════════════════ 8 ═════════════════════ -->
+<h2 id="context-parallelism-splitting-one-long-sequence">Context parallelism: splitting one long sequence</h2>
+<p class="lead">A 1M-token prompt does not fit, or takes too long, on one GPU, even with TP: TP splits heads, not tokens. Context parallelism splits the <i>sequence</i>. The hard part is attention, because every query needs every earlier key and value. Two schemes solve it.</p>
+<figure class="ar-fig"><svg viewBox="0 0 1000 300" class="ar-svg" role="img" aria-label="Ring attention passes K/V chunks around a ring of 4 GPUs. Ulysses uses an all-to-all to switch from sequence shards to head shards.">
+<text x="20" y="30" class="t-b">Ring attention: keep Q, pass K/V around</text>
+<rect x="50" y="70" width="140" height="56" rx="8" class="gpu"/><text x="120" y="94" class="t-b" text-anchor="middle">GPU 0</text><text x="120" y="114" class="t-n" text-anchor="middle">Q tokens 0k–8k</text><rect x="250" y="70" width="140" height="56" rx="8" class="gpu"/><text x="320" y="94" class="t-b" text-anchor="middle">GPU 1</text><text x="320" y="114" class="t-n" text-anchor="middle">Q tokens 8k–16k</text><rect x="250" y="200" width="140" height="56" rx="8" class="gpu"/><text x="320" y="224" class="t-b" text-anchor="middle">GPU 2</text><text x="320" y="244" class="t-n" text-anchor="middle">Q tokens 16k–24k</text><rect x="50" y="200" width="140" height="56" rx="8" class="gpu"/><text x="120" y="224" class="t-b" text-anchor="middle">GPU 3</text><text x="120" y="244" class="t-n" text-anchor="middle">Q tokens 24k–32k</text>
+<line x1="180" y1="98" x2="258" y2="98" class="l-shm" marker-end="url(#arc)"/><line x1="320" y1="126" x2="320" y2="198" class="l-shm" marker-end="url(#arc)"/><line x1="260" y1="228" x2="182" y2="228" class="l-shm" marker-end="url(#arc)"/><line x1="120" y1="198" x2="120" y2="128" class="l-shm" marker-end="url(#arc)"/>
+<text x="220" y="165" class="t-shm" text-anchor="middle">K/V chunk ⟳</text>
+<text x="220" y="285" class="t-n" text-anchor="middle">4 hops; each overlaps with the attention on the chunk just received</text>
+<text x="520" y="30" class="t-b">Ulysses: all-to-all from sequence shards to head shards</text>
+<rect x="520" y="70" width="190" height="56" rx="8" class="gpu"/><text x="615" y="94" class="t-b" text-anchor="middle">GPU i before</text><text x="615" y="114" class="t-n" text-anchor="middle">¼ of tokens, all 32 heads</text>
+<rect x="790" y="70" width="190" height="56" rx="8" class="gpu"/><text x="885" y="94" class="t-b" text-anchor="middle">GPU i after</text><text x="885" y="114" class="t-n" text-anchor="middle">all tokens, 8 of 32 heads</text>
+<line x1="710" y1="98" x2="788" y2="98" class="l-zmq" marker-end="url(#arc)"/><text x="750" y="88" class="t-zmq" text-anchor="middle">all-to-all</text>
+<text x="750" y="170" class="t-n" text-anchor="middle">then ordinary attention on 8 full heads,</text><text x="750" y="190" class="t-n" text-anchor="middle">and a second all-to-all back to token shards</text>
+<text x="750" y="230" class="t-n" text-anchor="middle">limit: CP degree ≤ number of heads</text>
+<defs><marker id="arc" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah"/></marker></defs>
+</svg><figcaption>Two ways to split one long sequence across 4 GPUs. Ring attention never puts the whole sequence on one GPU; Ulysses briefly gives each GPU the whole sequence for a subset of heads. Drawn after the descriptions in <i>Distributed AI Systems</i>, ch. 5, "Sequence parallelism and context parallelism".</figcaption></figure>
+<table>
+  <tr><th></th><th>Ring attention</th><th>Ulysses</th></tr>
+  <tr><td>data each GPU keeps</td><td>its own tokens' Q, K, V</td><td>its tokens, then all tokens of some heads</td></tr>
+  <tr><td>communication</td><td>N send/recv hops of K/V, overlapped with compute</td><td>two all-to-alls per attention</td></tr>
+  <tr><td>best when</td><td>very long sequences, many GPUs, slower links</td><td>moderate degree (≤ 8) on NVLink</td></tr>
+  <tr><td>limit</td><td>needs the online-softmax merge of partial results</td><td>degree ≤ number of attention heads</td></tr>
+</table>
+<p>Source: <i>Distributed AI Systems</i>, ch. 5, "Sequence parallelism and context parallelism: long contexts" and "DeepSpeed-Ulysses". Inference adds a third case: during <b>decode</b> there is only one new query per request, but a huge KV cache. vLLM's decode context parallelism shards that KV cache along tokens across the TP ranks, for models with few KV heads that TP would otherwise copy (deep dive 6, §8).</p>
+
+<!-- ═════════════════════ 9 ═════════════════════ -->
+<h2 id="disaggregated-prefill-two-kinds-of-instance">Disaggregated prefill: two kinds of instance</h2>
+<p class="lead">Prefill is <span class="tip">compute-bound<template><h5>Compute-bound</h5><p>The math units are the limit, not memory. A 2,000-token prefill chunk is compute-bound on an H100.</p><p class="tip-more"><a href="continuous-batching.html#prefill-decode">More ›</a></p></template></span> and decode is <span class="tip">memory-bound<template><h5>Memory-bound</h5><p>The time goes to reading data, such as the weights and the key/value (KV) cache, while the math units wait. A step with a few decode tokens is memory-bound: it reads all 16 GB of Llama-3-8B's weights for very little math.</p><p class="tip-more"><a href="continuous-batching.html#prefill-decode">More ›</a></p></template></span>, and in one engine a big prefill can slow everyone's next token. Disaggregation runs prefill on one set of instances and decode on another. After a prompt is prefilled, a <span class="tip">KV connector<template><h5>KV connector</h5><p>A plug-in that moves key/value (KV) cache between instances or to other storage: NIXL for prefill-to-decode transfer, LMCache for offloading.</p><p class="tip-more"><a href="distributed-vllm.html#disaggregated-prefill-kv-connectors-and-nixl">More ›</a></p></template></span> ships its KV blocks to a decode instance, which continues the request.</p>
+<doc-seq caption="One request through a prefill instance and a decode instance.">
+<script type="text/plain">
+participants: c "Client" p "Prefill instance" kv "KV connector" d "Decode instance"
+c -> p : request
+p -> p : prefill → KV blocks
+p -> kv : save KV
+kv --> d : transfer (e.g. RDMA)
+d -> d : load KV → decode loop
+d --> c : streamed tokens
+</script>
+</doc-seq>
+<p>The interface is <code>KVConnectorBase_V1</code> (<code>vllm/distributed/kv_transfer/kv_connector/v1/base.py:182</code>); implementations include <span class="tip">NIXL<template><h5>NIXL</h5><p>NVIDIA's inference transfer library. It moves key/value (KV) blocks GPU to GPU over NVLink or RDMA (remote direct memory access); vLLM's <code>NixlConnector</code> uses it.</p><p class="tip-more"><a href="distributed-vllm.html#disaggregated-prefill-kv-connectors-and-nixl">More ›</a></p></template></span>, Mooncake, LMCache and CPU <span class="tip">offloading<template><h5>KV cache offloading</h5><p>Copying key/value (KV) blocks to CPU memory (or disk) so a later request with the same prefix can load them instead of recomputing. Also called KV offloading.</p><p class="tip-more"><a href="kv-offloading-simple.html#why">More ›</a></p></template></span>, in the same directory. Separate instances let you size prefill for time-to-first-token and decode for time-per-output-token.</p>
+
+
+<table>
+  <tr><th></th><th>Prefill instance</th><th>Decode instance</th></tr>
+  <tr><td>bottleneck</td><td>compute: many tokens at once</td><td>memory bandwidth: one token per request per step</td></tr>
+  <tr><td>tuned for</td><td>time to first token (TTFT)</td><td>inter-token latency (ITL)</td></tr>
+  <tr><td>typical ratio</td><td colspan="2">2:1 or 3:1 prefill-heavy for long prompts and short answers; 1:2 for chat (<i>Distributed AI Systems</i>, ch. 7, "PD disaggregation architecture")</td></tr>
+  <tr><td>needs</td><td colspan="2">a fast GPU-to-GPU path for the KV cache: RDMA through NIXL, Mooncake and similar transfer engines</td></tr>
+</table>
+<p>Disaggregation does not raise throughput by itself; it makes latency predictable, because a long prefill no longer delays everyone's next token (vLLM's <code>docs/features/disagg_prefill.md</code>).</p>
+
+<!-- ═════════════════════ 10 ═════════════════════ -->
+<h2 id="putting-it-together-the-device-mesh">Putting it together: the device mesh</h2>
+<p class="lead">Real deployments combine splits. Think of the GPUs as a grid with one axis per split; the total number of GPUs is the product of the degrees. Put the chattiest axes on the fastest links: TP and EP inside a node, PP and DP across nodes.</p>
+<table>
+  <tr><th>Model and hardware</th><th>Layout</th><th>Why</th></tr>
+  <tr><td>Llama-3-8B, 8 × H100</td><td>DP = 8</td><td>fits on one GPU; replicas give 8× throughput with no communication</td></tr>
+  <tr><td>Llama-3-70B, 8 × H100</td><td>TP = 4 × DP = 2</td><td>needs ≥ 4 GPUs for KV room (§1); two replicas use the rest</td></tr>
+  <tr><td>Llama-3.1-405B, 2 nodes × 8 H100</td><td>TP = 8 × PP = 2</td><td>810 GB of bf16 weights; TP stays inside a node, one PP boundary crosses nodes</td></tr>
+  <tr><td>DeepSeek-V3, 2 nodes × 8 H200</td><td>DP = 16 attention × EP = 16 experts</td><td>MLA favours DP attention; 256 experts / 16 = 16 per GPU</td></tr>
+</table>
+<p>Each added axis adds failure modes: a layout bug may appear only at a particular TP × PP combination, and every rank must stay in step (deep dive 6, §12). Add one axis at a time (<i>Distributed AI Systems</i>, ch. 5, "Hybrid Parallelism: combining state and computation sharding").</p>
+
+<!-- ═════════════════════ 11 ═════════════════════ -->
+<h2>Performance, cost and accuracy in production</h2>
+<p class="lead">Parallelism trades communication for memory and speed. It does not change what the model computes, so it does not change accuracy; quantization does. The right choice depends on whether you are limited by memory, by latency per token, or by total throughput.</p>
+<table>
+  <tr><th></th><th>Latency per token</th><th>Throughput</th><th>Cost</th><th>Needs</th></tr>
+  <tr><td>TP</td><td>better: work per GPU shrinks</td><td>better, until all-reduce overhead dominates</td><td>more KV room per GPU → bigger batches</td><td>fast links inside a node (NVLink)</td></tr>
+  <tr><td>PP</td><td>no better: stages run in turn</td><td>better: more memory, stages overlap</td><td>lets cheaper multi-node setups hold big models</td><td>modest network between nodes</td></tr>
+  <tr><td>DP</td><td>same as one replica</td><td>≈ linear in replicas</td><td>best cost per token once the model fits</td><td>nothing extra (dense)</td></tr>
+  <tr><td>EP</td><td>depends on all-to-all speed</td><td>high for large MoE</td><td>fits giant MoE models</td><td>fast all-to-all (NVLink, RDMA)</td></tr>
+  <tr><td>disaggregation</td><td>steadier time per output token</td><td>tunable per phase</td><td>size each pool separately</td><td>a KV transfer network</td></tr>
+</table>
+<h3>Rules of thumb from vLLM's own guide</h3>
+<ol>
+  <li>If the model fits on one GPU, do not split it; add DP replicas for more throughput.</li>
+  <li>If it fits on one node, use TP with the number of GPUs in the node.</li>
+  <li>If it needs several nodes, use TP inside each node and PP across nodes.</li>
+  <li>For large MoE models, consider DP attention with EP experts.</li>
+</ol>
+<p>Source: <code>docs/serving/parallelism_scaling.md</code>.</p>
+<h3>What about accuracy?</h3>
+<ul>
+  <li><b>Same math, different rounding.</b> TP adds partial sums from several GPUs, and batching changes which kernels and tile sizes run. Floating-point addition is not exactly associative, so the last bits of a result can differ between configurations. With greedy decoding, a tiny difference can occasionally flip a near-tie and change the rest of the text. That is not a loss of quality.</li>
+  <li><b>When you need identical results</b> regardless of batch size, set <code>VLLM_BATCH_INVARIANT=1</code> (<code>vllm/envs.py:651</code>, beta; <code>docs/features/batch_invariance.md</code>), at some speed cost.</li>
+  <li><b>Where accuracy really changes</b> is quantization: <span class="tip">FP8<template><h5>FP8</h5><p>8-bit floating point, 1 byte per number. Weights, activations or the key/value (KV) cache can be stored in it, with a scale factor that keeps values in range.</p><p class="tip-more"><a href="quantization.html#fmt-fp8">More ›</a></p></template></span> weights or KV cache are usually very close to bf16, 4-bit weights can lose more (<a href="model-execution.html">deep dive 3, §7</a>).</li>
+</ul>
+
+
+<h3>Measuring it: latency and scaling</h3>
+<ul>
+  <li><b>Time to first token (TTFT)</b> covers queueing, prefill and the first sample. <b>Inter-token latency (ITL)</b> is the average gap between later tokens. Together: <code>end-to-end = TTFT + (output_tokens − 1) × ITL</code>. Example: 200 ms + 100 × 25 ms = 2.7 s for 101 tokens.</li>
+  <li>Report percentiles, not averages: p50 is typical, p99 is what the unluckiest users feel.</li>
+  <li><b>Scaling efficiency</b> = throughput on N GPUs / (N × throughput on 1). 8 GPUs giving 6.5× is 81%.</li>
+</ul>
+<p>Source: <i>Distributed AI Systems</i>, ch. 10, "Key inference metrics". Typical effects: TP lowers ITL; DP raises throughput but not latency; disaggregation steadies ITL; PP adds capacity, not speed.</p>
+
+<!-- ═════════════════════ refs ═════════════════════ -->
+<h2>References</h2>
+<p class="lead">The book gives the general concepts; vLLM's blogs and docs give the numbers for vLLM. Diagrams on this page are original drawings of ideas from these sources.</p>
+<ul>
+  <li>F. Wu, G. Zhao, <i>Distributed AI Systems</i> (Packt, 2026): ch. 1 (collectives), ch. 2 (interconnects, NUMA, parallelism taxonomy, inference decision tree), ch. 5 (TP, PP, CP, Ulysses, EP, hybrid), ch. 6 (distributed inference with vLLM), ch. 7 (routing, PD disaggregation), ch. 10 (metrics). A few statements in the book are imprecise. This page follows the standard definitions: TP uses all-reduce (not all-to-all), a ring all-reduce takes 2(N − 1) steps, and InfiniBand's 400 Gb/s is ≈ 50 GB/s.</li>
+  <li><a href="https://vllm.ai/blog/distributed-inference">Distributed Inference with vLLM</a> (vLLM blog, February 2025).</li>
+  <li><a href="https://vllm.ai/blog/large-scale-serving">vLLM Large Scale Serving: DeepSeek @ 2.2k tok/s/H200 with Wide-EP</a> (vLLM blog, December 2025).</li>
+  <li><a href="https://vllm.ai/blog/2026-02-03-dsr1-gb200-part1">Driving vLLM WideEP and Large-Scale Serving Toward Maturity on Blackwell, part I</a> (vLLM blog, February 2026).</li>
+  <li><a href="https://developers.redhat.com/articles/2025/09/08/scaling-deepseek-style-moes-vllm-and-llm-d-using-wide-ep">Scaling DeepSeek-style MoEs with vLLM and llm-d using Wide EP</a> (Red Hat, September 2025).</li>
+  <li>Shoeybi et al., <a href="https://arxiv.org/pdf/1909.08053.pdf">Megatron-LM</a>; A. Gordić, <a href="https://vllm.ai/blog/anatomy-of-vllm">Inside vLLM</a>.</li>
+  <li>vLLM docs in this repo: <code>docs/serving/parallelism_scaling.md</code>, <code>data_parallel_deployment.md</code>, <code>expert_parallel_deployment.md</code>, <code>context_parallel_deployment.md</code>, <code>docs/features/disagg_prefill.md</code>.</li>
+</ul>
+
+<!-- ═════════════════════ glossary ═════════════════════ -->
+<h2>Glossary</h2>
+<dl class="glossary">
+  <dt>rank / process group</dt><dd>One process's number in a job / the set of ranks that run collectives together.</dd>
+  <dt>collective</dt><dd>An operation every rank of a group calls together: all-reduce, all-gather, reduce-scatter, all-to-all, broadcast.</dd>
+  <dt>all-reduce</dt><dd>Every rank contributes a tensor and every rank receives the sum.</dd>
+  <dt>all-to-all</dt><dd>Every rank sends a different piece to every other rank; used to route tokens to experts.</dd>
+  <dt>NVLink / NVSwitch</dt><dd>NVIDIA's GPU-to-GPU link / the switch that connects all GPUs of a server at full speed.</dd>
+  <dt>InfiniBand / RoCE / RDMA</dt><dd>Cluster networks / RDMA over Ethernet / direct memory access between machines without the CPU.</dd>
+  <dt>column / row parallel</dt><dd>Splitting a matrix by output columns (no communication) / by input rows (needs an all-reduce).</dd>
+  <dt>pipeline stage / bubble</dt><dd>A block of consecutive layers on one GPU group / time a stage waits for work.</dd>
+  <dt>DP rank</dt><dd>One complete engine copy, also called a replica.</dd>
+  <dt>dummy batch</dt><dd>A forward pass over placeholder tokens that an idle MoE DP rank runs so the others' all-to-alls can complete.</dd>
+  <dt>wide EP</dt><dd>Data-parallel attention plus expert-parallel MoE layers across all GPUs.</dd>
+  <dt>context parallelism (CP)</dt><dd>Splitting one sequence's tokens across GPUs; ring attention or Ulysses for attention.</dd>
+  <dt>disaggregated prefill</dt><dd>Separate instances for prefill and decode, joined by KV transfer; also called P/D disaggregation.</dd>
+  <dt>TTFT / ITL</dt><dd>Time to first token / inter-token latency, the average gap between later tokens.</dd>
+  <dt>device mesh</dt><dd>The GPUs viewed as a grid with one axis per parallelism.</dd>
+</dl>
+
+<!-- ═════════════════════ read the code ═════════════════════ -->
+<h2>Read the code</h2>
+<ol class="read-path">
+  <li><code>vllm/model_executor/layers/linear.py:1093</code> — <code>QKVParallelLinear</code>; the TP all-reduce in <code>RowParallelLinear</code> at line 1888.</li>
+  <li><code>vllm/distributed/parallel_state.py:2131</code> — <code>initialize_model_parallel()</code>, which builds the TP, PP, DP and EP groups.</li>
+  <li><code>vllm/distributed/utils.py:211</code> — <code>get_pp_indices()</code>, which layers each pipeline stage holds.</li>
+  <li><code>vllm/distributed/device_communicators/</code> — all-reduce, all-to-all and broadcast implementations.</li>
+  <li>For the processes, launch flags and communicators, continue with <a href="distributed-vllm.html">deep dive 6</a>.</li>
+</ol>
+<p class="page-nav">← Previous: <a href="moe-vs-dense.html">4 · MoE vs dense</a> · Next: <a href="distributed-vllm.html">6 · Distributed inference in vLLM</a> →</p>
+
+</main>
+</body>
+</html>

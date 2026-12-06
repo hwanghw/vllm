@@ -1,0 +1,330 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="code-base" content="https://github.com/vllm-project/vllm/blob/6d779a4ff1f8d1e5dd4c7990bb8c314f40b9cba5/">
+<title>Keeping the GPU Busy: CPU–GPU Overlap and Structured Output</title>
+<link rel="stylesheet" href="/home/wangh/.claude/skills/html-design/runtime/htmlplan.css">
+<link rel="stylesheet" href="/home/wangh/.claude/skills/html-design/runtime/htmldesign.css">
+<script src="/home/wangh/.claude/skills/html-design/runtime/htmlplan.js" defer></script>
+<script src="/home/wangh/.claude/skills/html-design/runtime/htmldesign.js" defer></script>
+<style>
+.ov-tab td, .ov-tab th { font-size: 14px; }
+.ov-tab td.hi { background: var(--accent-soft); font-weight: 600; }
+.tl-fig { margin: 18px 0 22px; overflow-x: auto; }
+.tl-svg { width: 100%; min-width: 600px; height: auto; display: block; }
+.tl-svg text { font: 430 14px var(--sans); fill: var(--ink-2); }
+.tl-svg .t-title { font-weight: 600; font-size: 15px; fill: var(--ink); }
+.tl-svg .t-lane { font-weight: 600; fill: var(--ink-3); }
+.tl-svg .t-box { font: 12px var(--mono); fill: var(--ink); }
+.tl-svg .t-note { font-size: 13px; fill: var(--ink-3); }
+.tl-svg .cpu { fill: var(--blue-soft); stroke: var(--blue); }
+.tl-svg .gpu { fill: var(--green-soft); stroke: var(--green); }
+.tl-svg .idle { fill: var(--red-soft); stroke: var(--red); stroke-dasharray: 4 3; }
+.tl-svg .wait { fill: none; stroke: var(--ink-3); stroke-dasharray: 3 4; }
+</style>
+<body class="design">
+
+<header>
+  <p class="kicker">vLLM inference · deep dive 9 of 15</p>
+  <h1>Keeping the GPU Busy: CPU–GPU Overlap and Structured Output</h1>
+  <p class="dek">Every step needs CPU work: planning the batch, building grammar masks, turning tokens into text. If the GPU waits for any of it, throughput drops. This page shows how vLLM hides CPU work behind GPU work, and what structured output adds, since its mask depends on the token the GPU has just produced.</p>
+  <p class="meta">Code as of <code>b2c69fecae</code> · <code>vllm/v1/engine/core.py</code>, <code>vllm/v1/structured_output/</code>, <code>vllm/v1/worker/gpu/</code> · part of <a href="vllm-inference.html">How vLLM Does Inference</a></p>
+</header>
+
+<main>
+
+<div class="overview">
+  <h4>In one screen</h4>
+  <p>A <span class="tip">decode<template><h5>Decode</h5><p>Generating one new token per request per step, attending to all the request's cached keys and values (K/V).</p><p class="tip-more"><a href="continuous-batching.html#prefill-decode">More ›</a></p></template></span> step of a small model takes a few milliseconds on the GPU. CPU work per step is of the same order, so running the two one after the other can leave the GPU idle a third of the time or more. vLLM overlaps them with six techniques:</p>
+  <ol>
+    <li><b>Separate processes</b> — tokenizing, <span class="tip">detokenizing<template><h5>Detokenize</h5><p>Turn token ids back into text. The front end does it, so EngineCore never waits on it.</p></template></span> and HTTP run in the API server, not next to the scheduler (§1).</li>
+    <li><b>Non-blocking calls</b> — the forward pass starts, and the CPU builds grammar masks while it runs (§2).</li>
+    <li><b>Async scheduling</b> — the CPU plans step N + 1 while the GPU still runs step N (§3).</li>
+    <li><b>Structured output that fits in the gaps</b> — grammars compile in a thread pool; masks are filled on the CPU and applied by one <span class="tip">GPU kernel<template><h5>Kernel (GPU)</h5><p>A function that runs on the GPU across thousands of threads at once. One forward pass of Llama-3-8B launches several hundred of them.</p></template></span>. Sampling alone waits when needed (§4, §5).</li>
+    <li><b>State that stays on the GPU</b> — inputs are built by GPU kernels from persistent state; settings live in host memory the GPU can read (§6).</li>
+    <li><b>No hidden syncs</b> — results come back on a side stream, and nothing in a step waits for the GPU by accident (§6).</li>
+  </ol>
+  <doc-flow id="ov-procs" caption="Who does what. Only the EngineCore and the workers are on the critical path of a step." dashed="once per request">
+<script type="text/plain">
+api   = API server / HTTP · tokenize · text
+core  = EngineCore / plan · mask · update [accent]
+pool  = Grammar threads / compile · fill masks
+gpu   = GPU workers / forward · sample [accent]
+| api | core | gpu |
+| .   | pool | .   |
+api -> core : requests
+core -> api : token ids
+core -> gpu : steps
+gpu -> core : tokens
+core --> pool : compile
+</script>
+  </doc-flow>
+</div>
+
+<!-- ═════════════════════ 1 ═════════════════════ -->
+<h2 id="budget">The CPU work in a step</h2>
+<p class="lead">The <span class="tip">EngineCore<template><h5>EngineCore</h5><p>The process that owns the scheduler, the key/value (KV) cache manager and the executor. It loops schedule → execute → update; the front end talks to it over ZMQ.</p><p class="tip-more"><a href="../arch-overview-tutorial/arch-overview-tutorial.html#the-processes-and-who-does-what">More ›</a></p></template></span>'s CPU work is on the critical path: if it is not done when the GPU finishes, the GPU waits. The rest is moved out of the EngineCore's way.</p>
+<table class="ov-tab">
+  <tr><th>work</th><th>where it runs</th><th>how it is hidden</th></tr>
+  <tr><td>HTTP, chat templates, tokenizing</td><td>API server process</td><td>another process (and other CPU cores)</td></tr>
+  <tr><td>detokenizing, stop strings, streaming</td><td>API server process</td><td>another process</td></tr>
+  <tr><td>planning the batch (<code>schedule()</code>)</td><td>EngineCore</td><td>async scheduling: during the previous step (§3)</td></tr>
+  <tr><td>grammar compile</td><td>EngineCore thread pool</td><td>off the step loop; the request waits, not the batch (§4)</td></tr>
+  <tr><td><span class="tip">grammar bitmask<template><h5>Grammar bitmask</h5><p>For structured output (a JSON schema, a regex), one bit per vocabulary token: allowed or not. Disallowed logits are set to −∞ before sampling.</p><p class="tip-more"><a href="#structured-output">More ›</a></p></template></span></td><td>EngineCore</td><td>during the forward pass (§2)</td></tr>
+  <tr><td>applying outputs (<code>update_from_output()</code>)</td><td>EngineCore</td><td>async scheduling (§3)</td></tr>
+  <tr><td>building input tensors</td><td>GPU kernels in the worker</td><td>it is GPU work, queued behind the previous step (§6)</td></tr>
+</table>
+<div class="example" data-label="Example · why it matters (rough, H100, Llama-3-8B)">
+  <p>A decode step of 64 requests runs in about 5 ms on the GPU. Planning, masks and the output update can take 1–3 ms of Python on the CPU. Run serially, the GPU idles 20–40% of the time. Overlapped, the CPU work disappears behind the next forward pass.</p>
+</div>
+
+<!-- ═════════════════════ 2 ═════════════════════ -->
+<h2 id="sync-loop">The synchronous loop: overlap inside one step</h2>
+<p class="lead">Even the simple loop overlaps a little. <code>execute_model()</code> is sent without waiting, the CPU builds the grammar bitmask while the forward pass runs, and only then sends <code>sample_tokens()</code>. But the CPU plans and updates while the GPU idles.</p>
+<figure class="tl-fig"><svg viewBox="0 0 1000 420" class="tl-svg" role="img" aria-label="Three timelines. In the synchronous loop the GPU idles while the CPU schedules and updates. In the async loop the CPU schedules the next step while the GPU runs, so the GPU runs back to back. With a structured-output request, sampling of step N+1 waits for the grammar to see step N's token, but the forward pass already runs, so the wait is usually hidden.">
+<text x="20" y="24" class="t-title">1 · synchronous loop: EngineCore.step()</text><text x="20" y="54" class="t-lane">CPU</text><text x="20" y="88" class="t-lane">GPU</text><rect x="80" y="36" width="62" height="26" rx="4" class="cpu"/><text x="112" y="54" class="t-box" text-anchor="middle">plan N</text><rect x="144" y="36" width="38" height="26" rx="4" class="cpu"/><text x="164" y="54" class="t-box" text-anchor="middle">mask</text><rect x="184" y="36" width="198" height="26" rx="4" class="wait"/><text x="284" y="54" class="t-box" text-anchor="middle">wait</text><rect x="384" y="36" width="62" height="26" rx="4" class="cpu"/><text x="416" y="54" class="t-box" text-anchor="middle">upd N</text><rect x="448" y="36" width="62" height="26" rx="4" class="cpu"/><text x="480" y="54" class="t-box" text-anchor="middle">plan+1</text><rect x="512" y="36" width="38" height="26" rx="4" class="cpu"/><text x="532" y="54" class="t-box" text-anchor="middle">mask</text><rect x="552" y="36" width="198" height="26" rx="4" class="wait"/><text x="652" y="54" class="t-box" text-anchor="middle">wait</text><rect x="752" y="36" width="62" height="26" rx="4" class="cpu"/><text x="784" y="54" class="t-box" text-anchor="middle">update</text><rect x="80" y="70" width="62" height="26" rx="4" class="idle"/><text x="112" y="88" class="t-box" text-anchor="middle">idle</text><rect x="144" y="70" width="198" height="26" rx="4" class="gpu"/><text x="244" y="88" class="t-box" text-anchor="middle">forward N</text><rect x="344" y="70" width="38" height="26" rx="4" class="gpu"/><text x="364" y="88" class="t-box" text-anchor="middle">sample</text><rect x="384" y="70" width="126" height="26" rx="4" class="idle"/><text x="448" y="88" class="t-box" text-anchor="middle">idle</text><rect x="512" y="70" width="198" height="26" rx="4" class="gpu"/><text x="612" y="88" class="t-box" text-anchor="middle">forward N+1</text><rect x="712" y="70" width="38" height="26" rx="4" class="gpu"/><text x="732" y="88" class="t-box" text-anchor="middle">sample</text><rect x="752" y="70" width="62" height="26" rx="4" class="idle"/><text x="784" y="88" class="t-box" text-anchor="middle">idle</text>
+<text x="20" y="150" class="t-title">2 · async scheduling: step_with_batch_queue()</text><text x="20" y="180" class="t-lane">CPU</text><text x="20" y="214" class="t-lane">GPU</text><rect x="80" y="162" width="62" height="26" rx="4" class="cpu"/><text x="112" y="180" class="t-box" text-anchor="middle">plan N</text><rect x="144" y="162" width="38" height="26" rx="4" class="cpu"/><text x="164" y="180" class="t-box" text-anchor="middle">mask</text><rect x="184" y="162" width="62" height="26" rx="4" class="cpu"/><text x="216" y="180" class="t-box" text-anchor="middle">plan+1</text><rect x="248" y="162" width="38" height="26" rx="4" class="cpu"/><text x="268" y="180" class="t-box" text-anchor="middle">mask</text><rect x="288" y="162" width="94" height="26" rx="4" class="wait"/><text x="336" y="180" class="t-box" text-anchor="middle">wait N</text><rect x="384" y="162" width="62" height="26" rx="4" class="cpu"/><text x="416" y="180" class="t-box" text-anchor="middle">upd N</text><rect x="448" y="162" width="62" height="26" rx="4" class="cpu"/><text x="480" y="180" class="t-box" text-anchor="middle">plan+2</text><rect x="512" y="162" width="38" height="26" rx="4" class="cpu"/><text x="532" y="180" class="t-box" text-anchor="middle">mask</text><rect x="552" y="162" width="70" height="26" rx="4" class="wait"/><text x="588" y="180" class="t-box" text-anchor="middle">wait</text><rect x="80" y="196" width="62" height="26" rx="4" class="idle"/><text x="112" y="214" class="t-box" text-anchor="middle">idle</text><rect x="144" y="196" width="198" height="26" rx="4" class="gpu"/><text x="244" y="214" class="t-box" text-anchor="middle">forward N</text><rect x="344" y="196" width="38" height="26" rx="4" class="gpu"/><text x="364" y="214" class="t-box" text-anchor="middle">sample</text><rect x="384" y="196" width="198" height="26" rx="4" class="gpu"/><text x="484" y="214" class="t-box" text-anchor="middle">forward N+1</text><rect x="584" y="196" width="38" height="26" rx="4" class="gpu"/><text x="604" y="214" class="t-box" text-anchor="middle">sample</text><rect x="624" y="196" width="190" height="26" rx="4" class="gpu"/><text x="720" y="214" class="t-box" text-anchor="middle">forward N+2</text>
+<text x="20" y="276" class="t-title">3 · async + a structured-output request: sampling of N+1 deferred</text><text x="20" y="306" class="t-lane">CPU</text><text x="20" y="340" class="t-lane">GPU</text><rect x="80" y="288" width="62" height="26" rx="4" class="cpu"/><text x="112" y="306" class="t-box" text-anchor="middle">plan N</text><rect x="144" y="288" width="38" height="26" rx="4" class="cpu"/><text x="164" y="306" class="t-box" text-anchor="middle">mask</text><rect x="184" y="288" width="62" height="26" rx="4" class="cpu"/><text x="216" y="306" class="t-box" text-anchor="middle">plan+1</text><rect x="248" y="288" width="134" height="26" rx="4" class="wait"/><text x="316" y="306" class="t-box" text-anchor="middle">wait N</text><rect x="384" y="288" width="62" height="26" rx="4" class="cpu"/><text x="416" y="306" class="t-box" text-anchor="middle">upd N</text><rect x="448" y="288" width="46" height="26" rx="4" class="cpu"/><text x="472" y="306" class="t-box" text-anchor="middle">mask</text><rect x="496" y="288" width="62" height="26" rx="4" class="cpu"/><text x="528" y="306" class="t-box" text-anchor="middle">plan+2</text><rect x="80" y="322" width="62" height="26" rx="4" class="idle"/><text x="112" y="340" class="t-box" text-anchor="middle">idle</text><rect x="144" y="322" width="198" height="26" rx="4" class="gpu"/><text x="244" y="340" class="t-box" text-anchor="middle">forward N</text><rect x="344" y="322" width="38" height="26" rx="4" class="gpu"/><text x="364" y="340" class="t-box" text-anchor="middle">sample</text><rect x="384" y="322" width="198" height="26" rx="4" class="gpu"/><text x="484" y="340" class="t-box" text-anchor="middle">forward N+1</text><rect x="584" y="322" width="38" height="26" rx="4" class="gpu"/><text x="604" y="340" class="t-box" text-anchor="middle">sample</text><rect x="624" y="322" width="190" height="26" rx="4" class="gpu"/><text x="720" y="340" class="t-box" text-anchor="middle">forward N+2</text>
+<text x="80" y="410" class="t-note">Not to scale. "mask" = the grammar bitmask; in row 3 it can only be built after update N has fed step N's token to the grammar.</text>
+</svg></figure>
+<p>Row 1 shows the gaps. The GPU waits while the CPU applies step N's tokens and plans step N + 1. Async scheduling (row 2) removes them.</p>
+<p><b>Code walk:</b> <a href="#ow-step">Appendix W1</a> follows <code>EngineCore.step()</code>.</p>
+
+<!-- ═════════════════════ 3 ═════════════════════ -->
+<h2 id="async">Async scheduling: plan ahead, keep the queue full</h2>
+<p class="lead">With async scheduling, the default, the engine keeps up to two steps in flight. It plans and sends step N + 1 before step N's tokens come back. The workers run them back to back, so the GPU never waits for the scheduler.</p>
+<p>The EngineCore holds a <b>batch queue</b> of steps sent but not yet finished. Its size is <code>max_concurrent_batches</code> = <span class="tip">PP<template><h5>PP (pipeline parallelism)</h5><p>Consecutive layers go to different GPUs (stages), and hidden states pass from stage to stage. Little communication, so it works across nodes.</p><p class="tip-more"><a href="distributed.html#pipeline-parallelism-layers-in-stages">More ›</a></p></template></span> size + <code>async_scheduling_depth</code> − 1, which is 1 + 2 − 1 = 2 without pipeline parallelism (<code>vllm/config/vllm.py:660</code>). Each call of <code>step_with_batch_queue()</code> does this:</p>
+<ol>
+  <li><b>Plan and send</b> a step if there is work (the queue always has room here).</li>
+  <li><b>If the queue still has room</b>, return without waiting.</li>
+  <li><b>If it is now full</b>, wait for the oldest step and apply its tokens.</li>
+</ol>
+<p>Planning ahead means the CPU does not know step N's tokens when it plans step N + 1. The scheduler counts them as <b>placeholders</b>, and the GPU feeds them in itself: last step's sampled token goes straight into the next step's <code>input_ids</code> (<a href="continuous-batching.html#two-steps-in-flight-async-scheduling">deep dive 1, §8</a>). Speculative drafts work the same way (<a href="speculative-decoding.html#async-drafts">deep dive 7, §7</a>).</p>
+<h3 id="queue-anim">The batch queue, loop by loop</h3>
+<p>With depth 2, the first call only fills the queue. Every later call plans one step and collects the oldest one, so the queue holds one or two steps.</p>
+<doc-anim id="ov-queue" caption="Press play: three calls of step_with_batch_queue() with no structured output. Oldest step on the right.">
+  <div data-step="Call 1: the queue is empty. Plan step N, send its forward pass and sampling call. The queue still has room, so return at once.">
+    <div class="tok-row"><span class="tok-label">queue</span><span class="tok new">N</span></div>
+    <div class="tok-row"><span class="tok-label">GPU</span><span class="tok acc">forward N</span></div>
+  </div>
+  <div data-step="Call 2: plan step N + 1 with placeholders for N's tokens and send it. The GPU will run it right after N.">
+    <div class="tok-row"><span class="tok-label">queue</span><span class="tok new">N+1</span><span class="tok">N</span></div>
+    <div class="tok-row"><span class="tok-label">GPU</span><span class="tok acc">forward N</span><span class="tok">N+1 queued</span></div>
+  </div>
+  <div data-step="Still call 2: the queue is now full, so wait for N, the oldest. update_from_output() appends N's tokens while the GPU runs N + 1.">
+    <div class="tok-row"><span class="tok-label">queue</span><span class="tok">N+1</span><span class="tok gone">N done</span></div>
+    <div class="tok-row"><span class="tok-label">GPU</span><span class="tok acc">forward N+1</span></div>
+  </div>
+  <div data-step="Call 3: plan and send N + 2, then wait for N + 1. From now on every call plans one step and collects one, and the GPU always has the next forward pass queued.">
+    <div class="tok-row"><span class="tok-label">queue</span><span class="tok new">N+2</span><span class="tok gone">N+1 done</span></div>
+    <div class="tok-row"><span class="tok-label">GPU</span><span class="tok acc">forward N+2</span></div>
+  </div>
+</doc-anim>
+<p><b>Code walks:</b> <a href="#ow-queue">Appendix W2</a> and <a href="#ow-queue2">W3</a> follow the batch queue.</p>
+
+<!-- ═════════════════════ 4 ═════════════════════ -->
+<h2 id="structured-output">Structured output: a grammar on the CPU, a mask on the GPU <span class="eli5-tag">ELI5</span></h2>
+<p class="lead">For structured output, every sampled token must keep the text valid for a grammar: a JSON schema, a regex, a choice list. Before each draw, the request's grammar marks which vocabulary tokens are allowed, and the GPU sets every other logit to −∞.</p>
+<details class="eli5"><summary>Like a form with only the valid keys lit</summary>
+  <p>Imagine typing a date into a form where, at each position, only the keys that can still give a valid date light up. After "2026-1" only 0, 1 and 2 are lit. The writer (the model) still chooses freely, but only among lit keys.</p>
+  <p>Where the picture stops being true: the "keys" are 128,256 tokens, many of them several characters long. The grammar must check every one at every step, so vLLM uses compiled grammars (xgrammar by default) that do this in microseconds.</p>
+</details>
+<p>Take request J with the schema <code>{"type": "object", "properties": {"city": {"type": "string"}}}</code>. It has produced <code>{"city": "</code> so far.</p>
+<div class="example" data-label="Example · J's bitmask row (6 of 128,256 tokens)">
+  <div class="tok-row"><span class="tok-label">allowed</span><span class="tok new">" Paris"</span><span class="tok new">" Lyon"</span><span class="tok new">"\""</span></div>
+  <div class="tok-row"><span class="tok-label">blocked → −∞</span><span class="tok gone">"}"</span><span class="tok gone">"{"</span><span class="tok gone">","</span></div>
+  <p>One bit per token: 128,256 bits = 4,008 int32 words per row. The GPU kernel reads the bits in blocks of 8,192 tokens and writes −∞ wherever a bit is 0.</p>
+  <p>Where a token's bit lives: token id 12,366 (an example id) is word 12,366 ÷ 32 = 386, bit 12,366 mod 32 = 14. The kernel's grid is one program per (row, block): 1 row × ⌈128,256 ÷ 8,192⌉ = 16 programs for J. Each program loads 8,192 ÷ 32 = 256 words, unpacks them to 8,192 bits, and stores −∞ where the bit is 0 (<code>vllm/v1/worker/gpu/structured_outputs.py:119-133</code>).</p>
+</div>
+<ol>
+  <li><b>Compile once, off the loop.</b> A new structured-output request starts in <code>WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR</code> while a thread pool compiles its grammar. The scheduler checks <code>done()</code> without blocking and admits the request when ready (bug 3).</li>
+  <li><b>Fill masks during the forward pass.</b> <code>get_grammar_bitmask()</code> asks each grammar to fill its row(s). Large batches fill rows in parallel threads (<code>vllm/v1/structured_output/__init__.py:387</code>).</li>
+  <li><b>Apply on the GPU.</b> The rows travel with the <code>sample_tokens()</code> call. The worker copies them on a side stream, and a kernel masks the <span class="tip">logits<template><h5>Logits</h5><p>One raw score per vocabulary entry for the next token: 128,256 numbers for Llama-3. Softmax turns them into probabilities; the sampler picks from them.</p><p class="tip-more"><a href="model-execution.html#logits-and-sampling">More ›</a></p></template></span> before sampling (<a href="sampling.html">deep dive 8</a>).</li>
+  <li><b>Advance when tokens return.</b> <code>update_from_output()</code> feeds each new token to its grammar (<code>accept_tokens()</code>).</li>
+</ol>
+<p>With <span class="tip">speculative decoding<template><h5>Speculative decoding</h5><p>A fast speculator (drafter) guesses the next few tokens; the model checks them all in one step and keeps the ones it agrees with. The output is unchanged, and a decode step can yield several tokens.</p><p class="tip-more"><a href="speculative-decoding.html#why-guessing-helps">More ›</a></p></template></span>, J needs one row per draft plus one. The manager accepts each draft into the grammar to mask the next position, then rolls back. Drafts that break the grammar are trimmed, or rejected during verification.</p>
+<p><b>Code walks:</b> <a href="#ow-mask">Appendix W4</a> fills J's row and <a href="#ow-apply">W5</a> applies it on the GPU.</p>
+
+<!-- ═════════════════════ 5 ═════════════════════ -->
+<h2 id="deferred">Structured output under async scheduling: defer only the draw</h2>
+<p class="lead">J's mask for step N + 1 depends on step N's token, which the CPU has not seen when it plans N + 1. vLLM still sends N + 1's forward pass at once, and delays only its sampling call until step N's tokens have advanced the grammar.</p>
+<p>The scheduler marks such a step with <code>pending_structured_output_tokens</code>. <code>step_with_batch_queue()</code> then stores it as the <b>deferred step</b>: forward pass sent, sampling not (row 3 of the timeline). After step N's output updates the grammar, the deferred step gets its bitmask and its sampling call.</p>
+<div class="why"><p><b>Why this is usually free.</b> The forward pass of N + 1 (milliseconds) runs while the CPU applies step N's tokens and fills the mask (sub-millisecond for one grammar). Sampling is queued before the forward pass ends, so the GPU does not wait. Only many grammar requests, or a slow grammar, would show a gap.</p></div>
+<p>Requests without a grammar are unaffected: the forward pass and the sampling of the whole batch still go together. Only a batch containing a pending grammar request takes the deferred path.</p>
+<doc-seq caption="Steps N and N + 1 with request J under async scheduling. Only the sampling call of N + 1 waits for the grammar.">
+<script type="text/plain">
+participants: core "EngineCore" so "Grammar (J)" w "Workers"
+core -> w : execute_model(N), sample_tokens(N + mask)
+core -> w : execute_model(N + 1)
+core -> core : deferred_step = N + 1
+w --> core : tokens of N
+core -> so : accept_tokens(J's token)
+core -> so : fill J's row for N + 1
+core -> w : sample_tokens(N + 1 + mask)
+w --> core : tokens of N + 1
+</script>
+</doc-seq>
+
+<!-- ═════════════════════ 6 ═════════════════════ -->
+<h2 id="no-sync">Moving data without stopping the GPU</h2>
+<p class="lead">A GPU kernel launch returns at once; the CPU only waits when it reads a GPU result. vLLM keeps such reads out of the step loop: inputs are built on the GPU, settings sit in host memory the GPU can read, and results come back on a side stream.</p>
+<table class="ov-tab">
+  <tr><th>technique</th><th>what it avoids</th><th>where</th></tr>
+  <tr><td><b>GPU-resident request state</b>: token ids, <span class="tip"><code>num_computed_tokens</code><template><h5>num_computed_tokens</h5><p>How many of a request's tokens already have their keys and values (K/V) in the cache. Each step the scheduler closes the gap to the tokens the request has: A at 12 of 13 gets 1.</p><p class="tip-more"><a href="continuous-batching.html#schedule-step-by-step">More ›</a></p></template></span>, last sampled token</td><td>rebuilding inputs on the CPU every step</td><td><code>vllm/v1/worker/gpu/states.py</code></td></tr>
+  <tr><td><b><code>UvaBackedTensor</code></b>: pinned host memory the GPU reads directly</td><td>a copy for small, rarely changed tables such as sampling settings</td><td><code>buffer_utils.py:146</code></td></tr>
+  <tr><td><b><code>StagedWriteTensor</code></b>: changes collected on the CPU, applied by one kernel</td><td>many small host-to-device copies</td><td><code>buffer_utils.py:169</code></td></tr>
+  <tr><td><b>CPU upper bounds</b> such as <code>seq_lens_cpu_upper_bound</code></td><td>reading exact lengths from the GPU when drafts may be rejected</td><td><code>model_runner.py:1640</code></td></tr>
+  <tr><td><b><code>AsyncOutput</code></b>: tokens copied on a side stream, waited for only when needed</td><td>the CPU waiting for sampling to finish</td><td><code>async_utils.py:117</code></td></tr>
+  <tr><td><b>CUDA graphs</b></td><td>hundreds of kernel launches from Python per step</td><td><a href="model-execution.html">deep dive 3</a></td></tr>
+</table>
+<p>A hidden sync is easy to add: one <code>.item()</code>, <code>.tolist()</code> or <code>.cpu()</code> on a GPU tensor makes the CPU wait for all queued GPU work. Set <code>VLLM_GPU_SYNC_CHECK=warn</code> or <code>error</code> to make PyTorch report every such sync (<code>vllm/utils/gpu_sync_debug.py</code>). Bug 6 was found this way.</p>
+<p><b>Code walk:</b> <a href="#ow-async">Appendix W6</a> follows <code>AsyncOutput</code>.</p>
+
+<!-- ═════════════════════ 7 (bugs) ═════════════════════ -->
+<h2 id="bugs">When overlap breaks: real bugs and their fixes</h2>
+<p class="lead">These bugs either made the step loop wait for something slow, or let the CPU and GPU disagree about what was ready.</p>
+<table class="ov-tab">
+  <tr><th>#</th><th>bug</th><th>fix</th></tr>
+  <tr><td>1</td><td>Pinning the bitmask killed the EngineCore</td><td><a href="https://github.com/vllm-project/vllm/pull/68764">#68764</a> · <a href="https://github.com/vllm-project/vllm/commit/ae8144bc1dde44e96be5b8ff3416874517a65efc">ae8144bc1d</a></td></tr>
+  <tr><td>2</td><td>A grammar request sampled from an unmasked row</td><td><a href="https://github.com/vllm-project/vllm/pull/54442">#54442</a> · <a href="https://github.com/vllm-project/vllm/commit/34c458d27f512bb888d92acced70163b013ed1a5">34c458d27f</a></td></tr>
+  <tr><td>3</td><td>Polling grammar compiles blocked every step</td><td><a href="https://github.com/vllm-project/vllm/pull/55931">#55931</a> · <a href="https://github.com/vllm-project/vllm/commit/9815732c16ca076c60b65fccd787167d6a9c5328">9815732c16</a></td></tr>
+  <tr><td>4</td><td>Deeply nested JSON schemas froze the API server</td><td><a href="https://github.com/vllm-project/vllm/pull/60036">#60036</a> · <a href="https://github.com/vllm-project/vllm/commit/5cd8a2626b7a1378930e27ffcafcd5f109193d4b">5cd8a2626b</a></td></tr>
+  <tr><td>5</td><td>Compiles ran on after their backend was freed</td><td><a href="https://github.com/vllm-project/vllm/pull/61047">#61047</a> · <a href="https://github.com/vllm-project/vllm/commit/314ab8cffd9b115198d50491c5f1c4a2112ad4a1">314ab8cffd</a></td></tr>
+  <tr><td>6</td><td>A hidden GPU↔CPU sync in an image encoder</td><td><a href="https://github.com/vllm-project/vllm/pull/70067">#70067</a> · <a href="https://github.com/vllm-project/vllm/commit/47c0f890d6086aa360dafa2c0e07f15e1f94ba87">47c0f890d6</a></td></tr>
+</table>
+<h3>1 · Pinning the bitmask killed the EngineCore</h3>
+<p><b>Symptom.</b> The first <code>json_schema</code> request crashed the EngineCore with a CUDA out-of-memory error. <b>Cause.</b> The bitmask buffer had been changed to pinned host memory. The EngineCore is a CPU process with no CUDA context; pinning created one, which can fail. <b>Fix</b> (<a href="https://github.com/vllm-project/vllm/pull/68764">#68764</a>, <a href="https://github.com/vllm-project/vllm/commit/ae8144bc1dde44e96be5b8ff3416874517a65efc">ae8144bc1d</a>): allocate it unpinned. The worker makes its own host-to-device copy (§4).</p>
+<h3>2 · A grammar request sampled from an unmasked row</h3>
+<p><b>Symptom.</b> Invalid JSON with speculative decoding plus async scheduling. <b>Cause.</b> Under async scheduling some drafts are −1 placeholders. The manager fills every row after a −1 with an allow-all mask, but the verifier could still accept a draft at such a row. <b>Fix</b> (<a href="https://github.com/vllm-project/vllm/pull/54442">#54442</a>, <a href="https://github.com/vllm-project/vllm/commit/34c458d27f512bb888d92acced70163b013ed1a5">34c458d27f</a>): tell the worker how many leading drafts the mask really covered, and reject the rest.</p>
+<h3>3 · Polling grammar compiles blocked every step</h3>
+<p><b>Symptom.</b> Slow steps with many structured-output requests waiting. <b>Cause.</b> The scheduler checked each pending compile with <code>future.result(timeout=0.0001)</code>, blocking 100 µs per request. With 473 waiting requests that was about 47 ms per step. A compile that raised <code>TimeoutError</code> also looked "still running" forever. <b>Fix</b> (<a href="https://github.com/vllm-project/vllm/pull/55931">#55931</a>, <a href="https://github.com/vllm-project/vllm/commit/9815732c16ca076c60b65fccd787167d6a9c5328">9815732c16</a>): check <code>done()</code> first; never block.</p>
+<h3>4 · Deeply nested JSON schemas froze the API server</h3>
+<p><b>Symptom.</b> One request made the server, including <code>/health</code>, unresponsive for seconds, or returned HTTP 500. <b>Cause.</b> Schema checks and conversion ran on the API server's event loop, with cost growing with size × depth². Past about 980 levels, recursion crashed. <b>Fix</b> (<a href="https://github.com/vllm-project/vllm/pull/60036">#60036</a>, <a href="https://github.com/vllm-project/vllm/commit/5cd8a2626b7a1378930e27ffcafcd5f109193d4b">5cd8a2626b</a>): reject schemas nested more than 64 levels with HTTP 400, before any work.</p>
+<h3>5 · Compiles ran on after their backend was freed</h3>
+<p><b>Symptom.</b> Crashes at shutdown or backend reset. <b>Cause.</b> A grammar compile still running in the thread pool could use an xgrammar compiler that had just been released. <b>Fix</b> (<a href="https://github.com/vllm-project/vllm/pull/61047">#61047</a>, <a href="https://github.com/vllm-project/vllm/commit/314ab8cffd9b115198d50491c5f1c4a2112ad4a1">314ab8cffd</a>): cancel queued compiles and wait for running ones before releasing the backend.</p>
+<h3>6 · A hidden GPU↔CPU sync in an image encoder</h3>
+<p><b>Symptom.</b> With <code>VLLM_GPU_SYNC_CHECK=error</code>, image requests to a DeepSeek-V4.1 vision model raised an error. <b>Cause.</b> A helper that assembles image spans read GPU values on the CPU, stalling the step. <b>Fix</b> (<a href="https://github.com/vllm-project/vllm/pull/70067">#70067</a>, <a href="https://github.com/vllm-project/vllm/commit/47c0f890d6086aa360dafa2c0e07f15e1f94ba87">47c0f890d6</a>): build the spans with GPU operations only.</p>
+
+<!-- ═════════════════════ 8 (code walks) ═════════════════════ -->
+<h2 id="appendix">Appendix: code walks, line by line</h2>
+<p class="lead">The walks follow steps N and N + 1 with request J, which writes JSON. Start with the call stack.</p>
+<doc-calls title="One step, CPU and GPU" caption="Tap a row to see its code.">
+<script type="text/plain">
+  EngineCore.step_with_batch_queue()               @ vllm/v1/engine/core.py:772            -- W2, W3
+    Scheduler.schedule()                           @ vllm/v1/core/sched/scheduler.py:732
+    Executor.execute_model(non_block=True)         @ vllm/v1/executor/abstract.py:291
+    Scheduler.get_grammar_bitmask()                @ vllm/v1/core/sched/scheduler.py:2368
+      StructuredOutputManager.grammar_bitmask()    @ vllm/v1/structured_output/__init__.py:353  -- W4
+    Executor.sample_tokens(grammar, non_block=True) @ vllm/v1/executor/abstract.py:311
+      StructuredOutputsWorker.apply_grammar_bitmask() @ vllm/v1/worker/gpu/structured_outputs.py:33  -- W5
+      AsyncOutput.__init__()                       @ vllm/v1/worker/gpu/async_utils.py:118  -- W6
+    Scheduler.update_from_output()                 @ vllm/v1/core/sched/scheduler.py:2392
+      StructuredOutputManager.accept_tokens()      @ vllm/v1/structured_output/__init__.py:485
+</script>
+</doc-calls>
+<h3 id="ow-step">W1 · The synchronous loop</h3>
+<doc-anim id="ow-step-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): EngineCore.step(): the synchronous loop, with one structured-output request J.">
+<doc-code src="vllm/v1/engine/core.py" lines="718-740"></doc-code>
+  <div data-line="718-719" data-step="Nothing to do: return."></div>
+  <div data-line="720" data-step="Plan step N on the CPU."><div class="walk-vars"><span class="tok acc">SchedulerOutput N</span></div></div>
+  <div data-line="723" data-step="Send the forward pass to the workers and return at once: the GPU starts now."><div class="walk-vars"><span class="tok acc">non_block=True</span></div></div>
+  <div data-line="724" data-step="While the GPU runs, fill J's grammar bitmask on the CPU. This work is hidden."><div class="walk-vars"><span class="tok acc">bitmask [1, 4008] int32</span></div></div>
+  <div data-line="725-726" data-step="Wait for the forward pass, handling new requests meanwhile if the engine supports it."></div>
+  <div data-line="727-728" data-step="Now sample, with the bitmask. A second, short GPU call."><div class="walk-vars"><span class="tok">sample_tokens(grammar)</span></div></div>
+  <div data-line="733" data-step="Apply aborts that arrived during the step."></div>
+  <div data-line="734-736" data-step="Append tokens, advance J's grammar, free finished requests. The GPU idles during this and the next plan."><div class="walk-vars"><span class="tok acc">GPU idle</span></div></div>
+</doc-anim>
+<h3 id="ow-queue">W2 · The batch queue: plan and send</h3>
+<doc-anim id="ow-queue-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): step_with_batch_queue(): plan the next step before the last one finishes.">
+<doc-code src="vllm/v1/engine/core.py" lines="798-841"></doc-code>
+  <div data-line="798-799" data-step="No step is deferred and there is work: plan another step right away."><div class="walk-vars"><span class="tok acc">plan N+1</span><span class="tok">queue [N]</span></div></div>
+  <div data-line="801-803" data-step="Send its forward pass. The GPU will run it right after step N."><div class="walk-vars"><span class="tok">non_block=True</span></div></div>
+  <div data-line="813" data-step="Can J's bitmask be built now? Only if the grammar has seen every token J produced so far."><div class="walk-vars"><span class="tok">pending tokens?</span></div></div>
+  <div data-line="814-819" data-step="Speculative decoding with grammar: fetch the drafts the bitmask must check."></div>
+  <div data-line="822-827" data-step="No pending tokens: build the bitmask and queue the sampling call too."><div class="walk-vars"><span class="tok acc">sample N+1 queued</span></div></div>
+  <div data-line="828-831" data-step="J still has a token in flight: keep the forward pass running, but defer sampling."><div class="walk-vars"><span class="tok acc">deferred_step N+1</span></div></div>
+  <div data-line="833-835" data-step="If nothing was deferred, put the step in the queue. A deferred step stays out of the queue until W3 releases it."><div class="walk-vars"><span class="tok">queue [N+1, N]</span></div></div>
+  <div data-line="836-841" data-step="Room left: return without waiting. With depth 2 only the first call returns here; later calls go on to W3."></div>
+</doc-anim>
+<h3 id="ow-queue2">W3 · The batch queue: collect and release</h3>
+<doc-anim id="ow-queue2-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): step_with_batch_queue(), second half: collect the oldest step, then release a deferred one.">
+<doc-code src="vllm/v1/engine/core.py" lines="854-899"></doc-code>
+  <div data-line="854-856" data-step="The queue is full: wait for the oldest step, N."><div class="walk-vars"><span class="tok acc">wait for N</span></div></div>
+  <div data-line="866-869" data-step="Update the scheduler with N's tokens. J's grammar now accepts its token from step N."><div class="walk-vars"><span class="tok acc">grammar advanced</span></div></div>
+  <div data-line="878-880" data-step="Is a step deferred, and does no step still in the queue share requests with it?"></div>
+  <div data-line="881-882" data-step="Release it."><div class="walk-vars"><span class="tok">deferred N+1</span></div></div>
+  <div data-line="885-892" data-step="Fetch drafts if speculative decoding needs grammar checks."></div>
+  <div data-line="895-897" data-step="Now J's bitmask can be built."><div class="walk-vars"><span class="tok acc">mask N+1</span></div></div>
+  <div data-line="898-899" data-step="Queue the sampling call. The forward pass of N+1 has been running all along."><div class="walk-vars"><span class="tok acc">sample N+1 queued</span></div></div>
+</doc-anim>
+<h3 id="ow-mask">W4 · Filling J's bitmask</h3>
+<doc-anim id="ow-mask-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): StructuredOutputManager.grammar_bitmask(): one row per position, filled by each grammar.">
+<doc-code src="vllm/v1/structured_output/__init__.py" lines="422-483"></doc-code>
+  <div data-line="422-425" data-step="J is the only grammar request. With no drafts its rows start at 0, one row per position."><div class="walk-vars"><span class="tok acc">J: row 0</span></div></div>
+  <div data-line="433-437" data-step="J has no drafts, so only its next position needs a mask."><div class="walk-vars"><span class="tok">tokens [−1]</span></div></div>
+  <div data-line="444-448" data-step="Mask the drafts plus one more position: the token after them."></div>
+  <div data-line="457-461" data-step="The grammar sets one bit per allowed token. J has written {&quot;city&quot;: &quot; so far, so string characters and a closing quote are allowed."><div class="walk-vars"><span class="tok acc">allowed: " Paris", " Lyon", "\""</span><span class="tok">blocked: "}", "{", ","</span></div></div>
+  <div data-line="462-463" data-step="A −1 is padding: nothing after it is constrained."></div>
+  <div data-line="464-470" data-step="With drafts, the grammar temporarily accepts each one to mask the next position…"><div class="walk-vars"><span class="tok">accept draft</span></div></div>
+  <div data-line="472-473" data-step="…then rolls back. The real advance happens only when tokens come back."><div class="walk-vars"><span class="tok">rollback</span></div></div>
+  <div data-line="475-483" data-step="Return the filled rows as a NumPy array: it crosses to the workers with the sampling call."><div class="walk-vars"><span class="tok acc">[1, 4008]</span></div></div>
+</doc-anim>
+<h3 id="ow-apply">W5 · Applying it on the GPU</h3>
+<doc-anim id="ow-apply-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): StructuredOutputsWorker.apply_grammar_bitmask(): copy on a side stream, then mask on the GPU.">
+<doc-code src="vllm/v1/worker/gpu/structured_outputs.py" lines="33-91"></doc-code>
+  <div data-line="40-41" data-step="No grammar requests in this step: nothing to do."></div>
+  <div data-line="43-47" data-step="Copy the bitmask to the GPU on a separate copy stream, so it does not wait behind the main stream's work."><div class="walk-vars"><span class="tok acc">H2D on copy_stream</span></div></div>
+  <div data-line="52-56" data-step="Map each bitmask row to its logits row: J is batch row 3."><div class="walk-vars"><span class="tok">mapping [3]</span></div></div>
+  <div data-line="59-65" data-step="Copy that mapping too, also asynchronously."></div>
+  <div data-line="68-70" data-step="The main stream waits for the copies, not the CPU. The CPU keeps going."><div class="walk-vars"><span class="tok acc">stream wait, no CPU sync</span></div></div>
+  <div data-line="75-89" data-step="One Triton kernel sets every blocked token's logit to −∞."><div class="walk-vars"><span class="tok acc">" }" → −∞</span></div></div>
+  <div data-line="90-91" data-step="The copy stream waits for the kernel before reusing its buffers."></div>
+</doc-anim>
+<h3 id="ow-async">W6 · Getting tokens back without waiting</h3>
+<doc-anim id="ow-async-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): AsyncOutput: start the device-to-host copy, return, and wait only when the CPU needs the tokens.">
+<doc-code src="vllm/v1/worker/gpu/async_utils.py" lines="147-203"></doc-code>
+  <div data-line="147-150" data-step="On the copy stream, after the main stream's sampling, copy the token ids into pinned host memory."><div class="walk-vars"><span class="tok acc">async copy</span></div></div>
+  <div data-line="151-155" data-step="Logprobs too, if requested."></div>
+  <div data-line="159" data-step="How many tokens each request produced (more than 1 with speculative decoding)."></div>
+  <div data-line="192-193" data-step="Later, when the engine asks for the output, wait for the copy event: a sleep, not a busy loop."><div class="walk-vars"><span class="tok acc">copy_event.synchronize()</span></div></div>
+  <div data-line="199-203" data-step="Turn the arrays into per-request token lists."><div class="walk-vars"><span class="tok">[[" Paris"], …]</span></div></div>
+</doc-anim>
+
+<!-- ═════════════════════ refs ═════════════════════ -->
+<h2>References</h2>
+<p class="lead">The grammar engines have their own papers; the scheduling behaviour comes from the code.</p>
+<ul>
+  <li>Dong et al., <a href="https://arxiv.org/abs/2411.15100">XGrammar: Flexible and Efficient Structured Generation Engine for Large Language Models</a> (2024): the default backend.</li>
+  <li>Willard and Louf, <a href="https://arxiv.org/abs/2307.09702">Efficient Guided Generation for Large Language Models</a> (2023): the Outlines approach.</li>
+  <li><a href="https://github.com/guidance-ai/llguidance">llguidance</a>: the <code>guidance</code> backend.</li>
+  <li>In this repo: <code>docs/features/structured_outputs.md</code>; NVIDIA's <a href="https://docs.nvidia.com/cuda/cuda-c-programming-guide/">CUDA programming guide</a> on streams and pinned memory.</li>
+  <li>The fixes in §7: <a href="https://github.com/vllm-project/vllm/pull/68764">#68764</a>, <a href="https://github.com/vllm-project/vllm/pull/54442">#54442</a>, <a href="https://github.com/vllm-project/vllm/pull/55931">#55931</a>, <a href="https://github.com/vllm-project/vllm/pull/60036">#60036</a>, <a href="https://github.com/vllm-project/vllm/pull/61047">#61047</a>, <a href="https://github.com/vllm-project/vllm/pull/70067">#70067</a>.</li>
+</ul>
+
+<!-- ═════════════════════ glossary ═════════════════════ -->
+<h2>Glossary</h2>
+<dl class="glossary">
+  <dt>critical path</dt><dd>Work the next GPU step cannot start without.</dd>
+  <dt>batch queue</dt><dd>The EngineCore's list of steps sent to the workers but not yet finished; at most <code>max_concurrent_batches</code>.</dd>
+  <dt>deferred step</dt><dd>A step whose forward pass is sent but whose sampling waits for a grammar update.</dd>
+  <dt>grammar bitmask</dt><dd>One bit per vocabulary token per position: allowed or not.</dd>
+  <dt>CUDA stream</dt><dd>An ordered queue of GPU work; work on different streams can overlap.</dd>
+  <dt>pinned memory</dt><dd>Host memory locked in place, so the GPU can copy from it (or read it) without the CPU's help.</dd>
+  <dt>GPU↔CPU sync</dt><dd>A point where the CPU waits for all queued GPU work, such as reading a GPU value.</dd>
+</dl>
+
+<!-- ═════════════════════ read the code ═════════════════════ -->
+<h2>Read the code</h2>
+<ol class="read-path">
+  <li><code>vllm/v1/engine/core.py:710</code> — <code>step()</code>; <code>:772</code> — <code>step_with_batch_queue()</code>.</li>
+  <li><code>vllm/v1/core/sched/async_scheduler.py:18</code> — placeholders for in-flight tokens.</li>
+  <li><code>vllm/v1/structured_output/__init__.py:52</code> — <code>StructuredOutputManager</code>; <code>backend_xgrammar.py</code> — the default grammar.</li>
+  <li><code>vllm/v1/worker/gpu/structured_outputs.py:33</code> — applying the mask.</li>
+  <li><code>vllm/v1/worker/gpu/async_utils.py:117</code> — <code>AsyncOutput</code>; <code>buffer_utils.py</code> — UVA and staged writes.</li>
+  <li><code>vllm/utils/gpu_sync_debug.py</code> — finding hidden syncs.</li>
+</ol>
+<p class="page-nav">← Previous: <a href="sampling.html">8 · Sampling</a> · Next: <a href="fusion-passes.html">10 · Compiler fusion passes</a> →</p>
+
+</main>
+</body>
+</html>

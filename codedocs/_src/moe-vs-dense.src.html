@@ -1,0 +1,464 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="code-base" content="https://github.com/vllm-project/vllm/blob/6d779a4ff1f8d1e5dd4c7990bb8c314f40b9cba5/">
+<title>MoE vs Dense Models in vLLM</title>
+<link rel="stylesheet" href="/home/wangh/.claude/skills/html-design/runtime/htmlplan.css">
+<link rel="stylesheet" href="/home/wangh/.claude/skills/html-design/runtime/htmldesign.css">
+<script src="/home/wangh/.claude/skills/html-design/runtime/htmlplan.js" defer></script>
+<script src="/home/wangh/.claude/skills/html-design/runtime/htmldesign.js" defer></script>
+<style>
+.st-tab td, .st-tab th { font-size: 14px; }
+.st-tab td.chg { background: var(--accent-soft); font-weight: 600; }
+</style>
+<body class="design">
+
+<header>
+  <p class="kicker">vLLM inference · deep dive 4 of 15</p>
+  <h1>MoE vs Dense Models in vLLM</h1>
+  <p class="dek">A mixture-of-experts model replaces each layer's one big MLP with many small "experts" and a router that picks a few per token. Everything else in vLLM — scheduling, the KV cache, attention, CUDA graphs — works the same. This page shows exactly what changes, with Qwen3-30B-A3B, Mixtral-8x7B and DeepSeek-V3 next to dense Llama-3-8B and Qwen3-8B.</p>
+  <p class="meta">Code as of <code>b2c69fecae</code> · part of <a href="vllm-inference.html">How vLLM Does Inference</a> · model numbers from the official configs and reports listed in the references</p>
+</header>
+
+<main>
+
+<div class="overview">
+  <h4>In one screen</h4>
+  <p>In a <b>dense</b> model every token goes through every weight of every layer. In an <b>MoE</b> model each token goes through only a few experts per layer, chosen by a small <span class="tip">router<template><h5>Router</h5><p>A small linear layer that scores every expert for each token. The top-k experts get the token, weighted by the renormalised softmax of their scores.</p><p class="tip-more"><a href="#mw-topk">More ›</a></p></template></span>. That changes three things for inference:</p>
+  <ol>
+    <li><b>Compute per token</b> follows the <i>active</i> parameters: Qwen3-30B-A3B computes like a 3.3B model (§2).</li>
+    <li><b>Memory</b> follows the <i>total</i> parameters: all 128 experts of every layer must be loaded, about 61 GB in <span class="tip">bf16<template><h5>bf16</h5><p>16-bit floating point with float32's exponent range: 2 bytes per number. Most models are served in it.</p></template></span> (§2).</li>
+    <li><b>The MLP step</b> becomes route → group tokens by expert → one grouped matrix multiply → weighted sum, all inside one fused op (§3). Big MoE models are also spread over GPUs by expert (§5).</li>
+  </ol>
+  <doc-flow id="cmp" caption="One layer of each kind. Attention is the same; only the feed-forward part differs.">
+<script type="text/plain">
+h     = hidden states / 8 tokens
+attn  = attention / same in both
+dense = dense MLP / every weight, every token
+router = router / 128 scores per token [accent]
+experts = 8 of 128 experts / per token [accent]
+sum   = weighted sum / back to hidden size
+| h     | attn    | .       |
+| dense | router  | experts |
+| .     | sum     | .       |
+h -> attn
+attn -> dense : dense
+attn -> router : MoE
+router -> experts : top-8
+experts -> sum
+</script>
+  </doc-flow>
+</div>
+
+<!-- ═════════════════════ 1 ═════════════════════ -->
+<h2 id="dense-and-moe-in-one-layer">Dense and MoE, in one layer <span class="eli5-tag">ELI5</span></h2>
+<p class="lead">A transformer layer is attention followed by a feed-forward network (MLP). An MoE model keeps attention as it is and replaces the one MLP with <i>E</i> smaller MLPs, the experts. A router scores all experts for each token, keeps the top <i>k</i>, and adds their outputs weighted by the scores.</p>
+<details class="eli5"><summary>Like a clinic with specialists</summary>
+  <p>A dense model is a clinic where every patient sees one general doctor who knows everything. An MoE model has a triage nurse (the router) who sends each patient to the 8 best-matching specialists out of 128 and combines their advice. The clinic must employ all 128 specialists, but each patient only takes up 8 of them.</p>
+  <p>Where the picture stops being true: the router is a tiny learned matrix, not a person, and every layer of the model has its own nurse and its own 128 specialists.</p>
+</details>
+<pre><code>dense MLP:  y = down( silu(gate(x)) * up(x) )                          one MLP, width 12288 (Qwen3-8B)
+
+MoE layer:  scores = softmax(router(x))                                 128 scores
+            top    = the 8 experts with the highest scores               renormalised to sum to 1
+            y      = Σ  score_e · down_e( silu(gate_e(x)) * up_e(x) )   8 small MLPs, width 768 each</code></pre>
+
+<!-- ═════════════════════ 2 ═════════════════════ -->
+<h2>The models side by side</h2>
+<p class="lead">The key numbers are total parameters, which set memory, and active parameters, which set compute per token. For an MoE model they differ by 5–18×. The KV cache depends only on the attention design, so an MoE model can even need <i>less</i> KV memory per token than a dense one.</p>
+<table>
+  <tr><th>Model</th><th>Type</th><th>Total / active params</th><th>Experts per MoE layer</th><th>Layers</th><th><span class="tip">KV heads<template><h5>KV head</h5><p>A key/value head. With grouped-query attention (GQA) there are fewer KV heads than query heads: Llama-3-8B stores 8 KV heads of 128 numbers per token per layer.</p></template></span> × head size</th><th>KV cache per token (bf16)</th><th>Weights (bf16)</th></tr>
+  <tr><td>Llama-3-8B</td><td>dense</td><td>8.0B / 8.0B</td><td>—</td><td>32</td><td>8 × 128</td><td>128 KiB</td><td>16 GB</td></tr>
+  <tr><td>Qwen3-8B</td><td>dense</td><td>8.2B / 8.2B</td><td>—</td><td>36</td><td>8 × 128</td><td>144 KiB</td><td>16.4 GB</td></tr>
+  <tr><td>Qwen3-30B-A3B</td><td>MoE</td><td>30.5B / 3.3B</td><td>128 routed, top-8, width 768</td><td>48</td><td>4 × 128</td><td>96 KiB</td><td>61 GB</td></tr>
+  <tr><td>Mixtral-8x7B</td><td>MoE</td><td>≈ 47B / ≈ 13B</td><td>8, top-2, width 14336</td><td>32</td><td>8 × 128</td><td>128 KiB</td><td>≈ 93 GB</td></tr>
+  <tr><td>DeepSeek-V3</td><td>MoE</td><td>671B / 37B</td><td>256 routed + 1 shared, top-8; first 3 layers dense</td><td>61</td><td><span class="tip">MLA<template><h5>MLA (multi-head latent attention)</h5><p>DeepSeek's attention: K and V are compressed into one small latent vector per token (512 + 64 numbers), so the key/value (KV) cache is far smaller. It has its own attention backends.</p></template></span>: a compressed latent instead of K/V heads</td><td>much smaller per token</td><td>released in <span class="tip">FP8<template><h5>FP8</h5><p>8-bit floating point, 1 byte per number. Weights, activations or the key/value (KV) cache can be stored in it, with a scale factor that keeps values in range.</p><p class="tip-more"><a href="quantization.html#fmt-fp8">More ›</a></p></template></span></td></tr>
+</table>
+<div class="example" data-label="Example · Qwen3-30B-A3B against Qwen3-8B, per layer and per token">
+  <ul>
+    <li>One expert is <code>3 × 2048 × 768 = 4.7 M</code> weights. A layer holds 128 of them: <b>604 M</b> weights, all in GPU memory.</li>
+    <li>A token uses 8 experts: <b>37.7 M</b> weights per layer. Qwen3-8B's dense MLP uses <b>151 M</b> per layer per token.</li>
+    <li>So per token, the MoE model does about a quarter of the MLP math of the dense 8B model, while storing four times as many MLP weights.</li>
+  </ul>
+</div>
+<div class="example" data-label="Example · where Qwen3-30B-A3B's 30.5B parameters are (48 layers, hidden 2048, vocabulary 151,936)">
+  <table>
+    <tr><th>part</th><th>size</th><th>stored</th><th>used per token</th></tr>
+    <tr><td>experts</td><td>48 × 128 × 3 × 2048 × 768</td><td>28.99B</td><td>48 × 8 experts: 1.81B</td></tr>
+    <tr><td>attention (q 4096, k and v 512 each, o)</td><td>48 × 18.9M</td><td>0.91B</td><td>0.91B</td></tr>
+    <tr><td>routers</td><td>48 × 2048 × 128</td><td>0.01B</td><td>0.01B</td></tr>
+    <tr><td>embedding + lm_head (not tied)</td><td>2 × 151,936 × 2048</td><td>0.62B</td><td>0.62B</td></tr>
+    <tr><td><b>total</b></td><td></td><td><b>30.5B</b></td><td><b>3.35B</b></td></tr>
+  </table>
+  <p>The experts are 95% of the stored weights but only 54% of the weights a token uses. Norms are left out; they are a few hundred thousand values.</p>
+</div>
+
+<!-- ═════════════════════ 3 ═════════════════════ -->
+<h2>One MoE layer in vLLM, step by step</h2>
+<p class="lead">vLLM runs the whole MoE block as one fused operation, <code>FusedMoE</code>. It computes the router scores and picks each token's top-<i>k</i>. Then it sorts the (token, expert) pairs by expert, runs every expert's MLP on its tokens with one grouped matrix multiply, and adds the results back per token.</p>
+<doc-code src="vllm/model_executor/models/qwen3_moe.py" lines="210-224" caption="Qwen3MoeSparseMoeBlock: the router (gate) and the experts are handed to one FusedMoE layer.">
+  <doc-pin line="213" tone="info" title="128 experts">config.num_experts</doc-pin>
+  <doc-pin line="214" tone="info" title="top-8">config.num_experts_per_tok</doc-pin>
+  <doc-pin line="216" tone="info" title="Expert width 768">moe_intermediate_size</doc-pin>
+</doc-code>
+<doc-code src="vllm/model_executor/models/qwen3_moe.py" lines="226-239" caption="forward(): the dense model's MLP call becomes one call to the experts.">
+  <doc-pin line="237" tone="info" title="All of it">routing, grouping, <span class="tip">GEMMs<template><h5>GEMM</h5><p>General matrix multiply, C = A × B. Every linear layer is one: Llama-3-8B's <code>qkv_proj</code> is [tokens, 4096] × [4096, 6144].</p></template></span>, sum</doc-pin>
+</doc-code>
+
+<doc-anim id="route" caption="Press play: a toy MoE layer with 8 experts and top-2 (Mixtral-style), for a batch of 4 tokens. Real layers do the same with 128 experts and top-8.">
+  <div data-step="Router: one small matrix multiply gives each token a score for every expert: [4 tokens, 8 experts].">
+    <table class="st-tab"><tr><th></th><th>e0</th><th>e1</th><th>e2</th><th>e3</th><th>e4</th><th>e5</th><th>e6</th><th>e7</th></tr>
+      <tr><td>t0</td><td>0.1</td><td>0.4</td><td>−0.3</td><td>2.0</td><td>0.2</td><td>1.5</td><td>−1.0</td><td>0.0</td></tr>
+      <tr><td>t1</td><td>0.3</td><td>1.8</td><td>0.0</td><td>1.2</td><td>−0.5</td><td>0.1</td><td>0.4</td><td>−0.2</td></tr>
+      <tr><td>t2</td><td>−0.4</td><td>0.2</td><td>0.5</td><td>0.0</td><td>0.3</td><td>1.1</td><td>−0.1</td><td>1.9</td></tr>
+      <tr><td>t3</td><td>0.0</td><td>1.6</td><td>−0.2</td><td>1.4</td><td>0.1</td><td>−0.3</td><td>0.6</td><td>0.2</td></tr></table>
+  </div>
+  <div data-step="Softmax per token, keep the top 2, renormalise them to sum to 1. t0: e3 0.415 and e5 0.252 become weights 0.622 and 0.378.">
+    <table class="st-tab"><tr><th></th><th>top-2 experts</th><th>softmax</th><th>weights</th></tr>
+      <tr><td>t0</td><td class="chg">e3, e5</td><td>0.415, 0.252</td><td>0.622, 0.378</td></tr>
+      <tr><td>t1</td><td class="chg">e1, e3</td><td>0.384, 0.211</td><td>0.646, 0.354</td></tr>
+      <tr><td>t2</td><td class="chg">e7, e5</td><td>0.406, 0.182</td><td>0.690, 0.310</td></tr>
+      <tr><td>t3</td><td class="chg">e1, e3</td><td>0.315, 0.258</td><td>0.550, 0.450</td></tr></table>
+    <p class="frame-note"><code>fused_topk()</code>, <code>vllm/model_executor/layers/fused_moe/router/fused_topk_router.py:160</code></p>
+  </div>
+  <div data-step="Group by expert: the 8 (token, expert) pairs are sorted so each expert's tokens sit together. Experts 0, 2, 4 and 6 get no tokens and are skipped.">
+    <div class="blocks"><div class="blk used"><b>e1</b>t1 t3</div><div class="blk used"><b>e3</b>t0 t1 t3</div><div class="blk used"><b>e5</b>t0 t2</div><div class="blk used"><b>e7</b>t2</div><div class="blk free"><b>e0 e2 e4 e6</b>idle</div></div>
+    <p class="frame-note"><code>moe_align_block_size()</code> also pads each group to the GEMM tile size</p>
+  </div>
+  <div data-step="Grouped GEMM: one kernel launch computes every expert's MLP on its own tokens, gate_up then SiLU·mul then down.">
+    <div class="tok-row"><span class="tok-label">e1</span><span class="tok acc">MLP₁(t1), MLP₁(t3)</span></div>
+    <div class="tok-row"><span class="tok-label">e3</span><span class="tok acc">MLP₃(t0), MLP₃(t1), MLP₃(t3)</span></div>
+    <div class="tok-row"><span class="tok-label">e5 · e7</span><span class="tok acc">MLP₅(t0), MLP₅(t2) · MLP₇(t2)</span></div>
+    <p class="frame-note"><code>fused_experts_impl()</code>, <code>vllm/model_executor/layers/fused_moe/fused_moe.py:1883</code></p>
+  </div>
+  <div data-step="Combine: each token's output is the weighted sum of its experts' outputs, back in the original token order.">
+    <div class="tok-row"><span class="tok-label">t0</span><span class="tok new">0.622·MLP₃(t0) + 0.378·MLP₅(t0)</span></div>
+    <div class="tok-row"><span class="tok-label">t2</span><span class="tok new">0.690·MLP₇(t2) + 0.310·MLP₅(t2)</span></div>
+    <p class="frame-note"><code>moe_sum</code> · the result is added to the residual like a dense MLP's</p>
+  </div>
+</doc-anim>
+
+<h3>The same step for Qwen3-30B-A3B, with real shapes</h3>
+<table>
+  <tr><th>Step</th><th>Shape for 8 tokens</th></tr>
+  <tr><td><span class="tip">hidden states<template><h5>Hidden state</h5><p>The vector that carries one token through the layers: 4,096 numbers for Llama-3-8B. Each layer reads it and adds its result back.</p><p class="tip-more"><a href="model-execution.html#hidden-states-and-the-kv-cache-across-the-layers">More ›</a></p></template></span> in</td><td><code>[8, 2048]</code></td></tr>
+  <tr><td>router (<code>GateLinear</code>)</td><td><code>[8, 2048] · [2048, 128] → [8, 128]</code></td></tr>
+  <tr><td>top-8 ids and weights</td><td><code>[8, 8]</code> each: 64 (token, expert) pairs</td></tr>
+  <tr><td>expert weights, gate+up fused (<code>w13</code>)</td><td><code>[128, 1536, 2048]</code></td></tr>
+  <tr><td>expert weights, down (<code>w2</code>)</td><td><code>[128, 2048, 768]</code></td></tr>
+  <tr><td>per pair: gate_up → <span class="tip">SiLU<template><h5>SiLU</h5><p>The activation x · sigmoid(x). Llama's MLP (multilayer perceptron) computes SiLU(gate) × up before its down projection.</p></template></span>·mul → down</td><td><code>2048 → 1536 → 768 → 2048</code></td></tr>
+  <tr><td>weighted sum per token</td><td><code>[8, 2048]</code></td></tr>
+</table>
+<div class="why"><ul>
+  <li><b>Why sort tokens by expert?</b> A matrix multiply is fast only on a block of rows that share one weight matrix. Grouping turns 64 scattered (token, expert) pairs into a few dense blocks, one per expert.</li>
+  <li><b>Why one fused op?</b> <code>moe_forward</code> is a single <span class="tip">custom op<template><h5>Custom op</h5><p>A function registered with PyTorch as one opaque operation. torch.compile does not look inside, so vLLM wraps attention, the key/value (KV) cache write and the mixture-of-experts (MoE) layers as custom ops and cuts graphs there.</p><p class="tip-more"><a href="model-execution.html#ew-ops">More ›</a></p></template></span> (<code>vllm/model_executor/layers/fused_moe/runner/moe_runner.py:212</code>). It is not one of the graph split points, so it sits <i>inside</i> the piecewise <span class="tip">CUDA graphs<template><h5>CUDA graph</h5><p>A recording of a fixed sequence of GPU kernel launches with fixed shapes and memory addresses. Replaying it costs one launch instead of hundreds, which matters for small decode steps.</p><p class="tip-more"><a href="model-execution.html#capture-once-replay-every-step">More ›</a></p></template></span>; to <span class="tip"><code>torch.compile</code><template><h5>torch.compile</h5><p>PyTorch's compiler. It traces the model into a graph, fuses small operations and generates Triton kernels. vLLM compiles once at start-up and cuts the graph at attention.</p><p class="tip-more"><a href="model-execution.html#how-torch-compile-cuts-the-model-into-pieces">More ›</a></p></template></span> it is one opaque call.</li>
+  <li><b>Many kernel back ends:</b> <span class="tip">Triton<template><h5>Triton</h5><p>A Python-like language for writing GPU kernels. Many of vLLM's small kernels are written in it: input preparation, sampling, the <code>TRITON_ATTN</code> attention backend.</p></template></span>, <span class="tip">CUTLASS<template><h5>CUTLASS</h5><p>NVIDIA's C++ template library for GEMM and attention kernels.</p></template></span>, DeepGEMM, <span class="tip">FlashInfer<template><h5>FlashInfer</h5><p>A library of attention and sampling kernels, and one of vLLM's attention backends (<code>--attention-backend FLASHINFER</code>).</p></template></span>, <span class="tip">Marlin<template><h5>Marlin</h5><p>A mixed-input GEMM kernel: 4- or 8-bit weights expanded to bf16 or fp16 on the fly. Built for Ampere, runs from SM75 (compute capability 7.5, Turing); vLLM's default W4A16 (4-bit weights, 16-bit activations) kernel on GPUs other than Hopper, and its W8A16 (8-bit weights, 16-bit activations) path for FP8 (8-bit floating point) on an A100.</p><p class="tip-more"><a href="quantization.html#int4-kernels">More ›</a></p></template></span> for quantized experts and more live in <code>vllm/model_executor/layers/fused_moe/experts/</code>; the modular-kernel design picks one (<code>docs/design/fused_moe_modular_kernel.md</code>).</li>
+</ul></div>
+
+<p><b>Code walks:</b> <a href="#mw-block">Appendix M1</a> and <a href="#mw-runner">M2</a> enter the MoE layer, <a href="#mw-topk">M3</a> routes, <a href="#mw-align">M4</a> groups and <a href="#mw-experts">M5</a> runs the experts, line by line.</p>
+<!-- ═════════════════════ 4 ═════════════════════ -->
+<h2>What it means for speed, memory and cost</h2>
+<p class="lead">An MoE model is cheap in compute but expensive in memory. At small batch sizes it reads only the experts its few tokens need, so it is fast. At large batch sizes nearly every expert is needed every step. Then it reads almost all its weights, like a dense model of its total size, while still computing like a small one.</p>
+<table>
+  <tr><th><span class="tip">Decode<template><h5>Decode</h5><p>Generating one new token per request per step, attending to all the request's cached keys and values (K/V).</p><p class="tip-more"><a href="continuous-batching.html#prefill-decode">More ›</a></p></template></span> batch (tokens)</th><th>Distinct experts used per layer, Qwen3-30B-A3B</th><th>Share of expert weights read</th></tr>
+  <tr><td>1</td><td>8</td><td>6%</td></tr>
+  <tr><td>8</td><td>≈ 52</td><td>40%</td></tr>
+  <tr><td>16</td><td>≈ 82</td><td>64%</td></tr>
+  <tr><td>32</td><td>≈ 112</td><td>87%</td></tr>
+  <tr><td>64</td><td>≈ 126</td><td>98%</td></tr>
+</table>
+<p>The table assumes every expert is equally likely: <code>128 × (1 − (1 − 8/128)<sup>B</sup>)</code>. Real routing is uneven, so some experts are "hot" — which is why vLLM can rebalance experts across GPUs (<span class="tip">EPLB<template><h5>EPLB (expert-parallel load balancer)</h5><p>Counts the tokens each expert receives and periodically moves or copies hot experts, so every GPU does similar work.</p><p class="tip-more"><a href="distributed-vllm.html#eplb-moving-hot-experts">More ›</a></p></template></span>, <code>vllm/distributed/eplb/</code>).</p>
+<table>
+  <tr><th></th><th>Dense (Qwen3-8B)</th><th>MoE (Qwen3-30B-A3B)</th></tr>
+  <tr><td>GPU memory for weights</td><td>16.4 GB: fits one 24 GB GPU</td><td>61 GB: needs an 80 GB GPU, or FP8 (about 31 GB), or several GPUs</td></tr>
+  <tr><td>single-user decode speed</td><td>reads all 8.2B weights per token</td><td>reads about 3.3B weights per token: faster</td></tr>
+  <tr><td>large-batch serving</td><td>compute grows with 8.2B per token</td><td>compute grows with only 3.3B per token; memory traffic close to the full 30.5B</td></tr>
+  <tr><td>KV cache per token</td><td>144 KiB</td><td>96 KiB (4 KV heads, but 48 layers)</td></tr>
+  <tr><td>quality</td><td>an 8B model</td><td>trained as a 30B model; usually better than the dense 8B</td></tr>
+</table>
+<div class="why"><ul>
+  <li><b>Cost:</b> per generated token, MoE gives the quality of a big model for the compute of a small one. The price is the memory to hold all experts and, for very large models, communication between GPUs.</li>
+  <li><b>Accuracy:</b> MoE itself does not lose accuracy at inference; the router is part of the trained model. Quantizing experts to save memory (FP8, INT4 via <code>moe_wna16</code>, <code>experts_int8</code>) is a separate trade-off.</li>
+</ul></div>
+
+<!-- ═════════════════════ 5 ═════════════════════ -->
+<h2>Spreading experts over GPUs</h2>
+<p class="lead">A dense layer is split across GPUs by slicing every matrix (<span class="tip">tensor parallelism<template><h5>TP (tensor parallelism)</h5><p>Every layer's weights are split across GPUs; each GPU computes a slice, and an all-reduce adds the partial results. It needs fast links such as NVLink.</p><p class="tip-more"><a href="distributed.html#tensor-parallelism-slicing-every-layer">More ›</a></p></template></span>). An MoE layer can be split that way too, or by giving each GPU whole experts (<span class="tip">expert parallelism<template><h5>EP (expert parallelism)</h5><p>A mixture-of-experts (MoE) layer's experts are spread over GPUs, and tokens travel to their experts' GPUs by all-to-all.</p><p class="tip-more"><a href="distributed.html#expert-parallelism-for-moe-models">More ›</a></p></template></span>). With expert parallelism each token is sent to the GPUs that hold its experts and the results are sent back, with an <span class="tip">all-to-all<template><h5>All-to-all</h5><p>Every rank sends a different piece to every other rank. Expert parallelism (EP) uses it to send tokens to their experts and back.</p></template></span> exchange in each MoE layer.</p>
+<table>
+  <tr><th></th><th>Tensor parallel MoE (default)</th><th>Expert parallel (<code>--enable-expert-parallel</code>)</th></tr>
+  <tr><td>what a GPU holds, 4 GPUs</td><td>a quarter of every expert's width (768 / 4 = 192)</td><td>32 whole experts out of 128</td></tr>
+  <tr><td>communication per MoE layer</td><td>one <span class="tip">all-reduce<template><h5>All-reduce</h5><p>Every rank contributes a tensor and every rank gets the sum. Tensor parallelism (TP) needs one after <code>o_proj</code> and one after <code>down_proj</code> in every layer.</p><p class="tip-more"><a href="distributed.html#how-an-all-reduce-actually-runs-the-ring">More ›</a></p></template></span> of the output</td><td>all-to-all dispatch, then all-to-all combine</td></tr>
+  <tr><td>good for</td><td>a few large experts (Mixtral)</td><td>many small experts (Qwen3, DeepSeek), many GPUs</td></tr>
+</table>
+<doc-flow id="ep" caption="Expert parallelism over 4 GPUs: tokens go to the GPU that owns their expert and come back for the weighted sum.">
+<script type="text/plain">
+tok    = tokens on each GPU / after attention
+router = router / top-8 experts per token
+disp   = all-to-all dispatch / token → expert's GPU [accent]
+g0     = GPU 0 / experts 0–31
+g3     = GPU 3 / experts 96–127
+comb   = all-to-all combine / outputs → token's GPU [accent]
+sum    = weighted sum / per token
+| tok  | router | disp |
+| g0   | .      | g3   |
+| sum  | comb   | .    |
+tok -> router
+router -> disp
+disp -> g0
+disp -> g3
+g0 -> comb
+g3 -> comb
+comb -> sum
+</script>
+</doc-flow>
+<h3 id="ep-worked">A worked dispatch: the toy router on 4 GPUs</h3>
+<p>Take the 4 tokens and 8 experts of §3, with 2 experts per GPU: GPU 0 holds e0–e1, GPU 1 e2–e3, GPU 2 e4–e5, GPU 3 e6–e7. With <span class="tip">data-parallel<template><h5>DP (data parallelism)</h5><p>Several full copies of the model (replicas), each serving different requests.</p><p class="tip-more"><a href="distributed.html#data-parallelism-more-copies">More ›</a></p></template></span> attention each token starts on its own GPU, t<i>i</i> on GPU <i>i</i>.</p>
+<table>
+  <tr><th>token, home GPU</th><th>top-2 experts</th><th>sent to</th><th>copies that cross GPUs</th></tr>
+  <tr><td>t0, GPU 0</td><td>e3, e5</td><td>GPU 1, GPU 2</td><td>2</td></tr>
+  <tr><td>t1, GPU 1</td><td>e1, e3</td><td>GPU 0, GPU 1 (stays)</td><td>1</td></tr>
+  <tr><td>t2, GPU 2</td><td>e7, e5</td><td>GPU 3, GPU 2 (stays)</td><td>1</td></tr>
+  <tr><td>t3, GPU 3</td><td>e1, e3</td><td>GPU 0, GPU 1</td><td>2</td></tr>
+</table>
+<p>After dispatch, GPU 0 holds t1 and t3 for e1, and GPU 1 holds t0, t1 and t3 for e3. GPU 2 holds t0 and t2 for e5, and GPU 3 holds t2 for e7. Each GPU runs only its own experts. Then the combine all-to-all sends the 8 outputs home, where t0 adds 0.622 · e3 + 0.378 · e5 as in §3.</p>
+<p>Six of the 8 copies cross a GPU boundary, twice: the price of expert parallelism. In Qwen3-30B-A3B one copy is a 2048-value bf16 row, 4 KiB, and with top-8 most of a token's 8 copies leave its GPU.</p>
+
+<ul>
+  <li><b>DP attention + EP experts</b> is the common layout for DeepSeek-style models: each GPU runs attention for its own requests (data parallel), and the experts are shared across all GPUs (expert parallel). See <code>docs/serving/data_parallel_deployment.md</code>.</li>
+  <li><b>Lockstep:</b> because every MoE layer exchanges tokens between GPUs, all data-parallel <span class="tip">ranks<template><h5>Rank</h5><p>One process in a parallel job, numbered from 0. With tensor parallelism over 4 GPUs (TP = 4), ranks 0–3 each hold a quarter of every layer.</p><p class="tip-more"><a href="distributed.html#ranks-groups-and-collectives">More ›</a></p></template></span> must run a forward pass at the same time. A rank with no requests runs an empty "dummy" batch (<span class="tip"><code>execute_dummy_batch()</code><template><h5>Dummy batch</h5><p>A tiny fake forward pass that an idle data-parallel (DP) rank runs, so the collectives of the busy ranks still have a partner.</p><p class="tip-more"><a href="distributed-vllm.html#padding-every-rank-runs-the-same-batch-size">More ›</a></p></template></span>, <code>vllm/v1/engine/core.py:1921</code>).</li>
+  <li>The prepare/finalize stage of the modular MoE kernel does the dispatch and combine; the expert kernel in between is the same <span class="tip">grouped GEMM<template><h5>Grouped GEMM</h5><p>Many small matrix multiplies, one per expert, launched as one kernel. Each block of rows carries the id of the expert whose weights it uses.</p><p class="tip-more"><a href="#mw-experts">More ›</a></p></template></span> as on one GPU.</li>
+</ul>
+
+<!-- ═════════════════════ 6 (kernel choice) ═════════════════════ -->
+<h2 id="kernel-choice">Which kernel runs the experts</h2>
+<p class="lead">vLLM has dozens of MoE kernels: Triton, CUTLASS, DeepGEMM, FlashInfer, AITER, Marlin and more. Each MoE layer picks one once, at load time. An "oracle" for the layer's quantization scheme walks a priority list for the current GPU, and the first kernel that accepts the layer's configuration wins.</p>
+<doc-flow id="mk-flow" caption="Choosing and assembling the kernel for one MoE layer, at load time." dashed="first that says yes">
+<script type="text/plain">
+layer  = MoE layer / quant scheme, GPU, parallel config
+oracle = Oracle / fp8, nvfp4, unquantized, …
+prio   = Priority list / for this GPU
+check  = is_supported_config / device, activation, quant, EP
+kernel = FusedMoEKernel / prepare + experts + finalize [accent]
+| layer  | oracle | prio |
+| kernel | check  | .    |
+layer -> oracle
+oracle -> prio
+prio -> check : try in order
+check --> kernel
+</script>
+</doc-flow>
+<ol>
+  <li><b>One oracle per scheme</b> (<code>fused_moe/oracle/</code>): unquantized, FP8, INT8, <span class="tip">NVFP4<template><h5>NVFP4</h5><p>NVIDIA's 4-bit float: E2M1 values (2 exponent bits, 1 mantissa bit: 0, 0.5, 1, 1.5, 2, 3, 4, 6) in blocks of 16, each block with an E4M3 scale (8-bit float: 4 exponent, 3 mantissa bits), plus one FP32 (32-bit float) scale per tensor. About 4.5 bits per value; FP4 (4-bit floating point) tensor cores on Blackwell.</p><p class="tip-more"><a href="quantization.html#fmt-fp4">More ›</a></p></template></span>, <span class="tip">MXFP4<template><h5>MXFP4</h5><p>The Open Compute Project (OCP) Microscaling 4-bit float: E2M1 values (2 exponent bits, 1 mantissa bit) in blocks of 32, each with a power-of-two scale (E8M0: 8 exponent bits, no mantissa). gpt-oss ships in it.</p><p class="tip-more"><a href="quantization.html#fmt-fp4">More ›</a></p></template></span>, MXFP8, W4A8 and others. The quantization method of the layer calls its oracle.</li>
+  <li><b>Overrides first.</b> An explicit <code>--moe-backend</code> is honoured or fails loudly. Environment switches such as <code>VLLM_USE_DEEP_GEMM=0</code> remove backends from the list.</li>
+  <li><b>Then the priority list.</b> The oracle tries each backend in order. <code>is_supported_config()</code> checks the device, activation, quantization scheme, parallel setup and routing; the first "yes" wins, and the log names it.</li>
+  <li><b>Assemble the kernel.</b> The result is a <code>FusedMoEKernel</code>: a <b>prepare</b> step (quantize activations; with EP, the all-to-all dispatch), the <b>experts</b> step (grouped GEMMs), and a <b>finalize</b> step (weighted sum; with EP, the combine).</li>
+</ol>
+<table>
+  <tr><th>layer</th><th>GPU</th><th>priority (first that fits wins)</th></tr>
+  <tr><td>bf16, e.g. Qwen3-30B-A3B</td><td><span class="tip">H100<template><h5>H100</h5><p>NVIDIA Hopper data-center GPU: 80 GB of high-bandwidth memory (HBM) at 3.35 TB/s and about 990 TFLOPS of dense bf16.</p></template></span> (SM90)</td><td>FlashInfer CuTe-DSL → Triton → batched Triton → FlashInfer TRT-LLM → FlashInfer CUTLASS</td></tr>
+  <tr><td>bf16</td><td>B200 (SM100)</td><td>FlashInfer TRT-LLM → FlashInfer CUTLASS → Triton → batched Triton (CUTLASS moves last with DP)</td></tr>
+  <tr><td>FP8</td><td>NVIDIA</td><td>FlashInfer TRT-LLM → FlashInfer CUTLASS → DeepGEMM → vLLM CUTLASS → Triton → Marlin → batched variants (with special cases, for example Triton first for block FP8 with TP on Hopper)</td></tr>
+  <tr><td>any</td><td>ROCm</td><td>AITER first, then Triton</td></tr>
+</table>
+<p>The Triton path walked in §3 and M5 is the portable fallback: it runs whenever FlashInfer is missing or declines the configuration. <code>--moe-backend triton</code> forces it.</p>
+<p><b>Two activation formats.</b> With a plain or <span class="tip">all-gather<template><h5>All-gather</h5><p>Every rank contributes a slice, and every rank receives all slices joined together.</p></template></span> dispatch, tokens arrive as [tokens, hidden] (the <i>standard</i> format). Low-latency EP all-to-alls such as <span class="tip">DeepEP<template><h5>DeepEP</h5><p>DeepSeek's all-to-all kernels for expert parallelism (EP), with a high-throughput mode for prefill and a low-latency mode for decode.</p></template></span> deliver [experts, max tokens per expert, hidden] (the <i>batched</i> format), so the oracle picks a "batched" kernel. A prepare step and an experts step can only be paired if their formats match.</p>
+<div class="why"><p><b>Why choose at load time, per layer?</b> The best kernel depends on the GPU generation, the quantization, EP or TP, and the routing style, and those are fixed per layer. Choosing once keeps the forward pass free of dispatch logic. It also lets each backend reshuffle the weights into its own layout at load (<code>convert_to_kernel_format()</code>), once.</p></div>
+<p>Real bugs in this choice:</p>
+<ul>
+  <li><b>A kernel that claimed a GPU it could not run on</b> (<a href="https://github.com/vllm-project/vllm/pull/62275">#62275</a>, <a href="https://github.com/vllm-project/vllm/commit/c7a760751977e4e3396d586956d8767a9bc44a82">c7a7607519</a>). The CUTLASS FP4 experts class listed device family 110, so NVFP4 auto-selection picked it on Jetson AGX Thor and crashed in the <span class="tip">profile run<template><h5>Profile run</h5><p>One dummy forward pass with the largest batch at start-up. Its measured peak memory decides how much is left for the key/value (KV) cache.</p><p class="tip-more"><a href="startup.html#memory">More ›</a></p></template></span> instead of falling back to Marlin.</li>
+  <li><b>A forced backend applied to a layer it cannot serve</b> (<a href="https://github.com/vllm-project/vllm/pull/60219">#60219</a>, <a href="https://github.com/vllm-project/vllm/commit/183625d4f9f49968218ffbe43242877ead72d569">183625d4f9</a>). With <code>--moe-backend marlin</code>, a bf16 <span class="tip">MTP<template><h5>MTP (multi-token prediction)</h5><p>Extra layers trained with the model to predict tokens further ahead (DeepSeek-V3, Qwen3-Next, GLM). vLLM uses them as a built-in speculator.</p><p class="tip-more"><a href="speculative-decoding.html#proposing">More ›</a></p></template></span> draft layer of an NVFP4 model raised an error. Unquantized layers now fall back to the automatic choice.</li>
+  <li><b>Hash routing on kernels without token ids</b> (<a href="https://github.com/vllm-project/vllm/pull/57867">#57867</a>, <a href="https://github.com/vllm-project/vllm/commit/9179bcd4166bd03f4903aafed39d2c284eeb8c91">9179bcd416</a>). Monolithic kernels route inside the kernel and never see token ids, so hash-routed layers must not pick them. <code>is_supported_config()</code> now checks it.</li>
+</ul>
+<p>The FP8 formats, scales and the dense-layer kernel choice that these MoE kernels mirror are in <a href="quantization.html">deep dive 15</a>; its <a href="quantization.html#moe">§7</a> shows where <code>Fp8MoEMethod</code> comes from.</p>
+<p><b>Code walks:</b> <a href="#mw-select">Appendix M6</a> selects an FP8 backend, <a href="#mw-try">M7</a> probes one, and <a href="#mw-apply">M8</a> runs prepare → experts → finalize.</p>
+
+<!-- ═════════════════════ 6 ═════════════════════ -->
+<h2>What stays the same</h2>
+<p class="lead">Only the MLP part of each layer changes. A request in an MoE model is scheduled, cached, attended and sampled exactly like a request in a dense model.</p>
+<table>
+  <tr><th>Part</th><th>Same for MoE?</th></tr>
+  <tr><td>continuous batching, <span class="tip">token budget<template><h5>Token budget (max_num_batched_tokens)</h5><p>The most tokens one step may process across all requests: 8,192 by default for <code>vllm serve</code> on an H100. Decodes take 1 each; prefill chunks take the rest.</p><p class="tip-more"><a href="continuous-batching.html#the-budget-in-real-numbers">More ›</a></p></template></span>, <span class="tip">preemption<template><h5>Preemption</h5><p>When blocks run out, the scheduler takes the newest running request out, frees its blocks and puts it back in the waiting queue. It is recomputed later, not swapped out.</p><p class="tip-more"><a href="continuous-batching.html#preemption-when-the-blocks-run-out">More ›</a></p></template></span> (<a href="continuous-batching.html">deep dive 1</a>)</td><td>yes</td></tr>
+  <tr><td>KV cache blocks, <span class="tip">block tables<template><h5>Block table</h5><p>Per request, the ids of the blocks that hold its key/value (KV) cache, in order. A's is [1, 3, 4, 2]; key position p sits in block <code>table[p // block_size]</code>. The PagedAttention paper's operating-system analogy calls it a page table, and FlashAttention's code calls it <code>page_table</code>.</p><p class="tip-more"><a href="vllm-inference.html#block-table-read">More ›</a></p></template></span>, <span class="tip">prefix caching<template><h5>Prefix caching</h5><p>Reusing the key/value (KV) blocks of an identical earlier prefix instead of recomputing them. Blocks are found by a hash that covers every token up to the end of the block. vLLM's docs call it automatic prefix caching (APC).</p><p class="tip-more"><a href="kv-cache-manager.html#prefix-caching-finding-blocks-by-hash">More ›</a></p></template></span></td><td>yes; only the per-token size differs</td></tr>
+  <tr><td>attention kernels</td><td>yes (DeepSeek uses MLA backends, which is an attention change, not an MoE one)</td></tr>
+  <tr><td>CUDA graphs and <code>torch.compile</code> (<a href="model-execution.html">deep dive 3</a>)</td><td>yes; <code>moe_forward</code> is captured inside the graphs. The CUDA graph docs call <span class="tip"><code>FULL_AND_PIECEWISE</code><template><h5>FULL_AND_PIECEWISE</h5><p>The default CUDA graph mode: one FULL graph for decode-only batches, PIECEWISE graphs for mixed batches.</p><p class="tip-more"><a href="model-execution.html#three-ways-to-run-the-forward-pass">More ›</a></p></template></span> especially good for MoE models.</td></tr>
+  <tr><td>sampling</td><td>yes</td></tr>
+</table>
+
+<!-- ═════════════════════ 7 (bugs) ═════════════════════ -->
+<h2>When experts misbehave: real bugs and their fixes</h2>
+<p class="lead">MoE adds steps a dense model does not have: routing, regrouping tokens by expert, and splitting experts across GPUs. Each one has its own ways to go wrong without any error message. The four fixes below come from vLLM's git history in 2026.</p>
+<table>
+  <tr><th>#</th><th>Section</th><th>What went wrong</th><th>Fix</th></tr>
+  <tr><td>1</td><td>§5 tensor parallel MoE</td><td>the experts' output bias was added once per TP rank</td><td><a href="https://github.com/vllm-project/vllm/commit/6d0de315ec29bea824501f16896a59d2d0422362"><code>6d0de315ec</code></a> (<a href="https://github.com/vllm-project/vllm/pull/65406">#65406</a>)</td></tr>
+  <tr><td>2</td><td>§3 grouping</td><td>padding tokens, routed to expert −1, changed the FP8 scale of real tokens</td><td><a href="https://github.com/vllm-project/vllm/commit/e4db46c79bca354fef07197465faea14ca563c09"><code>e4db46c79b</code></a> (<a href="https://github.com/vllm-project/vllm/pull/59717">#59717</a>)</td></tr>
+  <tr><td>3</td><td>§3 routing</td><td>a router returned strided tensors; kernels read them as dense</td><td><a href="https://github.com/vllm-project/vllm/commit/fbb488f7d2d10e69edbcce02a4279c0046031cfb"><code>fbb488f7d2</code></a> (<a href="https://github.com/vllm-project/vllm/pull/57167">#57167</a>)</td></tr>
+  <tr><td>4</td><td>§4 accuracy</td><td>the router's GEMM kernel depended on the batch size</td><td><a href="https://github.com/vllm-project/vllm/commit/68fc395554d2ff16f91457bc031334006339f77c"><code>68fc395554</code></a> (<a href="https://github.com/vllm-project/vllm/pull/59985">#59985</a>)</td></tr>
+</table>
+
+<h3>1 · A bias counted four times</h3>
+<p><b>Symptom.</b> Some models' experts have biases, for example GPT-OSS. Under tensor parallelism the expert down-projection is row-parallel: each rank computes a partial sum, and an all-reduce adds them. Every rank also added the bias, so the result had it TP times (<a href="https://github.com/vllm-project/vllm/pull/65406">#65406</a>, commit <a href="https://github.com/vllm-project/vllm/commit/6d0de315ec29bea824501f16896a59d2d0422362"><code>6d0de315ec</code></a>, November 2026).</p>
+<doc-anim id="bias" caption="Press play: one output value of the expert down-projection with TP = 4, bias b = 0.5.">
+  <div data-step="Each rank computes a partial sum over its quarter of the inputs. The true value is 1.0 + 0.5 − 0.25 + 0.75 + b = 2.5.">
+    <div class="tok-row"><span class="tok-label">partials</span><span class="tok">1.0</span><span class="tok">0.5</span><span class="tok">−0.25</span><span class="tok">0.75</span></div>
+  </div>
+  <div data-step="Old: each rank adds b before the all-reduce. The sum is 2.0 + 4 × 0.5 = 4.0.">
+    <div class="tok-row"><span class="tok-label">per rank</span><span class="tok">1.5</span><span class="tok">1.0</span><span class="tok">0.25</span><span class="tok">1.25</span></div>
+    <div class="tok-row"><span class="tok-label">all-reduce</span><span class="tok gone">4.0 ✗</span></div>
+  </div>
+  <div data-step="Fix: ranks other than 0 load a zero bias. The all-reduce gives 2.5.">
+    <div class="tok-row"><span class="tok-label">per rank</span><span class="tok">1.5</span><span class="tok">0.5</span><span class="tok">−0.25</span><span class="tok">0.75</span></div>
+    <div class="tok-row"><span class="tok-label">all-reduce</span><span class="tok new">2.5 ✓</span></div>
+  </div>
+</doc-anim>
+<p>Dense row-parallel layers solved this long ago: <span class="tip"><code>RowParallelLinear</code><template><h5>RowParallelLinear</h5><p>A linear layer whose input rows are split over the tensor-parallel (TP) ranks. Each rank produces a partial sum, and an all-reduce adds them.</p><p class="tip-more"><a href="distributed.html#tensor-parallelism-slicing-every-layer">More ›</a></p></template></span> adds its bias only on rank 0 (<code>vllm/model_executor/layers/linear.py:1883</code>). The expert weights are loaded by a separate path that missed it.</p>
+
+<h3>2 · Padding tokens that changed real tokens' scale</h3>
+<p><b>Symptom.</b> Padding tokens, for example from CUDA-graph padding, get expert id −1. Sorting by expert puts them after the valid rows. With dynamic per-tensor FP8 quantization, the activation scale is the maximum over <i>all</i> rows, padding included. Garbage values in the padding could therefore shrink the precision of every real token (<a href="https://github.com/vllm-project/vllm/pull/59717">#59717</a>, commit <a href="https://github.com/vllm-project/vllm/commit/e4db46c79bca354fef07197465faea14ca563c09"><code>e4db46c79b</code></a>, October 2026).</p>
+<p><b>Fix.</b> Always bound the quantization to the valid rows, up to <code>expert_offsets[-1]</code>, not only when an <code>expert_map</code> is used.</p>
+
+<h3>3 · Routing tensors read as if dense</h3>
+<p><b>Symptom.</b> The fused MoE kernels read <code>topk_ids</code> and <code>topk_weights</code> as plain dense buffers and ignore strides. A router that returned a sliced or transposed view gave the kernels the wrong expert ids and weights (<a href="https://github.com/vllm-project/vllm/pull/57167">#57167</a>, commit <a href="https://github.com/vllm-project/vllm/commit/fbb488f7d2d10e69edbcce02a4279c0046031cfb"><code>fbb488f7d2</code></a>, November 2026).</p>
+<p><b>Fix.</b> Check both tensors and raise an error if either is not contiguous, instead of an assert that only looked at one stride.</p>
+
+<h3>4 · Expert choices that depended on the batch</h3>
+<p><b>Symptom.</b> With <code>VLLM_BATCH_INVARIANT=1</code> results must not depend on the batch. The router's <code>GateLinear</code> still picked its GEMM kernel and split-K from the token count. Router scores then differed in the last bits between batch sizes. A near-tie between two experts can flip with that, sending a token to a different expert (<a href="https://github.com/vllm-project/vllm/pull/59985">#59985</a>, commit <a href="https://github.com/vllm-project/vllm/commit/68fc395554d2ff16f91457bc031334006339f77c"><code>68fc395554</code></a>, October 2026).</p>
+<p><b>Fix.</b> Under batch invariance, <code>GateLinear</code> skips the size-dependent kernel tiers and uses the batch-invariant linear path. This is why MoE models are the hardest case for deterministic serving (<a href="distributed.html">deep dive 5, §11</a>).</p>
+<div class="why"><ul>
+  <li><b>The pattern:</b> every extra step of MoE — routing, padding, splitting — must give each token exactly what a dense layer would have, and nothing from other rows.</li>
+</ul></div>
+
+<!-- ═════════════════════ 8 (code walks) ═════════════════════ -->
+<h2>Appendix: code walks, line by line</h2>
+<p class="lead">These walks follow one MoE layer through the real code. M1 and M2 use Qwen3-30B-A3B with 8 tokens: hidden size 2048, 128 experts, top-8, expert width 768. M3 and M4 use the toy router of §3: 4 tokens, 8 experts, top-2. M5 shows the grouped expert kernels with the real shapes.</p>
+
+<h3 id="mw-block">M1 · The model's MoE block: <code>Qwen3MoeSparseMoeBlock.forward()</code></h3>
+<doc-anim id="mw-block-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): the dense MLP call is replaced by one call to the experts.">
+<doc-code src="vllm/model_executor/models/qwen3_moe.py" lines="226-247"></doc-code>
+  <div data-line="231-232" data-step="Flatten to one row per token."><div class="walk-vars"><span class="tok acc">hidden [8, 2048]</span></div></div>
+  <div data-line="234-235" data-step="With sequence-parallel MoE, each TP rank keeps only its slice of the tokens. Off here."></div>
+  <div data-line="237-239" data-step="One call does routing, grouping, both expert GEMMs and the weighted sum. The router runs inside, so the input doubles as router_logits."><div class="walk-vars"><span class="tok acc">FusedMoE(…)</span></div></div>
+  <div data-line="241-245" data-step="With sequence-parallel MoE, gather the token slices back."></div>
+  <div data-line="247" data-step="Same shape out as in: the result is added to the residual like a dense MLP's."><div class="walk-vars"><span class="tok acc">[8, 2048]</span></div></div>
+</doc-anim>
+
+<h3 id="mw-runner">M2 · Inside the custom op: <code>MoERunner._forward_impl()</code></h3>
+<doc-anim id="mw-runner-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): the body of torch.ops.vllm.moe_forward for one layer.">
+<doc-code src="vllm/model_executor/layers/fused_moe/runner/moe_runner.py" lines="988-1030"></doc-code>
+  <div data-line="988" data-step="Set up the quantization config once (bf16 here: none)."></div>
+  <div data-line="993-996" data-step="Start shared experts asynchronously if the model has them. Qwen3-30B-A3B has none; DeepSeek-V3 has one."></div>
+  <div data-line="1001-1007" data-step="The router: one small matmul gives a score for every expert."><div class="walk-vars"><span class="tok">[8, 2048] · [2048, 128]</span><span class="tok acc">router_logits [8, 128]</span></div></div>
+  <div data-line="1013-1016" data-step="Dispatch: with expert parallelism, an all-to-all sends tokens to the GPUs that own their experts. On one GPU, nothing moves."><div class="walk-vars"><span class="tok acc">dispatch (EP only)</span></div></div>
+  <div data-line="1018-1025" data-step="Route (M3), group (M4) and run the experts (M5)."><div class="walk-vars"><span class="tok acc">expert output [8, 2048]</span></div></div>
+  <div data-line="1027-1030" data-step="Combine: with EP, the all-to-all sends results back to each token's GPU; then add any shared-expert output."><div class="walk-vars"><span class="tok acc">[8, 2048]</span></div></div>
+</doc-anim>
+
+<h3 id="mw-topk">M3 · Routing: <code>fused_topk()</code></h3>
+<doc-anim id="mw-topk-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): the toy router of §3: 4 tokens, 8 experts, top-2.">
+<doc-code src="vllm/model_executor/layers/fused_moe/router/fused_topk_router.py" lines="168-207"></doc-code>
+  <div data-line="170" data-step="M = 4 tokens."><div class="walk-vars"><span class="tok">M 4</span></div></div>
+  <div data-line="172-183" data-step="Output buffers: top-k weights (float32) and expert ids, one row per token."><div class="walk-vars"><span class="tok acc">topk_weights [4, 2]</span><span class="tok">topk_ids [4, 2]</span></div></div>
+  <div data-line="185-191" data-step="Softmax scoring (Qwen3, Mixtral); DeepSeek-V3 uses sigmoid instead."><div class="walk-vars"><span class="tok">scoring softmax</span></div></div>
+  <div data-line="203-206" data-step="One kernel: softmax over the 8 scores, keep the top 2, renormalize them to sum to 1."><div class="walk-vars"><span class="tok acc">t0 → e3 0.622, e5 0.378</span><span class="tok">t1 → e1 0.646, e3 0.354</span></div></div>
+  <div data-line="207" data-step="Return weights and ids. A DP rank with no tokens skips the kernel but still joins the dispatch."><div class="walk-vars"><span class="tok">t2 → e7 0.690, e5 0.310</span><span class="tok">t3 → e1 0.550, e3 0.450</span></div></div>
+</doc-anim>
+
+<h3 id="mw-align">M4 · Grouping: <code>moe_align_block_size()</code></h3>
+<p>The 8 (token, expert) pairs are numbered by their position in <code>topk_ids</code>: pair <code>2t + k</code> is token t's k-th choice. So pairs 0–1 are t0's (e3, e5), 2–3 t1's (e1, e3), 4–5 t2's (e7, e5) and 6–7 t3's (e1, e3). The example uses a GEMM block size of 4.</p>
+<doc-anim id="mw-align-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): sorting the 8 pairs by expert and padding each group to the GEMM block size.">
+<doc-code src="vllm/model_executor/layers/fused_moe/moe_align_block_size.py" lines="137-169"></doc-code>
+  <div data-line="137" data-step="Worst case: every expert gets a partly filled block: 8 + 8 × (4 − 1) = 32 slots."><div class="walk-vars"><span class="tok acc">max padded 32</span></div></div>
+  <div data-line="144-146" data-step="A buffer of pair indices, sorted by expert."><div class="walk-vars"><span class="tok">sorted_ids [32]</span></div></div>
+  <div data-line="147-150" data-step="One expert id per block of 4 slots."><div class="walk-vars"><span class="tok">expert_ids [8]</span></div></div>
+  <div data-line="153-162" data-step="One CUDA kernel counts the pairs per expert, pads each count up to 4, and scatters the pair indices. Padding uses the index 8, meaning &quot;no pair&quot;."><div class="walk-vars"><span class="tok acc">e1 [2, 6, ·, ·]</span><span class="tok">e3 [0, 3, 7, ·]</span><span class="tok">e5 [1, 5, ·, ·]</span><span class="tok">e7 [4, ·, ·, ·]</span></div></div>
+  <div data-line="164-165" data-step="With expert parallelism, global expert ids are mapped to this GPU's local ids; other experts become −1."></div>
+  <div data-line="169" data-step="Return the sorted pairs, the block → expert list, and the padded length. Experts 0, 2, 4 and 6 get no block at all."><div class="walk-vars"><span class="tok acc">expert_ids [1, 3, 5, 7]</span><span class="tok">num_tokens_post_pad 16</span></div></div>
+</doc-anim>
+
+<h3 id="mw-experts">M5 · The grouped GEMMs: <code>fused_experts_impl()</code></h3>
+<doc-anim id="mw-experts-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): Qwen3-30B-A3B, 8 tokens, top-8: 64 (token, expert) pairs.">
+<doc-code src="vllm/model_executor/layers/fused_moe/fused_moe.py" lines="2003-2096"></doc-code>
+  <div data-line="2003-2009" data-step="Quantize the input for FP8 or INT8 experts. bf16 here, so it passes through."><div class="walk-vars"><span class="tok">hidden [8, 2048]</span></div></div>
+  <div data-line="2011-2023" data-step="Group the 64 pairs by expert (M4), with this layer's tuned block size."><div class="walk-vars"><span class="tok acc">sorted_ids</span><span class="tok">expert_ids</span></div></div>
+  <div data-line="2025-2048" data-step="Grouped GEMM 1: each block of rows is multiplied by its own expert's fused gate+up weight."><div class="walk-vars"><span class="tok">w1 [128, 1536, 2048]</span><span class="tok acc">cache1 [8, 8, 1536]</span></div></div>
+  <div data-line="2050-2052" data-step="SiLU(gate) × up halves the width."><div class="walk-vars"><span class="tok acc">cache2 [64, 768]</span></div></div>
+  <div data-line="2054-2060" data-step="Quantize again for the second GEMM (no-op in bf16)."></div>
+  <div data-line="2062-2063" data-step="With EP, zero the output first: pairs routed to other GPUs must contribute nothing."></div>
+  <div data-line="2065-2089" data-step="Grouped GEMM 2: the down projection, and each row is multiplied by its router weight here."><div class="walk-vars"><span class="tok">w2 [128, 2048, 768]</span><span class="tok acc">cache3 [8, 8, 2048]</span></div></div>
+  <div data-line="2091-2094" data-step="moe_sum: add each token's 8 weighted expert outputs."><div class="walk-vars"><span class="tok acc">out [8, 2048]</span></div></div>
+  <div data-line="2096" data-step="The same shape as the dense MLP's output."></div>
+</doc-anim>
+
+
+<h3 id="mw-select">M6 · Choosing the FP8 MoE backend</h3>
+<doc-anim id="mw-select-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): select_fp8_moe_backend() for a DeepSeek-style block-FP8 layer on H100s with TP.">
+<doc-code src="vllm/model_executor/layers/fused_moe/oracle/fp8.py" lines="472-559"></doc-code>
+  <div data-line="472-474" data-step="A checkpoint that is only dequantized for another method needs no kernel here."></div>
+  <div data-line="477" data-step="Start from the priority list for this GPU and scheme. Block FP8 with TP on Hopper moves Triton to the front (_get_priority_backends())."><div class="walk-vars"><span class="tok acc">TRITON, AITER, TRT-LLM, CUTLASS, DeepGEMM, …</span></div></div>
+  <div data-line="483-487" data-step="A registered out-of-tree platform backend wins first."></div>
+  <div data-line="490-514" data-step="--moe-backend given? Use exactly that backend (its batched twin if tokens arrive batched), or raise."><div class="walk-vars"><span class="tok">moe_backend auto</span></div></div>
+  <div data-line="517-534" data-step="VLLM_USE_DEEP_GEMM=0 removes DeepGEMM; =1 forces it. Some model types disable it automatically."></div>
+  <div data-line="537-548" data-step="ROCm switches for AITER."></div>
+  <div data-line="550-552" data-step="vLLM's own CUTLASS FP8 kernels only where allowed."></div>
+  <div data-line="555-559" data-step="Try each remaining backend in order; the first one whose kernel accepts the layer wins."><div class="walk-vars"><span class="tok acc">→ TRITON (block FP8, TP, Hopper)</span></div></div>
+</doc-anim>
+<h3 id="mw-try">M7 · Probing one backend</h3>
+<doc-anim id="mw-try-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): MoEKernelOracle.try_backend(): ask each candidate kernel class.">
+<doc-code src="vllm/model_executor/layers/fused_moe/oracle/base.py" lines="293-313"></doc-code>
+  <div data-line="293-296" data-step="Use the layer's activation quantization unless overridden."></div>
+  <div data-line="297-298" data-step="A backend may have several kernel classes, best first."></div>
+  <div data-line="299-306" data-step="Ask the class: this device? this activation? this weight × activation scheme? this parallel setup? hash routing?"><div class="walk-vars"><span class="tok acc">is_supported_config()</span></div></div>
+  <div data-line="307-308" data-step="Yes: use it."></div>
+  <div data-line="309-312" data-step="No: log why at debug level and try the next class. The reasons are kept for the error if nothing fits."><div class="walk-vars"><span class="tok">reason: "current device"</span></div></div>
+</doc-anim>
+<h3 id="mw-apply">M8 · Prepare, experts, finalize</h3>
+<doc-anim id="mw-apply-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): FusedMoEKernelModularImpl.apply() for 8 tokens of Qwen3-30B-A3B on one GPU.">
+<doc-code src="vllm/model_executor/layers/fused_moe/modular_kernel.py" lines="1687-1755"></doc-code>
+  <div data-line="1687-1692" data-step="Allocate the output: same shape as the input."><div class="walk-vars"><span class="tok acc">[8, 2048]</span></div></div>
+  <div data-line="1694-1696" data-step="128 experts on this GPU (no EP)."><div class="walk-vars"><span class="tok">local_num_experts 128</span></div></div>
+  <div data-line="1698-1712" data-step="Prepare: quantize activations if the kernel wants it; with EP, the all-to-all dispatch happens here."><div class="walk-vars"><span class="tok acc">a1q [8, 2048]</span></div></div>
+  <div data-line="1718-1733" data-step="Experts: the grouped GEMMs, gate_up → SiLU × up → down (§3, M5)."><div class="walk-vars"><span class="tok acc">fused_out [8, 8, 2048]</span></div></div>
+  <div data-line="1736-1745" data-step="A consumer may take the unreduced output and finalize it itself, fused with its next step."></div>
+  <div data-line="1746-1755" data-step="Finalize: weighted sum over each token's 8 experts; with EP, the combine all-to-all; add shared experts."><div class="walk-vars"><span class="tok acc">[8, 2048]</span></div></div>
+</doc-anim>
+
+<!-- ═════════════════════ refs ═════════════════════ -->
+<h2>References</h2>
+<p class="lead">Model numbers come from the official configs and reports; vLLM details come from the code and its design docs.</p>
+<ul>
+  <li>The fixes in §8: <a href="https://github.com/vllm-project/vllm/pull/65406">#65406</a>, <a href="https://github.com/vllm-project/vllm/pull/59717">#59717</a>, <a href="https://github.com/vllm-project/vllm/pull/57167">#57167</a>, <a href="https://github.com/vllm-project/vllm/pull/59985">#59985</a>.</li>
+  <li><a href="https://huggingface.co/Qwen/Qwen3-30B-A3B/blob/main/config.json">Qwen3-30B-A3B config</a> and the <a href="https://huggingface.co/docs/transformers/en/model_doc/qwen3_moe">Transformers Qwen3-MoE docs</a>; <a href="https://huggingface.co/Qwen/Qwen3-8B/blob/main/config.json">Qwen3-8B config</a>.</li>
+  <li><a href="https://huggingface.co/docs/transformers/v4.38.2/en/model_doc/mixtral">Mixtral docs</a> (8 experts, top-2).</li>
+  <li>DeepSeek-AI, <a href="https://arxiv.org/abs/2412.19437">DeepSeek-V3 Technical Report</a> — 671B / 37B, 1 shared + 256 routed experts, 8 active, first three layers dense.</li>
+  <li>In this repo: <code>docs/design/fused_moe_modular_kernel.md</code>, <code>docs/serving/expert_parallel_deployment.md</code>, <code>docs/serving/data_parallel_deployment.md</code>.</li>
+</ul>
+
+<!-- ═════════════════════ glossary ═════════════════════ -->
+<h2>Glossary</h2>
+<dl class="glossary">
+  <dt>expert</dt><dd>One of the small MLPs in an MoE layer.</dd>
+  <dt>router / gate</dt><dd>The small linear layer that scores every expert for each token. Model code names it <code>gate</code>; these pages say router.</dd>
+  <dt>MLP</dt><dd>The feed-forward network (FFN) after attention in every layer. In an MoE model the experts replace it.</dd>
+  <dt>top-<i>k</i></dt><dd>How many experts each token uses per layer (8 for Qwen3-30B-A3B, 2 for Mixtral).</dd>
+  <dt>total / active parameters</dt><dd>All weights stored / the weights one token actually uses.</dd>
+  <dt>shared expert</dt><dd>An expert every token uses, in addition to its routed ones (DeepSeek).</dd>
+  <dt>grouped GEMM</dt><dd>One kernel that runs many experts' matrix multiplies, each on its own group of tokens.</dd>
+  <dt>expert parallelism (EP)</dt><dd>Placing whole experts on different GPUs and exchanging tokens all-to-all.</dd>
+  <dt>EPLB</dt><dd>Expert-parallel load balancing: moving or replicating hot experts.</dd>
+</dl>
+
+<!-- ═════════════════════ read the code ═════════════════════ -->
+<h2>Read the code</h2>
+<ol class="read-path">
+  <li><code>vllm/model_executor/models/qwen3_moe.py:140</code> — <code>Qwen3MoeSparseMoeBlock</code>; compare with <code>Qwen3MLP</code> in <code>qwen3.py:81</code>.</li>
+  <li><code>vllm/model_executor/layers/fused_moe/layer.py:95</code> — <code>FusedMoEFactory</code>.</li>
+  <li><code>vllm/model_executor/layers/fused_moe/router/fused_topk_router.py:160</code> — <code>fused_topk()</code>.</li>
+  <li><code>vllm/model_executor/layers/fused_moe/moe_align_block_size.py:14</code> — grouping tokens by expert.</li>
+  <li><code>vllm/model_executor/layers/fused_moe/fused_moe.py:1883</code> — <code>fused_experts_impl()</code>, the grouped GEMM path.</li>
+  <li><code>vllm/model_executor/layers/fused_moe/runner/moe_runner.py:212</code> — the <code>moe_forward</code> custom op.</li>
+</ol>
+<p class="page-nav">← Previous: <a href="model-execution.html">3 · One forward pass</a> · Next: <a href="distributed.html">5 · Distributed inference: concepts</a> →</p>
+
+
+</main>
+</body>
+</html>

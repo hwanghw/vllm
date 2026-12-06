@@ -1,0 +1,795 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="code-base" content="https://github.com/vllm-project/vllm/blob/6d779a4ff1f8d1e5dd4c7990bb8c314f40b9cba5/">
+<title>vLLM Architecture Tour</title>
+<link rel="stylesheet" href="/home/wangh/.claude/skills/html-design/runtime/htmlplan.css">
+<link rel="stylesheet" href="/home/wangh/.claude/skills/html-design/runtime/htmldesign.css">
+<script src="/home/wangh/.claude/skills/html-design/runtime/htmlplan.js" defer></script>
+<script src="/home/wangh/.claude/skills/html-design/runtime/htmldesign.js" defer></script>
+<body class="design">
+
+<header>
+  <p class="kicker">vLLM · architecture tour</p>
+  <h1>vLLM Architecture, Explained From Zero</h1>
+  <p class="dek">A guided path through <code>docs/design/arch_overview.md</code> for readers who do not yet know what tokens, logits or a KV cache are. Follow one prompt from your code to the GPU and back.</p>
+  <p class="meta">Code as of <code>b2c69fecae</code> (main merged into <code>codedocs</code>, 2026-11-29) · updated from the <code>ef20ebb0ff</code> version — see §9 for what changed · next: <a href="../vllm-inference/vllm-inference.html">How vLLM Does Inference</a> and its deep dives</p>
+</header>
+
+<main>
+
+<div class="overview">
+  <h4>In one screen</h4>
+  <p>vLLM runs one small loop — <b>predict one token, append it, repeat</b> — for hundreds of requests at once, and splits the work across processes so the GPU never waits for Python.</p>
+  <ol>
+    <li><b>Entrypoints</b> — you hand vLLM a prompt through the Python <code>LLM</code> class or the <span class="tip"><code>vllm serve</code><template><h5>vllm serve</h5><p>The command that starts vLLM's OpenAI-compatible HTTP server: API server, EngineCore and GPU workers.</p><p class="tip-more"><a href="#online-vllm-serve">More ›</a></p></template></span> HTTP server (§2).</li>
+    <li><b>Front end</b> — <span class="tip"><code>LLMEngine</code><template><h5>LLMEngine</h5><p>The synchronous front end behind the offline <code>LLM</code> class.</p></template></span> or <span class="tip"><code>AsyncLLM</code><template><h5>AsyncLLM</h5><p>The asyncio front end behind <code>vllm serve</code>. It tokenizes, sends requests to EngineCore and streams outputs back.</p></template></span> turns text into token ids and token ids back into text (§4).</li>
+    <li><b>EngineCore</b> — in its own process, the scheduler picks each step's batch and the KV cache manager gives it memory. By default it schedules the next step while the GPU runs the current one (§3, §4).</li>
+    <li><b>Executor → Worker → Model Runner V2 → Model</b> — one worker process per GPU runs the forward pass (§5).</li>
+    <li><b><code>VllmConfig</code></b> — one settings object that every layer above receives (§6).</li>
+  </ol>
+  <p>All of this is the <b>V1 engine</b> (<code>vllm/v1/</code>). Its newest part is <b>Model Runner V2</b>, which replaced V1's first model runner in this merge (§7).</p>
+  <doc-flow id="layers" dashed="read by" caption="Your prompt goes down this stack, one token comes back up, and the loop repeats until the answer is done.">
+<script type="text/plain">
+entry = Entrypoints / LLM · vllm serve
+front = Front end / LLMEngine · AsyncLLM
+core  = EngineCore / Scheduler · KV cache
+exec  = Executor / Worker · MRV2 · Model [accent]
+cfg   = VllmConfig / read by every layer [muted]
+| entry | cfg |
+| front | .   |
+| core  | .   |
+| exec  | .   |
+entry -> front : prompt
+front -> core : token ids
+core -> exec : batch plan
+exec -> core : sampled tokens
+cfg --> front : settings
+</script>
+  </doc-flow>
+</div>
+
+<!-- ═════════════════════ 1 ═════════════════════ -->
+<h2>What LLM inference is <span class="eli5-tag">ELI5</span></h2>
+<p class="lead">At run time a language model is a function from "tokens so far" to "a score for every possible next token". Inference calls it again and again, one token per call.</p>
+
+<details class="eli5"><summary>Like a friend who finishes your sentence one word at a time</summary>
+  <p>You say "The capital of France is". Your friend says one word: "Paris". You write it down and read the whole sentence back. Your friend adds one more word. You stop when they say "the end" or you run out of paper.</p>
+  <p>Your friend is the <b>model</b>. Each guess is a <b>forward pass</b>. Writing the word down and reading again is <b>autoregression</b>. Where the picture stops being true: the friend does not really re-read everything — they keep notes, the <b>KV cache</b>.</p>
+</details>
+
+<div class="example" data-label="Running example · the prompt">
+  <p>The tokenizer turns text into ids. The model sees only ids.</p>
+  <div class="tok-row"><span class="tok-label">text</span><span class="tok">The</span><span class="tok">␣capital</span><span class="tok">␣of</span><span class="tok">␣France</span><span class="tok">␣is</span></div>
+  <div class="tok-row"><span class="tok-label">token ids</span><span class="tok">464</span><span class="tok">3139</span><span class="tok">286</span><span class="tok">4881</span><span class="tok">318</span></div>
+  <p>One forward pass gives <b>logits</b>: one score for each of the ~50,000 ids in the vocabulary. <b>Sampling</b> picks one id, here <code>6342</code> = " Paris". (Ids from the GPT-2 tokenizer, as used by <code>facebook/opt-125m</code>.)</p>
+</div>
+
+<doc-anim id="autoregress" caption="Press play: four forward passes produce four tokens. Green is the new token of each pass.">
+  <div data-step="Pass 1 reads all 5 prompt tokens at once (prefill) and samples &quot; Paris&quot;.">
+    <div class="tok-row"><span class="tok-label">input</span><span class="tok">464</span><span class="tok">3139</span><span class="tok">286</span><span class="tok">4881</span><span class="tok">318</span></div>
+    <div class="tok-row"><span class="tok-label">KV cache</span><span class="tok acc">K,V 1–5</span></div>
+    <div class="tok-row"><span class="tok-label">output</span><span class="tok new">␣Paris</span></div>
+  </div>
+  <div data-step="Pass 2 feeds only the new token. K and V of tokens 1–5 come from the cache (decode).">
+    <div class="tok-row"><span class="tok-label">input</span><span class="tok free">464</span><span class="tok free">3139</span><span class="tok free">286</span><span class="tok free">4881</span><span class="tok free">318</span><span class="tok">␣Paris</span></div>
+    <div class="tok-row"><span class="tok-label">KV cache</span><span class="tok hit">K,V 1–5</span><span class="tok acc">K,V 6</span></div>
+    <div class="tok-row"><span class="tok-label">output</span><span class="tok">␣Paris</span><span class="tok new">␣is</span></div>
+  </div>
+  <div data-step="Pass 3 again computes one token and reads the rest from the cache.">
+    <div class="tok-row"><span class="tok-label">KV cache</span><span class="tok hit">K,V 1–6</span><span class="tok acc">K,V 7</span></div>
+    <div class="tok-row"><span class="tok-label">output</span><span class="tok">␣Paris</span><span class="tok">␣is</span><span class="tok new">␣a</span></div>
+  </div>
+  <div data-step="Pass 4 samples &quot; city&quot;. The loop stops at a stop token or at max_tokens.">
+    <div class="tok-row"><span class="tok-label">KV cache</span><span class="tok hit">K,V 1–7</span><span class="tok acc">K,V 8</span></div>
+    <div class="tok-row"><span class="tok-label">output</span><span class="tok">␣Paris</span><span class="tok">␣is</span><span class="tok">␣a</span><span class="tok new">␣city</span></div>
+    <p class="frame-note"><span class="tip">Detokenize<template><h5>Detokenize</h5><p>Turn token ids back into text. The front end does it, so EngineCore never waits on it.</p></template></span> the 4 ids → " Paris is a city". A 500-token answer needs 500 passes.</p>
+  </div>
+</doc-anim>
+
+<p>The loop has two very different kinds of work:</p>
+<table>
+  <tr><th>Phase</th><th>What it does</th><th>Tokens per pass</th><th>Limited by</th></tr>
+  <tr><td><b>Prefill</b></td><td>reads the whole prompt and fills the KV cache</td><td>many</td><td>GPU compute</td></tr>
+  <tr><td><b>Decode</b></td><td>makes one new token</td><td>one</td><td>memory reads (all the weights and the request's KV cache)</td></tr>
+</table>
+<p>A real server has hundreds of requests, each at a different point in its loop. Every step vLLM packs some prefill and some decode work into one GPU batch. This is <b>continuous batching</b>. The V1 scheduler does not even keep separate prefill and decode phases. It hands out a <b>token budget</b> (<code>max_num_batched_tokens</code>) each step, and gives each request tokens to close the gap between the tokens it has and the tokens already computed.</p>
+
+<details class="quiz"><summary>Why does vLLM keep a KV cache instead of recomputing?</summary><p>Without it, pass <i>n</i> recomputes K and V for all <i>n</i> earlier tokens, so total work grows with the square of the length. With it, each pass computes K and V for one token only.</p></details>
+
+<!-- ═════════════════════ 2 ═════════════════════ -->
+<h2>Entrypoints: two front doors</h2>
+<p class="lead">You call vLLM either from a Python script with the <code>LLM</code> class, or over HTTP with <code>vllm serve</code>. Both end at the same engine; they differ only in who drives the loop.</p>
+
+<doc-flow id="doors" caption="Offline you own the loop; online a background task owns it and streams tokens out.">
+<script type="text/plain">
+llm   = LLM(model=…) / llm.generate(prompts)
+serve = vllm serve model / POST /v1/completions
+le    = LLMEngine / sync · you call step()
+al    = AsyncLLM / async · background loop
+core  = EngineCore / same in both [accent]
+| llm | serve |
+| le  | al    |
+| core | .    |
+llm -> le
+serve -> al
+le -> core
+al -> core
+</script>
+</doc-flow>
+
+<h3>Offline: the <code>LLM</code> class</h3>
+<div class="example" data-label="Running example · offline">
+<doc-code title="example.py · sketch" lang="py">
+<script type="text/plain">
+from vllm import LLM, SamplingParams
+
+llm = LLM(model="facebook/opt-125m")                  # load weights once
+params = SamplingParams(temperature=0.8, top_p=0.95)  # how to pick tokens
+outputs = llm.generate(["The capital of France is"], params)
+print(outputs[0].outputs[0].text)                      # " Paris is a city…"
+</script>
+</doc-code>
+</div>
+<p><code>LLM</code> (<code>vllm/entrypoints/llm.py:63</code>) is thin. <code>generate()</code> (line 442) adds the prompts, then the <code>OfflineInferenceMixin</code> in <code>vllm/entrypoints/common/offline.py</code> runs the loop. This is the autoregressive loop of §1, for many prompts at once:</p>
+<doc-code src="vllm/entrypoints/common/offline.py" lines="610-615" caption="OfflineInferenceMixin._run_engine(): one step() advances every unfinished prompt by one token.">
+  <doc-pin line="611" tone="info" title="One engine step">See §4.</doc-pin>
+</doc-code>
+
+<h3 id="online-vllm-serve">Online: <code>vllm serve</code></h3>
+<p>The server code now lives in <code>vllm/entrypoints/launchers/api_server/</code>. It must serve thousands of clients without blocking, so it builds an <code>AsyncLLM</code>. Note the order: the config comes first, the engine second.</p>
+<doc-code src="vllm/entrypoints/launchers/api_server/entry.py" lines="82-96" caption="build_async_engine_client_from_engine_args(): every HTTP handler shares this one engine.">
+  <doc-pin line="82" tone="info" title="One config object">VllmConfig, §6.</doc-pin>
+  <doc-pin line="94" tone="info" title="The async engine">§4.</doc-pin>
+</doc-code>
+<doc-note tone="warn"><strong>Moved.</strong> <code>vllm/entrypoints/openai/api_server.py</code> is now a 60-line shim that re-exports the launcher functions and warns that it will be removed in v0.37.0. Use <code>vllm serve</code>, and read <code>vllm/entrypoints/launchers/</code>.</doc-note>
+
+<!-- ═════════════════════ 3 ═════════════════════ -->
+<h2 id="the-processes-and-who-does-what">The processes and who does what <span class="eli5-tag">ELI5</span></h2>
+<p class="lead">vLLM splits the work across operating-system processes — API server, EngineCore, one worker per GPU — so tokenizing, scheduling and GPU math happen at the same time instead of taking turns.</p>
+
+<details class="eli5"><summary>Like a restaurant kitchen</summary>
+  <p>The <b>waiter</b> takes orders and brings food (API server: HTTP, tokenize, detokenize). The <b>head chef</b> decides which dishes to cook next (EngineCore: the scheduler). The <b>cooks</b> each work one stove (GPU workers). With several kitchens a <b>board</b> by the door shows how busy each one is, and the waiter sends each guest to the least busy one (<span class="tip">DP<template><h5>DP (data parallelism)</h5><p>Several full copies of the model (replicas), each serving different requests.</p><p class="tip-more"><a href="../vllm-inference/distributed.html#data-parallelism-more-copies">More ›</a></p></template></span> coordinator).</p>
+  <p>If one person did all four jobs, the stoves would stand cold while they took orders. Where the picture stops being true: the cooks all work on the <i>same</i> dish at once, each on a slice of it (<span class="tip">tensor parallelism<template><h5>TP (tensor parallelism)</h5><p>Every layer's weights are split across GPUs; each GPU computes a slice, and an all-reduce adds the partial results. It needs fast links such as NVLink.</p><p class="tip-more"><a href="../vllm-inference/distributed.html#tensor-parallelism-slicing-every-layer">More ›</a></p></template></span>).</p>
+</details>
+
+<doc-anim id="procs" caption="Press play to follow one prompt across the processes. Arrows show the message type and how it travels." autoplay>
+<doc-flow dashed="only with data parallel">
+<script type="text/plain">
+client = Client [actor]
+api    = ① API server / HTTP · tokenize · detokenize
+dp     = ④ DP coordinator / only if DP > 1 [muted]
+core   = ② EngineCore / scheduler · KV cache [accent]
+w0     = ③ GPU worker 0 / weights · KV cache
+w1     = ③ GPU worker 1
+| client | api  |
+| dp     | core |
+| w0     | w1   |
+client <-> api : HTTP
+api <-> core : ZMQ
+dp --> core : balance
+core <-> w0 : shared mem
+core <-> w1 : shared mem
+</script>
+</doc-flow>
+<script type="text/plain">
+step The client sends "The capital of France is" over HTTP.
+  go client -> api : prompt
+step The API server tokenizes it and sends an EngineCoreRequest over ZMQ.
+  go api -> core : [464, 3139, …]
+step The scheduler in EngineCore puts it in this step's batch with other requests.
+  lit core
+step EngineCore broadcasts the SchedulerOutput to every GPU worker through shared memory.
+  go core -> w0 : batch
+  go core -> w1 : batch
+step Each worker runs its slice of the forward pass; the sampled token goes back.
+  go w0 -> core : 6342
+step EngineCore sends EngineCoreOutputs to the API server.
+  go core -> api : 6342
+step The API server detokenizes and streams " Paris" to the client. Then the next step starts.
+  go api -> client : " Paris"
+</script>
+</doc-anim>
+
+<p>EngineCore runs this busy loop forever. It is small:</p>
+<doc-code src="vllm/v1/engine/core.py" lines="1860-1871" caption="EngineCoreProc.run_busy_loop(): take new requests, run one step, repeat.">
+  <doc-pin line="1868" tone="info" title="One engine step">Calls step_fn — see §4.</doc-pin>
+</doc-code>
+
+<h3>How many processes? <span class="eli5-tag">ELI5</span></h3>
+<p>The GPU count comes from three kinds of splitting. <b>TP</b> (tensor parallel, <code>-tp</code>) splits every layer across GPUs. <b>PP</b> (pipeline parallel, <code>-pp</code>) splits the stack of layers into stages. <b>DP</b> (data parallel, <code>-dp</code>) makes whole copies of the model.</p>
+
+<details class="eli5"><summary>Like cooks, stations and kitchens</summary>
+  <p><b>TP</b> is several cooks working on the <i>same</i> dish at the same time, each doing one part. They must talk all the time, so they stand side by side. <b>PP</b> is an assembly line: the starter station hands each plate to the main-course station. <b>DP</b> is opening more identical kitchens, each serving its own guests.</p>
+  <p>One kitchen needs <code>PP × TP</code> cooks (stations × cooks per station). <code>DP</code> kitchens need <code>DP × PP × TP</code> cooks — one GPU per cook. Where the picture stops being true: every "cook" holds a copy of only its own slice of the recipe (weights), not the whole book.</p>
+</details>
+
+<div class="example" data-label="Worked example · vllm serve -tp=2 -pp=2 -dp=2 on a 32-layer model">
+  <p><code>N = DP × PP × TP = 2 × 2 × 2 = 8</code> GPUs, one worker process each:</p>
+  <table>
+    <tr><th></th><th>stage 0 · layers 1–16</th><th>stage 1 · layers 17–32</th></tr>
+    <tr><td><b>copy 0</b> · EngineCore 0</td><td>GPU 0 + GPU 1 <small>(each holds half of every layer)</small></td><td>GPU 2 + GPU 3</td></tr>
+    <tr><td><b>copy 1</b> · EngineCore 1</td><td>GPU 4 + GPU 5</td><td>GPU 6 + GPU 7</td></tr>
+  </table>
+  <p>Read it as: across a row, a request's activations go from stage 0 to stage 1 (PP). Inside a cell, two GPUs share each layer and add up their partial results with an <span class="tip">all-reduce<template><h5>All-reduce</h5><p>Every rank contributes a tensor and every rank gets the sum. Tensor parallelism (TP) needs one after <code>o_proj</code> and one after <code>down_proj</code> in every layer.</p><p class="tip-more"><a href="../vllm-inference/distributed.html#how-an-all-reduce-actually-runs-the-ring">More ›</a></p></template></span> (TP). The two rows serve different requests (DP).</p>
+</div>
+
+<table>
+  <tr><th>Split</th><th>What each GPU holds</th><th>How often GPUs talk</th><th>Typical use</th></tr>
+  <tr><td><b>TP</b></td><td>a slice of every layer</td><td>every layer (all-reduce)</td><td>GPUs in one machine with fast links</td></tr>
+  <tr><td><b>PP</b></td><td>whole layers, but only some of them</td><td>once per stage boundary</td><td>a model too big for one machine</td></tr>
+  <tr><td><b>DP</b></td><td>a full copy of the model (sharded by TP and PP)</td><td>rarely (load balancing; <span class="tip">MoE<template><h5>MoE (mixture of experts)</h5><p>The MLP (multilayer perceptron) is replaced by many small MLPs (experts), and a router picks a few per token. Qwen3-30B-A3B has 128 experts per layer and uses 8 per token.</p><p class="tip-more"><a href="../vllm-inference/moe-vs-dense.html#dense-and-moe-in-one-layer">More ›</a></p></template></span> sync)</td><td>more throughput</td></tr>
+</table>
+
+<p>A launch needs two separate resources, so count them separately. <b>GPUs</b> come from the parallel sizes. <b>Processes</b> all run on the CPU, and vLLM needs at least one physical CPU core per process (<code>docs/configuration/optimization.md</code>, "CPU Resources for GPU Deployments").</p>
+<pre><code>GPUs                     = N = DP × PP × TP
+CPU-only processes       = A + DP  (+ 1 coordinator if DP &gt; 1)
+GPU-worker processes     = N       (one per GPU)
+total processes          = CPU-only processes + GPU-worker processes
+min physical CPU cores   = total processes   (× 2 for vCPUs with hyperthreading)</code></pre>
+<p><code>A</code> is the number of API servers. With data parallelism it grows to match <code>DP</code> by default.</p>
+
+<table>
+  <tr><th>Process</th><th>Count</th><th>GPUs it uses</th><th>Min CPU cores</th><th>Job</th></tr>
+  <tr><td>API server</td><td><code>A</code></td><td>0</td><td>1 each</td><td>HTTP, tokenize, detokenize</td></tr>
+  <tr><td>EngineCore</td><td><code>DP</code></td><td>0</td><td>1 each</td><td>scheduler busy loop, KV-cache bookkeeping</td></tr>
+  <tr><td><span class="tip">DP coordinator<template><h5>DP coordinator</h5><p>A small process that collects load statistics from every data-parallel (DP) engine. It helps the front end pick an engine for each request, and starts and stops waves.</p><p class="tip-more"><a href="../vllm-inference/distributed-vllm.html#the-dp-coordinator-load-stats-and-waves">More ›</a></p></template></span></td><td>1 if <code>DP &gt; 1</code></td><td>0</td><td>1</td><td>load balancing across EngineCores</td></tr>
+  <tr><td>GPU worker</td><td><code>N</code></td><td>1 per worker, so <code>N</code> in total</td><td>1 each</td><td>runs the forward pass on its GPU</td></tr>
+</table>
+<p><b>GPU workers and GPUs are a one-to-one mapping:</b> <code>N</code> worker processes use <code>N</code> GPUs. Worker <i>i</i> uses one GPU (<code>cuda:local_rank</code>), and no two workers share a GPU. With prefill <span class="tip">context parallelism<template><h5>CP (context parallelism)</h5><p>One long sequence's tokens or key/value (KV) cache are split across GPUs.</p><p class="tip-more"><a href="../vllm-inference/distributed.html#context-parallelism-splitting-one-long-sequence">More ›</a></p></template></span> (<code>-pcp</code>, default 1), <code>N</code> is multiplied by that size too.</p>
+
+<div class="example" data-label="Worked example · CPU and GPU counts for four launches">
+  <table>
+    <tr><th>Command</th><th>GPUs</th><th>CPU-only processes</th><th>GPU-worker processes</th><th>Total processes</th><th>Min physical CPU cores</th></tr>
+    <tr><td><code>vllm serve</code> (1 GPU)</td><td>1</td><td>1 <small>(1 API)</small></td><td>1 <small>(EngineCore, worker inside)</small></td><td>2</td><td>3 <small>(sizing rule 2 + N)</small></td></tr>
+    <tr><td><code>vllm serve -tp=4</code></td><td>4</td><td>2 <small>(1 API, 1 EngineCore)</small></td><td>4</td><td>6</td><td>6</td></tr>
+    <tr><td><code>vllm serve -tp=2 -dp=4</code></td><td>8</td><td>9 <small>(4 API, 4 EngineCore, 1 coordinator)</small></td><td>8</td><td>17</td><td>17</td></tr>
+    <tr><td><code>vllm serve -tp=2 -pp=2 -dp=2</code></td><td>8</td><td>5 <small>(2 API, 2 EngineCore, 1 coordinator)</small></td><td>8</td><td>13</td><td>13</td></tr>
+  </table>
+  <p>Read the <code>-tp=4</code> row as: <b>6 processes, all running on the CPU</b>. 2 of them (API server, EngineCore) use only the CPU. The other 4 are GPU workers, and each one drives <b>one</b> of the <b>4 GPUs</b>. So you need 4 GPUs and at least 6 physical CPU cores.</p>
+  <p>Read the last row the same way: <b>8 GPUs</b> and at least <b>13 physical CPU cores</b> (26 vCPUs with hyperthreading). The cores are for 5 CPU-only processes plus the 8 processes that each drive one GPU.</p>
+</div>
+
+<doc-note tone="warn"><strong>One exception: a single GPU.</strong> When <code>DP × PP × TP = 1</code>, the executor backend defaults to <code>"uni"</code> (<code>vllm/config/parallel.py:1322</code>). <span class="tip"><code>UniProcExecutor</code><template><h5>UniProcExecutor</h5><p>For a single GPU: the worker lives inside the EngineCore process, and every call is a plain method call.</p></template></span> then runs the worker <b>inside</b> the EngineCore process: one process schedules on the CPU and drives the GPU. So a plain <code>vllm serve</code> on one GPU starts 2 processes, not 3. The CPU sizing rule in the docs (<code>2 + N</code>) does not subtract this case, so plan for 3 cores anyway.</doc-note>
+
+<doc-note tone="info"><strong>Offline too.</strong> The <code>LLM</code> class also runs EngineCore in a separate process by default: <code>VLLM_ENABLE_V1_MULTIPROCESSING</code> defaults to 1 (<code>vllm/envs.py:177</code>), so <code>LLMEngine</code> uses a <code>SyncMPClient</code>. Set it to 0 to keep everything in one process for debugging.</doc-note>
+<doc-note tone="idea"><strong>New: a Rust front end.</strong> <code>VLLM_USE_RUST_FRONTEND=1 vllm serve …</code> replaces the Python API server process with <code>vllm-rs</code> from <code>rust/</code>. It talks to the same Python EngineCore over the same <span class="tip">ZMQ<template><h5>ZMQ (ZeroMQ)</h5><p>A messaging library over sockets. vLLM uses it between the API server, EngineCore, the data-parallel (DP) coordinator and remote workers.</p></template></span> boundary. It is experimental and not feature-complete; the default is still the Python server.</doc-note>
+
+<h3 id="who-starts-whom">Who starts whom</h3>
+<p>The processes of the table above do not start at once. Each one starts the next, and the server answers HTTP only after the KV cache is sized and the graphs are captured.</p>
+<doc-anim id="startup-seq" caption="Press play: vllm serve -tp=2 starting up. Two workers; the API server waits for the engine's ready message.">
+<doc-seq>
+<script type="text/plain">
+participants: api "API server" core "EngineCore" w "Workers ×2"
+api -> api : create_engine_config()
+api -> core : launch_core_engines(): spawn
+core -> w : MultiprocExecutor: spawn 1 per GPU
+w -> w : init_device · load_model
+core -> w : determine_available_memory()
+core -> w : initialize_from_config(kv_cache_config)
+core -> w : compile_or_warm_up_model()
+core --> api : ready
+api -> api : serve HTTP
+</script>
+</doc-seq>
+<script type="text/plain">
+step The API server process parses the flags into one VllmConfig (§6).
+  msg 1
+step AsyncLLM starts EngineCore in a new process (launch_core_engines(), vllm/v1/engine/utils.py:1223; the process runs run_engine_core(), core.py:1686).
+  msg 2
+step EngineCore builds its executor (core.py:167). MultiprocExecutor creates the shared-memory MessageQueue and one worker process per GPU (multiproc_executor.py:848).
+  msg 3
+step Each worker takes its GPU, builds Model Runner V2 and loads its half of the weights.
+  msg 4
+step EngineCore asks the workers how much memory is left after a profile run (core.py:342), and sizes the KV cache from the smallest answer.
+  msg 5
+step The workers allocate the KV cache (core.py:408), then compile and capture CUDA graphs (core.py:411).
+  msg 6 7
+step EngineCore reports ready; only now does the API server accept requests.
+  msg 8 9
+</script>
+</doc-anim>
+<p><b>Go deeper:</b> <a href="../vllm-inference/startup.html">Start-up</a> walks each of these phases with real numbers.</p>
+
+<div class="why"><ul>
+  <li><b>Why processes, not threads?</b> Python's GIL lets only one thread run Python at a time. Separate processes let tokenizing, scheduling and GPU launches really overlap.</li>
+  <li><b>Why two kinds of messages?</b> ZMQ (front end ↔ EngineCore) works across processes and machines. <span class="tip">Shared memory<template><h5>Shared memory (OS)</h5><p>Memory that the operating system maps into several processes at once (<code>/dev/shm</code>). The <code>MessageQueue</code> ring buffer lives there, so local workers read each step's work without sockets.</p></template></span> (EngineCore → workers) is faster for the large per-step batch plan on one machine.</li>
+</ul></div>
+
+<p><b>Go deeper:</b> <a href="../vllm-inference/continuous-batching.html">Continuous batching, §1</a> shows these processes with the two helper threads inside EngineCore and the code that starts them.</p>
+<p><b>The DP coordinator</b> (④) is explained in <a href="../vllm-inference/distributed-vllm.html">Distributed inference in vLLM, §6</a>. It shows how the API servers use its load numbers to pick an engine, and how it keeps the engines of an MoE model stepping together. <a href="../vllm-inference/distributed-vllm.html">§13 of the same page</a> shows real bugs in how these processes share ports, memory and signals.</p>
+<!-- ═════════════════════ 4 ═════════════════════ -->
+<h2>The engine: three calls per step</h2>
+<p class="lead">The engine has four jobs — process input, schedule, execute, process output. The middle two are three calls: <code>schedule()</code>, <code>execute_model()</code> + <code>sample_tokens()</code>, and <code>update_from_output()</code>. By default EngineCore pipelines them, so the next step is scheduled while the GPU runs this one.</p>
+
+<table>
+  <tr><th>Job</th><th>Meaning (§1)</th><th>Runs in</th><th>Code</th></tr>
+  <tr><td>Input processing</td><td>tokenize the prompt</td><td>front end</td><td><code>vllm/v1/engine/input_processor.py</code></td></tr>
+  <tr><td>Scheduling</td><td>pick requests and token counts for this step</td><td>EngineCore</td><td><code>vllm/v1/core/sched/scheduler.py</code></td></tr>
+  <tr><td>Model execution</td><td>one forward pass + sampling</td><td>workers</td><td><code>vllm/v1/executor/</code> → <code>vllm/v1/worker/</code></td></tr>
+  <tr><td>Output processing</td><td>detokenize, check stop strings</td><td>front end</td><td><code>vllm/v1/engine/output_processor.py</code></td></tr>
+</table>
+
+<doc-class id="engine-classes" caption="Two front ends, one EngineCore. The client class decides whether EngineCore runs in your process or another one.">
+<script type="text/plain">
+class LLM @ vllm/entrypoints/llm.py:63 # Offline front door
+  llm_engine: LLMEngine
+  generate(prompts, params)
+class LLMEngine @ vllm/v1/engine/llm_engine.py:54 # Sync front end: you call step()
+  output_processor: OutputProcessor
+  !step()
+class AsyncLLM @ vllm/v1/engine/async_llm.py:104 # Async front end used by the server
+  output_processor: OutputProcessor
+  !generate(prompt, params, request_id)
+abstract EngineCoreClient @ vllm/v1/engine/core_client.py:97 # How a front end reaches EngineCore
+  add_request(request)
+  get_output()
+class InprocClient @ vllm/v1/engine/core_client.py:399 # EngineCore in this process
+class SyncMPClient @ vllm/v1/engine/core_client.py:995 # Other process, ZMQ, blocking (via MPClient)
+class AsyncMPClient @ vllm/v1/engine/core_client.py:1191 # Other process, ZMQ, asyncio (via MPClient)
+class EngineCore @ vllm/v1/engine/core.py:132 [accent] # Schedule, execute, update
+  scheduler: Scheduler
+  model_executor: Executor
+  !step() / step_with_batch_queue()
+
+LLM *-- LLMEngine : llm_engine
+LLMEngine *-- EngineCoreClient : engine_core
+AsyncLLM *-- EngineCoreClient : engine_core
+EngineCoreClient <|-- InprocClient
+EngineCoreClient <|-- AsyncMPClient
+EngineCoreClient <|-- SyncMPClient
+EngineCoreClient ..> EngineCore : drives
+
+| LLM          | LLMEngine        | AsyncLLM      |
+| InprocClient | EngineCoreClient | AsyncMPClient |
+| SyncMPClient | EngineCore       | .             |
+</script>
+</doc-class>
+
+<doc-code src="vllm/v1/engine/core.py" lines="710-740" hl="720,723,727-728,734-736" caption="EngineCore.step(): the whole inference engine in three calls. It is the simplest version of a step.">
+  <doc-pin line="720" tone="info" title="1 · schedule()">Which requests, how many tokens each.</doc-pin>
+  <doc-pin line="723" tone="info" title="2 · execute_model()">Non-blocking: the GPU starts now.</doc-pin>
+  <doc-pin line="728" tone="info" title="Sampling is separate">Runs after the <span class="tip">grammar bitmask<template><h5>Grammar bitmask</h5><p>For structured output (a JSON schema, a regex), one bit per vocabulary token: allowed or not. Disallowed logits are set to −∞ before sampling.</p><p class="tip-more"><a href="../vllm-inference/cpu-gpu-overlap.html#structured-output">More ›</a></p></template></span> is ready.</doc-pin>
+  <doc-pin line="734" tone="info" title="3 · update_from_output()">Append tokens, free finished requests.</doc-pin>
+</doc-code>
+
+<doc-anim id="steploop" caption="Press play to see how the front-end loop and one engine step fit together.">
+<doc-seq>
+<script type="text/plain">
+participants: loop "your loop" le "LLMEngine" ec "EngineCore" ex "Executor+GPU"
+loop -> le : step()
+le -> ec : get_output()
+ec -> ec : schedule()
+ec -> ex : execute_model(batch)
+ec -> ex : sample_tokens()
+ex --> ec : token ids
+ec -> ec : update_from_output()
+ec --> le : EngineCoreOutputs
+le -> le : process_outputs() · detokenize
+le --> loop : RequestOutput
+</script>
+</doc-seq>
+<script type="text/plain">
+step Your loop calls LLMEngine.step() once per iteration.
+  msg 1
+step The front end asks EngineCore for results. In multiprocess mode EngineCore runs its own busy loop and this reads its output queue.
+  msg 2
+step EngineCore builds the batch plan: which requests run and how many tokens each.
+  msg 3
+step It launches the forward pass, then asks for sampled tokens.
+  msg 4 5 6
+step It appends the new tokens to each request and frees finished ones.
+  msg 7
+step Back in the front end, the OutputProcessor detokenizes and checks stop strings.
+  msg 8 9
+step Your loop gets RequestOutputs; finished ones go into the result list.
+  msg 10
+</script>
+</doc-anim>
+
+<h3>The default path: async scheduling</h3>
+<p>With default settings, EngineCore does not run <code>step()</code>. <span class="tip">Async scheduling<template><h5>Async scheduling</h5><p>The CPU plans step N+1 while the GPU still runs step N, so the GPU never waits for the scheduler. On by default.</p><p class="tip-more"><a href="../vllm-inference/continuous-batching.html#two-steps-in-flight-async-scheduling">More ›</a></p></template></span> is on unless something is incompatible, which makes <code>max_concurrent_batches</code> equal 2. EngineCore then keeps a <b>batch queue</b> and runs <code>step_with_batch_queue()</code> (<code>vllm/v1/engine/core.py:772</code>). It schedules step N+1 while the GPU still runs step N, using <span class="tip">placeholders<template><h5>Placeholder</h5><p>Under async scheduling, a token counted for a step whose token has not reached the CPU yet. It is resolved when the token arrives.</p><p class="tip-more"><a href="../vllm-inference/continuous-batching.html#two-steps-in-flight-async-scheduling">More ›</a></p></template></span> for the tokens step N will produce.</p>
+<doc-code src="vllm/config/vllm.py" lines="655-661" caption="VllmConfig.max_concurrent_batches: async scheduling adds steps in flight.">
+  <doc-pin line="660" tone="info" title="Default: 1 + 2 − 1 = 2">Steps in flight = PP size + <code>async_scheduling_depth</code> − 1. With no PP (1) and the default depth 2, two steps are in flight: one on the GPU, one planned ahead.</doc-pin>
+</doc-code>
+
+<doc-anim id="asyncsched" caption="Press play: the CPU schedules ahead, so the GPU never waits between steps.">
+<doc-seq>
+<script type="text/plain">
+participants: ec "EngineCore (CPU)" gpu "Workers (GPU)"
+ec -> ec : schedule(step 1)
+ec -> gpu : execute + sample step 1
+ec -> ec : schedule(step 2) · placeholders
+ec -> gpu : execute + sample step 2
+gpu --> ec : tokens of step 1
+ec -> ec : update_from_output(step 1)
+ec -> ec : schedule(step 3)
+ec -> gpu : execute + sample step 3
+gpu --> ec : tokens of step 2
+</script>
+</doc-seq>
+<script type="text/plain">
+step EngineCore schedules step 1 and launches it on the GPU without waiting.
+  msg 1 2
+step While the GPU runs step 1, the CPU already schedules step 2, using placeholders for step 1's tokens.
+  msg 3
+step Step 2 goes into the queue right behind step 1, so the GPU starts it as soon as step 1 ends.
+  msg 4
+step Step 1's tokens arrive; update_from_output() fills in the real tokens and frees finished requests.
+  msg 5 6
+step Then the CPU schedules step 3 while step 2 runs. The CPU and the GPU never wait for each other.
+  msg 7 8 9
+</script>
+</doc-anim>
+
+<h3>The async side of the front end</h3>
+<p><code>AsyncLLM.generate()</code> (<code>vllm/v1/engine/async_llm.py:753</code>) does not drive the loop. It adds the request, then waits on a queue that a background output handler fills:</p>
+<doc-code src="vllm/v1/engine/async_llm.py" lines="819-828" caption="A consumer, not a driver: yield each chunk to the HTTP layer as it arrives."></doc-code>
+
+<doc-note tone="warn"><strong>About the design doc's links.</strong> <code>arch_overview.md</code> points to <code>vllm/engine/llm_engine.py</code> and <code>vllm/engine/async_llm_engine.py</code>. Those are 7-line aliases: <code>LLMEngine = V1LLMEngine</code> and <code>AsyncLLMEngine = AsyncLLM</code>. Read the V1 files in <code>vllm/v1/engine/</code>.</doc-note>
+
+<p><b>Go deeper:</b> <a href="../vllm-inference/continuous-batching.html">Continuous batching</a> walks through <code>schedule()</code> line by line, follows one sampled token back into the next step, and shows the sync and async loops on a timeline (§8).</p>
+
+<!-- ═════════════════════ 5 ═════════════════════ -->
+<h2>Executor, Worker, Model Runner, Model</h2>
+<p class="lead">EngineCore holds one <code>Executor</code>, which sends each batch to one <code>Worker</code> per GPU. Each worker hands it to its <code>GPUModelRunner</code> — now always Model Runner V2 — which packs tensors and calls the <code>Model</code>, a plain <code>torch.nn.Module</code>.</p>
+
+<doc-class id="worker-classes" caption="A clean nesting: one executor, a worker per GPU, one runner per worker, one model per runner.">
+<script type="text/plain">
+abstract Executor @ vllm/v1/executor/abstract.py:56 # EngineCore's remote control for the GPUs
+  execute_model(scheduler_output)
+  sample_tokens(grammar_output)
+class UniProcExecutor @ vllm/v1/executor/uniproc_executor.py:51 # 1 GPU, no subprocess. Read it first
+class MultiprocExecutor @ vllm/v1/executor/multiproc_executor.py:150 # Spawns 1 process per GPU
+class Worker @ vllm/v1/worker/gpu_worker.py:243 [accent] # Owns one GPU
+  rank / local_rank: int
+  model_runner: GPUModelRunner
+  !execute_model(scheduler_output)
+class GPUModelRunner @ vllm/v1/worker/gpu/model_runner.py:209 # Model Runner V2
+  model: nn.Module
+  req_states: RequestState
+  !execute_model(scheduler_output)
+  !sample_tokens(grammar_output)
+class OPTForCausalLM @ vllm/model_executor/models/opt.py:331 # One of ~290 model files
+  model: OPTModel
+  compute_logits(hidden_states)
+
+Executor <|-- UniProcExecutor
+Executor <|-- MultiprocExecutor
+UniProcExecutor o-- Worker : driver_worker
+MultiprocExecutor ..> Worker : 1 process per GPU
+Worker *-- GPUModelRunner : model_runner
+GPUModelRunner *-- OPTForCausalLM : model
+
+| UniProcExecutor | Executor       | MultiprocExecutor |
+| .               | Worker         | .                 |
+| .               | GPUModelRunner | .                 |
+| .               | OPTForCausalLM | .                 |
+</script>
+</doc-class>
+
+<h3>The Worker: one process per GPU</h3>
+<p>Each worker has a <code>rank</code>, its id across the whole job, and a <code>local_rank</code>, its id on its own machine (it picks <code>cuda:local_rank</code>).</p>
+<div class="example" data-label="Worked example · 2 machines × 4 GPUs">
+  <table>
+    <tr><th></th><th>machine 1</th><th>machine 2</th></tr>
+    <tr><td><code>rank</code></td><td>0 1 2 3</td><td>4 5 6 7</td></tr>
+    <tr><td><code>local_rank</code></td><td>0 1 2 3</td><td>0 1 2 3</td></tr>
+  </table>
+</div>
+<p>A worker's life has a start-up part, run once, and two calls that run every step:</p>
+<doc-calls title="Worker lifecycle" caption="Tap a row to see its code. Only the last two run every step.">
+<script type="text/plain">
+  Worker.init_device()                    @ vllm/v1/worker/gpu_worker.py:498  -- take the GPU, build the model runner
+  Worker.load_model()                     @ vllm/v1/worker/gpu_worker.py:653  -- this GPU's shard of the weights
+  Worker.determine_available_memory()     @ vllm/v1/worker/gpu_worker.py:740  -- spare memory → KV cache size
+  Worker.initialize_from_config()         @ vllm/v1/worker/gpu_worker.py:954  -- allocate the KV cache
+  Worker.compile_or_warm_up_model()       @ vllm/v1/worker/gpu_worker.py:1072 -- compile, capture CUDA graphs
+
+  Worker.execute_model()                  @ vllm/v1/worker/gpu_worker.py:1517 -- every engine step: forward pass
+  Worker.sample_tokens()                  @ vllm/v1/worker/gpu_worker.py:1509 -- every engine step: sampling
+</script>
+</doc-calls>
+
+<h3 id="the-model-runner-prepare-run-sample">The Model Runner: prepare, run, sample</h3>
+<p>The scheduler sends a mix: some requests in prefill (many tokens), some in decode (one token). The runner gathers them into one flat token sequence, records where each request starts, and computes a KV-cache slot for every token. One forward pass then serves dozens of requests. Model Runner V2 does most of this preparation in <span class="tip">Triton<template><h5>Triton</h5><p>A Python-like language for writing GPU kernels. Many of vLLM's small kernels are written in it: input preparation, sampling, the <code>TRITON_ATTN</code> attention backend.</p></template></span> kernels on the GPU (§7).</p>
+
+<doc-anim id="fwd" caption="Press play to open the execute_model arrow from §4.">
+<doc-seq>
+<script type="text/plain">
+participants: ec "EngineCore" ex "Executor" w "Worker" mr "GPUModelRunner"
+ec -> ex : execute_model(plan)
+ex -> w : execute_model(plan)
+w -> mr : execute_model(plan)
+mr -> mr : update states · gather inputs
+mr -> mr : model(...) → hidden states
+mr --> ec : None (hidden states kept)
+ec -> ex : sample_tokens(grammar)
+ex -> mr : sample_tokens(grammar)
+mr -> mr : logits · bitmask · sampler
+mr --> ec : sampled token ids
+</script>
+</doc-seq>
+<script type="text/plain">
+step EngineCore sends the batch plan to the executor, which fans it out to every worker.
+  msg 1 2
+step The worker passes the plan to its model runner.
+  msg 3
+step The runner updates its persistent request states, then gathers this step's input tensors on the GPU.
+  msg 4
+step It runs the model, which writes new K and V into the cache and returns hidden states.
+  msg 5
+step execute_model() returns None. The hidden states wait in the runner.
+  msg 6
+step EngineCore calls sample_tokens() with the structured-output grammar, if any.
+  msg 7 8
+step The runner computes logits, applies the grammar bitmask, and samples one token per request.
+  msg 9 10
+</script>
+</doc-anim>
+
+<doc-code src="vllm/v1/worker/gpu/model_runner.py" lines="1764-1790" hl="1766,1776,1790" collapsed caption="GPUModelRunner.sample() in Model Runner V2: logits are computed here, at sampling time, not in execute_model().">
+  <doc-pin line="1766" tone="info" title="Logits now">From the kept <span class="tip">hidden states<template><h5>Hidden state</h5><p>The vector that carries one token through the layers: 4,096 numbers for Llama-3-8B. Each layer reads it and adds its result back.</p><p class="tip-more"><a href="../vllm-inference/model-execution.html#hidden-states-and-the-kv-cache-across-the-layers">More ›</a></p></template></span>.</doc-pin>
+  <doc-pin line="1776" tone="info" title="Grammar bitmask"><span class="tip">Structured output<template><h5>Structured output</h5><p>Forcing the output to match a grammar, such as a JSON schema or a regex, by masking disallowed tokens at every step.</p><p class="tip-more"><a href="../vllm-inference/cpu-gpu-overlap.html#structured-output">More ›</a></p></template></span> masks logits in place.</doc-pin>
+  <doc-pin line="1790" tone="info" title="The sampler">Triton-based in MRV2.</doc-pin>
+</doc-code>
+
+<h3>CUDA graphs <span class="eli5-tag">ELI5</span></h3>
+<details class="eli5"><summary>Like recording a macro</summary>
+  <p>A decode step launches hundreds of tiny <span class="tip">GPU kernels<template><h5>Kernel (GPU)</h5><p>A function that runs on the GPU across thousands of threads at once. One forward pass of Llama-3-8B launches several hundred of them.</p></template></span>. Telling the GPU about each one can take longer than running it. A <b>CUDA graph</b> records the whole list of launches once; later steps replay it with one command, like a keyboard macro.</p>
+  <p>Where the picture stops being true: a macro is recorded for fixed sizes, so vLLM captures graphs for several batch sizes at start-up in <code>compile_or_warm_up_model()</code>. In Model Runner V2 a dedicated <code>ModelCudaGraphManager</code> does the capture (<code>vllm/v1/worker/gpu/cudagraph_utils.py:641</code>).</p>
+</details>
+
+<h3>The Model: a plain <code>nn.Module</code></h3>
+<p>Every model class has the same constructor, so the runner can build any of the ~290 model files without special cases:</p>
+<doc-code src="vllm/model_executor/models/opt.py" lines="347-355" caption="OPTForCausalLM.__init__: keyword-only, reads what it needs from one VllmConfig.">
+  <doc-pin line="347" tone="info" title="The shared signature">__init__(self, *, vllm_config, prefix="")</doc-pin>
+</doc-code>
+
+<p><b>Go deeper:</b> <a href="../vllm-inference/model-execution.html">One forward pass</a> follows a real batch through the model runner and one Llama-3-8B layer, and shows when a step uses a full, piecewise or no CUDA graph (§6). <a href="../vllm-inference/distributed-vllm.html">Distributed inference in vLLM</a> shows how one executor drives several workers.</p>
+
+<h3 id="defaults">What runs by default</h3>
+<p>The tour names many parts that have alternatives. This is what a plain launch picks on NVIDIA Hopper GPUs, with the line that decides it.</p>
+<div class="example" data-label="Example · vllm serve meta-llama/Meta-Llama-3-8B on H100s">
+<table>
+  <tr><th>Part</th><th>1 GPU</th><th>-tp 4</th><th>Decided at</th></tr>
+  <tr><td>processes</td><td>2: API server, EngineCore with the worker inside</td><td>6: API server, EngineCore, 4 workers</td><td>§3</td></tr>
+  <tr><td>executor</td><td>UniProcExecutor ("uni")</td><td>MultiprocExecutor ("mp")</td><td><code>vllm/config/parallel.py:1322</code></td></tr>
+  <tr><td>model runner</td><td colspan="2">Model Runner V2, the only one</td><td><code>vllm/v1/worker/gpu_worker.py:643</code></td></tr>
+  <tr><td><span class="tip">attention backend<template><h5>Attention backend</h5><p>The class that runs attention for a layer: FlashAttention, FlashInfer, <code>TRITON_ATTN</code>, the MLA (multi-head latent attention) backends and others. Picked per GPU and model, or with <code>--attention-backend</code>.</p><p class="tip-more"><a href="../attention-tutorial/flash-attention-in-vllm.html#is-it-only-paged-and-flash-attention">More ›</a></p></template></span></td><td colspan="2">FLASH_ATTN, FlashAttention-3 (B200: <span class="tip">FlashInfer<template><h5>FlashInfer</h5><p>A library of attention and sampling kernels, and one of vLLM's attention backends (<code>--attention-backend FLASHINFER</code>).</p></template></span> first, then FA4)</td><td><code>vllm/platforms/cuda.py:174</code>, <code>vllm/v1/attention/backends/fa_utils.py:92</code></td></tr>
+  <tr><td>KV block size · memory share</td><td colspan="2">64 tokens · unset: 1.0 with the extensible KV cache (default on CUDA and ROCm, sized after warm-up), else 0.92</td><td><code>vllm/config/cache.py:185</code>, <code>vllm/config/cache.py:493</code></td></tr>
+  <tr><td>prefix caching · chunked prefill</td><td colspan="2">on · on</td><td><code>vllm/config/cache.py:271</code>, <code>vllm/config/scheduler.py:165</code></td></tr>
+  <tr><td>token budget · max requests per step</td><td colspan="2">8,192 · 1,024</td><td><code>vllm/engine/arg_utils.py:3024</code></td></tr>
+  <tr><td>async scheduling</td><td colspan="2">on: 2 steps in flight</td><td><code>vllm/config/vllm.py:1828</code></td></tr>
+  <tr><td>CUDA graphs</td><td colspan="2">FULL_AND_PIECEWISE</td><td><code>vllm/config/compilation.py:758</code></td></tr>
+</table>
+<p>The offline <code>LLM</code> class differs only in the token budget: 16,384 on an <span class="tip">H100<template><h5>H100</h5><p>NVIDIA Hopper data-center GPU: 80 GB of high-bandwidth memory (HBM) at 3.35 TB/s and about 990 TFLOPS of dense bf16.</p></template></span>.</p>
+</div>
+
+<!-- ═════════════════════ 6 ═════════════════════ -->
+<h2>VllmConfig: one object for every setting</h2>
+<p class="lead">Every class from the engine down to a single linear layer receives the same <code>VllmConfig</code> and reads only the fields it needs. A setting you type on the command line reaches the deepest layer without any constructor in between naming it.</p>
+
+<div class="example" data-label="Worked example · one flag, end to end">
+  <p><code>vllm serve … --tensor-parallel-size 4</code> → <code>engine_args.create_engine_config()</code> → <code>vllm_config.parallel_config.tensor_parallel_size == 4</code> → a linear layer deep in the model reads it and allocates <b>a quarter</b> of its weight.</p>
+</div>
+
+<doc-class id="config-classes" caption="VllmConfig is a container of topic configs; the four below are the ones this tour uses.">
+<script type="text/plain">
+dataclass VllmConfig @ vllm/config/vllm.py:446 [accent] # Passed to every class
+  model_config: ModelConfig
+  cache_config: CacheConfig
+  parallel_config: ParallelConfig
+  scheduler_config: SchedulerConfig
+  quant_config, lora_config, … 20 more
+class ModelConfig @ vllm/config/model.py:163
+  model: str
+  dtype
+  max_model_len: int
+class CacheConfig @ vllm/config/cache.py:182
+  block_size: int
+  gpu_memory_utilization: float | None
+class ParallelConfig @ vllm/config/parallel.py:249
+  tensor_parallel_size: int
+  pipeline_parallel_size: int
+  data_parallel_size: int
+class SchedulerConfig @ vllm/config/scheduler.py:24
+  max_num_seqs: int
+  max_num_batched_tokens: int
+  async_scheduling: bool | None
+VllmConfig *-- ModelConfig
+VllmConfig *-- CacheConfig
+VllmConfig *-- ParallelConfig
+VllmConfig *-- SchedulerConfig
+| ModelConfig | VllmConfig | CacheConfig |
+| ParallelConfig | .      | SchedulerConfig |
+</script>
+</doc-class>
+
+<div class="why"><ul>
+  <li><b>Extensibility.</b> A new feature that only the model runner needs is a new config field. No constructor in the chain changes.</li>
+  <li><b>Uniformity.</b> Every model has <code>__init__(self, *, vllm_config, prefix="")</code>. The <code>*</code> forces keyword arguments, so an old positional call fails loudly. A vision-language model builds its parts with the same config and a different <code>prefix</code>.</li>
+  <li><b>Shard and quantize at build time.</b> Each layer reads <code>parallel_config</code> while it is built and allocates only its own shard, already quantized. The full weight never exists in one GPU's memory.</li>
+  <li><b>The trade-off:</b> to unit-test one class you need a whole <code>VllmConfig</code>; tests build one with defaults and set a few fields.</li>
+</ul></div>
+
+<div class="example" data-label="Worked example · why shard at build time">
+  <table>
+    <tr><th>A 405B model, ~810 GB of weights, 16 GPUs</th><th>Memory per GPU</th></tr>
+    <tr><td>Load the full model, then cut out this GPU's shard</td><td>~810 GB at peak — impossible</td></tr>
+    <tr><td>Each layer builds only its shard (vLLM)</td><td>~50 GB</td></tr>
+  </table>
+</div>
+
+<!-- ═════════════════════ 7 ═════════════════════ -->
+<h2>What is new in V1, and in Model Runner V2 <span class="eli5-tag">ELI5</span></h2>
+<p class="lead">"V1" is the name of the whole engine in <code>vllm/v1/</code>, and it is the only engine left: V0 is removed. <code>vllm/v1/worker/</code> is V1's worker layer, not a new engine. What is new there is <b>Model Runner V2</b> (<code>vllm/v1/worker/gpu/</code>), which replaced V1's first model runner in this merge.</p>
+
+<doc-flow id="generations" caption="Three generations. Only the green one exists in the code today.">
+<script type="text/plain">
+v0  = V0 engine / removed · vllm/engine/ keeps aliases [muted]
+mr1 = V1 engine + model runner V1 / gpu_model_runner.py (removed) [muted]
+mr2 = V1 engine + Model Runner V2 / vllm/v1/worker/gpu/ [green]
+| v0  |
+| mr1 |
+| mr2 |
+v0 -> mr1 : core re-architected
+mr1 -> mr2 : runner rewritten
+</script>
+</doc-flow>
+
+<h3 id="v1-compared-with-v0">V1 compared with V0</h3>
+<table>
+  <tr><th>Area</th><th>V0 (removed)</th><th>V1 (today)</th></tr>
+  <tr><td>Scheduler</td><td>separate prefill and decode handling</td><td>one token budget per step; <span class="tip">chunked prefill<template><h5>Chunked prefill</h5><p>Splitting a long prompt over several steps, one budget-sized chunk at a time, so decodes keep running in between. On by default. The pooling code calls such a step a partial prefill.</p><p class="tip-more"><a href="../vllm-inference/continuous-batching.html#the-budget-in-real-numbers">More ›</a></p></template></span>, <span class="tip">prefix caching<template><h5>Prefix caching</h5><p>Reusing the key/value (KV) blocks of an identical earlier prefix instead of recomputing them. Blocks are found by a hash that covers every token up to the end of the block. vLLM's docs call it automatic prefix caching (APC).</p><p class="tip-more"><a href="../vllm-inference/kv-cache-manager.html#prefix-caching-finding-blocks-by-hash">More ›</a></p></template></span> and <span class="tip">speculative decoding<template><h5>Speculative decoding</h5><p>A fast speculator (drafter) guesses the next few tokens; the model checks them all in one step and keeps the ones it agrees with. The output is unchanged, and a decode step can yield several tokens.</p><p class="tip-more"><a href="../vllm-inference/speculative-decoding.html#why-guessing-helps">More ›</a></p></template></span> fall out of the same loop</td></tr>
+  <tr><td>Processes</td><td>scheduling and execution shared one process</td><td>EngineCore in its own process with a busy loop; front end talks over ZMQ (§3)</td></tr>
+  <tr><td>CPU overhead</td><td>input tensors rebuilt in Python each step</td><td>persistent batch, async scheduling on by default (§4)</td></tr>
+  <tr><td>Defaults</td><td>many features opt-in</td><td>"zero config": chunked prefill and other optimizations on whenever possible</td></tr>
+  <tr><td><span class="tip">Logprobs<template><h5>Logprobs</h5><p>Log-probabilities of the sampled token, and optionally of the top alternatives, returned to the client on request.</p><p class="tip-more"><a href="../vllm-inference/sampling.html#logprobs">More ›</a></p></template></span></td><td>after logits processing</td><td>raw by default; <code>--logprobs-mode</code> changes it</td></tr>
+</table>
+<p>Source: <code>docs/usage/v1_guide.md</code> and <code>docs/design/arch_overview.md</code>. The old entry files <code>vllm/engine/llm_engine.py</code> and <code>async_llm_engine.py</code> now only alias the V1 classes.</p>
+
+<h3 id="model-runner-v2-compared-with-the-first-v1-runne">Model Runner V2 compared with the first V1 runner <span class="eli5-tag">ELI5</span></h3>
+<details class="eli5"><summary>Like hotel rooms and a breakfast list</summary>
+  <p>Each guest (request) gets a room (a row in the state tensors) at check-in and keeps it until check-out. Every morning the kitchen writes a breakfast list (this step's inputs) by looking up room numbers. Nobody changes rooms to match the list.</p>
+  <p>The first V1 runner was like a hotel where the rooms <i>were</i> the breakfast list, so guests had to move rooms when someone left. Where the picture stops being true: the "lookup" is a GPU gather kernel, so building the list costs almost nothing.</p>
+</details>
+
+<doc-anim id="rows" caption="Press play: how Model Runner V2 keeps request state in fixed rows (4 rows here; max_num_reqs equals max_num_seqs, 1,024 on an H100).">
+  <div data-step="At start every row is free. free_indices = [0, 1, 2, 3]; add_request() takes from the end.">
+    <div class="blocks"><div class="blk free"><b>row 0</b>free</div><div class="blk free"><b>row 1</b>free</div><div class="blk free"><b>row 2</b>free</div><div class="blk free"><b>row 3</b>free</div></div>
+    <p class="frame-note">this step's inputs: none</p>
+  </div>
+  <div data-step="Requests A and B arrive. A gets row 3, B gets row 2. The step gathers inputs from rows [3, 2].">
+    <div class="blocks"><div class="blk free"><b>row 0</b>free</div><div class="blk free"><b>row 1</b>free</div><div class="blk new"><b>row 2</b>B</div><div class="blk new"><b>row 3</b>A</div></div>
+    <p class="frame-note">inputs: <code>[A, B]</code> ← gather rows <code>[3, 2]</code></p>
+  </div>
+  <div data-step="C arrives and takes row 1. A and B do not move.">
+    <div class="blocks"><div class="blk free"><b>row 0</b>free</div><div class="blk new"><b>row 1</b>C</div><div class="blk used"><b>row 2</b>B</div><div class="blk used"><b>row 3</b>A</div></div>
+    <p class="frame-note">inputs: <code>[A, B, C]</code> ← gather rows <code>[3, 2, 1]</code></p>
+  </div>
+  <div data-step="B finishes. remove_request() frees row 2. Nothing is reordered; the next gather skips row 2.">
+    <div class="blocks"><div class="blk free"><b>row 0</b>free</div><div class="blk used"><b>row 1</b>C</div><div class="blk free"><b>row 2</b>free</div><div class="blk used"><b>row 3</b>A</div></div>
+    <p class="frame-note">inputs: <code>[A, C]</code> ← gather rows <code>[3, 1]</code> · free_indices = <code>[0, 2]</code></p>
+  </div>
+  <div data-step="D arrives and reuses row 2. If A is preempted later, it is treated as finished and re-added as fresh state on resume.">
+    <div class="blocks"><div class="blk free"><b>row 0</b>free</div><div class="blk used"><b>row 1</b>C</div><div class="blk new"><b>row 2</b>D</div><div class="blk used"><b>row 3</b>A</div></div>
+    <p class="frame-note">inputs: <code>[A, C, D]</code> ← gather rows <code>[3, 1, 2]</code></p>
+  </div>
+</doc-anim>
+
+<doc-code src="vllm/v1/worker/gpu/states.py" lines="91-115" hl="100,111-112,115" caption="RequestState.add_request(): a permanent row, and writes that are staged, not copied.">
+  <doc-pin line="100" tone="info" title="A permanent row">Kept until finish or <span class="tip">preemption<template><h5>Preemption</h5><p>When blocks run out, the scheduler takes the newest running request out, frees its blocks and puts it back in the waiting queue. It is recomputed later, not swapped out.</p><p class="tip-more"><a href="../vllm-inference/continuous-batching.html#preemption-when-the-blocks-run-out">More ›</a></p></template></span>.</doc-pin>
+  <doc-pin line="112" tone="info" title="Staged write">Applied on the GPU in one kernel.</doc-pin>
+</doc-code>
+
+<table>
+  <tr><th>Idea</th><th>First V1 runner</th><th>Model Runner V2</th><th>Code</th></tr>
+  <tr><td>Persistent batch</td><td>state tensors were the inputs; joins and finishes reordered them; a backup <code>CachedRequestState</code></td><td>one fixed row per request; inputs gathered per step</td><td><code>gpu/states.py</code>, <code>gpu/input_batch.py</code></td></tr>
+  <tr><td>Async</td><td>retrofitted, with an async barrier around CPU writes</td><td>async-first; a fresh pinned copy per step removes the race</td><td><code>gpu/async_utils.py</code></td></tr>
+  <tr><td>Large tensor updates</td><td>full CPU→GPU copies</td><td><code>StagedWriteTensor</code>: stage diffs on CPU, apply with one kernel</td><td><code>gpu/buffer_utils.py:169</code></td></tr>
+  <tr><td>Input preparation</td><td>Python / NumPy on CPU</td><td>Triton kernels on GPU; UVA reads large CPU tensors in place</td><td><code>gpu/model_runner.py</code></td></tr>
+  <tr><td>Sampler</td><td>materialized full-vocab softmax and logprobs</td><td>Triton <span class="tip">Gumbel<template><h5>Gumbel sampling</h5><p>The Gumbel-max trick: add random Gumbel noise to the logits and take the argmax. This samples from softmax(logits) without sorting or a cumulative sum.</p><p class="tip-more"><a href="../vllm-inference/sampling.html#gumbel">More ›</a></p></template></span> sampling, top-k before logprobs</td><td><code>gpu/sample/</code></td></tr>
+  <tr><td>Code shape</td><td>one ~7,900-line <code>gpu_model_runner.py</code></td><td>many small modules (<code>sample/</code>, <code>spec_decode/</code>, <code>model_states/</code>…)</td><td><code>vllm/v1/worker/gpu/</code></td></tr>
+  <tr><td>Warm-up and graphs</td><td><code>dummy_run</code> did profiling, capture, warm-up</td><td><code>execute_model(dummy_run=True)</code>; explicit CUDA graph manager</td><td><code>gpu/cudagraph_utils.py:641</code></td></tr>
+</table>
+
+<div class="why"><ul>
+  <li><b>Why rewrite instead of patch?</b> <code>docs/design/model_runner_v2.md</code> says V1's runner had "fundamental design mistakes" and features "bolted on". Async scheduling, now the default, made its bookkeeping hardest to keep correct.</li>
+  <li><b>Why gather instead of reorder?</b> A gather is one cheap GPU kernel. Reordering persistent tensors on the CPU was complex and slow, and it got harder under async scheduling.</li>
+  <li><b>What it costs:</b> the design doc calls MRV2 "not yet feature-complete". <code>VLLM_USE_V2_MODEL_RUNNER</code> is gone: setting it to anything but 1 is an error (<code>vllm/platforms/interface.py:1685</code>).</li>
+</ul></div>
+
+<details class="quiz"><summary>Is <code>vllm/v1/worker/</code> a new engine?</summary><p>No. V1 is the engine (all of <code>vllm/v1/</code>). <code>vllm/v1/worker/</code> is its worker layer; the new part inside it is Model Runner V2 in <code>vllm/v1/worker/gpu/</code>.</p></details>
+<details class="quiz"><summary>In the animation, which row does a fifth request get after D?</summary><p>Row 0, the only free row left. If all 4 rows were busy, the scheduler would not admit it (<code>max_num_reqs</code> caps the batch).</p></details>
+
+<!-- ═════════════════════ 8 ═════════════════════ -->
+<h2>The whole trip, once more</h2>
+<p class="lead">Put together: your prompt enters at an entrypoint and the front end tokenizes it. EngineCore schedules it, every GPU worker computes it, and one token per step comes back until the answer is done.</p>
+<ol>
+  <li><b>§2</b> <code>llm.generate()</code> or <code>POST /v1/completions</code> receives the text.</li>
+  <li><b>§4</b> The front end tokenizes it into <code>[464, 3139, 286, 4881, 318]</code>.</li>
+  <li><b>§3</b> An <span class="tip"><code>EngineCoreRequest</code><template><h5>EngineCoreRequest</h5><p>The message the front end sends to EngineCore: prompt token ids, sampling parameters and a request id. It becomes a <code>Request</code> inside the engine.</p></template></span> crosses to the EngineCore process.</li>
+  <li><b>§4</b> <code>schedule()</code> puts it in a batch (already one step ahead, with async scheduling); the KV cache manager gives it blocks.</li>
+  <li><b>§5</b> Every worker's Model Runner V2 runs the forward pass; <code>sample_tokens()</code> computes logits and returns <code>6342</code>.</li>
+  <li><b>§4</b> <code>update_from_output()</code> appends the token; the front end detokenizes " Paris".</li>
+  <li><b>§1</b> Repeat until a stop token or <code>max_tokens</code>. All of it reads one <code>VllmConfig</code> (§6).</li>
+</ol>
+
+<!-- ═════════════════════ 9 ═════════════════════ -->
+<h2>What changed, and corrections</h2>
+<p class="lead">Merging main (<code>ef20ebb0ff</code> → <code>b2c69fecae</code>) made parts of the previous version of this page wrong. Every path, line number and code excerpt was re-checked; the first table lists what changed in substance.</p>
+
+<h3>Out of date after the merge (fixed on this page)</h3>
+<table>
+  <tr><th>§</th><th>The previous version said</th><th>The code now says</th></tr>
+  <tr><td>5, 7</td><td>The worker uses <a href="https://github.com/vllm-project/vllm/blob/b46907cce0f702eec703bbdac5c5f984cbd2be40/vllm/v1/worker/gpu_model_runner.py" target="_blank" rel="noopener"><code>vllm/v1/worker/gpu_model_runner.py</code></a>, or V2 when <code>use_v2_model_runner</code> is set</td><td>The V1 runner file is deleted. <code>Worker._make_model_runner()</code> always builds <code>vllm/v1/worker/gpu/model_runner.py</code> (<code>vllm/v1/worker/gpu_worker.py:637</code>)</td></tr>
+  <tr><td>5</td><td><code>execute_model()</code> keeps the <b>logits</b>; <code>sample_tokens()</code> samples</td><td>MRV2 keeps the <b>hidden states</b>; <code>sample_tokens()</code> computes logits, applies the bitmask and samples (<code>vllm/v1/worker/gpu/model_runner.py:1766</code>)</td></tr>
+  <tr><td>3, 4</td><td>The busy loop's <code>step_fn</code> is <code>EngineCore.step()</code></td><td>By default it is <code>step_with_batch_queue()</code>: async scheduling is on and keeps 2 steps in flight (<code>vllm/config/vllm.py:655</code>)</td></tr>
+  <tr><td>2</td><td>The offline loop is in <a href="https://github.com/vllm-project/vllm/blob/e73895a5dfc242ed8243bacb394ab75438b591d8/vllm/entrypoints/offline_utils.py" target="_blank" rel="noopener"><code>vllm/entrypoints/offline_utils.py</code></a></td><td>It moved to <code>vllm/entrypoints/common/offline.py:610</code></td></tr>
+  <tr><td>2</td><td>The server builds its engine in <code>vllm/entrypoints/openai/api_server.py</code></td><td>That file is a deprecated shim; the code is in <code>vllm/entrypoints/launchers/api_server/entry.py:69</code></td></tr>
+  <tr><td>3</td><td>(not mentioned)</td><td>An experimental Rust front end: <code>VLLM_USE_RUST_FRONTEND=1</code>, code in <code>rust/</code></td></tr>
+  <tr><td>5</td><td>Worker start-up line numbers 303 / 434 / 459 / 649 / 678</td><td>Now 498 / 653 / 740 / 954 / 1072; <code>execute_model</code> 1517, <code>sample_tokens</code> 1509</td></tr>
+  <tr><td>all</td><td>Class lines in the four class diagrams</td><td>All moved (for example <code>EngineCore</code> 103 → 132, <code>VllmConfig</code> 308 → 446); diagrams updated and checked</td></tr>
+</table>
+
+<h3>Corrections to the markdown series (still valid)</h3>
+<table>
+  <tr><th>Chapter</th><th>The markdown says</th><th>The code says</th></tr>
+  <tr><td>03</td><td><code>vllm/engine/llm_engine.py</code> and <code>async_llm_engine.py</code> are the "older V0" engines</td><td>They are 7-line aliases of the V1 classes</td></tr>
+  <tr><td>04</td><td>The worker class is <code>GPUWorker</code></td><td>It is <code>class Worker(WorkerBase)</code> (<code>vllm/v1/worker/gpu_worker.py:243</code>)</td></tr>
+  <tr><td>04</td><td><code>execute_model()</code> computes logits and samples, returning tokens</td><td>It returns <code>None</code>; EngineCore then calls <code>sample_tokens()</code>, which computes logits and samples</td></tr>
+  <tr><td>04</td><td>The worker's start-up has four phases</td><td>There is a fifth: <code>initialize_from_config()</code> allocates the KV cache</td></tr>
+  <tr><td>04, 05</td><td>"50+ models"</td><td>About 290 model files in <code>vllm/model_executor/models/</code></td></tr>
+  <tr><td>01</td><td>The loop is in <code>offline_utils.py</code></td><td><code>vllm/entrypoints/common/offline.py:610</code></td></tr>
+  <tr><td>02, 03</td><td>Offline, the engine runs "in-process or over ZMQ"</td><td>By default it is a separate process even offline (<code>VLLM_ENABLE_V1_MULTIPROCESSING=1</code>, <code>SyncMPClient</code>)</td></tr>
+  <tr><td>04</td><td>The model runner is <code>gpu_model_runner.py</code>, <code>execute_model()</code> at line 4159</td><td>That file is deleted; read <code>vllm/v1/worker/gpu/model_runner.py:1865</code></td></tr>
+</table>
+
+<!-- ═════════════════════ glossary ═════════════════════ -->
+<h2>Glossary</h2>
+<dl class="glossary">
+  <dt>token / token id</dt><dd>A word piece and its integer id. The model reads and writes ids.</dd>
+  <dt>tokenizer</dt><dd>Converts text to ids (<code>encode</code>) and back (<code>decode</code>, detokenization).</dd>
+  <dt>forward pass</dt><dd>One run of the model over the current batch.</dd>
+  <dt>hidden states</dt><dd>The per-token vectors that flow through the layers; logits are computed from the last layer's. Also called activations.</dd>
+  <dt>logits</dt><dd>One score per vocabulary id.</dd>
+  <dt>sampling</dt><dd>Picking the next id from the logits, controlled by <code>SamplingParams</code>.</dd>
+  <dt>autoregression</dt><dd>Predict one token, append it, predict again.</dd>
+  <dt>KV cache</dt><dd>Saved attention keys and values of earlier tokens, so each pass computes only new ones.</dd>
+  <dt>prefill / decode</dt><dd>Processing prompt tokens, all at once or in chunks (chunked prefill) / producing one new token per pass.</dd>
+  <dt>continuous batching</dt><dd>Re-packing all active requests into one batch every step.</dd>
+  <dt>token budget</dt><dd><code>max_num_batched_tokens</code>: how many tokens one step may process across all requests.</dd>
+  <dt>async scheduling</dt><dd>Scheduling step N+1 on the CPU while the GPU runs step N; on by default.</dd>
+  <dt>EngineCore</dt><dd>The process that schedules and drives execution; runs <code>run_busy_loop()</code>.</dd>
+  <dt>front end</dt><dd><code>LLMEngine</code> (offline) or <code>AsyncLLM</code> (inside the API server process): tokenizes, detokenizes and talks to EngineCore. Under <code>vllm serve</code> that process is the API server; offline it is your own process.</dd>
+  <dt>ZMQ</dt><dd>The message library between the front end and EngineCore.</dd>
+  <dt>TP / PP / DP / EP</dt><dd>Tensor parallel (split each layer), pipeline parallel (split the layer stack), data parallel (copies of the engine), expert parallel (spread MoE experts).</dd>
+  <dt>rank / local_rank</dt><dd>A worker's id across the job / on its own machine.</dd>
+  <dt>V0 / V1</dt><dd>The old engine (removed) / the current engine in <code>vllm/v1/</code>.</dd>
+  <dt>Model Runner V2 (MRV2)</dt><dd>The current GPU model runner in <code>vllm/v1/worker/gpu/</code>, part of the V1 engine.</dd>
+  <dt>persistent batch</dt><dd>Request state kept on the GPU across steps, so each step only applies changes. In MRV2 these are the per-request rows of <code>RequestState</code>; the first V1 runner used an <code>InputBatch</code>.</dd>
+  <dt>model runner</dt><dd><code>GPUModelRunner</code>, inside each worker; its current version is Model Runner V2 (MRV2).</dd>
+  <dt>StagedWriteTensor</dt><dd>An MRV2 tensor whose updates are staged on the CPU and applied on the GPU with one kernel.</dd>
+  <dt>UVA</dt><dd>Unified virtual addressing: GPU kernels read a CPU-memory tensor directly.</dd>
+  <dt>CUDA graph</dt><dd>A recorded list of GPU launches, replayed with one command.</dd>
+  <dt>VllmConfig</dt><dd>The one settings object passed to every class.</dd>
+</dl>
+
+<!-- ═════════════════════ read the code ═════════════════════ -->
+<h2>Read the code</h2>
+<ol class="read-path">
+  <li><code>vllm/entrypoints/common/offline.py:589</code> — <code>_run_engine()</code>, the offline loop. Then <code>vllm/entrypoints/llm.py:442</code>.</li>
+  <li><code>vllm/v1/engine/llm_engine.py:337</code> — <code>LLMEngine.step()</code>, the front-end half of a step.</li>
+  <li><code>vllm/v1/engine/core.py:710</code> — <code>EngineCore.step()</code>; then <code>step_with_batch_queue()</code> at line 772 and <code>run_busy_loop()</code> at line 1860.</li>
+  <li><code>vllm/v1/engine/core_client.py:112</code> — <code>make_client()</code>: which client, so which process layout.</li>
+  <li><code>vllm/v1/executor/uniproc_executor.py:51</code> — the simplest executor; then <code>multiproc_executor.py:150</code>.</li>
+  <li><code>vllm/v1/worker/gpu_worker.py:243</code> — <code>Worker</code>; read its methods in lifecycle order.</li>
+  <li><code>vllm/v1/worker/gpu/model_runner.py:1865</code> — MRV2 <code>execute_model()</code>; then <code>sample_tokens()</code> at line 2279 and <code>vllm/v1/worker/gpu/states.py:9</code>.</li>
+  <li><code>vllm/config/vllm.py:446</code> — <code>VllmConfig</code>; then any model, for example <code>vllm/model_executor/models/opt.py:331</code>.</li>
+  <li><code>docs/design/arch_overview.md</code>, <code>docs/design/model_runner_v2.md</code> and <code>docs/usage/v1_guide.md</code> — they should now read easily.</li>
+</ol>
+
+</main>
+</body>
+</html>

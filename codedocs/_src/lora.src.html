@@ -1,0 +1,234 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="code-base" content="https://github.com/vllm-project/vllm/blob/6d779a4ff1f8d1e5dd4c7990bb8c314f40b9cba5/">
+<title>LoRA Serving in vLLM</title>
+<link rel="stylesheet" href="/home/wangh/.claude/skills/html-design/runtime/htmlplan.css">
+<link rel="stylesheet" href="/home/wangh/.claude/skills/html-design/runtime/htmldesign.css">
+<script src="/home/wangh/.claude/skills/html-design/runtime/htmlplan.js" defer></script>
+<script src="/home/wangh/.claude/skills/html-design/runtime/htmldesign.js" defer></script>
+<style>
+.lo-tab td, .lo-tab th { font-size: 14px; }
+.lo-tab td.hi { background: var(--accent-soft); font-weight: 600; }
+</style>
+<body class="design">
+
+<header>
+  <p class="kicker">vLLM inference · deep dive 14 of 15</p>
+  <h1>LoRA Serving in vLLM</h1>
+  <p class="dek">A LoRA adapter fine-tunes a model with two small matrices per layer. vLLM serves many adapters on one copy of the base model, in the same batch: every token gets the base layer's output plus its own adapter's small correction, computed by kernels that handle all adapters at once.</p>
+  <p class="meta">Code as of <code>b2c69fecae</code> · <code>vllm/lora/</code> · part of <a href="vllm-inference.html">How vLLM Does Inference</a></p>
+</header>
+
+<main>
+
+<div class="overview">
+  <h4>In one screen</h4>
+  <p>Requests name an adapter (or none). vLLM keeps the base weights once and adds adapters around them:</p>
+  <ol>
+    <li><b>Low-rank update</b> — an adapter changes a layer's output by x · A · B, with A and B of rank r, often 8–64 (§1).</li>
+    <li><b>Slots</b> — the GPU holds up to <code>max_loras</code> adapters in fixed adapter slots; more wait in a CPU cache. The scheduler admits at most that many different adapters per step (§2).</li>
+    <li><b>Wrapped layers</b> — each linear layer computes its base output, then adds every token's adapter delta: "shrink" to rank r, "expand" back (§3).</li>
+    <li><b>Graphs and caches</b> — the number of active adapters is part of the <span class="tip">CUDA graph<template><h5>CUDA graph</h5><p>A recording of a fixed sequence of GPU kernel launches with fixed shapes and memory addresses. Replaying it costs one launch instead of hundreds, which matters for small decode steps.</p><p class="tip-more"><a href="model-execution.html#capture-once-replay-every-step">More ›</a></p></template></span> key; the adapter is part of every prefix-cache <span class="tip">block hash<template><h5>Block hash</h5><p>hash(parent block's hash, this block's token ids, extra keys such as LoRA (low-rank adaptation) or image ids). Because of the chain, equal hashes mean equal whole prefixes.</p><p class="tip-more"><a href="kv-cache-manager.html#kw-hash">More ›</a></p></template></span> (§4).</li>
+  </ol>
+  <doc-flow id="lo-flow" caption="One wrapped layer. The base GEMM runs once for all tokens; the LoRA kernels add each token's correction." dashed="per token, by slot">
+<script type="text/plain">
+x    = Tokens / A, B, C mixed
+base = Base GEMM / x · W, all tokens
+shr  = Shrink / x · A[slot] → rank r [accent]
+exp  = Expand / · B[slot] → add [accent]
+y    = Output / base + delta
+| x   | base | y   |
+| .   | shr  | exp |
+x -> base
+base -> y
+x --> shr
+shr -> exp
+exp --> y : add
+</script>
+  </doc-flow>
+</div>
+
+<!-- ═════════════════════ 1 ═════════════════════ -->
+<h2 id="low-rank">A low-rank update, and why it is cheap to serve <span class="eli5-tag">ELI5</span></h2>
+<p class="lead"><span class="tip">LoRA<template><h5>LoRA</h5><p>Low-rank adapters: small extra weight matrices that fine-tune a model. vLLM serves many adapters on one base model, so the adapter is part of a block's hash.</p><p class="tip-more"><a href="#low-rank">More ›</a></p></template></span> freezes the base weight W and learns a correction W + A·B, where A is [in × r] and B is [r × out] with r small. Serving it costs one extra pair of thin matrix multiplies per layer, so many adapters can share one base model.</p>
+<details class="eli5"><summary>Like sticky notes on a shared textbook</summary>
+  <p>A class shares one heavy textbook (the base model). Each student keeps a few sticky notes with their own corrections (an adapter). Reading a page means reading the book plus your own notes; nobody needs a private copy of the book.</p>
+  <p>Where the picture stops being true: the "notes" apply to every page (every layer), and the GPU reads all students' notes for a page in one go.</p>
+</details>
+<div class="example" data-label="Example · Llama-3-8B, adapter of rank 16 on all linear layers">
+  <table class="lo-tab">
+    <tr><th></th><th>per token, per layer</th><th>whole model</th></tr>
+    <tr><td>base <span class="tip"><code>qkv_proj</code><template><h5>qkv_proj</h5><p>One layer's q, k and v projection as one matmul: [n, 4096] → [n, 6144] for Llama-3-8B (4,096 for q, 1,024 each for k and v).</p></template></span> math</td><td>2 × 4096 × 6144 = 50 MFLOP</td><td>–</td></tr>
+    <tr><td>LoRA on <code>qkv_proj</code></td><td>shrink 3 × 2 × 4096 × 16 + expand 2 × 16 × 6144 = 0.59 MFLOP (q, k and v each have their own A)</td><td>≈ 1.2% of this layer</td></tr>
+    <tr><td>adapter size</td><td>16 × (in + out) per module: q, k, v, o, gate, up, down</td><td class="hi">≈ 42 M params ≈ 84 MB in <span class="tip">bf16<template><h5>bf16</h5><p>16-bit floating point with float32's exponent range: 2 bytes per number. Most models are served in it.</p></template></span></td></tr>
+  </table>
+  <p>The whole adapter costs 2 × 42 M ≈ 84 MFLOP per token, about 0.5% of the base model's 16 GFLOP. The base model is 16 GB. Ten adapters add about 0.8 GB, not ten more copies of the model.</p>
+</div>
+
+<!-- ═════════════════════ 2 ═════════════════════ -->
+<h2 id="slots">Slots on the GPU, a cache on the CPU</h2>
+<p class="lead">Every wrapped layer pre-allocates stacked A and B tensors with <code>max_loras</code> slots of rank <code>max_lora_rank</code>. An adapter is copied into a free slot before its first step. The CPU keeps loaded adapters in an <span class="tip">LRU<template><h5>LRU (least recently used)</h5><p>An eviction order: drop the entry that was used longest ago. vLLM's GPU prefix cache evicts the block freed longest ago first.</p><p class="tip-more"><a href="kv-cache-manager.html#lc-evict">More ›</a></p></template></span> cache, so switching back is a copy, not a reload from disk.</p>
+<table class="lo-tab">
+  <tr><th>setting</th><th>default</th><th>meaning</th></tr>
+  <tr><td><code>--enable-lora</code></td><td>off</td><td>wrap linear layers with LoRA layers</td></tr>
+  <tr><td><code>--max-loras</code></td><td>1</td><td>GPU slots: different adapters in one step</td></tr>
+  <tr><td><code>--max-lora-rank</code></td><td>16</td><td>slot size; smaller adapters are zero-padded</td></tr>
+  <tr><td><code>--max-cpu-loras</code></td><td><code>max_loras</code></td><td>adapters kept loaded in CPU memory</td></tr>
+  <tr><td><code>--lora-modules name=path</code></td><td>–</td><td>adapters to register at start; more via <code>/v1/load_lora_adapter</code></td></tr>
+</table>
+<p>The scheduler enforces the slot limit. With <code>max_loras</code> = 2 and adapters "sql" and "chat" already in the step, a waiting request for a third adapter, "legal", waits. Requests for "sql", "chat" or the base model still join.</p>
+<doc-anim id="lo-step" caption="Press play: step 3 with two adapters and one base request.">
+  <div data-step="Waiting: A wants 'sql', B wants 'chat', C uses the base model, L wants 'legal'. max_loras = 2.">
+    <div class="tok-row"><span class="tok-label">waiting</span><span class="tok acc">A: sql</span><span class="tok acc">B: chat</span><span class="tok ">C: base</span><span class="tok free">L: legal</span></div>
+  </div>
+  <div data-step="The scheduler admits A, B and C. L would be a third adapter, so L waits for a free adapter slot.">
+    <div class="tok-row"><span class="tok-label">step 3</span><span class="tok new">A: sql</span><span class="tok new">B: chat</span><span class="tok new">C: base</span></div>
+    <div class="tok-row"><span class="tok-label">waits</span><span class="tok gone">L: legal</span></div>
+  </div>
+  <div data-step="'chat' was only in the CPU cache: the worker copies it into GPU slot 1 of every wrapped layer.">
+    <div class="tok-row"><span class="tok-label">GPU slots</span><span class="tok hit">slot 0: sql</span><span class="tok new">slot 1: chat</span></div>
+  </div>
+  <div data-step="Each layer: base GEMM for all 8 tokens, then shrink and expand with A's rows using slot 0, B's slot 1, C's none.">
+    <div class="tok-row"><span class="tok-label">rows</span><span class="tok hit">A → slot 0</span><span class="tok new">B → slot 1</span><span class="tok ">C×6 → none</span></div>
+  </div>
+</doc-anim>
+<p><b>Code walks:</b> <a href="#low-sched">Appendix L1</a> applies the limit, <a href="#low-act">L2</a> fills a slot.</p>
+
+<!-- ═════════════════════ 3 ═════════════════════ -->
+<h2 id="kernels">Inside a wrapped layer: shrink and expand</h2>
+<p class="lead">At start-up vLLM replaces each target linear layer with a LoRA version that wraps the original. Its forward runs the base layer unchanged, then adds x · A · B for each token's adapter, using two batched kernels that handle all adapters in one launch.</p>
+<ol>
+  <li><b>Shrink</b>: <code>buffer = x · A[slot]</code>, [tokens, in] → [tokens, r]. Each token row uses its own adapter's A.</li>
+  <li><b>Expand</b>: <code>y += buffer · B[slot]</code>, [tokens, r] → [tokens, out], added into the base output.</li>
+</ol>
+<p>The kernels (<span class="tip">Triton<template><h5>Triton</h5><p>A Python-like language for writing GPU kernels. Many of vLLM's small kernels are written in it: input preparation, sampling, the <code>TRITON_ATTN</code> attention backend.</p></template></span> <code>lora_shrink</code> and <code>lora_expand</code>, <code>vllm/lora/ops/triton_ops/</code>) group tokens by slot, so each adapter's weights are read once per step. This is the segmented gather idea from Punica and S-LoRA. Fused layers keep one A and B per slice: <code>qkv_proj</code> has three (q, k, v), <span class="tip"><code>gate_up_proj</code><template><h5>gate_up_proj</h5><p>The first projection of the MLP (multilayer perceptron), gate and up fused: [n, 4096] → [n, 28,672] for Llama-3-8B.</p></template></span> two.</p>
+<div class="why"><p><b>Why not merge A·B into W?</b> Merging makes one adapter free, but then the batch can only serve that adapter, and the 16 GB base would be copied per adapter. Keeping W shared and adding the delta per token lets one batch mix adapters, at under 1% extra math.</p></div>
+<h3 id="lo-meta">Which token uses which slot</h3>
+<p>Before each step the Punica wrapper turns the per-token slot list into the metadata the kernels need. For step 3 the 8 tokens are A, B and C's six, with A in slot 0, B in slot 1 and C in no slot (−1). Sorting tokens by slot gives each slot a contiguous run, so each kernel block reads one adapter's A or B once.</p>
+<doc-anim id="lo-meta-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): LoRAKernelMeta.prepare_tensors() for step 3.">
+<doc-code src="vllm/lora/ops/triton_ops/lora_kernel_metadata.py" lines="107-165"></doc-code>
+  <div data-line="117-119" data-step="Some tokens use an adapter, so the LoRA kernels must run."><div class="walk-vars"><span class="tok acc">mapping [0, 1, −1, −1, −1, −1, −1, −1]</span></div></div>
+  <div data-line="132-135" data-step="A stable sort groups the tokens by slot: C's six (−1) first, then A's, then B's."><div class="walk-vars"><span class="tok acc">sorted indices [2, 3, 4, 5, 6, 7, 0, 1]</span></div></div>
+  <div data-line="141-148" data-step="The distinct slots and how many tokens each has."><div class="walk-vars"><span class="tok acc">ids [−1, 0, 1]</span><span class="tok">counts [6, 1, 1]</span></div></div>
+  <div data-line="150-159" data-step="Three groups, base included. That is why the graph key counts base requests (L5, bug 1); the count is rounded up to a captured size."><div class="walk-vars"><span class="tok acc">num_active_loras 3</span></div></div>
+  <div data-line="161-165" data-step="Where each group starts in the sorted order. The kernels skip the −1 group."><div class="walk-vars"><span class="tok acc">start_loc [0, 6, 7, 8]</span></div></div>
+</doc-anim>
+<p><b>Code walks:</b> <a href="#low-lin">Appendix L3</a> wraps the base output, <a href="#low-pun">L4</a> shrinks and expands.</p>
+
+<!-- ═════════════════════ 4 ═════════════════════ -->
+<h2 id="graphs-cache">CUDA graphs and the prefix cache</h2>
+<p class="lead">Two other parts of vLLM must know about adapters. CUDA graphs fix the kernels' launch shapes, so the number of active adapters is part of the graph key. The <span class="tip">prefix cache<template><h5>Prefix caching</h5><p>Reusing the key/value (KV) blocks of an identical earlier prefix instead of recomputing them. Blocks are found by a hash that covers every token up to the end of the block. vLLM's docs call it automatic prefix caching (APC).</p><p class="tip-more"><a href="kv-cache-manager.html#prefix-caching-finding-blocks-by-hash">More ›</a></p></template></span> must not share KV between adapters, so the adapter is part of every block hash.</p>
+<ul>
+  <li><b>Graph key.</b> <span class="tip"><code>BatchDescriptor</code><template><h5>BatchDescriptor</h5><p>The key that picks a captured CUDA graph: the padded token count, plus the LoRA (low-rank adaptation) count and whether the batch is a uniform decode.</p></template></span> includes <code>num_active_loras</code> (<a href="model-execution.html#ew-dispatch">deep dive 3, E4</a>). Base requests in a mixed batch count as one more group, as the kernels see them (bug 1).</li>
+  <li><b>Block hash.</b> The LoRA name is one of the <span class="tip">extra keys<template><h5>Extra keys</h5><p>The third part of a block's hash key, after the parent hash and the token ids: the LoRA (low-rank adaptation) adapter, the images or audio inside the block, the <code>cache_salt</code> (block 0 only) and a hash of prompt embeddings. None when a request has none of these.</p><p class="tip-more"><a href="kv-cache-manager.html#pc-key">More ›</a></p></template></span> hashed into each block, so the same prompt under two adapters gets different blocks (<a href="kv-cache-manager.html">deep dive 2</a>). Registering a different adapter under an id already in use is rejected (<a href="https://github.com/vllm-project/vllm/pull/67970">#67970</a>).</li>
+  <li><b>MoE models</b> have their own LoRA path inside the fused MoE kernels (<code>fused_moe_lora_op.py</code>).</li>
+</ul>
+<p><b>Code walk:</b> <a href="#low-cg">Appendix L5</a> computes the graph key.</p>
+
+<!-- ═════════════════════ 5 (bugs) ═════════════════════ -->
+<h2 id="bugs">When adapters go wrong: real bugs and their fixes</h2>
+<p class="lead">LoRA bugs are mostly silent: the output is plausible, just not the adapter's. So most fixes turn a silent fallback into either the right behaviour or a clear error.</p>
+<table class="lo-tab">
+  <tr><th>#</th><th>bug</th><th>fix</th></tr>
+  <tr><td>1</td><td>A LoRA request beside a base request got base output</td><td><a href="https://github.com/vllm-project/vllm/pull/67787">#67787</a> · <a href="https://github.com/vllm-project/vllm/commit/0c4fe70662363193189f2212ecd9d55d39d5349e">0c4fe70662</a></td></tr>
+  <tr><td>2</td><td>Adapter weights on unwrapped layers were silently dropped</td><td><a href="https://github.com/vllm-project/vllm/pull/63489">#63489</a> · <a href="https://github.com/vllm-project/vllm/commit/f5aa164b514819fea7dffa245457f04965cb9309">f5aa164b51</a></td></tr>
+  <tr><td>3</td><td>LoRA on lm_head clashed with batch-sharded sampling</td><td><a href="https://github.com/vllm-project/vllm/pull/56074">#56074</a> · <a href="https://github.com/vllm-project/vllm/commit/1282680cd6ebed079a7e9a2d8b539888c41a6a9a">1282680cd6</a></td></tr>
+</table>
+<h3>1 · A LoRA request beside a base request got base output</h3>
+<p><b>Symptom.</b> With <code>specialize_active_lora=True</code> and CUDA graphs, a LoRA request that shared the batch with a base-model request got the base model's output. <b>Cause.</b> The graph key counted only adapters, so the batch replayed a graph captured for fewer groups than the kernels needed. <b>Fix</b> (<a href="https://github.com/vllm-project/vllm/pull/67787">#67787</a>, <a href="https://github.com/vllm-project/vllm/commit/0c4fe70662363193189f2212ecd9d55d39d5349e">0c4fe70662</a>): count base requests as one more group (walk L5).</p>
+<h3>2 · Adapter weights on unwrapped layers were silently dropped</h3>
+<p><b>Symptom.</b> A BERT adapter trained with <code>target_modules="all-linear"</code> gave outputs that differed from PEFT. <b>Cause.</b> It carried weights for <code>bert.pooler.dense</code>, a plain layer vLLM does not wrap, and vLLM ignored them without a warning. <b>Fix</b> (<a href="https://github.com/vllm-project/vllm/pull/63489">#63489</a>, <a href="https://github.com/vllm-project/vllm/commit/f5aa164b514819fea7dffa245457f04965cb9309">f5aa164b51</a>): refuse such adapters with an error that names the modules.</p>
+<h3>3 · LoRA on lm_head clashed with batch-sharded sampling</h3>
+<p><b>Symptom.</b> With <code>--enable-lora</code> and batch-sharded sampling, an adapter that targets <span class="tip"><code>lm_head</code><template><h5>lm_head</h5><p>The last linear layer: hidden state [4096] → logits [128,256] for Llama-3-8B. vLLM runs it only on the rows that need a token.</p><p class="tip-more"><a href="model-execution.html#logits-and-sampling">More ›</a></p></template></span> had no effect on some models. <b>Cause.</b> Those models compute <span class="tip">logits<template><h5>Logits</h5><p>One raw score per vocabulary entry for the next token: 128,256 numbers for Llama-3. Softmax turns them into probabilities; the sampler picks from them.</p><p class="tip-more"><a href="model-execution.html#logits-and-sampling">More ›</a></p></template></span> per <span class="tip">TP<template><h5>TP (tensor parallelism)</h5><p>Every layer's weights are split across GPUs; each GPU computes a slice, and an all-reduce adds the partial results. It needs fast links such as NVLink.</p><p class="tip-more"><a href="distributed.html#tensor-parallelism-slicing-every-layer">More ›</a></p></template></span> failed at run time: <code>LogitsProcessorWithLoRA</code> raises. <b>Cause.</b> Batch-sharded sampling skips the TP logits gather, but the <code>lm_head</code> LoRA delta can only be added after it. <b>Fix</b> (<a href="https://github.com/vllm-project/vllm/pull/56074">#56074</a>, <a href="https://github.com/vllm-project/vllm/commit/1282680cd6ebed079a7e9a2d8b539888c41a6a9a">1282680cd6</a>): reject that combination at start-up.</p>
+
+<!-- ═════════════════════ 6 (code walks) ═════════════════════ -->
+<h2 id="appendix">Appendix: code walks, line by line</h2>
+<p class="lead">The walks use step 3 of the running example: A with adapter "sql" (rank 16), B with "chat" (rank 8), C with the base model, on Llama-3-8B with <code>max_loras</code> = 2.</p>
+<doc-calls title="LoRA: admit, load, apply" caption="Tap a row to see its code.">
+<script type="text/plain">
+  Scheduler.schedule()                           @ vllm/v1/core/sched/scheduler.py:732  -- L1
+  LoRAModelManager.activate_adapter()            @ vllm/lora/model_manager.py:355  -- L2
+  get_num_active_loras_for_dispatch()            @ vllm/v1/worker/gpu/lora_utils.py:38  -- L5
+  BaseLinearLayerWithLoRA._apply_lora_to_output() @ vllm/lora/layers/base_linear.py:223  -- L3
+    PunicaWrapperGPU.add_lora_linear()           @ vllm/lora/punica_wrapper/punica_gpu.py:211  -- L4
+</script>
+</doc-calls>
+<h3 id="low-sched">L1 · The max_loras limit</h3>
+<doc-anim id="low-sched-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): Scheduler: at most max_loras different adapters in one step.">
+<doc-code src="vllm/v1/core/sched/scheduler.py" lines="1142-1152"></doc-code>
+  <div data-line="1142-1148" data-step="A waiting request with an adapter, when the step already holds max_loras different adapters…"><div class="walk-vars"><span class="tok acc">max_loras 2</span><span class="tok">scheduled {sql, chat}</span></div></div>
+  <div data-line="1146-1147" data-step="…and its adapter is not one of them?"><div class="walk-vars"><span class="tok">L wants "legal"</span></div></div>
+  <div data-line="1150-1152" data-step="Skip it this step; it waits until an adapter slot frees. Requests for &quot;sql&quot; or &quot;chat&quot;, or with no adapter, still fit."><div class="walk-vars"><span class="tok acc">L waits</span></div></div>
+</doc-anim>
+<h3 id="low-act">L2 · Filling a GPU slot</h3>
+<doc-anim id="low-act-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): LoRAModelManager.activate_adapter(): copy an adapter into a free GPU slot.">
+<doc-code src="vllm/lora/model_manager.py" lines="355-401"></doc-code>
+  <div data-line="360-361" data-step="Already in a slot: nothing to do."></div>
+  <div data-line="362-371" data-step="Find a free slot among max_loras. None free means the caller must deactivate one first."><div class="walk-vars"><span class="tok acc">slot 1 free</span></div></div>
+  <div data-line="373-376" data-step="The adapter's weights are already in CPU memory (an LRU cache of max_cpu_loras adapters)."><div class="walk-vars"><span class="tok">chat (rank 8)</span></div></div>
+  <div data-line="378-394" data-step="For every LoRA-wrapped layer: does the adapter touch it? If not, zero that slot."></div>
+  <div data-line="396-400" data-step="Copy A and B into slot 1 of that layer's stacked tensors. A rank-8 adapter fills part of a rank-16 slot; the rest stays 0."><div class="walk-vars"><span class="tok acc">lora_a_stacked[1] ← A</span><span class="tok">lora_b_stacked[1] ← B</span></div></div>
+</doc-anim>
+<h3 id="low-lin">L3 · The wrapped linear layer</h3>
+<doc-anim id="low-lin-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): BaseLinearLayerWithLoRA._apply_lora_to_output(): base output, plus each token's adapter.">
+<doc-code src="vllm/lora/layers/base_linear.py" lines="211-246"></doc-code>
+  <div data-line="211-216" data-step="First the normal (possibly quantized) layer: y = x W for all 8 tokens."><div class="walk-vars"><span class="tok acc">y [8, 6144]</span></div></div>
+  <div data-line="226-233" data-step="Flatten any extra batch dimension."></div>
+  <div data-line="235-237" data-step="Add x A B for each token, with that token's adapter, in place (next walk)."><div class="walk-vars"><span class="tok acc">y += x·A[slot]·B[slot]</span></div></div>
+  <div data-line="238-239" data-step="Platforms that cannot update in place get a new tensor back."></div>
+  <div data-line="243-246" data-step="Return the same shape as the base layer: the rest of the model does not know LoRA exists."></div>
+</doc-anim>
+<h3 id="low-pun">L4 · Shrink and expand</h3>
+<doc-anim id="low-pun-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): PunicaWrapperGPU.add_lora_linear(): shrink, then expand.">
+<doc-code src="vllm/lora/punica_wrapper/punica_gpu.py" lines="246-274"></doc-code>
+  <div data-line="246" data-step="qkv_proj has 3 output slices (q, k, v), each with its own A and B."><div class="walk-vars"><span class="tok">slices 4096, 1024, 1024</span></div></div>
+  <div data-line="252-258" data-step="A float32 buffer for the low-rank activations: [3 slices, 8 tokens, rank 16]."><div class="walk-vars"><span class="tok acc">buffer [3, 8, 16]</span></div></div>
+  <div data-line="260-266" data-step="Shrink: each token's x [4096] times its adapter's A [4096 → 16]. Tokens are grouped by slot so one kernel serves all adapters."><div class="walk-vars"><span class="tok acc">A: sql, B: chat, C: none</span></div></div>
+  <div data-line="267-274" data-step="Expand: buffer times B [16 → slice], added into y. Rows with no adapter add nothing."><div class="walk-vars"><span class="tok acc">y += …</span></div></div>
+</doc-anim>
+<h3 id="low-cg">L5 · The graph key</h3>
+<doc-anim id="low-cg-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): get_num_active_loras_for_dispatch(): the LoRA part of the CUDA graph key.">
+<doc-code src="vllm/v1/worker/gpu/lora_utils.py" lines="49-58"></doc-code>
+  <div data-line="49-50" data-step="Count the adapters used by this step's requests."><div class="walk-vars"><span class="tok acc">sql, chat → 2</span></div></div>
+  <div data-line="51-54" data-step="Base-model requests in the same batch count as one more, because the kernels treat &quot;no adapter&quot; as its own group (bug 1)."><div class="walk-vars"><span class="tok acc">C (base) → 3</span></div></div>
+  <div data-line="56-57" data-step="Dummy runs (capture, warm-up) assume the maximum."><div class="walk-vars"><span class="tok">max_loras + 1</span></div></div>
+  <div data-line="58" data-step="LoRA disabled: 0."></div>
+</doc-anim>
+
+<!-- ═════════════════════ refs ═════════════════════ -->
+<h2>References</h2>
+<p class="lead">LoRA itself, and the systems that showed how to serve many adapters at once.</p>
+<ul>
+  <li>Hu et al., <a href="https://arxiv.org/abs/2106.09685">LoRA: Low-Rank Adaptation of Large Language Models</a> (2021).</li>
+  <li>Chen et al., <a href="https://arxiv.org/abs/2310.18547">Punica: Multi-Tenant LoRA Serving</a> (2023): the segmented kernels vLLM's wrapper is named after.</li>
+  <li>Sheng et al., <a href="https://arxiv.org/abs/2311.03285">S-LoRA: Serving Thousands of Concurrent LoRA Adapters</a> (2023).</li>
+  <li>In this repo: <code>docs/features/lora.md</code>; <code>vllm/lora/ops/triton_ops/README_TUNING.md</code>.</li>
+  <li>The fixes in §5: <a href="https://github.com/vllm-project/vllm/pull/67787">#67787</a>, <a href="https://github.com/vllm-project/vllm/pull/63489">#63489</a>, <a href="https://github.com/vllm-project/vllm/pull/56074">#56074</a>.</li>
+</ul>
+
+<!-- ═════════════════════ glossary ═════════════════════ -->
+<h2>Glossary</h2>
+<dl class="glossary">
+  <dt>adapter</dt><dd>One LoRA fine-tune: an A and a B matrix for each targeted layer.</dd>
+  <dt>rank r</dt><dd>The inner size of A·B; the adapter's capacity and cost grow with it.</dd>
+  <dt>adapter slot</dt><dd>One of <code>max_loras</code> fixed positions in each layer's stacked LoRA tensors on the GPU. Not a KV cache slot (<code>slot_mapping</code>).</dd>
+  <dt>shrink / expand</dt><dd>The two LoRA kernels: x·A down to rank r, then ·B back up, added to the output.</dd>
+  <dt>Punica wrapper</dt><dd>vLLM's object that holds each step's token-to-adapter-slot mapping and launches the LoRA kernels.</dd>
+</dl>
+
+<!-- ═════════════════════ read the code ═════════════════════ -->
+<h2>Read the code</h2>
+<ol class="read-path">
+  <li><code>vllm/config/lora.py</code> — the settings.</li>
+  <li><code>vllm/lora/model_manager.py:76</code> — <code>LoRAModelManager</code>: wrapping layers, slots, activation.</li>
+  <li><code>vllm/lora/layers/base_linear.py</code> — the wrapped linear layer.</li>
+  <li><code>vllm/lora/punica_wrapper/punica_gpu.py</code> — token-to-adapter-slot metadata and the kernel calls.</li>
+  <li><code>vllm/lora/ops/triton_ops/lora_shrink_op.py</code>, <code>lora_expand_op.py</code> — the kernels.</li>
+  <li><code>vllm/v1/worker/gpu/lora_utils.py:38</code> — LoRA in CUDA graph dispatch.</li>
+</ol>
+<p class="page-nav">← Previous: <a href="startup.html">13 · Start-up</a> · Next: <a href="quantization.html">15 · Quantization</a> →</p>
+
+</main>
+</body>
+</html>

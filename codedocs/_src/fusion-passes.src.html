@@ -1,0 +1,270 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="code-base" content="https://github.com/vllm-project/vllm/blob/6d779a4ff1f8d1e5dd4c7990bb8c314f40b9cba5/">
+<title>Compiler Fusion Passes in vLLM</title>
+<link rel="stylesheet" href="/home/wangh/.claude/skills/html-design/runtime/htmlplan.css">
+<link rel="stylesheet" href="/home/wangh/.claude/skills/html-design/runtime/htmldesign.css">
+<script src="/home/wangh/.claude/skills/html-design/runtime/htmlplan.js" defer></script>
+<script src="/home/wangh/.claude/skills/html-design/runtime/htmldesign.js" defer></script>
+<style>
+.fu-tab td, .fu-tab th { font-size: 14px; }
+.fu-tab td.hi { background: var(--accent-soft); font-weight: 600; }
+</style>
+<body class="design">
+
+<header>
+  <p class="kicker">vLLM inference · deep dive 10 of 15</p>
+  <h1>Compiler Fusion Passes in vLLM</h1>
+  <p class="dek">Small operations such as a residual add, a norm or a quantization each read and write the whole hidden state. Fusing them into one kernel saves most of that memory traffic. vLLM gets some fusion from torch.compile for free, and adds its own pattern-matching passes for what the compiler cannot see.</p>
+  <p class="meta">Code as of <code>b2c69fecae</code> · <code>vllm/compilation/passes/</code> · part of <a href="vllm-inference.html">How vLLM Does Inference</a></p>
+</header>
+
+<main>
+
+<div class="overview">
+  <h4>In one screen</h4>
+  <p><span class="tip">torch.compile<template><h5>torch.compile</h5><p>PyTorch's compiler. It traces the model into a graph, fuses small operations and generates Triton kernels. vLLM compiles once at start-up and cuts the graph at attention.</p><p class="tip-more"><a href="model-execution.html#how-torch-compile-cuts-the-model-into-pieces">More ›</a></p></template></span> turns the model into a graph, cuts it at attention, and gives each piece to <span class="tip">Inductor<template><h5>Inductor</h5><p>PyTorch's compiler back end. It turns each graph piece into fused Triton kernels; vLLM adds its own passes inside it.</p><p class="tip-more"><a href="#free-fusion">More ›</a></p></template></span>, PyTorch's code generator. vLLM hooks a pass manager into Inductor that rewrites each piece before code is generated:</p>
+  <ol>
+    <li><b>Why</b> — element-wise ops are <span class="tip">memory-bound<template><h5>Memory-bound</h5><p>The time goes to reading data, such as the weights and the key/value (KV) cache, while the math units wait. A step with a few decode tokens is memory-bound: it reads all 16 GB of Llama-3-8B's weights for very little math.</p><p class="tip-more"><a href="continuous-batching.html#prefill-decode">More ›</a></p></template></span>; chaining three of them reads and writes the <span class="tip">hidden state<template><h5>Hidden state</h5><p>The vector that carries one token through the layers: 4,096 numbers for Llama-3-8B. Each layer reads it and adds its result back.</p><p class="tip-more"><a href="model-execution.html#hidden-states-and-the-kv-cache-across-the-layers">More ›</a></p></template></span> three times (§1).</li>
+    <li><b>Free fusion</b> — by default, norms and activations are plain PyTorch code, so Inductor fuses them into one <span class="tip">Triton<template><h5>Triton</h5><p>A Python-like language for writing GPU kernels. Many of vLLM's small kernels are written in it: input preparation, sampling, the <code>TRITON_ATTN</code> attention backend.</p></template></span> kernel by itself (§2).</li>
+    <li><b>Pattern passes</b> — where a step is a hand-written kernel (FP4/FP8 quantization, a <span class="tip">TP<template><h5>TP (tensor parallelism)</h5><p>Every layer's weights are split across GPUs; each GPU computes a slice, and an all-reduce adds the partial results. It needs fast links such as NVLink.</p><p class="tip-more"><a href="distributed.html#tensor-parallelism-slicing-every-layer">More ›</a></p></template></span> <span class="tip">all-reduce<template><h5>All-reduce</h5><p>Every rank contributes a tensor and every rank gets the sum. Tensor parallelism (TP) needs one after <code>o_proj</code> and one after <code>down_proj</code> in every layer.</p><p class="tip-more"><a href="distributed.html#how-an-all-reduce-actually-runs-the-ring">More ›</a></p></template></span>), Inductor cannot look inside. vLLM's passes find the pattern and swap in one fused kernel (§3, §4).</li>
+    <li><b>Per range</b> — passes can apply only to some batch sizes: the fused all-reduce only for decode-sized batches (§5).</li>
+  </ol>
+  <doc-flow id="fu-flow" caption="Where the passes run, once per graph piece and compile range, at start-up.">
+<script type="text/plain">
+model = Model code / vllm.ir ops, custom ops
+dynamo = torch.compile / one FX graph
+split = Split at attention / pieces
+inductor = Inductor / per piece, per range
+passes = vLLM passes / match → replace [accent]
+code = Triton / + fused kernels
+| model | dynamo | split |
+| code  | passes | inductor |
+model -> dynamo
+dynamo -> split
+split -> inductor
+inductor -> passes
+passes -> code
+</script>
+  </doc-flow>
+</div>
+
+<!-- ═════════════════════ 1 ═════════════════════ -->
+<h2 id="why">Why fusion pays <span class="eli5-tag">ELI5</span></h2>
+<p class="lead">An element-wise op does almost no math per byte, so its time is the time to read and write the tensor. Three such ops in a row move the tensor through memory three times; one fused kernel moves it once.</p>
+<details class="eli5"><summary>Like three errands in one trip</summary>
+  <p>You need bread, stamps and a parcel picked up, all on the same street. Three separate trips from home take three times the walking; one trip does all three. The walking is the memory traffic; the errands are the tiny bits of math.</p>
+  <p>Where the picture stops being true: a fused kernel must be written for that exact combination of errands, so vLLM keeps a list of known combinations (patterns) to look for.</p>
+</details>
+<div class="example" data-label="Example · one 8,192-token prefill step of FP8 Llama-3-8B on an H100">
+  <p>Before each attention and each <span class="tip">MLP<template><h5>MLP (FFN)</h5><p>The feed-forward block of each layer: up-project, activation, down-project. It works on each token alone and holds about two thirds of a dense model's weights.</p></template></span>, a layer adds the residual, normalizes, then quantizes to <span class="tip">FP8<template><h5>FP8</h5><p>8-bit floating point, 1 byte per number. Weights, activations or the key/value (KV) cache can be stored in it, with a scale factor that keeps values in range.</p><p class="tip-more"><a href="quantization.html#fmt-fp8">More ›</a></p></template></span> for the next <span class="tip">GEMM<template><h5>GEMM</h5><p>General matrix multiply, C = A × B. Every linear layer is one: Llama-3-8B's <code>qkv_proj</code> is [tokens, 4096] × [4096, 6144].</p></template></span>. The hidden state is [8192, 4096] in <span class="tip">bf16<template><h5>bf16</h5><p>16-bit floating point with float32's exponent range: 2 bytes per number. Most models are served in it.</p></template></span>: 64 MiB.</p>
+  <table class="fu-tab">
+    <tr><th></th><th>kernels</th><th>memory traffic</th></tr>
+    <tr><td>separate: add, <span class="tip">RMSNorm<template><h5>RMSNorm</h5><p>Root-mean-square normalisation: divide a vector by its root mean square, then multiply by learned weights. It keeps the hidden state's scale stable; Llama applies it before attention and before the MLP (multilayer perceptron).</p></template></span>, quantize</td><td>3</td><td>add 128 + 64, norm 64 + 64, quant 64 + 32 = 416 MiB</td></tr>
+    <tr><td>fused: one kernel</td><td>1</td><td>read 128, write 64 + 32 = <b>224 MiB</b></td></tr>
+  </table>
+  <p>That is 192 MiB less, twice per layer, 32 layers: about 12 GiB per step, or roughly 3.8 ms at 3.35 TB/s. Each fusion also saves kernel launches, which matter most in small <span class="tip">decode<template><h5>Decode</h5><p>Generating one new token per request per step, attending to all the request's cached keys and values (K/V).</p><p class="tip-more"><a href="continuous-batching.html#prefill-decode">More ›</a></p></template></span> steps.</p>
+</div>
+
+<!-- ═════════════════════ 2 ═════════════════════ -->
+<h2 id="free-fusion">Fusion Inductor finds by itself</h2>
+<p class="lead">When torch.compile is on, vLLM writes norms, activations and <span class="tip">RoPE<template><h5>RoPE (rotary position embedding)</h5><p>q and k are rotated by an angle that grows with the token's position. Then q·k depends on how far apart two tokens are, not on where they sit.</p><p class="tip-more"><a href="../attention-tutorial/attention-tutorial.html#rope">More ›</a></p></template></span> as plain PyTorch by default. Inductor sees through them and generates fused Triton kernels on its own; no vLLM pass is needed.</p>
+<p>Two settings decide what Inductor can see:</p>
+<ul>
+  <li><b><code>custom_ops</code></b> defaults to <code>"none"</code> under Inductor. vLLM's hand-written <span class="tip">CUDA kernels<template><h5>Kernel (GPU)</h5><p>A function that runs on the GPU across thousands of threads at once. One forward pass of Llama-3-8B launches several hundred of them.</p></template></span> (its <code>CustomOp</code> classes) then run their <code>forward_native</code> PyTorch code, which Inductor can fuse. Add <code>"+rms_norm"</code> to force the CUDA kernel back.</li>
+  <li><b>vLLM IR ops.</b> Model code calls abstract ops such as <code>vllm.ir.ops.rms_norm</code>. After the passes, <code>VllmIRLoweringPass</code> replaces each with an implementation from <code>ir_op_priority</code>. On NVIDIA with Inductor the default is <code>native</code> (<code>vllm/platforms/cuda.py:773</code>).</li>
+</ul>
+<div class="why"><p><b>Why keep a pattern pass at all?</b> Some kernels have no PyTorch equivalent Inductor could fuse: <span class="tip">NVFP4<template><h5>NVFP4</h5><p>NVIDIA's 4-bit float: E2M1 values (2 exponent bits, 1 mantissa bit: 0, 0.5, 1, 1.5, 2, 3, 4, 6) in blocks of 16, each block with an E4M3 scale (8-bit float: 4 exponent, 3 mantissa bits), plus one FP32 (32-bit float) scale per tensor. About 4.5 bits per value; FP4 (4-bit floating point) tensor cores on Blackwell.</p><p class="tip-more"><a href="quantization.html#fmt-fp4">More ›</a></p></template></span> quantization, block-scaled FP8, and the TP all-reduce, which is a communication call. Others are faster hand-written. When one of these sits next to a norm or activation, only a pass that knows both can fuse them.</p></div>
+
+<!-- ═════════════════════ 3 ═════════════════════ -->
+<h2 id="patterns">Pattern passes: find a subgraph, swap in one kernel</h2>
+<p class="lead">Each fusion is a pair of small functions: the pattern, written as ordinary ops, and the replacement, a call to the fused kernel. Inductor's pattern matcher traces both and replaces every match in the graph.</p>
+<pre><code>pattern(x, w, scale):     y = rms_norm(x, w, eps);  return quant_fp8(y, scale)
+replacement(x, w, scale): return rms_norm_static_fp8_quant(x, w, scale, eps)   one kernel</code></pre>
+<doc-anim id="fu-match" caption="Press play: RMSNormQuantFusionPass on one graph piece of FP8 Llama-3-8B (TP = 1, a hand-written norm in use).">
+  <div data-step="Before the pass: layer 0 starts with a plain norm, because there is no residual yet. Its output is quantized for the FP8 qkv_proj GEMM.">
+    <div class="tok-row"><span class="tok-label">layer 0</span><span class="tok">rms_norm</span><span class="tok">quant_fp8</span><span class="tok">qkv_proj</span></div>
+  </div>
+  <div data-step="Every later norm also adds the residual first: fused_add_rms_norm, then quant_fp8.">
+    <div class="tok-row"><span class="tok-label">layer 0, MLP</span><span class="tok">fused_add_rms_norm</span><span class="tok">quant_fp8</span><span class="tok">gate_up_proj</span></div>
+    <div class="tok-row"><span class="tok-label">layer 1, attn</span><span class="tok">fused_add_rms_norm</span><span class="tok">quant_fp8</span><span class="tok">qkv_proj</span></div>
+  </div>
+  <div data-step="The plain pattern matches once, at layer 0. Two nodes become one call.">
+    <div class="tok-row"><span class="tok-label">layer 0</span><span class="tok new">rms_norm_static_fp8_quant</span><span class="tok">qkv_proj</span></div>
+  </div>
+  <div data-step="The add + norm pattern matches the other 63: two per layer for 32 layers, minus the first. The final norm feeds the bf16 lm_head, so it has no quant to fuse.">
+    <div class="tok-row"><span class="tok-label">63 ×</span><span class="tok new">fused_add_rms_norm_static_fp8_quant</span></div>
+    <div class="tok-row"><span class="tok-label">match table</span><span class="tok acc">1 + 63 = 64 = 2 per layer</span></div>
+  </div>
+</doc-anim>
+<table class="fu-tab">
+  <tr><th>pass</th><th>fuses</th><th>on by default (-O2) when</th></tr>
+  <tr><td><code>NoOpEliminationPass</code></td><td>removes reshapes and slices that do nothing</td><td>always</td></tr>
+  <tr><td><code>RMSNormQuantFusionPass</code></td><td>(add +) RMSNorm + FP8/FP4 quant</td><td>a hand-written norm or quant op is in use</td></tr>
+  <tr><td><code>ActivationQuantFusionPass</code></td><td><span class="tip">SiLU<template><h5>SiLU</h5><p>The activation x · sigmoid(x). Llama's MLP (multilayer perceptron) computes SiLU(gate) × up before its down projection.</p></template></span> × mul + quant</td><td>a hand-written SiLU or quant op, or an NVFP4 model</td></tr>
+  <tr><td><code>AttnQuantFusionPass</code></td><td>attention output + quant</td><td>never: opt in with <code>fuse_attn_quant</code> (the -O2 rule is a constant <code>False</code>, <code>vllm/config/vllm.py:197</code>)</td></tr>
+  <tr><td class="hi"><code>AllReduceFusionPass</code></td><td>TP all-reduce + (add +) RMSNorm (+ quant)</td><td>TP &gt; 1, Hopper or Blackwell, <span class="tip">FlashInfer<template><h5>FlashInfer</h5><p>A library of attention and sampling kernels, and one of vLLM's attention backends (<code>--attention-backend FLASHINFER</code>).</p></template></span> installed</td></tr>
+  <tr><td><code>RopeKVCacheFusionPass</code> and others</td><td>RoPE + KV cache write, QK-norm + RoPE, <span class="tip">MLA<template><h5>MLA (multi-head latent attention)</h5><p>DeepSeek's attention: K and V are compressed into one small latent vector per token (512 + 64 numbers), so the key/value (KV) cache is far smaller. It has its own attention backends.</p></template></span> variants</td><td>mostly ROCm with AITER kernels</td></tr>
+</table>
+<p>The defaults come from the optimization level (<code>vllm/config/vllm.py:347</code>), and <code>-O2</code> is the default level (<code>vllm/config/vllm.py:536</code>). Each flag can be forced with <code>--compilation-config '{"pass_config": {"fuse_norm_quant": true}}'</code>.</p>
+<p><b>Code walks:</b> <a href="#fw-cfg">Appendix F1b</a> builds the pass list, <a href="#fw-mgr">F1</a> runs it; <a href="#fw-pat">F2</a> registers the RMSNorm + FP8 pattern. The FP8 linear layer that consumes the fused output, and its <span class="tip">per-token<template><h5>Per-token scale</h5><p>One activation scale per token (row of x), measured each step: max |x| / 448 for FP8 (8-bit floating point). The 8 tokens of step 3 (A, B and C's six) get 8 scales.</p></template></span> scales, is in <a href="quantization.html#forward">deep dive 15, §5</a>.</p>
+
+<!-- ═════════════════════ 4 ═════════════════════ -->
+<h2 id="allreduce">The TP all-reduce, fused with the norm</h2>
+<p class="lead">With tensor parallelism every layer ends with an all-reduce, immediately followed by a residual add and RMSNorm. FlashInfer's fused kernel does all three: each GPU writes its partial sums straight into the others' memory over <span class="tip">NVLink<template><h5>NVLink</h5><p>NVIDIA's GPU-to-GPU link inside a server: about 900 GB/s per H100. That is roughly 18 times a 400 Gb/s network port.</p><p class="tip-more"><a href="distributed.html#the-wires-nvlink-pcie-and-infiniband">More ›</a></p></template></span>, adds, and normalizes in one launch.</p>
+<div class="example" data-label="Example · Llama-3-8B, TP = 4, one decode step of 64 tokens">
+  <p>Each layer ends in two all-reduces (after <span class="tip"><code>o_proj</code><template><h5>o_proj</h5><p>The attention output projection, [n, 4096] → [n, 4096]. It mixes the heads; under tensor parallelism (TP) it ends with an all-reduce.</p></template></span> and after <span class="tip"><code>down_proj</code><template><h5>down_proj</h5><p>The last projection of the MLP (multilayer perceptron): [n, 14,336] → [n, 4096]. Under tensor parallelism (TP) it ends with an all-reduce.</p></template></span>), each followed by add + RMSNorm. Unfused that is 64 all-reduce launches plus 64 norm launches per step, each on a tiny [64, 4096] tensor, so launch and sync costs dominate. Fused, it is 64 launches in total.</p>
+</div>
+<p>The pattern list covers the combinations: with or without the residual add, standard or Gemma-style RMSNorm, and with FP8 or NVFP4 quantization of the result (<code>allreduce_rms_fusion.py:322</code>–<code>834</code>).</p>
+<p><b>Code walk:</b> <a href="#fw-ar">Appendix F3</a> registers the pattern.</p>
+
+<!-- ═════════════════════ 5 ═════════════════════ -->
+<h2 id="ranges">Compile ranges: different code for different batch sizes</h2>
+<p class="lead">vLLM compiles each graph piece for a few ranges of token counts, and a pass can opt out of a range. The fused all-reduce uses a fixed one-shot workspace, so it applies only where the whole range fits: decode-sized batches.</p>
+<p><code>compile_ranges_endpoints</code> splits 1 … <span class="tip"><code>max_num_batched_tokens</code><template><h5>Token budget (max_num_batched_tokens)</h5><p>The most tokens one step may process across all requests: 8,192 by default for <code>vllm serve</code> on an H100. Decodes take 1 each; prefill chunks take the rest.</p><p class="tip-more"><a href="continuous-batching.html#the-budget-in-real-numbers">More ›</a></p></template></span> into ranges, and each <code>compile_sizes</code> entry is a single-size range (<code>vllm/config/compilation.py:723</code>). Before running, the pass manager asks each pass <code>is_applicable_for_range()</code>. A step then runs the code compiled for its range.</p>
+<table class="fu-tab">
+  <tr><th>range</th><th>typical step</th><th>all-reduce fusion</th></tr>
+  <tr><td>[1, 256]</td><td>decode, small mixed batches</td><td class="hi">applied</td></tr>
+  <tr><td>[257, 8192]</td><td><span class="tip">prefill<template><h5>Prefill</h5><p>Computing the keys and values (K/V) for the prompt's tokens, many in one step. Decode then adds one token per step. vLLM runs both in one batch.</p><p class="tip-more"><a href="continuous-batching.html#prefill-decode">More ›</a></p></template></span> chunks</td><td>skipped: plain <span class="tip">NCCL<template><h5>NCCL</h5><p>NVIDIA's collective communication library: all-reduce, all-gather and the rest, over NVLink, PCIe or the network. vLLM wraps it as <code>PyNcclCommunicator</code>.</p><p class="tip-more"><a href="distributed-vllm.html#communicators-picking-the-fastest-all-reduce">More ›</a></p></template></span> or <span class="tip">custom all-reduce<template><h5>Custom all-reduce</h5><p>vLLM's own all-reduce for small tensors inside one machine. Ranks read each other's buffers directly over NVLink through CUDA inter-process communication (IPC), faster than NCCL for decode-sized messages.</p><p class="tip-more"><a href="distributed-vllm.html#communicators-picking-the-fastest-all-reduce">More ›</a></p></template></span></td></tr>
+</table>
+<h3 id="range-size">Where the 256 comes from</h3>
+<p>The range boundary is the largest token count whose all-reduce fits FlashInfer's workspace. The workspace size per GPU and TP size is a table (<code>FI_ALLREDUCE_FUSION_MAX_SIZE_MB</code>, <code>vllm/config/compilation.py:229</code>). <code>_set_compile_ranges()</code> divides it by the bytes of one token's hidden state and adds the result as an endpoint (<code>vllm/config/vllm.py:2953-2974</code>).</p>
+<div class="example" data-label="Example · Llama-3-8B on H100 (capability 90), hidden 4,096 × 2 bytes = 8 KiB per token">
+  <table class="fu-tab">
+    <tr><th>TP</th><th>workspace</th><th>tokens that fit</th><th><span class="tip">compile ranges<template><h5>Compile range</h5><p>A span of token counts, such as 1–512, for which each graph piece is compiled separately; a pass may apply to some ranges only.</p><p class="tip-more"><a href="#ranges">More ›</a></p></template></span></th></tr>
+    <tr><td>2</td><td>64 MiB</td><td>64 MiB ÷ 8 KiB = 8,192</td><td>[1, 8192]: one range, fusion everywhere</td></tr>
+    <tr><td class="hi">4</td><td class="hi">2 MiB</td><td class="hi">2 MiB ÷ 8 KiB = 256</td><td class="hi">[1, 256] fused, [257, 8192] not</td></tr>
+    <tr><td>8</td><td>0.5 MiB</td><td>0.5 MiB ÷ 8 KiB = 64</td><td>[1, 64] fused, [65, 8192] not</td></tr>
+  </table>
+  <p>The pass computes the same number for itself, capped at <code>max_num_batched_tokens</code> (<code>allreduce_rms_fusion.py:996-1001</code>), and F4 compares each range's end with it.</p>
+</div>
+<p><b>Code walk:</b> <a href="#fw-apply">Appendix F4</a> shows the range check.</p>
+
+<!-- ═════════════════════ 6 ═════════════════════ -->
+<h2 id="debug">Seeing what was fused</h2>
+<p class="lead">A pass that silently stops matching just makes the model slower. vLLM counts matches per pass and can dump the graphs and patterns.</p>
+<ul>
+  <li><b>Match counts.</b> With debug logging, each pass logs how many patterns it replaced (<code>VllmPatternMatcherPass.match_table</code>). Expect about 2 per layer for norm fusions.</li>
+  <li><b>Dumps.</b> <code>--compilation-config '{"debug_dump_path": "/tmp/dump"}'</code> writes each graph before and after every pass, plus the registered patterns.</li>
+  <li><b>Matcher tracing.</b> <code>VLLM_PATTERN_MATCH_DEBUG=&lt;node name&gt;</code> makes Inductor explain why a node did or did not match.</li>
+  <li><b>Levels.</b> <code>-O0</code> turns compilation off; <code>-O1</code> to <code>-O3</code> turn on more passes and graph modes.</li>
+</ul>
+
+<!-- ═════════════════════ 7 (bugs) ═════════════════════ -->
+<h2 id="bugs">When fusion goes wrong: real bugs and their fixes</h2>
+<p class="lead">Fusion bugs come in two kinds. A pattern stops matching and speed quietly drops, or a fused kernel differs from the ops it replaced and the output changes.</p>
+<table class="fu-tab">
+  <tr><th>#</th><th>bug</th><th>fix</th></tr>
+  <tr><td>1</td><td>A new PyTorch stopped matching FP8 quant patterns</td><td><a href="https://github.com/vllm-project/vllm/pull/61108">#61108</a> · <a href="https://github.com/vllm-project/vllm/commit/12e6a585ae020cdcef9ba61aae45eec5ba29591d">12e6a585ae</a></td></tr>
+  <tr><td>2</td><td>A fused SiLU + NVFP4 kernel left scales uninitialized</td><td><a href="https://github.com/vllm-project/vllm/pull/63382">#63382</a> · <a href="https://github.com/vllm-project/vllm/commit/b42f25b00c3d13b565ec60e81928cd21efefce32">b42f25b00c</a></td></tr>
+  <tr><td>3</td><td>Fused and unfused all-reduce gave different numbers by batch size</td><td><a href="https://github.com/vllm-project/vllm/pull/51292">#51292</a> · <a href="https://github.com/vllm-project/vllm/commit/80771bbbddf9e5153eea3aca8055049ee5aaaed1">80771bbbdd</a></td></tr>
+  <tr><td>4</td><td>Reading the fusion config initialized CUDA</td><td><a href="https://github.com/vllm-project/vllm/pull/56239">#56239</a> · <a href="https://github.com/vllm-project/vllm/commit/9c9e9d3fbb63a369ed9c82981da80f5116b9eaec">9c9e9d3fbb</a></td></tr>
+  <tr><td>5</td><td>Patterns over <span class="tip">custom ops<template><h5>Custom op</h5><p>A function registered with PyTorch as one opaque operation. torch.compile does not look inside, so vLLM wraps attention, the key/value (KV) cache write and the mixture-of-experts (MoE) layers as custom ops and cuts graphs there.</p><p class="tip-more"><a href="model-execution.html#ew-ops">More ›</a></p></template></span> failed with low-precision scales</td><td><a href="https://github.com/vllm-project/vllm/pull/58189">#58189</a> · <a href="https://github.com/vllm-project/vllm/commit/01e15bc94cd29cd1fcbbab484e96acb5b4f6bb14">01e15bc94c</a></td></tr>
+</table>
+<h3>1 · A new PyTorch stopped matching FP8 quant patterns</h3>
+<p><b>Symptom.</b> On a newer PyTorch, <code>RMSNormQuantFusionPass</code> matched 0 times; FP8 models got slower with no error. <b>Cause.</b> The model calls the quant op with <code>group_shape=[-1, -1]</code>, but the pattern did not declare that argument. Older matchers ignored undeclared arguments; the new one refuses such nodes, so the replacement cannot silently drop them. <b>Fix</b> (<a href="https://github.com/vllm-project/vllm/pull/61108">#61108</a>, <a href="https://github.com/vllm-project/vllm/commit/12e6a585ae020cdcef9ba61aae45eec5ba29591d">12e6a585ae</a>): declare <code>group_shape</code> in the pattern.</p>
+<h3>2 · A fused SiLU + NVFP4 kernel left scales uninitialized</h3>
+<p><b>Symptom.</b> NaN <span class="tip">logits<template><h5>Logits</h5><p>One raw score per vocabulary entry for the next token: 128,256 numbers for Llama-3. Softmax turns them into probabilities; the sampler picks from them.</p><p class="tip-more"><a href="model-execution.html#logits-and-sampling">More ›</a></p></template></span> and output like "other other other" on NVFP4 checkpoints. <b>Cause.</b> The scale buffer was switched from <code>torch.zeros</code> to <code>torch.empty</code>. The unfused quant kernel filled its padding, but the fused <code>silu_and_mul_nvfp4_quant</code> kernel did not, so padding held garbage. <b>Fix</b> (<a href="https://github.com/vllm-project/vllm/pull/63382">#63382</a>, <a href="https://github.com/vllm-project/vllm/commit/b42f25b00c3d13b565ec60e81928cd21efefce32">b42f25b00c</a>): the fused kernel now initializes the padded entries.</p>
+<h3>3 · Fused and unfused all-reduce gave different numbers by batch size</h3>
+<p><b>Symptom.</b> With <code>VLLM_BATCH_INVARIANT=1</code>, a request's output still depended on its batch. <b>Cause.</b> The fused all-reduce + norm applies only to small ranges (§5), so batch size decided which arithmetic ran, and the two round differently. <b>Fix</b> (<a href="https://github.com/vllm-project/vllm/pull/51292">#51292</a>, <a href="https://github.com/vllm-project/vllm/commit/80771bbbddf9e5153eea3aca8055049ee5aaaed1">80771bbbdd</a>): turn the pass off in batch-invariant mode (<code>vllm/config/vllm.py:231-233</code>). A later fix (<a href="https://github.com/vllm-project/vllm/pull/68600">#68600</a>, <a href="https://github.com/vllm-project/vllm/commit/ad9053380fe83234bcdc1f262abb7143c9cf0cfb">ad9053380f</a>) did the same for the hand-called fused all-reduce + GemmaRMSNorm helper that some models use without torch.compile.</p>
+<h3>4 · Reading the fusion config initialized CUDA</h3>
+<p><b>Symptom.</b> On Hopper or Blackwell with TP &gt; 1, vLLM warned and switched worker start from <code>fork</code> to <code>spawn</code>. <b>Cause.</b> Building the config imported the all-reduce fusion module just to read a size table, and that module imports <code>flashinfer.comm</code>, which initializes CUDA in the parent process. <b>Fix</b> (<a href="https://github.com/vllm-project/vllm/pull/56239">#56239</a>, <a href="https://github.com/vllm-project/vllm/commit/9c9e9d3fbb63a369ed9c82981da80f5116b9eaec">9c9e9d3fbb</a>): move the table where it can be read without the import.</p>
+<h3>5 · Patterns over custom ops failed with low-precision scales</h3>
+<p><b>Symptom.</b> Compilation failed with "auto_functionalized was not removed". <b>Cause.</b> Inductor's pattern matcher applied a filter meant for built-in operators to vLLM's custom ops, and rejected E8M0 scale tensors. <b>Fix</b> (<a href="https://github.com/vllm-project/vllm/pull/58189">#58189</a>, <a href="https://github.com/vllm-project/vllm/commit/01e15bc94cd29cd1fcbbab484e96acb5b4f6bb14">01e15bc94c</a>): backport the PyTorch fix into vLLM for older PyTorch versions.</p>
+
+<!-- ═════════════════════ 8 (code walks) ═════════════════════ -->
+<h2 id="appendix">Appendix: code walks, line by line</h2>
+<p class="lead">The walks use Llama-3-8B in FP8 with TP = 4 on H100s, compiled for the ranges [1, 256] and [257, 8192] (§5 shows where 256 comes from).</p>
+<doc-calls title="Compile time: one piece, one range" caption="Tap a row to see its code.">
+<script type="text/plain">
+  PostGradPassManager.configure()                @ vllm/compilation/passes/pass_manager.py:152  -- build the list (F1b)
+  PostGradPassManager.__call__()                 @ vllm/compilation/passes/pass_manager.py:113  -- per piece and range
+    AllReduceFusionPass.is_applicable_for_range() @ vllm/compilation/passes/fusion/allreduce_rms_fusion.py:1101  -- F4
+    RMSNormQuantFusionPass                       @ vllm/compilation/passes/fusion/rms_quant_fusion.py:772
+      RMSNormStaticQuantPattern.register()       @ vllm/compilation/passes/fusion/rms_quant_fusion.py:246  -- F2
+    AllReduceRMSNormPattern.register()           @ vllm/compilation/passes/fusion/allreduce_rms_fusion.py:343  -- F3
+    VllmIRLoweringPass                           @ vllm/compilation/passes/ir/lowering_pass.py:25
+</script>
+</doc-calls>
+<h3 id="fw-mgr">F1 · The pass manager runs</h3>
+<doc-anim id="fw-mgr-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): PostGradPassManager.__call__(): run the passes on one graph piece.">
+<doc-code src="vllm/compilation/passes/pass_manager.py" lines="113-126"></doc-code>
+  <div data-line="113-114" data-step="Inductor calls this on every graph piece after its own lowering (&quot;post-grad&quot;)."><div class="walk-vars"><span class="tok acc">one piece of Llama</span></div></div>
+  <div data-line="116" data-step="Which token range is this piece being compiled for, for example 1–256?"><div class="walk-vars"><span class="tok">compile_range [1, 256]</span></div></div>
+  <div data-line="117-122" data-step="Run each configured pass, unless it does not apply to this range."><div class="walk-vars"><span class="tok acc">all-reduce fusion: ≤ max_token_num</span></div></div>
+  <div data-line="126" data-step="Clean up what the fusions left behind; vLLM IR ops are lowered to real kernels next (§2)."></div>
+</doc-anim>
+<h3 id="fw-cfg">F1b · The pass list</h3>
+<doc-anim id="fw-cfg-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): PostGradPassManager.configure(): build the pass list once, at start-up.">
+<doc-code src="vllm/compilation/passes/pass_manager.py" lines="152-261"></doc-code>
+  <div data-line="167-168" data-step="No-op elimination is always on."><div class="walk-vars"><span class="tok">eliminate_noops True</span></div></div>
+  <div data-line="180-184" data-step="TP all-reduce + RMSNorm: AITER on ROCm, FlashInfer on NVIDIA."><div class="walk-vars"><span class="tok acc">TP = 4 on H100</span></div></div>
+  <div data-line="191-199" data-step="RMSNorm + quantization, when a hand-written norm or quant kernel is in use."><div class="walk-vars"><span class="tok">fuse_norm_quant</span></div></div>
+  <div data-line="201-202" data-step="SiLU-and-mul + quantization."></div>
+  <div data-line="253-255" data-step="Attention output + quantization: only when fuse_attn_quant is set, since -O2 leaves it off."></div>
+  <div data-line="261" data-step="The IR lowering pass runs after all fusions."></div>
+</doc-anim>
+<h3 id="fw-pat">F2 · An RMSNorm + FP8 pattern</h3>
+<doc-anim id="fw-pat-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): RMSNormStaticQuantPattern.register(): describe a subgraph, and what to put instead.">
+<doc-code src="vllm/compilation/passes/fusion/rms_quant_fusion.py" lines="246-287"></doc-code>
+  <div data-line="248-252" data-step="The pattern: an RMSNorm, then static FP8 quantization of its output. Written as ordinary code."><div class="walk-vars"><span class="tok acc">rms_norm → quant_fp8</span></div></div>
+  <div data-line="254-270" data-step="The replacement: one fused kernel that normalizes and quantizes in a single pass over memory."><div class="walk-vars"><span class="tok acc">rms_norm_static_fp8_quant</span></div></div>
+  <div data-line="272-277" data-step="Small example inputs: shapes do not matter, only the operations."><div class="walk-vars"><span class="tok">[5, 16] bf16</span></div></div>
+  <div data-line="279-286" data-step="Trace both functions into graphs and register the pair. Inductor finds every copy of the pattern in the model."><div class="walk-vars"><span class="tok acc">1 match: layer 0's first norm</span><span class="tok">add + norm variant: 63</span></div></div>
+  <div data-line="285" data-step="Only when the input and weight dtypes agree, as the fused kernel requires."></div>
+</doc-anim>
+<h3 id="fw-ar">F3 · The all-reduce + RMSNorm pattern</h3>
+<doc-anim id="fw-ar-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): AllReduceRMSNormPattern: fuse the TP all-reduce with the norm after it.">
+<doc-code src="vllm/compilation/passes/fusion/allreduce_rms_fusion.py" lines="343-380"></doc-code>
+  <div data-line="344-350" data-step="The pattern: an all-reduce, then RMSNorm with no residual add. It matches once, after the embedding; the add variant (line 383) covers every other norm."><div class="walk-vars"><span class="tok acc">all_reduce → rms_norm</span></div></div>
+  <div data-line="352-356" data-step="The replacement needs output buffers for the norm and the residual."></div>
+  <div data-line="358-369" data-step="One FlashInfer kernel: each GPU writes its partial sums into the others' buffers over NVLink, adds them, and normalizes, without leaving the kernel."><div class="walk-vars"><span class="tok acc">one launch, one pass</span></div></div>
+  <div data-line="371" data-step="Return the normalized output and the summed residual, like the two original ops."></div>
+  <div data-line="373-380" data-step="Register it. The pass applies it only to graph pieces compiled for small token counts (decode)."><div class="walk-vars"><span class="tok">ranges ≤ max_token_num</span></div></div>
+</doc-anim>
+<h3 id="fw-apply">F4 · Which ranges get the all-reduce fusion</h3>
+<doc-anim id="fw-apply-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): AllReduceFusionPass.is_applicable_for_range(): fusion for small batches only.">
+<doc-code src="vllm/compilation/passes/fusion/allreduce_rms_fusion.py" lines="1101-1105"></doc-code>
+  <div data-line="1101" data-step="Asked once per compile range."></div>
+  <div data-line="1102-1104" data-step="A pass disabled at start-up, for example with no workspace, never applies."></div>
+  <div data-line="1105" data-step="Apply only if the whole range fits the workspace: [1, 256] yes, [257, 8192] no."><div class="walk-vars"><span class="tok acc">[1, 256] → yes</span><span class="tok">[257, 8192] → no</span></div></div>
+</doc-anim>
+
+<!-- ═════════════════════ refs ═════════════════════ -->
+<h2>References</h2>
+<p class="lead">The compiler is PyTorch's; the fused kernels come from vLLM, FlashInfer and AITER.</p>
+<ul>
+  <li>Ansel et al., <a href="https://dl.acm.org/doi/10.1145/3620665.3640366">PyTorch 2: Faster Machine Learning Through Dynamic Python Bytecode Transformation and Graph Compilation</a> (ASPLOS 2024): Dynamo and Inductor.</li>
+  <li><a href="https://pytorch.org/tutorials/intermediate/torch_compile_tutorial.html">torch.compile tutorial</a>; Inductor's pattern matcher, <code>torch/_inductor/pattern_matcher.py</code>.</li>
+  <li>In this repo: <code>docs/design/torch_compile.md</code> and <code>docs/design/fusions.md</code>, if present in your checkout; <a href="model-execution.html">deep dive 3</a> on how the graph is split.</li>
+  <li>The fixes in §7: <a href="https://github.com/vllm-project/vllm/pull/61108">#61108</a>, <a href="https://github.com/vllm-project/vllm/pull/63382">#63382</a>, <a href="https://github.com/vllm-project/vllm/pull/51292">#51292</a> and <a href="https://github.com/vllm-project/vllm/pull/68600">#68600</a>, <a href="https://github.com/vllm-project/vllm/pull/56239">#56239</a>, <a href="https://github.com/vllm-project/vllm/pull/58189">#58189</a>.</li>
+</ul>
+
+<!-- ═════════════════════ glossary ═════════════════════ -->
+<h2>Glossary</h2>
+<dl class="glossary">
+  <dt>fusion</dt><dd>Replacing several kernels with one that does all their work in a single pass over memory.</dd>
+  <dt>Inductor</dt><dd>PyTorch's compiler back end; it generates Triton kernels from an FX graph.</dd>
+  <dt>post-grad pass</dt><dd>A graph rewrite that runs inside Inductor after its own decomposition, before code generation.</dd>
+  <dt>pattern / replacement</dt><dd>The subgraph to find, and what to put in its place.</dd>
+  <dt>custom op (<code>CustomOp</code>)</dt><dd>A vLLM layer with both a hand-written kernel and a plain PyTorch version; <code>custom_ops</code> picks which runs.</dd>
+  <dt>vLLM IR op</dt><dd>An abstract op such as <code>vllm.ir.ops.rms_norm</code>, lowered to a chosen implementation after the passes.</dd>
+  <dt>compile range</dt><dd>A span of token counts for which a graph piece is compiled separately.</dd>
+</dl>
+
+<!-- ═════════════════════ read the code ═════════════════════ -->
+<h2>Read the code</h2>
+<ol class="read-path">
+  <li><code>vllm/compilation/passes/pass_manager.py:96</code> — <code>PostGradPassManager</code>.</li>
+  <li><code>vllm/config/vllm.py:347</code> — which passes <code>-O2</code> turns on, and the <code>enable_*</code> rules above it.</li>
+  <li><code>vllm/compilation/passes/fusion/rms_quant_fusion.py</code> — norm + quant patterns.</li>
+  <li><code>vllm/compilation/passes/fusion/allreduce_rms_fusion.py:957</code> — <code>AllReduceFusionPass</code>.</li>
+  <li><code>vllm/compilation/passes/vllm_inductor_pass.py:94</code> — the matcher base class and match counting.</li>
+  <li><code>vllm/compilation/passes/ir/lowering_pass.py:25</code> — lowering vLLM IR ops.</li>
+</ol>
+<p class="page-nav">← Previous: <a href="cpu-gpu-overlap.html">9 · CPU–GPU overlap</a> · Next: <a href="kv-offloading-simple.html">11A · KV cache offloading, Part A: SimpleCPUOffloadConnector</a> →</p>
+
+</main>
+</body>
+</html>

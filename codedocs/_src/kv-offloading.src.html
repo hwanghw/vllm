@@ -1,0 +1,663 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="code-base" content="https://github.com/vllm-project/vllm/blob/6d779a4ff1f8d1e5dd4c7990bb8c314f40b9cba5/">
+<title>The Offloading Connector</title>
+<link rel="stylesheet" href="/home/wangh/.claude/skills/html-design/runtime/htmlplan.css">
+<link rel="stylesheet" href="/home/wangh/.claude/skills/html-design/runtime/htmldesign.css">
+<script src="/home/wangh/.claude/skills/html-design/runtime/htmlplan.js" defer></script>
+<script src="/home/wangh/.claude/skills/html-design/runtime/htmldesign.js" defer></script>
+<style>
+.ko-tab td, .ko-tab th { font-size: 14px; }
+.ko-tab td.hi { background: var(--accent-soft); font-weight: 600; }
+.ko-tab td.num { font-family: var(--mono); text-align: right; white-space: nowrap; }
+.ko-tab code { font-size: 13px; }
+.ko-tab td.win { background: color-mix(in srgb, var(--accent-soft) 55%, transparent); }
+.ko-mem { font: 13px var(--mono); margin: 6px 0; }
+.ko-mem .row { display: flex; flex-wrap: wrap; gap: 3px; align-items: center; margin: 3px 0; }
+.ko-mem .lab { min-width: 9.5em; color: var(--ink-3); }
+.ko-mem .c { border: 1px solid var(--line); border-radius: 4px; padding: 2px 6px; min-width: 3.4em; text-align: center; }
+.ko-mem .c.a { background: var(--accent-soft); border-color: var(--accent); font-weight: 600; }
+.ko-mem .c.n { color: var(--ink-3); border-style: dashed; }
+.ko-mem .c.g { background: color-mix(in srgb, var(--accent-soft) 40%, transparent); }
+</style>
+<body class="design">
+
+<header>
+  <p class="kicker">vLLM inference · deep dive 11B of 15</p>
+  <h1>KV Cache Offloading, Part B: OffloadingConnector</h1>
+  <p class="dek"><code>OffloadingConnector</code> is vLLM's default KV cache offloading connector and a framework: a spec builds a scheduler-side manager and a worker-side transfer engine, and the CPU tier can cascade to file systems, object stores and peers. This part explains it with the same requests as <a href="kv-offloading-simple.html">Part A</a>, so the two connectors can be compared number by number.</p>
+  <p class="meta">Code as of <code>b2c69fecae</code> · <code>vllm/distributed/kv_transfer/kv_connector/v1/offloading/</code>, <code>vllm/v1/kv_offload/</code> · part of <a href="vllm-inference.html">How vLLM Does Inference</a> · Part A: <a href="kv-offloading-simple.html">SimpleCPUOffloadConnector</a></p>
+</header>
+
+<main>
+
+<div class="overview">
+  <h4>In one screen</h4>
+  <p><code>OffloadingConnector</code> copies full KV blocks, grouped in <b>chunks</b>, into a <span class="tip">CPU tier<template><h5>CPU tier</h5><p>Pinned host memory that holds offloaded KV chunks, found by their offload key. In <code>OffloadingConnector</code> it is a shared-memory region with one row per chunk; in the simple connector it is the host buffer.</p><p class="tip-more"><a href="#cpu-tier">More ›</a></p></template></span> and loads them back on a later prefix hit. Unlike the simple connector, it does not reuse the GPU block pool: it defines its own three-layer framework.</p>
+  <ol>
+    <li><b>Spec</b>: an <code>OffloadingSpec</code>, chosen by name in the config, builds the two halves. <code>CPUOffloadingSpec</code> is the default; <code>TieringOffloadingSpec</code> and <code>FSOffloadingSpec</code> are the others (§2).</li>
+    <li><b>Manager</b> (scheduler side): an <code>OffloadingManager</code> answers <code>lookup</code>, <code>prepare_load</code> and <code>prepare_store</code> by <span class="tip">offload key<template><h5>Offload key</h5><p>How OffloadingConnector names a stored chunk: the block hash of the chunk's last block plus 4 bytes of key/value (KV) cache group index.</p><p class="tip-more"><a href="#big-picture">More ›</a></p></template></span> and owns eviction, with a pluggable policy such as <span class="tip">LRU<template><h5>LRU (least recently used)</h5><p>An eviction order: drop the entry that was used longest ago. vLLM's GPU prefix cache evicts the block freed longest ago first.</p><p class="tip-more"><a href="kv-cache-manager.html#lc-evict">More ›</a></p></template></span> or <span class="tip">ARC<template><h5>ARC (adaptive replacement cache)</h5><p>An eviction policy with two lists, chunks used once (T1) and chunks reused (T2), plus ghost lists of recently evicted keys that tune the split between them. OffloadingConnector offers it as eviction_policy "arc".</p><p class="tip-more"><a href="#cpu-tier">More ›</a></p></template></span> (§5, §7).</li>
+    <li><b>Connector scheduler</b>: <code>OffloadingConnectorScheduler</code> turns lookups into hits, block allocations into load jobs, and computed chunks into store jobs, through store-trigger handlers (§6).</li>
+    <li><b>Worker</b>: an <code>OffloadingWorker</code> runs each job as one batched copy on its own <span class="tip">CUDA stream<template><h5>CUDA stream</h5><p>An ordered queue of GPU work. Work on different streams may overlap; the offloading connectors copy on their own streams so the copies overlap the forward pass.</p></template></span>; small loads may use a <span class="tip">Triton<template><h5>Triton</h5><p>A Python-like language for writing GPU kernels. Many of vLLM's small kernels are written in it: input preparation, sampling, the <code>TRITON_ATTN</code> attention backend.</p></template></span> kernel (§8).</li>
+    <li><b>Tiers</b> (optional): behind the CPU tier, <span class="tip">secondary tiers<template><h5>Secondary tier</h5><p>A storage tier behind the CPU tier in TieringOffloadingSpec: files, an S3-compatible object store, peer instances. It is filled in the background after a CPU store; a hit is promoted to CPU before the GPU loads it.</p><p class="tip-more"><a href="#tiers">More ›</a></p></template></span> (file system, S3-compatible object store, peers) are filled in the background and promoted on a hit (§9).</li>
+  </ol>
+  <doc-flow id="ko-flow" caption="The big picture. Like Part A, the scheduler side decides with ids and the worker side moves bytes. New here: a pluggable manager, store triggers, a shared host region and optional secondary tiers." dashed="background tier threads">
+<script type="text/plain">
+sched  = Scheduler / GPU prefix cache first
+csched = Connector scheduler / jobs from hits, chunks [accent]
+  OffloadingConnectorScheduler
+mgr    = OffloadingManager / lookup, prepare, evict [accent]
+  CPUOffloadingManager or TieringOffloadingManager
+trig   = Store triggers / on compute, on hand-off
+cwk    = Connector worker / submit jobs
+  OffloadingConnectorWorker
+sec    = Secondary tiers / fs, obj, p2p, kvcr [db muted]
+owk    = OffloadingWorker / one stream per job
+gpu    = GPU KV cache / per layer: blocks [db]
+cpu    = CPU tier / /dev/shm, chunk rows [db accent]
+group "EngineCore process": sched csched mgr trig sec
+group "GPU worker (inside EngineCore on one GPU)": owk cwk gpu
+| sched | csched | mgr |
+| trig  | .      | sec |
+| owk   | cwk    | .   |
+| .     | gpu    | cpu |
+sched -> csched : how many more?
+csched -> mgr : lookup, prepare
+csched -> trig : chunks to store
+mgr -> sec : tiering
+csched -> cwk : jobs per step
+cwk -> owk : submit
+owk -> gpu : batched copy
+gpu <-> cpu : PCIe
+sec <--> cpu : same /dev/shm rows
+</script>
+  </doc-flow>
+</div>
+
+<!-- ═════════════════════ 1 ═════════════════════ -->
+<h2 id="compare">Why it is better than the simple connector, and where it is not</h2>
+<p class="lead">Both connectors keep full KV blocks in pinned CPU memory and load them back asynchronously with batched <span class="tip">DMA<template><h5>DMA (direct memory access)</h5><p>A copy done by a hardware engine instead of by program threads. The GPU's copy engines move key/value (KV) blocks between high-bandwidth memory (HBM) and pinned host memory while the streaming multiprocessors (SMs) keep computing.</p><p class="tip-more"><a href="kv-offloading-simple.html#koa-memcpy">More ›</a></p></template></span>. <code>OffloadingConnector</code> adds what a production cache tier needs: more tiers, choosable policies, admission control, in-step loads, asynchronous lookups, <span class="tip">backpressure<template><h5>Backpressure</h5><p>Slowing or dropping new work when a consumer falls behind. Each secondary tier tracks an average of its store latency and skips a growing share of stores above a high water mark.</p><p class="tip-more"><a href="#backpressure">More ›</a></p></template></span> and shared memory. The simple connector stays ahead on size, a lazy victim-only mode and one copy per direction per step.</p>
+<p>Shaded cells mark the side that is ahead on that row.</p>
+<table class="ko-tab">
+  <tr><th>aspect</th><th><code>SimpleCPUOffloadConnector</code> (Part A)</th><th><code>OffloadingConnector</code> (this part)</th></tr>
+  <tr><td>code size</td><td class="win">≈ 3,600 lines</td><td>≈ 24,400 lines (5,700 in the connector, 18,500 in <code>v1/kv_offload/</code>)</td></tr>
+  <tr><td>structure</td><td>one scheduler class, one worker class, two copy backends</td><td>spec → manager → worker, each behind an abstract class with a factory; out-of-tree specs, policies and tiers load by module path</td></tr>
+  <tr><td>CPU cache data structure</td><td>vLLM's own <code>BlockPool</code> and <code>KVCacheCoordinator</code></td><td><code>CPUOffloadingManager</code>: a chunk free list plus a <code>CachePolicy</code></td></tr>
+  <tr><td>unit of storage</td><td>one GPU block</td><td>a chunk of <code>blocks_per_chunk</code> GPU blocks (default 1), keyed by <span class="tip">block hash<template><h5>Block hash</h5><p>hash(parent block's hash, this block's token ids, extra keys such as LoRA (low-rank adaptation) or image ids). Because of the chain, equal hashes mean equal whole prefixes.</p><p class="tip-more"><a href="kv-cache-manager.html#kw-hash">More ›</a></p></template></span> + group</td></tr>
+  <tr><td>tiers</td><td>CPU <i>or</i> a disk file</td><td class="win">CPU, plus secondary tiers behind it (file system, S3-compatible object store, peer instances, KVCR); or GPU ↔ files directly with <span class="tip">GPUDirect Storage<template><h5>GPUDirect Storage (GDS)</h5><p>NVIDIA's path for moving data between NVMe (Non-Volatile Memory Express) storage and GPU memory without a bounce through host memory, through the cuFile API. FSOffloadingSpec uses it.</p><p class="tip-more"><a href="#fs-gds">More ›</a></p></template></span></td></tr>
+  <tr><td>eviction policy</td><td>least recently freed (the block pool's <span class="tip">free queue<template><h5>Free queue</h5><p>Blocks with ref_cnt 0, in reuse order. New allocations take from the front; cached blocks wait at the back so later requests can still hit them.</p><p class="tip-more"><a href="kv-cache-manager.html#the-block-pool-a-free-queue-and-reference-counts">More ›</a></p></template></span>)</td><td class="win"><code>lru</code> (default), <code>arc</code>, or a custom <code>CachePolicy</code></td></tr>
+  <tr><td>admission</td><td>every confirmed block</td><td class="win"><code>store_threshold</code>: store a chunk only after it was offered N times</td></tr>
+  <tr><td>what is stored</td><td class="win">prompt and generated blocks</td><td>prompt blocks only by default (<code>offload_prompt_only: true</code>)</td></tr>
+  <tr><td>store trigger and timing</td><td>eager: the first step whose <code>schedule()</code> counts the KV as confirmed (the next step, or the one after under <span class="tip">async scheduling<template><h5>Async scheduling</h5><p>The CPU plans step N+1 while the GPU still runs step N, so the GPU never waits for the scheduler. On by default.</p><p class="tip-more"><a href="continuous-batching.html#two-steps-in-flight-async-scheduling">More ›</a></p></template></span> when the computing step sampled), copied after that step's forward; or lazy: only near GPU eviction</td><td>planned in the step that computes the chunk, copied at the start of the next step; hand-off stores for state blocks</td></tr>
+  <tr><td>bandwidth saving mode</td><td class="win"><span class="tip">lazy mode<template><h5>Lazy mode (simple connector)</h5><p>Copy a GPU block to CPU only when it reaches the front of the GPU free queue, just before eviction, then put it back at the front with evict_first. It saves PCIe bandwidth; the default is eager.</p><p class="tip-more"><a href="kv-offloading-simple.html#lazy">More ›</a></p></template></span> copies only GPU eviction victims and returns them with <span class="tip"><code>evict_first</code><template><h5>evict_first</h5><p>A flag of BlockPool.free_blocks(): freed cached blocks go to the front of the free queue instead of the back, so they are evicted first. Used for blocks whose contents another tier already holds.</p><p class="tip-more"><a href="kv-offloading-simple.html#lazy">More ›</a></p></template></span></td><td>none: every new prompt chunk is copied</td></tr>
+  <tr><td>loads</td><td>always asynchronous: the request waits at least a step</td><td class="win">asynchronous, or synchronous inside the step within <code>sync_load_budget_bytes</code> (off by default)</td></tr>
+  <tr><td>lookup</td><td>a hash-map probe on the scheduler thread</td><td class="win"><code>HIT</code>, <code>MISS</code>, <code>HIT_PENDING</code>, <code>RETRY</code>; remote tiers look up on a background thread (<code>AsyncLookupManager</code>)</td></tr>
+  <tr><td>backpressure</td><td>none</td><td class="win">per secondary tier: an EMA of store latency drops a share of stores when a tier falls behind</td></tr>
+  <tr><td>copy mechanism</td><td>one <span class="tip"><code>cuMemcpyBatchAsync</code><template><h5>cuMemcpyBatchAsync</h5><p>A CUDA driver call (12.8 and later) that queues many (destination, source, size) copies on one stream at once. Both offloading connectors use it: two Llama-3-8B blocks at block_size 4 are 64 pieces of 16 KiB in one call.</p><p class="tip-more"><a href="kv-offloading-simple.html#koa-memcpy">More ›</a></p></template></span> per direction per step, from a Python thread through <code>ctypes</code></td><td>one batched copy per job on its own pooled stream, through the C++ op <code>swap_blocks_batch</code> (also <code>cuMemcpyBatchAsync</code>); a Triton kernel for loads of pages under 28 KiB</td></tr>
+  <tr><td>protecting GPU blocks during a copy</td><td>touch: <span class="tip"><code>ref_cnt</code><template><h5>Reference count (ref_cnt)</h5><p>How many running requests use a block. A shared prefix block has ref_cnt 2 or more; a block returns to the free queue only at 0.</p><p class="tip-more"><a href="kv-cache-manager.html#the-block-pool-a-free-queue-and-reference-counts">More ›</a></p></template></span> + 1 until the copy reports</td><td>no touch; a running request owns its blocks, and a reused block forces a flush (fences)</td></tr>
+  <tr><td>host memory</td><td>a private anonymous <code>mmap</code> per rank; optional HugeTLB pages</td><td class="win">a <code>/dev/shm</code> region, which the scheduler process can map too (tiers read chunks there); one shared copy per host when ranks hold identical KV; optional background pinning (<code>async_init</code>)</td></tr>
+  <tr><td>host layout</td><td>layer-major: a block's 32 pages are 256 MiB apart</td><td>chunk-major: a chunk's 32 pages are one contiguous 512 KiB row, ready for a file or a network write</td></tr>
+  <tr><td>per-request control</td><td>skip external KV</td><td class="win"><code>max_load_tokens</code>, <code>max_offload_tokens</code>, a tier filter, read-only or write-only access modes</td></tr>
+  <tr><td>platforms</td><td>CUDA 12.8+ driver, ROCm 7.1+</td><td>CUDA, ROCm, XPU</td></tr>
+  <tr><td>selected by</td><td><code>VLLM_USE_SIMPLE_KV_OFFLOAD=1</code> or by name</td><td class="win">the default for <code>--kv-offloading-size</code></td></tr>
+</table>
+<div class="why"><ul>
+  <li><b>When to pick the simple one.</b> One server, CPU memory only, and you want the least code on the path, or lazy mode to keep <span class="tip">PCIe<template><h5>PCIe</h5><p>The bus that joins the CPU, GPUs and network cards in a server: about 64 GB/s each way for Gen5 ×16. Much slower than NVLink.</p><p class="tip-more"><a href="distributed.html#the-wires-nvlink-pcie-and-infiniband">More ›</a></p></template></span> free for other traffic. It also stores generated tokens by default, which helps multi-turn chat whose answers become the next prompt.</li>
+  <li><b>When to pick this one.</b> Anything beyond one CPU tier: a shared file system or object store, peers, ARC, admission filtering, per-request limits, or deployments where <span class="tip">TP<template><h5>TP (tensor parallelism)</h5><p>Every layer's weights are split across GPUs; each GPU computes a slice, and an all-reduce adds the partial results. It needs fast links such as NVLink.</p><p class="tip-more"><a href="distributed.html#tensor-parallelism-slicing-every-layer">More ›</a></p></template></span> ranks hold replicated KV.</li>
+</ul></div>
+
+<h3 id="why">Why offload at all</h3>
+<p>Loading a prefix costs a memory copy; recomputing it costs a <span class="tip">prefill<template><h5>Prefill</h5><p>Computing the keys and values (K/V) for the prompt's tokens, many in one step. Decode then adds one token per step. vLLM runs both in one batch.</p><p class="tip-more"><a href="continuous-batching.html#prefill-decode">More ›</a></p></template></span>. For a 10,000-token shared prefix on Llama-3-8B the KV is 1.22 GiB: about 26 ms over PCIe Gen5 against 160–300 ms of prefill on an <span class="tip">H100<template><h5>H100</h5><p>NVIDIA Hopper data-center GPU: 80 GB of high-bandwidth memory (HBM) at 3.35 TB/s and about 990 TFLOPS of dense bf16.</p></template></span>. <a href="kv-offloading-simple.html#why">Part A, §1</a> has the numbers and an analogy; the rest of this page assumes them. The hub's <a href="vllm-inference.html#kv-reuse">Ways to reuse the KV cache</a> places offloading beside prefix caching and <span class="tip">P/D<template><h5>Disaggregated prefill</h5><p>Prefill and decode run on separate instances. The prefill instance computes the prompt's key/value (KV) cache and ships it to a decode instance. Also called P/D (prefill/decode) disaggregation.</p><p class="tip-more"><a href="distributed.html#disaggregated-prefill-two-kinds-of-instance">More ›</a></p></template></span> transfer, and <a href="startup.html#memory">deep dive 13, §3</a> shows how much KV the GPU itself keeps.</p>
+
+<!-- ═════════════════════ 2 ═════════════════════ -->
+<h2 id="big-picture">The big picture: spec, manager, worker <span class="eli5-tag">ELI5</span></h2>
+<p class="lead">The connector itself is generic. An <code>OffloadingSpec</code> decides what a tier is: it gives the scheduler side an <code>OffloadingManager</code> and the worker side an <code>OffloadingWorker</code>. The connector only moves keys, jobs and completions between them.</p>
+<details class="eli5"><summary>Like a storage company with a standard contract</summary>
+  <p>The library from Part A now rents storage from a company. The contract (the spec) says which warehouse is used. The company's clerk (the manager) keeps the catalogue, decides what to throw out and reserves shelf space; its trucks (the worker) carry the boxes. The library only fills in order forms (jobs) and waits for receipts (completions). Changing the warehouse, say to a city-wide depot, changes the contract, not the library.</p>
+  <p>Where it stops being true: the trucks only drive between the library and the first warehouse. Boxes for farther depots are moved later, by the company, from that warehouse (§9).</p>
+</details>
+<ul>
+  <li><b>Offload key.</b> A chunk is named by <code>make_offload_key(block_hash, group_idx)</code>: the block hash of the chunk's last block, plus 4 bytes of <span class="tip">KV cache group<template><h5>KV cache group</h5><p>Layers with the same cache spec share one block table. A model that mixes full and sliding-window layers has one group per kind.</p></template></span> index (<code>vllm/v1/kv_offload/base.py:39-41</code>). The manager never sees token ids; the hash is the GPU prefix cache's own key (<a href="kv-cache-manager.html#pc-key">deep dive 2, the lookup key</a>).</li>
+  <li><b>Jobs.</b> The scheduler side gives each transfer a job id. A <code>TransferJob</code> holds a source and a destination <code>LoadStoreSpec</code>: GPU block ids on one side, CPU chunk ids on the other. Workers report job ids back; the job is done when all <code>num_workers</code> ranks reported.</li>
+  <li><b>Factory.</b> <code>OffloadingSpecFactory</code> maps <code>spec_name</code> to a class: <code>CPUOffloadingSpec</code> (default), <code>TieringOffloadingSpec</code> or <code>FSOffloadingSpec</code>. Any other name loads from <code>spec_module_path</code> (<code>vllm/v1/kv_offload/factory.py:30-72</code>).</li>
+</ul>
+<doc-code src="vllm/v1/kv_offload/factory.py" lines="53-72" caption="The spec is chosen by name; the default is the CPU tier.">
+  <doc-pin line="55" tone="info" title="Default">No spec_name means CPUOffloadingSpec.</doc-pin>
+</doc-code>
+<table class="ko-tab">
+  <tr><th>spec</th><th>manager (scheduler side)</th><th>worker (GPU side)</th><th>where the KV goes</th></tr>
+  <tr><td><code>CPUOffloadingSpec</code></td><td><code>CPUOffloadingManager</code> + LRU or ARC</td><td><code>CPUOffloadingWorker</code></td><td>pinned <code>/dev/shm</code> region</td></tr>
+  <tr><td><code>TieringOffloadingSpec</code></td><td><code>TieringOffloadingManager</code>: a CPU primary + <code>SecondaryTierManager</code>s</td><td><code>CPUOffloadingWorker</code></td><td>CPU, then fs / obj / p2p / kvcr tiers</td></tr>
+  <tr><td><code>FSOffloadingSpec</code></td><td><code>FSOffloadingManager</code></td><td><code>GDSOffloadingWorker</code> (cuFile)</td><td>files, straight from GPU memory</td></tr>
+</table>
+
+<!-- ═════════════════════ 3 ═════════════════════ -->
+<h2 id="classes">What each class does</h2>
+<p class="lead">Ten classes carry the default CPU path. The top row is the connector; the middle row is the abstract framework; the bottom row is the CPU implementation that <code>--kv-offloading-size</code> gets.</p>
+<doc-class id="kob-classes" caption="The default CPU path. Abstract classes in the middle row; the CPU tier implements all three. Tap a class to see its definition.">
+<script type="text/plain">
+class OffloadingConnector @ vllm/distributed/kv_transfer/kv_connector/v1/offloading_connector.py:56 [accent] # The KV connector shell
+  connector_scheduler
+  connector_worker
+class OffloadingConnectorScheduler @ vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py:225 [accent] # Hits, jobs, completions
+  manager: OffloadingManager
+  !get_num_new_matched_tokens()
+  !build_connector_meta()
+class OffloadingConnectorWorker @ vllm/distributed/kv_transfer/kv_connector/v1/offloading/worker.py:41 # Submits jobs
+  worker: OffloadingWorker
+  !start_kv_transfers()
+  prepare_store_kv()
+abstract OffloadingManager @ vllm/v1/kv_offload/base.py:329 # Scheduler-side tier API
+  lookup(key)
+  prepare_load(keys)
+  prepare_store(keys)
+abstract OffloadingSpec @ vllm/v1/kv_offload/base.py:787 # Builds both halves
+  get_manager()
+  get_worker(kv_caches)
+abstract OffloadingWorker @ vllm/v1/kv_offload/base.py:741 # Worker-side tier API
+  submit_store(), submit_load()
+  get_finished()
+class CPUOffloadingManager @ vllm/v1/kv_offload/cpu/manager.py:55 # Chunks, ref counts, events
+  _free_list
+  !_prepare_store()
+class CPUOffloadingSpec @ vllm/v1/kv_offload/cpu/spec.py:50 # Sizes the CPU tier
+  num_chunks
+  create_worker()
+class CPUOffloadingWorker @ vllm/v1/kv_offload/cpu/gpu_worker.py:811 # Two directions, streams
+  _store_handler
+  _load_handler
+abstract CachePolicy @ vllm/v1/kv_offload/cpu/policies/base.py:58 # LRU, ARC, custom
+  evict(n, protected)
+
+OffloadingConnector *-- OffloadingConnectorScheduler : connector_scheduler
+OffloadingConnector *-- OffloadingConnectorWorker : connector_worker
+OffloadingConnectorScheduler o-- OffloadingManager : manager
+OffloadingConnectorWorker o-- OffloadingWorker : worker
+OffloadingSpec ..> OffloadingManager : get_manager()
+OffloadingSpec ..> OffloadingWorker : get_worker()
+OffloadingManager <|-- CPUOffloadingManager
+OffloadingSpec <|-- CPUOffloadingSpec
+OffloadingWorker <|-- CPUOffloadingWorker
+CPUOffloadingManager *-- CachePolicy : _policy
+
+| OffloadingConnectorScheduler | OffloadingConnector | OffloadingConnectorWorker |
+| OffloadingManager            | OffloadingSpec      | OffloadingWorker          |
+| CPUOffloadingManager         | CPUOffloadingSpec   | CPUOffloadingWorker       |
+| CachePolicy                  | .                   | .                         |
+</script>
+</doc-class>
+<table class="ko-tab">
+  <tr><th>class</th><th>runs in</th><th>what it does</th></tr>
+  <tr><td><code>OffloadingConnector</code></td><td>both</td><td>Builds the <code>OffloadingConfig</code> and the spec, then one half per process; asks for the <code>LBHNC</code> KV layout (<code>BLHNC</code> with HiSparse).</td></tr>
+  <tr><td><code>OffloadingConnectorScheduler</code></td><td><span class="tip">EngineCore<template><h5>EngineCore</h5><p>The process that owns the scheduler, the key/value (KV) cache manager and the executor. It loops schedule → execute → update; the front end talks to it over ZMQ.</p><p class="tip-more"><a href="../arch-overview-tutorial/arch-overview-tutorial.html#the-processes-and-who-does-what">More ›</a></p></template></span></td><td>Per request, keeps a <code>RequestOffloadState</code>: offload keys, block ids, in-flight jobs. Looks up hits, builds load jobs at allocation and store jobs at the end of <code>schedule()</code>, fences reused blocks, processes completions. Holds the manager's lock for the whole step.</td></tr>
+  <tr><td><code>OnComputeStoreHandler</code>, <code>OnHandoffStoreHandler</code></td><td>EngineCore</td><td>Store triggers: chunks whose KV this step computes, and state blocks (for example <span class="tip">Mamba<template><h5>Mamba</h5><p>A state-space layer: instead of a key/value (KV) cache that grows, it keeps one fixed-size state per request. Hybrid models mix it with attention layers.</p></template></span>) handed off before reuse.</td></tr>
+  <tr><td><code>OffloadingManager</code> and <code>CPUOffloadingManager</code></td><td>EngineCore</td><td>The tier's bookkeeping: chunk id per key, <code>ref_cnt</code> (−1 while being written), evictable count, events. <code>prepare_store()</code> evicts through the <code>CachePolicy</code> and may store only a prefix of the offer.</td></tr>
+  <tr><td><code>LRUCachePolicy</code>, <code>ARCCachePolicy</code></td><td>EngineCore</td><td>Which evictable chunk goes first. Both evict a running request's chunks tail first.</td></tr>
+  <tr><td><code>CPUOffloadingSpec</code></td><td>both</td><td>Sizes the tier (<code>num_chunks</code>), creates the manager and the shared region and worker.</td></tr>
+  <tr><td><code>SharedOffloadRegion</code></td><td>GPU worker</td><td>An <code>mmap</code> of files in <code>/dev/shm</code>, one row per chunk; shared by the ranks of a host when their KV is identical.</td></tr>
+  <tr><td><code>OffloadingConnectorWorker</code></td><td>GPU worker</td><td>Maps GPU caches to canonical per-layer views; defers store jobs to the next step; submits loads; reports completions and failures.</td></tr>
+  <tr><td><code>CPUOffloadingWorker</code>, <code>SingleDirectionOffloadingHandler</code></td><td>GPU worker</td><td>One handler for stores, one for loads, one for expedited (sync) loads. Each job gets a pooled stream that waits for the previous job's end event, so jobs of one direction run in order.</td></tr>
+</table>
+
+<!-- ═════════════════════ 4 ═════════════════════ -->
+<h2 id="sequence">When things happen in an engine step</h2>
+<p class="lead">The hooks are the same as in Part A, but the work sits elsewhere. Store jobs are planned in the step that computes the chunk and copied at the start of the next step. Loads start after the forward launch, or before it when they are synchronous. One manager lock spans the whole <code>schedule()</code>.</p>
+<table class="ko-tab">
+  <tr><th>when</th><th>hook</th><th><code>OffloadingConnector</code> does</th><th>simple connector (Part A)</th></tr>
+  <tr><td>request added</td><td><code>on_new_request()</code></td><td>create <code>RequestOffloadState</code>; the manager may pick a request-level policy</td><td>nothing</td></tr>
+  <tr><td><code>schedule()</code>, per waiting request</td><td><code>get_num_new_matched_tokens()</code></td><td>take the manager lock; look up keys; maybe reserve sync-load budget</td><td>CPU lookup, pin</td></tr>
+  <tr><td>after allocation</td><td><code>update_state_after_alloc()</code></td><td>note allocated block ids for fences; <code>prepare_load()</code>; a load job</td><td>pair ids, touch both sides</td></tr>
+  <tr><td>end of <code>schedule()</code></td><td><code>build_connector_meta()</code></td><td>flush lists; store jobs for chunks computed <i>this</i> step; <code>on_schedule_end()</code>; release the lock</td><td>store blocks confirmed <i>before</i> this step</td></tr>
+  <tr><td>worker, before the forward</td><td><code>handle_preemptions()</code></td><td>submit last step's store jobs; wait for flushed jobs</td><td>wait for all copies if a request was <span class="tip">preempted<template><h5>Preemption</h5><p>When blocks run out, the scheduler takes the newest running request out, frees its blocks and puts it back in the waiting queue. It is recomputed later, not swapped out.</p><p class="tip-more"><a href="continuous-batching.html#preemption-when-the-blocks-run-out">More ›</a></p></template></span></td></tr>
+  <tr><td>worker, after the forward launch</td><td><code>start_load_kv()</code></td><td>submit loads (sync loads run before the forward instead)</td><td>queue the load</td></tr>
+  <tr><td>worker, end of step</td><td><code>wait_for_save()</code>, <code>get_finished()</code></td><td>queue this step's store jobs for the next step; poll job events</td><td>queue the store; poll events</td></tr>
+  <tr><td><code>update_from_output()</code></td><td><code>update_connector_output()</code></td><td>count reports per job; <code>complete_store()</code> or <code>complete_load()</code></td><td>count store reports; register blocks</td></tr>
+</table>
+<h3 id="store-seq">A store: from computed chunk to evictable chunk</h3>
+<doc-seq caption="A's first 8 tokens are computed in step 1 into GPU #1 and #3. They become CPU chunks 0 and 1.">
+<script type="text/plain">
+participants: s "Scheduler" m "Manager" w "Worker" h "Store stream"
+--- step 1: schedule() ---
+s -> s : A will have 8 tokens: keys h1, h2
+s -> m : prepare_store([h1, h2])
+m --> s : chunks 0, 1 (ref −1, pending)
+s -> w : store job 0: GPU [1, 3] → [0, 1]
+note over w: wait_for_save: keep job 0 for later
+--- step 2: before the forward ---
+w -> h : submit_store(job 0)
+h -> h : wait compute stream; batch copy ×64
+--- step 2: end of worker step ---
+w --> s : completed_jobs {0: 1}
+s -> m : complete_store: ref 0, evictable
+</script>
+</doc-seq>
+<p>Until <code>complete_store()</code>, a lookup of h1 returns <code>HIT_PENDING</code>: present but not readable. The connector then defers the request with <code>None</code>, and it is asked again next step. Store jobs read GPU blocks without touching them: A still owns them. If A finished and its block were handed to another request before the copy ran, <code>build_connector_meta()</code> would put the job in <code>jobs_to_flush</code> and the worker would wait for it first.</p>
+<h3 id="load-seq">A load: from CPU hit to a scheduled request</h3>
+<doc-seq caption="Request D misses on the GPU, hits h1 and h2 in the CPU tier, waits for one load job, then runs from token 8.">
+<script type="text/plain">
+participants: s "Scheduler" m "Manager" w "Worker" h "Load stream"
+--- step k: schedule() ---
+s -> m : lookup(h1), lookup(h2)
+m --> s : HIT, HIT: 8 tokens
+s -> s : allocate #5, #6; D waits for KV
+s -> m : prepare_load([h1, h2]): ref 1
+s -> w : load job 2: [0, 1] → GPU [5, 6]
+--- step k: worker ---
+w -> h : submit_load after forward launch
+h -> h : 64 pieces of 16 KiB
+--- step k + 1 ---
+w --> s : finished_recving {D}, job 2 done
+s -> m : complete_load: ref 0
+s -> s : cache_blocks(D, 8); schedule D
+</script>
+</doc-seq>
+<h3 id="lookup-seq">An asynchronous lookup in a secondary tier</h3>
+<doc-seq caption="With TieringOffloadingSpec, a chunk missing on the CPU but present in a remote tier is found over two or more steps: lookup, then promotion to the CPU, then a normal load.">
+<script type="text/plain">
+participants: s "Scheduler" t "Tiering" a "Lookup thread"
+--- step k ---
+s -> t : lookup(h1)
+t -> t : CPU primary: MISS
+t -> a : AsyncLookupManager.lookup: None
+t --> s : RETRY: D waits (None)
+note over t: on_schedule_end: flush batch
+a -> a : batch_lookup([h1, …]) on the tier
+--- step k + 1 ---
+s -> t : lookup(h1)
+t -> t : remote: HIT; allocate CPU chunk
+t --> s : HIT_PENDING: promotion running
+--- later step ---
+t -> t : promotion done: CPU HIT
+t --> s : HIT: load as usual
+</script>
+</doc-seq>
+<div class="why"><ul>
+  <li><b>Why store at the start of the next step?</b> The store job is planned with the step that computes the chunk, but submitting it right away would put it on the PCIe link next to the transfers that return sampled tokens. Deferring it by one step keeps token latency down (<code>vllm/distributed/kv_transfer/kv_connector/v1/offloading/worker.py:297-299</code>).</li>
+  <li><b>Why one lock for the whole step?</b> A <code>lookup()</code> HIT in <code>get_num_new_matched_tokens()</code> is pinned only later, in <code>update_state_after_alloc()</code>. A tier-poll thread must not evict in between (<code>vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py:354-375</code>).</li>
+</ul></div>
+
+<!-- ═════════════════════ 5 ═════════════════════ -->
+<h2 id="example">The running example, number by number</h2>
+<p class="lead">The same story as Part A: A's 12-token prompt in GPU #1, #3, #4 (h1, h2, h3), stored, evicted from the GPU by E, then loaded by D. The differences in the numbers are the differences in the design.</p>
+<div class="example" data-label="Setup · Llama-3-8B, bf16, block_size 4, one GPU, cpu_bytes_to_use 8 GiB, blocks_per_chunk 1">
+  <table class="ko-tab">
+    <tr><th>quantity</th><th>value</th><th>how</th></tr>
+    <tr><td>chunk</td><td class="num">512 KiB</td><td>1 block × 32 layers × 16 KiB, rounded up to the 4 KiB page</td></tr>
+    <tr><td>chunks</td><td class="num">16,384</td><td>8 GiB / 512 KiB; ids from 0, no null chunk</td></tr>
+    <tr><td>host region</td><td class="num">8 GiB</td><td><code>/dev/shm/vllm_offload_&lt;engine_id&gt;_0.mmap</code>, unlinked once mapped</td></tr>
+    <tr><td>address of layer <code>l</code>, chunk <code>c</code></td><td>row</td><td><code>R + c × 512 KiB + l × 16 KiB</code>: a chunk is one contiguous row</td></tr>
+  </table>
+</div>
+<doc-anim id="kob-store-anim" caption="Press play: A's prompt chunks go to the CPU tier (default trigger: on compute).">
+  <div data-step="Step 1's build_connector_meta(): A will have 8 tokens after this step. Keys h1, h2 are offered; prepare_store() takes fresh chunks 0 and 1, not yet readable.">
+    <div class="ko-mem"><div class="row"><span class="lab">GPU</span><span class="c g">#1 h1</span><span class="c g">#3 h2</span><span class="c n">#4</span></div>
+    <div class="row"><span class="lab">CPU chunks (ref)</span><span class="c a">0 h1 · −1</span><span class="c a">1 h2 · −1</span><span class="c">2 free</span></div></div>
+    <p class="frame-note">store job 0: GPULoadStoreSpec [1, 3] → CPULoadStoreSpec [0, 1] · GPU refs unchanged</p>
+  </div>
+  <div data-step="Step 1's worker only queues job 0. Step 2's pre_forward submits it: a pooled stream waits for the compute stream, then copies 64 pieces.">
+    <table class="ko-tab"><tr><th>layer l</th><th>src (GPU)</th><th>dst (CPU row)</th></tr>
+    <tr><td>0</td><td><code>G0 + 1·16384</code>, <code>G0 + 3·16384</code></td><td><code>R + 0</code>, <code>R + 524288</code></td></tr>
+    <tr><td>l</td><td>from <code>G_l</code></td><td><code>R + c·524288 + l·16384</code></td></tr></table>
+    <p class="frame-note">swap_blocks_batch (C++ → cuMemcpyBatchAsync) · STREAM order · 1,024 KiB · ≈ 21 µs at 50 GB/s</p>
+  </div>
+  <div data-step="Step 2 plans #4 (h3) as chunk 2, job 1. Job 0 reports done: complete_store() makes chunks 0 and 1 readable and evictable.">
+    <div class="ko-mem"><div class="row"><span class="lab">CPU chunks (ref)</span><span class="c a">0 h1 · 0</span><span class="c a">1 h2 · 0</span><span class="c">2 h3 · −1</span></div></div>
+    <p class="frame-note">LRU rank of each chunk: (A's request rank, −position), so A's tail goes first</p>
+  </div>
+  <div data-step="A decodes into #2 and finishes after step 6. #2 is not stored: offload_prompt_only is true by default. The simple connector would have stored it.">
+    <div class="ko-mem"><div class="row"><span class="lab">CPU chunks</span><span class="c a">0 h1</span><span class="c a">1 h2</span><span class="c a">2 h3</span><span class="c n">h4 not stored</span></div></div>
+  </div>
+  <div data-step="E evicts A's GPU blocks through the GPU block pool alone. This connector never frees or reorders GPU blocks: there is no evict_first.">
+    <div class="ko-mem"><div class="row"><span class="lab">GPU</span><span class="c n">#1 E</span><span class="c n">#3 E</span><span class="c n">#4 E</span></div>
+    <div class="row"><span class="lab">CPU chunks</span><span class="c a">0 h1</span><span class="c a">1 h2</span><span class="c a">2 h3</span></div></div>
+  </div>
+</doc-anim>
+<doc-anim id="kob-load-anim" caption="Press play: request D (10 tokens, the first 8 are A's) loads chunks 0 and 1.">
+  <div data-step="D's offload keys are [h1, h2]. The GPU hit is 0. lookup(h1) and lookup(h2) return HIT; the third key does not exist. 2 chunks × 4 = 8 tokens.">
+    <div class="tok-row"><span class="tok-label">lookup</span><span class="tok hit">h1 HIT</span><span class="tok hit">h2 HIT</span><span class="tok free">end</span></div>
+    <p class="frame-note">sync_load_budget_bytes is 0, so the answer is (8, True): asynchronous</p>
+  </div>
+  <div data-step="update_state_after_alloc(): GPU blocks #5, #6 are new. prepare_load([h1, h2]) pins chunks 0 and 1 (ref 1) and returns their ids.">
+    <div class="ko-mem"><div class="row"><span class="lab">CPU chunks (ref)</span><span class="c a">0 h1 · 1</span><span class="c a">1 h2 · 1</span><span class="c">2 h3 · 0</span></div></div>
+    <p class="frame-note">load job 2 (ids are shared with stores: 0 and 1 were A's) · GPULoadStoreSpec([5, 6], group_sizes [2], block_indices [0])</p>
+  </div>
+  <div data-step="After the forward launch, the load handler builds 64 descriptors. Pages are 16 KiB, under 28 KiB, so this toy load runs as a Triton kernel with 12 thread blocks.">
+    <table class="ko-tab"><tr><th>field</th><th>value</th></tr>
+    <tr><td>src → dst</td><td><code>R + 0, R + 524288</code> (+ l·16384) → <code>G_l + 5·16384, G_l + 6·16384</code></td></tr>
+    <tr><td>bytes, time at 50 GB/s</td><td>1,024 KiB, ≈ 21 µs</td></tr>
+    <tr><td>at block_size 64</td><td>256 KiB pages: the DMA path, like Part A</td></tr></table>
+  </div>
+  <div data-step="The worker reports job 2 and finished_recving {D}. complete_load() unpins chunks 0 and 1; D is scheduled from token 8.">
+    <div class="ko-mem"><div class="row"><span class="lab">GPU</span><span class="c g">#5 h1</span><span class="c g">#6 h2</span><span class="c">#7 new</span></div>
+    <div class="row"><span class="lab">CPU chunks (ref)</span><span class="c a">0 · 0</span><span class="c a">1 · 0</span><span class="c">2 · 0</span></div></div>
+    <p class="frame-note">the store trigger restarts D at chunk 8 // 4 = 2: h1, h2 are not offered again</p>
+  </div>
+</doc-anim>
+<div class="example" data-label="Part A and Part B side by side · the same example">
+  <table class="ko-tab">
+    <tr><th></th><th>simple connector</th><th>OffloadingConnector</th></tr>
+    <tr><td>A's h1, h2 planned in</td><td>step 2 (confirmed after step 1)</td><td>step 1 (computed by step 1)</td></tr>
+    <tr><td>their copy starts</td><td>step 2, after the forward launch</td><td>step 2, before the forward</td></tr>
+    <tr><td>A's h3 (#4) planned in</td><td>step 4: at step 3, 12 − 1 placeholder = 11 tokens are confirmed (step 3 without async scheduling)</td><td>step 2 (computed by step 2)</td></tr>
+    <tr><td>CPU ids of h1, h2, h3</td><td>blocks 1, 2, 3 (0 is the null block)</td><td>chunks 0, 1, 2</td></tr>
+    <tr><td>GPU refs during the store</td><td>#1, #3 touched to 2</td><td>unchanged (fences instead)</td></tr>
+    <tr><td>A's <span class="tip">decode<template><h5>Decode</h5><p>Generating one new token per request per step, attending to all the request's cached keys and values (K/V).</p><p class="tip-more"><a href="continuous-batching.html#prefill-decode">More ›</a></p></template></span> block #2 (h4)</td><td>stored as CPU block 7 when A finishes (B and C took 4–6)</td><td>not stored (prompt only)</td></tr>
+    <tr><td>copies per step</td><td>one per direction for all requests</td><td>one per job (per request and trigger)</td></tr>
+    <tr><td>D's load path</td><td><code>cuMemcpyBatchAsync</code>, 64 descriptors</td><td>Triton kernel at 16 KiB pages; DMA at 256 KiB</td></tr>
+    <tr><td>D waits</td><td>at least one step</td><td>at least one step, or none with a sync-load budget</td></tr>
+  </table>
+</div>
+
+<!-- ═════════════════════ 6 ═════════════════════ -->
+<h2 id="scheduler-side">The scheduler side, line by line</h2>
+<p class="lead">For each waiting request the connector scheduler counts consecutive chunk hits after the GPU hit. At allocation it turns the hit into a load job that pins the chunks. At the end of <code>schedule()</code> it fences reused blocks and lets the store triggers turn computed chunks into store jobs.</p>
+<doc-calls title="OffloadingConnector, scheduler and worker" caption="Tap a row to see its code.">
+<script type="text/plain">
+  Scheduler.schedule()                                         @ vllm/v1/core/sched/scheduler.py:732
+    OffloadingConnectorScheduler.get_num_new_matched_tokens()  @ vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py:914  -- O1
+      _maximal_prefix_lookup()                                 @ vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py:443  -- O2
+        CPUOffloadingManager.lookup()                          @ vllm/v1/kv_offload/cpu/manager.py:212  -- O3
+    OffloadingConnectorScheduler.update_state_after_alloc()    @ vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py:1077 -- O6
+    OffloadingConnectorScheduler.build_connector_meta()        @ vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py:1349 -- O7
+      OnComputeStoreHandler.build_store_jobs()                 @ vllm/distributed/kv_transfer/kv_connector/v1/offloading/store_triggers/on_compute.py:124
+        CPUOffloadingManager._prepare_store()                  @ vllm/v1/kv_offload/cpu/manager.py:279  -- O9
+  OffloadingConnectorScheduler._update_connector_output()      @ vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py:1484 -- O10
+  OffloadingConnectorWorker.start_kv_transfers()               @ vllm/distributed/kv_transfer/kv_connector/v1/offloading/worker.py:262  -- O8
+    SingleDirectionOffloadingHandler.transfer_async()          @ vllm/v1/kv_offload/cpu/gpu_worker.py:561  -- O4
+</script>
+</doc-calls>
+<h3 id="kow-match">O1 · How many tokens can the CPU tier supply?</h3>
+<doc-anim id="kow-match-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): get_num_new_matched_tokens() for D.">
+<doc-code src="vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py" lines="941-993"></doc-code>
+  <div data-line="941-943" data-step="The first manager-touching hook of the step takes the manager lock; build_connector_meta() releases it."></div>
+  <div data-line="945-949" data-step="Start fresh for this request: forget block ids from an earlier attempt."></div>
+  <div data-line="951-956" data-step="A transfer for this request is still in flight: ask again later (None)."></div>
+  <div data-line="958-963" data-step="Make the offload keys for every full chunk of D, and note the GPU hit: 0 for D."><div class="walk-vars"><span class="tok acc">keys [h1, h2]</span><span class="tok">local 0</span></div></div>
+  <div data-line="966-975" data-step="Opted out, a failed earlier load, offloading not ready yet, or a write-only tier: no lookup."></div>
+  <div data-line="977-982" data-step="Look up the chunks (O2) and time the lookup for metrics."><div class="walk-vars"><span class="tok acc">8 tokens</span></div></div>
+  <div data-line="983-987" data-step="A tier that needs more time answered None: remember when the wait began."></div>
+  <div data-line="988" data-step="Remember how many chunks hit, so the store trigger skips them."></div>
+  <div data-line="990-993" data-step="Small hits may load inside this step if the sync budget allows. Default budget 0: (8, True)."><div class="walk-vars"><span class="tok acc">(8, async)</span></div></div>
+</doc-anim>
+<h3 id="kow-prefix">O2 · Counting the prefix</h3>
+<doc-anim id="kow-prefix-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): _maximal_prefix_lookup(): count consecutive hits from the start.">
+<doc-code src="vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py" lines="443-473"></doc-code>
+  <div data-line="453-454" data-step="Count hits; remember whether any answer means &quot;not yet&quot;."></div>
+  <div data-line="455-456" data-step="Ask the manager about each key in order: h1, then h2."><div class="walk-vars"><span class="tok acc">keys h1, h2</span></div></div>
+  <div data-line="458-466" data-step="HIT extends the prefix. HIT_PENDING also counts, but defers the answer until the chunk is written."><div class="walk-vars"><span class="tok">h1 HIT</span><span class="tok">h2 HIT</span></div></div>
+  <div data-line="467-470" data-step="RETRY: a tier is still looking. Keep scanning so it can start its lookups, but defer."></div>
+  <div data-line="471-472" data-step="The first miss ends the prefix: a later chunk is useless without the earlier ones."></div>
+  <div data-line="473" data-step="Two chunks of 4 tokens: 8 tokens. None if anything was pending."><div class="walk-vars"><span class="tok acc">hit_count 2</span></div></div>
+</doc-anim>
+<h3 id="kow-alloc">O6 · A hit becomes a load job</h3>
+<doc-anim id="kow-alloc-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): update_state_after_alloc() after D got GPU blocks #5 and #6.">
+<doc-code src="vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py" lines="1077-1222"></doc-code>
+  <div data-line="1083-1094" data-step="Record the GPU blocks allocated this step. A pending store that reads one of them must be flushed first."><div class="walk-vars"><span class="tok">allocated {5, 6}</span></div></div>
+  <div data-line="1096-1097" data-step="No external tokens: nothing to load."></div>
+  <div data-line="1101" data-step="Stay inside the step's lock: prepare_load() pins what lookup() saw."></div>
+  <div data-line="1105" data-step="Tokens cached after the load: 0 local + 8 external."><div class="walk-vars"><span class="tok acc">8</span></div></div>
+  <div data-line="1119-1123" data-step="Per group: 4 tokens per block and per chunk; ⌈8 / 4⌉ = 2 GPU blocks."><div class="walk-vars"><span class="tok acc">num_gpu_blocks 2</span></div></div>
+  <div data-line="1131-1140" data-step="Find where the load starts: the first block without a hash. #5, index 0."><div class="walk-vars"><span class="tok acc">start 0</span></div></div>
+  <div data-line="1153-1167" data-step="The chunks to load: keys 0 to 2 of D, [h1, h2]."><div class="walk-vars"><span class="tok acc">[h1, h2]</span></div></div>
+  <div data-line="1186-1191" data-step="Destination: GPU [5, 6], one group of 2 blocks starting at index 0."><div class="walk-vars"><span class="tok acc">dst [5, 6]</span></div></div>
+  <div data-line="1193-1194" data-step="Tell the store triggers, so they do not store these chunks again."></div>
+  <div data-line="1196-1199" data-step="prepare_load() pins chunks 0 and 1 and returns their ids; the GPU side becomes a GPULoadStoreSpec."><div class="walk-vars"><span class="tok acc">src chunks [0, 1]</span></div></div>
+  <div data-line="1201-1217" data-step="A new job id (2) and its status: done when all workers report it."><div class="walk-vars"><span class="tok acc">job 2</span><span class="tok">pending 1</span></div></div>
+  <div data-line="1220-1221" data-step="An async load is in flight: mark its chunks as being loaded."></div>
+</doc-anim>
+<h3 id="kow-meta">O7 · End of <code>schedule()</code>: fences and store jobs</h3>
+<doc-anim id="kow-meta-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): _build_connector_meta() in step 1 (A's store) and in D's step.">
+<doc-code src="vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py" lines="1376-1451"></doc-code>
+  <div data-line="1376" data-step="Append each request's new block ids from the scheduler output. Step 1: A gets [1, 3]."><div class="walk-vars"><span class="tok">A [1, 3]</span></div></div>
+  <div data-line="1383-1397" data-step="A preempted request gives its blocks back: its pending stores must finish first."></div>
+  <div data-line="1400-1411" data-step="A block allocated this step that a pending store still reads: flush that job before the forward."><div class="walk-vars"><span class="tok">jobs_to_flush {}</span></div></div>
+  <div data-line="1413-1422" data-step="Each store trigger builds jobs. Step 1: A's h1, h2 → chunks 0, 1 as job 0."><div class="walk-vars"><span class="tok acc">store job 0</span></div></div>
+  <div data-line="1423-1428" data-step="The metadata: load jobs (D's job 2 in its step), store jobs, flushes."></div>
+  <div data-line="1432-1439" data-step="Finished requests: tell the manager, which commits their LRU or ARC access."></div>
+  <div data-line="1440-1444" data-step="Clear the per-step lists."></div>
+  <div data-line="1450" data-step="The last manager call of the step: a tiering manager flushes promotions and lookup batches here."></div>
+</doc-anim>
+<h3 id="kow-done">O10 · Completions</h3>
+<doc-anim id="kow-done-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): _update_connector_output() for job 0 (A's store), then job 2 (D's load).">
+<doc-code src="vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py" lines="1527-1596"></doc-code>
+  <div data-line="1527-1528" data-step="Each worker reports {job_id: 1}; reports are summed across ranks."><div class="walk-vars"><span class="tok acc">{0: 1}</span></div></div>
+  <div data-line="1529-1545" data-step="A job from before reset_cache(): only count it down for the reset fence."></div>
+  <div data-line="1546-1552" data-step="Wait for all workers: pending 1 − 1 = 0."><div class="walk-vars"><span class="tok acc">pending 0</span></div></div>
+  <div data-line="1555-1569" data-step="A store: complete_store() makes chunks 0 and 1 readable and evictable, or drops them if the copy failed."><div class="walk-vars"><span class="tok acc">ref −1 → 0</span></div></div>
+  <div data-line="1570-1581" data-step="A load: complete_load() unpins the chunks. A failed load stops this request from loading again."><div class="walk-vars"><span class="tok acc">ref 1 → 0</span></div></div>
+  <div data-line="1582-1591" data-step="Drop the job from the block fences."></div>
+  <div data-line="1593-1596" data-step="Forget the job; a finished request with no jobs left is removed."></div>
+</doc-anim>
+
+<!-- ═════════════════════ 7 ═════════════════════ -->
+<h2 id="cpu-tier">The CPU tier: chunks, reference counts, eviction</h2>
+<p class="lead">The CPU tier mirrors the GPU <span class="tip">block pool<template><h5>Block pool</h5><p>Owns every key/value (KV) block: the free queue, the hash → block map used by prefix caching, and each block's reference count.</p><p class="tip-more"><a href="kv-cache-manager.html#the-block-pool-a-free-queue-and-reference-counts">More ›</a></p></template></span>'s ideas with its own code. Chunks are found by key, carry a reference count while a transfer uses them, and a policy chooses what to evict. Unlike the GPU pool, a chunk being written has <code>ref_cnt</code> −1, and a store may keep only a prefix of what was offered.</p>
+<table class="ko-tab">
+  <tr><th>idea</th><th>GPU <span class="tip">prefix cache<template><h5>Prefix caching</h5><p>Reusing the key/value (KV) blocks of an identical earlier prefix instead of recomputing them. Blocks are found by a hash that covers every token up to the end of the block. vLLM's docs call it automatic prefix caching (APC).</p><p class="tip-more"><a href="kv-cache-manager.html#prefix-caching-finding-blocks-by-hash">More ›</a></p></template></span></th><th>simple connector's CPU cache</th><th>CPU tier here</th></tr>
+  <tr><td>unit</td><td>block</td><td>block</td><td>chunk = <code>blocks_per_chunk</code> blocks</td></tr>
+  <tr><td>found by</td><td>chained block hash</td><td>the same hash</td><td>offload key: hash + group</td></tr>
+  <tr><td>in use</td><td><code>ref_cnt</code> &gt; 0</td><td><code>ref_cnt</code> &gt; 0 while copying</td><td><code>ref_cnt</code> &gt; 0 while loading; −1 while being written</td></tr>
+  <tr><td>eviction</td><td>free-queue order</td><td>free-queue order</td><td><code>eviction_policy</code>: <code>lru</code>, <code>arc</code> or custom</td></tr>
+</table>
+<h3 id="kow-tier">O3 · Look up and pin</h3>
+<doc-anim id="kow-tier-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): CPUOffloadingManager: lookup, then pin the chunks while they load.">
+<doc-code src="vllm/v1/kv_offload/cpu/manager.py" lines="212-267"></doc-code>
+  <div data-line="212-218" data-step="A chunk is a miss, a hit, or a hit still being written (pending)."><div class="walk-vars"><span class="tok acc">h1: HIT</span></div></div>
+  <div data-line="242-251" data-step="Before loading, raise each chunk's count so eviction cannot take it mid-copy."><div class="walk-vars"><span class="tok acc">chunk 0 ref 1</span><span class="tok">chunk 1 ref 1</span></div></div>
+  <div data-line="252-254" data-step="Record the access for the policy and return the chunk ids."><div class="walk-vars"><span class="tok acc">CPULoadStoreSpec [0, 1]</span></div></div>
+  <div data-line="260-267" data-step="After the copy, drop the count. At 0 the chunk is evictable again, but stays cached."><div class="walk-vars"><span class="tok">ref 0 → evictable</span></div></div>
+</doc-anim>
+<h3 id="kow-store">O9 · Making room for a store</h3>
+<doc-anim id="kow-store-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): _prepare_store() for A's [h1, h2] in step 1, then for a big request on a full tier.">
+<doc-code src="vllm/v1/kv_offload/cpu/manager.py" lines="286-437"></doc-code>
+  <div data-line="288-289" data-step="With store_threshold ≥ 2, count how often each key has been offered."></div>
+  <div data-line="296-304" data-step="Split the offer: new keys to store, and chunks already here."><div class="walk-vars"><span class="tok acc">to store [h1, h2]</span></div></div>
+  <div data-line="306-314" data-step="Admission: store a new key only after it was offered store_threshold times. Default 0: no filter."></div>
+  <div data-line="316-323" data-step="ARC learns from ghost-list hits before the insert removes them."></div>
+  <div data-line="343-349" data-step="Room: free chunks plus evictable ones, but not chunks of this offer."><div class="walk-vars"><span class="tok">16,384 free</span></div></div>
+  <div data-line="350-382" data-step="Not enough room: keep the lowest positions and offer the rest again next step. A prefix is better than nothing (bug 1)."></div>
+  <div data-line="385-391" data-step="How many to evict; fail if even all evictable chunks are not enough."><div class="walk-vars"><span class="tok">evict 0</span></div></div>
+  <div data-line="397-408" data-step="The policy picks victims, never chunks of this offer; their ids return to the free list."></div>
+  <div data-line="419-426" data-step="Allocate chunk ids (fresh first) and insert them with ref −1: not readable yet."><div class="walk-vars"><span class="tok acc">h1 → 0</span><span class="tok acc">h2 → 1</span></div></div>
+  <div data-line="430-437" data-step="Return the keys to store, where (CPULoadStoreSpec [0, 1]), what was evicted, what to retry."></div>
+</doc-anim>
+<h3 id="tier-evict">Tail first, in practice</h3>
+<p>The LRU policy ranks each chunk by (request, −position) and evicts the smallest rank first (<code>vllm/v1/kv_offload/cpu/policies/lru.py:122,147</code>). An older request goes before a newer one, and inside one request the highest position goes first.</p>
+<doc-anim id="ko-evict" caption="Press play: the CPU tier needs 3 free chunks. A was stored before D, so A's chunks rank lower.">
+  <div data-step="Five stored, unpinned chunks of two requests. A's h1, h2, h3 (positions 0–2) have request rank 1; D's g1, g2 have rank 2.">
+    <div class="tok-row"><span class="tok-label">A</span><span class="tok hit">h1 (1, 0)</span><span class="tok hit">h2 (1, −1)</span><span class="tok hit">h3 (1, −2)</span></div>
+    <div class="tok-row"><span class="tok-label">D</span><span class="tok hit">g1 (2, 0)</span><span class="tok hit">g2 (2, −1)</span></div>
+  </div>
+  <div data-step="The heap pops the smallest rank: (1, −2) is A's tail, h3.">
+    <div class="tok-row"><span class="tok-label">A</span><span class="tok hit">h1</span><span class="tok hit">h2</span><span class="tok gone">h3 evicted</span></div>
+  </div>
+  <div data-step="Then h2 and h1. A's prefix shrinks from its end, so what remains can still be hit.">
+    <div class="tok-row"><span class="tok-label">A</span><span class="tok gone">h1 evicted</span><span class="tok gone">h2 evicted</span><span class="tok gone">h3</span></div>
+    <div class="tok-row"><span class="tok-label">D</span><span class="tok hit">g1</span><span class="tok hit">g2</span></div>
+  </div>
+</doc-anim>
+<doc-code src="vllm/v1/kv_offload/cpu/policies/lru.py" lines="113-150" caption="LRUCachePolicy: a request's chunks share one rank, ordered by −position, so the tail precedes the head.">
+  <doc-pin line="122" tone="info" title="Rank at insert">(request rank, −position)</doc-pin>
+  <doc-pin line="147" tone="info" title="Rank on access">A reuse moves the chunk to the reader's rank.</doc-pin>
+</doc-code>
+<p><b>ARC</b> keeps two lists: T1 for chunks used once and T2 for chunks reused, plus ghost lists B1 and B2 of recently evicted keys. A ghost hit in B1 grows T1's target size, a ghost hit in B2 shrinks it, so the cache tunes itself between recency and frequency (<code>vllm/v1/kv_offload/cpu/policies/arc.py:28-63</code>). A custom policy registers with <code>CachePolicyFactory</code> or loads from <code>cache_policy_module_path</code>.</p>
+<div class="why"><p><b>Why evict from the tail.</b> A lookup needs chunks 0, 1, 2 … in order. If a request's chunk 0 is evicted, its later chunks can never be hit again, yet they still take space. ARC once evicted head first, and resident but unreachable chunks piled up (bug 2).</p></div>
+<h3 id="two-tiers">How the GPU cache and the CPU tier interact</h3>
+<ul>
+  <li><b>Each evicts on its own.</b> The GPU block pool keeps its least-recently-freed order (<a href="kv-cache-manager.html#lifecycle">deep dive 2, §9</a>). This connector never frees, touches or reorders GPU blocks.</li>
+  <li><b>Inclusive.</b> A stored chunk stays in the CPU tier while the same prefix is also cached on the GPU. A request uses the GPU hit first and loads only the rest.</li>
+  <li><b>No victim mode.</b> Connectors that copy blocks only when they leave the GPU free them with <code>evict_first=True</code>: the simple connector in lazy mode (<a href="kv-offloading-simple.html#lazy">Part A, §8</a>) and UMBP. <code>OffloadingConnector</code> copies at compute time, so it does not need it.</li>
+</ul>
+
+<!-- ═════════════════════ 8 ═════════════════════ -->
+<h2 id="worker-side">The worker side: one stream per job</h2>
+<p class="lead">On each worker, store jobs wait one step and are submitted before the next forward; loads are submitted after the forward launch. Each job becomes one batched copy on a pooled CUDA stream that first waits for the compute stream and for the previous job of its direction.</p>
+<h3 id="kow-worker">O8 · Submitting jobs</h3>
+<doc-anim id="kow-worker-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): OffloadingConnectorWorker in step 1 (queue job 0), step 2 (submit it) and D's step (job 2).">
+<doc-code src="vllm/distributed/kv_transfer/kv_connector/v1/offloading/worker.py" lines="234-303"></doc-code>
+  <div data-line="291-303" data-step="End of step 1 (wait_for_save): keep store job 0 for the next step. Replicated ranks that do not write only acknowledge."><div class="walk-vars"><span class="tok acc">unsubmitted [job 0]</span></div></div>
+  <div data-line="237-249" data-step="Step 2, before the forward: jobs to flush move into the submission list too."></div>
+  <div data-line="251-257" data-step="Submit last step's stores: resolve GPU pointers for #1, #3 and start the copy (O4)."><div class="walk-vars"><span class="tok acc">submit_store(0)</span></div></div>
+  <div data-line="259-260" data-step="Flushed jobs are waited for here, before the forward reuses their blocks."></div>
+  <div data-line="273-287" data-step="D's step, after the forward launch: submit load job 2 on the regular load handler, remembering D."><div class="walk-vars"><span class="tok acc">submit_load(2)</span><span class="tok">→ D</span></div></div>
+  <div data-line="278-283" data-step="A sync load goes to the expedited handler, with its own stream, so it does not queue behind regular loads."></div>
+  <div data-line="288-289" data-step="Sync loads are waited for before the forward reads them."></div>
+</doc-anim>
+<h3 id="kow-copy">O4 · One batched copy</h3>
+<doc-anim id="kow-copy-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): SingleDirectionOffloadingHandler.transfer_async() for D's load job 2.">
+<doc-code src="vllm/v1/kv_offload/cpu/gpu_worker.py" lines="561-702"></doc-code>
+  <div data-line="567-569" data-step="The CPU chunks to read (a load) or write (a store)."><div class="walk-vars"><span class="tok">chunks [0, 1]</span></div></div>
+  <div data-line="571-587" data-step="Reuse pooled descriptor arrays: one (source, destination, size) triple per page."><div class="walk-vars"><span class="tok acc">64 descriptors</span></div></div>
+  <div data-line="589-611" data-step="Fill them per group and layer: R + c × 512 KiB + l × 16 KiB on the CPU side."><div class="walk-vars"><span class="tok acc">2 chunks × 32 layers</span><span class="tok">1,024 KiB</span></div></div>
+  <div data-line="619-631" data-step="Take a stream and two timing events from pools."></div>
+  <div data-line="639" data-step="Wait for the compute stream: a store must not read KV still being written; a load must not race zeroing of its blocks."><div class="walk-vars"><span class="tok acc">wait_stream</span></div></div>
+  <div data-line="640-644" data-step="Keep one direction in order: start after the previous job's end event."></div>
+  <div data-line="651" data-step="A load reads host memory nobody writes: ANY order. A store reads live KV: STREAM order."><div class="walk-vars"><span class="tok">ANY</span></div></div>
+  <div data-line="652-662" data-step="One call copies every piece: the C++ op (cuMemcpyBatchAsync), or the Triton kernel chosen at start-up (O5)."><div class="walk-vars"><span class="tok acc">swap_blocks_batch</span></div></div>
+  <div data-line="663-685" data-step="A copy error marks the job failed instead of crashing; the scheduler then drops the chunks."></div>
+  <div data-line="687-702" data-step="Queue the transfer; get_finished() polls its end event in order and reports job id, bytes and time."></div>
+</doc-anim>
+<h3 id="kow-swap">O5 · DMA or Triton</h3>
+<doc-anim id="kow-swap-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): _select_swap_blocks_fn() for the load handler, 16 KiB pages.">
+<doc-code src="vllm/v1/kv_offload/cpu/gpu_worker.py" lines="52-79"></doc-code>
+  <div data-line="58-62" data-step="Stores (GPU → CPU) always use the copy engines: they are bandwidth-bound. So does unpinned memory, which the GPU cannot read directly."></div>
+  <div data-line="63-68" data-step="No Triton, ROCm or XPU: the C++ DMA path."></div>
+  <div data-line="69-76" data-step="Triton wins only for small, 8-byte-aligned pages: under 28 KiB. 16 KiB qualifies; 256 KiB does not."><div class="walk-vars"><span class="tok acc">16 KiB &lt; 28 KiB</span></div></div>
+  <div data-line="77-78" data-step="Copy in chunks of the next power of two, at most 8 KiB: 8 KiB here."><div class="walk-vars"><span class="tok acc">Triton, 8 KiB</span></div></div>
+</doc-anim>
+<p>At run time the Triton wrapper still falls back to the C++ op when a job has fewer than 16 descriptors, too few to pay for a kernel launch (<code>vllm/v1/kv_offload/cpu/swap_blocks_triton.py:58-66</code>). Its constants were tuned on an H100 over PCIe Gen5 (<code>vllm/v1/kv_offload/cpu/swap_blocks_triton.py:12-21</code>).</p>
+<doc-note tone="info"><strong>Host memory.</strong> <code>CPUOffloadingSpec</code> sizes <code>num_chunks</code> from <code>cpu_bytes_to_use</code>, which covers the whole server (<code>vllm/v1/kv_offload/cpu/spec.py:118-171</code>). On CUDA and XPU the memory is a <code>SharedOffloadRegion</code> in <code>/dev/shm</code>; <code>check_shm_free_space</code> checks the node's total first, so a container needs a large enough <code>/dev/shm</code>. With <code>async_init</code>, pinning runs in the background and <span class="tip">offloading<template><h5>KV cache offloading</h5><p>Copying key/value (KV) blocks to CPU memory (or disk) so a later request with the same prefix can load them instead of recomputing. Also called KV offloading.</p><p class="tip-more"><a href="kv-offloading-simple.html#why">More ›</a></p></template></span> stays off until every worker reports ready.</doc-note>
+
+<!-- ═════════════════════ 9 ═════════════════════ -->
+<h2 id="tiers">Beyond the CPU: tiering, file systems, GDS</h2>
+<p class="lead"><code>TieringOffloadingSpec</code> keeps the CPU tier as the only tier the GPU touches. After a store to CPU completes, it cascades the chunk to each secondary tier in the background. A hit in a secondary tier is first promoted into a CPU chunk and then loaded as usual. <code>FSOffloadingSpec</code> instead writes files straight from GPU memory with GPUDirect Storage.</p>
+<table class="ko-tab">
+  <tr><th>tier type</th><th>class</th><th>what it is</th></tr>
+  <tr><td><code>fs</code></td><td><code>FileSystemTierManager</code></td><td>Files under <code>root_dir</code> with read- and write-priority threads. Instances sharing a directory share the cache: file names come from block hashes.</td></tr>
+  <tr><td><code>obj</code></td><td><code>ObjectStoreSecondaryTierManager</code></td><td>An S3-compatible store, keys <code>{prefix}/{hash_shard}/{hash}.bin</code>.</td></tr>
+  <tr><td><code>p2p</code></td><td><code>P2PSecondaryTierManager</code></td><td>Other vLLM instances: one session per peer, both client and server.</td></tr>
+  <tr><td><code>kvcr</code></td><td><code>KVCRSecondaryTierManager</code></td><td>A wrapper around the KVCR KV P2P library.</td></tr>
+  <tr><td>out of tree</td><td>any <code>SecondaryTierManager</code></td><td>Named by <code>type</code> and <code>module_path</code>.</td></tr>
+</table>
+<p><b>Where tiers run.</b> Secondary tiers live in the EngineCore process, next to the manager. <code>TieringOffloadingSpec</code> maps the same <code>/dev/shm</code> region there, so a tier reads or writes a chunk as one row of that mapping (<code>vllm/v1/kv_offload/tiering/spec.py:418-430</code>, <code>vllm/v1/kv_offload/tiering/manager.py:231-239</code>). The bytes never pass back through a GPU worker. This is also why tiering requires all workers on one node (<code>vllm/v1/kv_offload/tiering/spec.py:568-569</code>).</p>
+<pre><code>vllm serve meta-llama/Llama-3.1-8B-Instruct --kv-transfer-config '{
+  "kv_connector": "OffloadingConnector", "kv_role": "kv_both",
+  "kv_connector_extra_config": {"spec_name": "TieringOffloadingSpec",
+    "cpu_bytes_to_use": 68719476736, "eviction_policy": "arc",
+    "secondary_tiers": [{"type": "fs", "root_dir": "/mnt/kvcache"}]}}'</code></pre>
+<h3 id="kow-tierlookup">O11 · A lookup across tiers</h3>
+<doc-anim id="kow-tierlookup-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): TieringOffloadingManager.lookup(h1) when h1 is only in the fs tier.">
+<doc-code src="vllm/v1/kv_offload/tiering/manager.py" lines="749-807"></doc-code>
+  <div data-line="753" data-step="Apply finished background jobs first, so a promotion that ended is a HIT now."></div>
+  <div data-line="756" data-step="Ask the CPU primary tier."><div class="walk-vars"><span class="tok">primary MISS</span></div></div>
+  <div data-line="765-768" data-step="A primary hit, ready or still being written, ends the lookup."></div>
+  <div data-line="769-770" data-step="After a cache reset, promotions wait until the workers drained."></div>
+  <div data-line="773-780" data-step="Try each secondary tier that may serve loads and that this request's tier filter allows."></div>
+  <div data-line="783" data-step="The tier's own lookup; a remote tier may answer RETRY until its background lookup finishes."><div class="walk-vars"><span class="tok acc">fs: HIT</span></div></div>
+  <div data-line="785-794" data-step="A hit allocates a CPU chunk now and queues the promotion: HIT_PENDING, so the request waits."><div class="walk-vars"><span class="tok acc">HIT_PENDING</span></div></div>
+  <div data-line="795-796" data-step="A tier still busy: remember it."></div>
+  <div data-line="805-807" data-step="RETRY if any tier is still looking, else MISS."></div>
+</doc-anim>
+<h3 id="kow-async">O12 · Lookups off the scheduler thread</h3>
+<doc-anim id="kow-async-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): AsyncLookupManager.lookup() and flush() for D's h1 in a remote tier.">
+<doc-code src="vllm/v1/kv_offload/async_lookup.py" lines="146-191"></doc-code>
+  <div data-line="155-157" data-step="First lookup after a flush: apply results the background thread posted."></div>
+  <div data-line="159-164" data-step="A new key: create its state (PENDING) and add it to this step's batch."><div class="walk-vars"><span class="tok acc">h1 PENDING</span></div></div>
+  <div data-line="165-167" data-step="Remember who asked. The result is None until the thread answers: the tier returns RETRY."><div class="walk-vars"><span class="tok acc">None</span></div></div>
+  <div data-line="178-179" data-step="flush() runs once per step, from on_schedule_end()."></div>
+  <div data-line="180-189" data-step="Move this step's keys to IN_FLIGHT."></div>
+  <div data-line="190-191" data-step="Post them as one batch: the thread calls batch_lookup() while the model runs."></div>
+</doc-anim>
+<h3 id="backpressure">Backpressure</h3>
+<p>A slow secondary tier must not grow an unbounded queue of stores. Each tier can have an <code>EMABackpressureDetector</code>: an exponential moving average of store latency in seconds per MiB, with high and low water marks. The default policy, <code>ThrottledDropPolicy</code>, drops a share of stores that grows with the overshoot (<code>vllm/v1/kv_offload/tiering/manager.py:675-686</code>).</p>
+<doc-code src="vllm/v1/kv_offload/tiering/backpressure.py" lines="88-111" caption="ThrottledDropPolicy.should_store(): 0 % drops at the high water mark, 100 % at three times it.">
+  <doc-pin line="101" tone="info" title="Overshoot">How far the EMA is above the high mark, relative to it.</doc-pin>
+  <doc-pin line="107" tone="ok" title="Spread out">An accumulator drops every k-th store instead of bursts.</doc-pin>
+</doc-code>
+<div class="example" data-label="Example · an NVMe tier under load">
+  <p>The local preset has high = 0.005 s/MiB (about 200 MB/s) and low = 0.001 s/MiB. Say stores slow to 0.0075 s/MiB. The overshoot is (0.0075 − 0.005) / 0.005 = 0.5, and the drop rate is 0.5 / 2 = 25 %: every fourth store to that tier is skipped. The chunk stays in the CPU tier; only the copy to disk is skipped.</p>
+</div>
+<h3 id="fs-gds">Files straight from the GPU: <code>FSOffloadingSpec</code></h3>
+<p><code>FSOffloadingSpec</code> skips host memory. Its default backend, <code>GDSOffloadingWorker</code>, reads and writes files with cuFile, so the NVMe drive and the GPU exchange data directly (GPUDirect Storage). The manager, <code>FSOffloadingManager</code>, tracks which files exist; file names match the <code>fs</code> tier's, so either can read the other's files (<code>vllm/v1/kv_offload/fs/spec.py:19-40</code>). The simple connector's disk mode, by contrast, stages every block through pinned host buffers (<a href="kv-offloading-simple.html#disk">Part A, §9</a>).</p>
+
+<!-- ═════════════════════ 10 ═════════════════════ -->
+<h2 id="config">Turning it on</h2>
+<p class="lead">The short form is one flag: <code>--kv-offloading-size</code> in GiB configures <code>OffloadingConnector</code> with a CPU tier of that size. The long form, <code>--kv-transfer-config</code>, exposes the spec, chunk size, policy, tiers and limits.</p>
+<pre><code>vllm serve meta-llama/Llama-3.1-8B-Instruct --kv-offloading-size 64
+
+vllm serve meta-llama/Llama-3.1-8B-Instruct --kv-transfer-config '{
+  "kv_connector": "OffloadingConnector", "kv_role": "kv_both",
+  "kv_connector_extra_config": {"cpu_bytes_to_use": 68719476736,
+    "eviction_policy": "arc", "blocks_per_chunk": 4, "store_threshold": 2}}'</code></pre>
+<p>Per request, <code>kv_transfer_params.max_load_tokens</code> caps how much may be loaded (0 disables loading for that request), and <code>max_offload_tokens</code> caps how much is stored. <code>VLLM_USE_SIMPLE_KV_OFFLOAD=1</code> makes the short flag select the simple connector instead (<a href="kv-offloading-simple.html">Part A</a>).</p>
+<h3 id="kow-cfg">O13 · From the flag to the connector</h3>
+<doc-anim id="kow-cfg-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): VllmConfig: --kv-offloading-size turns into a KV connector.">
+<doc-code src="vllm/config/vllm.py" lines="1262-1290"></doc-code>
+  <div data-line="1262-1264" data-step="Nothing to do unless a size was given."><div class="walk-vars"><span class="tok">--kv-offloading-size 64</span></div></div>
+  <div data-line="1269-1270" data-step="Create a KV transfer config if there is none."></div>
+  <div data-line="1272-1276" data-step="The native backend: OffloadingConnector, or the simple one when VLLM_USE_SIMPLE_KV_OFFLOAD is set."><div class="walk-vars"><span class="tok acc">OffloadingConnector</span></div></div>
+  <div data-line="1277-1280" data-step="The size in GiB becomes bytes of pinned host memory for the whole server."><div class="walk-vars"><span class="tok acc">64 GiB</span></div></div>
+  <div data-line="1281-1287" data-step="Or LMCache, whose own server process holds the KV."></div>
+  <div data-line="1290" data-step="Either way the engine both saves and loads."><div class="walk-vars"><span class="tok">kv_role kv_both</span></div></div>
+</doc-anim>
+
+<!-- ═════════════════════ 11 (bugs) ═════════════════════ -->
+<h2 id="bugs">When offloading goes wrong: real bugs and their fixes</h2>
+<p class="lead">Most offloading bugs are about order: what is stored first, what is evicted first, and when a block may be reused while a copy still reads it. The simple connector's bugs are in <a href="kv-offloading-simple.html#bugs">Part A, §12</a>.</p>
+<table class="ko-tab">
+  <tr><th>#</th><th>bug</th><th>fix</th></tr>
+  <tr><td>1</td><td>A request bigger than the CPU tier was never stored</td><td><a href="https://github.com/vllm-project/vllm/pull/66719">#66719</a> · <a href="https://github.com/vllm-project/vllm/commit/e72fc9ae50c221180c4b8f4a94c5009714a4b199">e72fc9ae50</a></td></tr>
+  <tr><td>2</td><td>ARC evicted a running request's prefix head first</td><td><a href="https://github.com/vllm-project/vllm/pull/67098">#67098</a> · <a href="https://github.com/vllm-project/vllm/commit/19812fa0be0ae219004e25c25ed10126a07a8bb5">19812fa0be</a></td></tr>
+  <tr><td>3</td><td>A block from another pool forced a needless flush</td><td><a href="https://github.com/vllm-project/vllm/pull/68058">#68058</a> · <a href="https://github.com/vllm-project/vllm/commit/f0c592bfddc1394b5e74abc0a9d340e947aba41f">f0c592bfdd</a></td></tr>
+</table>
+<h3>1 · A request bigger than the CPU tier was never stored</h3>
+<p><b>Symptom.</b> A very long request was never offloaded, and "cannot store chunks" was logged every step. <b>Cause.</b> When its unstored chunks exceeded the tier's free and evictable space, the whole store was rejected, then retried unchanged next step. <b>Fix</b> (<a href="https://github.com/vllm-project/vllm/pull/66719">#66719</a>, <a href="https://github.com/vllm-project/vllm/commit/e72fc9ae50c221180c4b8f4a94c5009714a4b199">e72fc9ae50</a>): store the chunks that fit, lowest positions first, and report the rest as <code>keys_to_retry</code> (O9).</p>
+<h3>2 · ARC evicted a running request's prefix head first</h3>
+<p><b>Symptom.</b> With <code>eviction_policy: "arc"</code>, replays hit about half as many tokens as with LRU. <b>Cause.</b> ARC evicted a running request's first chunks before its last, leaving chunks that could never be reached (§7). <b>Fix</b> (<a href="https://github.com/vllm-project/vllm/pull/67098">#67098</a>, <a href="https://github.com/vllm-project/vllm/commit/19812fa0be0ae219004e25c25ed10126a07a8bb5">19812fa0be</a>): evict tail first, as LRU already did. Unreachable chunks dropped from 252 to 0; prefix hits rose from 4,096 to 8,016 tokens.</p>
+<h3>3 · A block from another pool forced a needless flush</h3>
+<p><b>Symptom.</b> Extra waits with HiSparse plus offloading. <b>Cause.</b> Before a GPU block is reused, any pending store reading it must finish. A host-pool block id was mistaken for a device-pool block with a pending store. <b>Fix</b> (<a href="https://github.com/vllm-project/vllm/pull/68058">#68058</a>, <a href="https://github.com/vllm-project/vllm/commit/f0c592bfddc1394b5e74abc0a9d340e947aba41f">f0c592bfdd</a>): only flush for reuse in the same pool (<code>_groups_sharing_offload_pool</code>, O6).</p>
+
+<!-- ═════════════════════ refs ═════════════════════ -->
+<h2>References</h2>
+<p class="lead">The idea of tiered KV caches appears in several systems; vLLM's behaviour comes from its code and docs.</p>
+<ul>
+  <li>In this repo: <code>docs/features/kv_offloading_usage.md</code> (tiers, chunks, configuration) and <code>docs/features/disagg_prefill.md</code> (KV connectors).</li>
+  <li><a href="https://github.com/LMCache/LMCache">LMCache</a>: an external KV cache layer that vLLM can use through <code>LMCacheMPConnector</code>.</li>
+  <li>Megiddo and Modha, <a href="https://www.usenix.org/conference/fast-03/arc-self-tuning-low-overhead-replacement-cache">ARC: A Self-Tuning, Low Overhead Replacement Cache</a> (FAST 2003).</li>
+  <li>NVIDIA, <a href="https://docs.nvidia.com/gpudirect-storage/">GPUDirect Storage</a> documentation (cuFile).</li>
+  <li><a href="kv-offloading-simple.html">Part A</a>, <a href="kv-cache-manager.html">deep dive 2</a> for the GPU prefix cache, and <a href="distributed-vllm.html#disaggregated-prefill-kv-connectors-and-nixl">deep dive 6</a> for KV connectors in general.</li>
+</ul>
+
+<!-- ═════════════════════ glossary ═════════════════════ -->
+<h2>Glossary</h2>
+<dl class="glossary">
+  <dt>offloading</dt><dd>Copying KV blocks out of GPU memory to a slower, larger tier, to load them back later.</dd>
+  <dt>tier</dt><dd>One level of storage: GPU, pinned CPU memory, files, an object store, a peer.</dd>
+  <dt>chunk</dt><dd>The unit stored in a tier: <code>blocks_per_chunk</code> GPU blocks.</dd>
+  <dt>offload key</dt><dd>A chunk's identity in a tier: the block hash of its last block plus the KV cache group index.</dd>
+  <dt>spec / manager / worker</dt><dd>The framework's three layers: what a tier is, its scheduler-side bookkeeping, its worker-side transfers.</dd>
+  <dt>job</dt><dd>One transfer (a load, or a store of one request's chunks), numbered by the scheduler and acknowledged by every worker.</dd>
+  <dt>fence</dt><dd>A record of GPU blocks that a pending store still reads; reusing one forces the job to finish first.</dd>
+  <dt>async load / sync load</dt><dd>A load the request waits for over steps, or one finished before this step's forward.</dd>
+  <dt>secondary tier, promotion, cascade</dt><dd>A tier behind the CPU; copying a hit from it into the CPU tier; copying a stored chunk from the CPU tier to it.</dd>
+  <dt>LRU / ARC</dt><dd>Eviction policies: least recently used / adaptive replacement cache.</dd>
+</dl>
+
+<!-- ═════════════════════ read the code ═════════════════════ -->
+<h2>Read the code</h2>
+<ol class="read-path">
+  <li><code>vllm/config/vllm.py:1262</code> — how <code>--kv-offloading-size</code> becomes a connector.</li>
+  <li><code>vllm/distributed/kv_transfer/kv_connector/v1/offloading_connector.py:56</code> — <code>OffloadingConnector</code>; then <code>vllm/v1/kv_offload/factory.py:14</code>.</li>
+  <li><code>vllm/v1/kv_offload/base.py:329</code> — the manager, worker and spec interfaces.</li>
+  <li><code>vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py:225</code> — the connector's scheduler side; store triggers in <code>offloading/store_triggers/</code>.</li>
+  <li><code>vllm/v1/kv_offload/cpu/manager.py:55</code> — the CPU tier; <code>cpu/policies/</code> — LRU and ARC.</li>
+  <li><code>vllm/v1/kv_offload/cpu/gpu_worker.py:314</code> — the copies; <code>cpu/shared_offload_region.py</code> — the host region.</li>
+  <li><code>vllm/v1/kv_offload/tiering/manager.py:278</code> — tiers; <code>vllm/v1/kv_offload/async_lookup.py:72</code>; <code>vllm/v1/kv_offload/tiering/backpressure.py:9</code>.</li>
+  <li><code>vllm/v1/kv_offload/fs/spec.py:19</code> — GPU ↔ files with GDS.</li>
+</ol>
+<p class="page-nav">← Previous: <a href="kv-offloading-simple.html">11A · KV cache offloading, Part A: SimpleCPUOffloadConnector</a> · Next: <a href="pooling.html">12 · Pooling and embedding models</a> →</p>
+
+</main>
+</body>
+</html>

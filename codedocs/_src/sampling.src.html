@@ -1,0 +1,372 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="code-base" content="https://github.com/vllm-project/vllm/blob/6d779a4ff1f8d1e5dd4c7990bb8c314f40b9cba5/">
+<title>Sampling in vLLM</title>
+<link rel="stylesheet" href="/home/wangh/.claude/skills/html-design/runtime/htmlplan.css">
+<link rel="stylesheet" href="/home/wangh/.claude/skills/html-design/runtime/htmldesign.css">
+<script src="/home/wangh/.claude/skills/html-design/runtime/htmlplan.js" defer></script>
+<script src="/home/wangh/.claude/skills/html-design/runtime/htmldesign.js" defer></script>
+<style>
+.sp-tab td, .sp-tab th { font-size: 14px; }
+.sp-tab td.hi { background: var(--accent-soft); font-weight: 600; }
+.sp-tab td.cut { color: var(--ink-3); text-decoration: line-through; }
+</style>
+<body class="design">
+
+<header>
+  <p class="kicker">vLLM inference · deep dive 8 of 15</p>
+  <h1>Sampling in vLLM</h1>
+  <p class="dek">The model ends each step with one score per vocabulary token for every request that needs a token. The sampler turns those scores into tokens, following each request's own settings: penalties, temperature, top-k, top-p, min-p, seeds and logprobs. In vLLM all of it runs on the GPU, for the whole batch at once.</p>
+  <p class="meta">Code as of <code>b2c69fecae</code> · Model Runner V2 (<code>vllm/v1/worker/gpu/sample/</code>) · part of <a href="vllm-inference.html">How vLLM Does Inference</a></p>
+</header>
+
+<main>
+
+<div class="overview">
+  <h4>In one screen</h4>
+  <p>Each request carries a <code>SamplingParams</code>. vLLM copies those settings into GPU-visible rows once, when the request arrives. Every step, one pipeline of <span class="tip">GPU kernels<template><h5>Kernel (GPU)</h5><p>A function that runs on the GPU across thousands of threads at once. One forward pass of Llama-3-8B launches several hundred of them.</p></template></span> processes all rows of the batch:</p>
+  <ol>
+    <li><b>Logits</b> — <span class="tip"><code>lm_head</code><template><h5>lm_head</h5><p>The last linear layer: hidden state [4096] → logits [128,256] for Llama-3-8B. vLLM runs it only on the rows that need a token.</p><p class="tip-more"><a href="model-execution.html#logits-and-sampling">More ›</a></p></template></span> runs only on the rows that need a token: one per request (§1).</li>
+    <li><b>Processors</b> — logit bias, then penalties from token counts kept on the GPU, then bad words and custom processors (§3).</li>
+    <li><b>Shape the distribution</b> — <span class="tip">temperature<template><h5>Temperature</h5><p>Every logit is divided by T before the softmax. Below 1 the top tokens gain; above 1 the tail gains; 0 means greedy.</p><p class="tip-more"><a href="#shaping">More ›</a></p></template></span>, <span class="tip">min-p<template><h5>min-p</h5><p>Keep only tokens whose probability is at least min_p times the top token's. 0.05 keeps tokens within a factor of 20 of the best.</p><p class="tip-more"><a href="#shaping">More ›</a></p></template></span>, then top-k and <span class="tip">top-p<template><h5>top-k / top-p</h5><p>top-k keeps the k most likely tokens; top-p keeps the smallest set whose probabilities add up to p. The sampler then picks among them.</p><p class="tip-more"><a href="#shaping">More ›</a></p></template></span> (§4).</li>
+    <li><b>Draw</b> — Gumbel-max: add hashed random noise and take the argmax. Temperature 0 skips the noise: <span class="tip">greedy<template><h5>Greedy decoding</h5><p>Always take the highest-scoring token (temperature 0). vLLM skips all processing and the noise for such rows.</p><p class="tip-more"><a href="#gumbel">More ›</a></p></template></span> (§5).</li>
+    <li><b>Report</b> — <span class="tip">logprobs<template><h5>Logprobs</h5><p>Log-probabilities of the sampled token, and optionally of the top alternatives, returned to the client on request.</p><p class="tip-more"><a href="#logprobs">More ›</a></p></template></span> from the raw logits, and the new token goes into the request's GPU state for the next step (§6).</li>
+  </ol>
+  <doc-flow id="sp-pipe" caption="One row's path. Each stage is skipped when no row in the batch uses it." dashed="side output">
+<script type="text/plain">
+logits = Logits / 1 row per request
+proc   = Processors / bias · penalties · bad words
+temp   = Temperature / and min-p
+topkp  = Top-k, top-p / pivot search
+draw   = Gumbel-max / or argmax [accent]
+lp     = Logprobs / from raw logits
+| logits | proc  | temp |
+| lp     | draw  | topkp |
+logits -> proc
+proc -> temp
+temp -> topkp
+topkp -> draw
+logits --> lp : raw
+</script>
+  </doc-flow>
+</div>
+
+<!-- ═════════════════════ 1 ═════════════════════ -->
+<h2 id="where">Where sampling happens</h2>
+<p class="lead">Sampling is the second half of a step. <code>sample_tokens()</code> computes logits for one row per request, applies the <span class="tip">structured-output<template><h5>Structured output</h5><p>Forcing the output to match a grammar, such as a JSON schema or a regex, by masking disallowed tokens at every step.</p><p class="tip-more"><a href="cpu-gpu-overlap.html#structured-output">More ›</a></p></template></span> mask, and hands the rows to the <code>Sampler</code>, or to the <span class="tip">rejection sampler<template><h5>Rejection sampling</h5><p>Accept each draft with probability min(1, p/q), where p is the target's distribution and q the speculator's. At the first rejection, draw a replacement from what p has left over. The output follows p exactly.</p><p class="tip-more"><a href="speculative-decoding.html#rejection-sampling">More ›</a></p></template></span> when drafts must be verified.</p>
+<p>Take step 3 of the running example: 8 token rows, A and B decoding and C prefilling. Only the last row of each request needs a token, so <span class="tip"><code>logits_indices</code><template><h5>logits_indices</h5><p>The rows that need logits: the last row of each request, [0, 1, 7] in step 3. Only these rows go through <code>lm_head</code>.</p></template></span> = [0, 1, 7]. <code>lm_head</code> runs on those 3 rows: logits [3, 128,256] instead of [8, 128,256]. C's row is computed but its token is dropped, because C's prompt is not finished.</p>
+<div class="example" data-label="Example · step 3's three rows and their settings">
+  <table class="sp-tab">
+    <tr><th>row</th><th>request</th><th>settings</th><th>what happens</th></tr>
+    <tr><td>0</td><td>A</td><td>temperature 0.7, top_p 0.9, repetition_penalty 1.2, logprobs 2</td><td>the full pipeline</td></tr>
+    <tr><td>1</td><td>B</td><td>temperature 0 (greedy)</td><td>no processing; argmax</td></tr>
+    <tr><td>2</td><td>C</td><td>defaults</td><td>sampled, then dropped: still prefilling</td></tr>
+  </table>
+</div>
+<p>The settings are not sent every step. When a request is admitted, <code>Sampler.add_request()</code> writes them into one row per request slot, in tensors the GPU can read directly (<code>UvaBackedTensor</code>). Each step only passes the request-slot numbers. Kernels then look up "row 0 belongs to request slot 5, temperature 0.7".</p>
+<div class="why"><p><b>Why per-slot tables on the GPU?</b> The batch changes every step, and the CPU is often a step ahead under <span class="tip">async scheduling<template><h5>Async scheduling</h5><p>The CPU plans step N+1 while the GPU still runs step N, so the GPU never waits for the scheduler. On by default.</p><p class="tip-more"><a href="continuous-batching.html#two-steps-in-flight-async-scheduling">More ›</a></p></template></span>. Copying every request's settings each step would cost CPU time and a transfer. A small table that changes only on admission costs neither.</p></div>
+<h3 id="where-order">One sampling step, in order</h3>
+<p>In step 3, <code>sample_tokens()</code> calls these parts in this order. Everything stays on the GPU until the copy at the end, and that copy does not block the next step.</p>
+<doc-seq caption="Step 3: from hidden states to tokens. Only the async copy crosses to the CPU.">
+<script type="text/plain">
+participants: mr "Model runner" lm "lm_head" sp "Sampler"
+mr -> lm : hidden rows [0, 1, 7]
+lm --> mr : logits [3, 128256]
+mr -> mr : grammar bitmask (if any)
+mr -> sp : logits + slot ids
+sp -> sp : process, shape, draw
+sp --> mr : tokens [",", B, C]
+mr -> mr : start async copy to CPU
+mr -> mr : post_update on the GPU: last token, counts
+</script>
+</doc-seq>
+<p><b>Code walk:</b> <a href="#pw-state">Appendix W6</a> stores A's settings; <a href="#pw-call">W1</a> follows <code>Sampler.__call__()</code>.</p>
+
+<!-- ═════════════════════ 2 ═════════════════════ -->
+<h2 id="one-row">Follow one row: A picks ","</h2>
+<p class="lead">Request A's text ends "… The capital of France is Paris": step 2 sampled " Paris", and step 3 picks the token after it. The example shrinks the vocabulary to 6 tokens so every number fits on screen. The real row has 128,256 entries, and every stage below runs over all of them.</p>
+<doc-anim id="sp-row" caption="Press play: A's logits row through the pipeline (6 of 128,256 tokens shown).">
+  <div data-step="Raw logits from lm_head. ',' leads, but every token has some chance.">
+    <div class="tok-row"><span class="tok-label">raw logits</span><span class="tok ">"," 3.1</span><span class="tok ">"." 1.2</span><span class="tok ">" is" 1.0</span><span class="tok ">" and" 0.6</span><span class="tok ">" in" 0.2</span><span class="tok ">"!" −0.5</span></div>
+  </div>
+  <div data-step="Repetition penalty 1.2: ' is' appears in A's prompt, so its positive logit is divided by 1.2.">
+    <div class="tok-row"><span class="tok-label">penalties</span><span class="tok ">"," 3.1</span><span class="tok ">"." 1.2</span><span class="tok acc">" is" 0.83</span><span class="tok ">" and" 0.6</span><span class="tok ">" in" 0.2</span><span class="tok ">"!" −0.5</span></div>
+  </div>
+  <div data-step="Temperature 0.7: divide every logit by 0.7. Below 1 this sharpens the distribution.">
+    <div class="tok-row"><span class="tok-label">÷ 0.7</span><span class="tok acc">"," 4.43</span><span class="tok acc">"." 1.71</span><span class="tok acc">" is" 1.19</span><span class="tok acc">" and" 0.86</span><span class="tok acc">" in" 0.29</span><span class="tok acc">"!" −0.71</span></div>
+    <div class="tok-row"><span class="tok-label">softmax</span><span class="tok ">"," 0.866</span><span class="tok ">"." 0.057</span><span class="tok ">" is" 0.034</span><span class="tok ">" and" 0.024</span><span class="tok ">" in" 0.014</span><span class="tok ">"!" 0.005</span></div>
+  </div>
+  <div data-step="Top-p 0.9: keep the smallest set of top tokens whose probabilities add up to at least 0.9: ',' + '.' = 0.923.">
+    <div class="tok-row"><span class="tok-label">top-p 0.9</span><span class="tok new">"," ✓</span><span class="tok new">"." ✓</span><span class="tok gone">" is" −∞</span><span class="tok gone">" and" −∞</span><span class="tok gone">" in" −∞</span><span class="tok gone">"!" −∞</span></div>
+  </div>
+  <div data-step="Gumbel-max: add noise −log(−log u) to each kept logit and take the largest. ',' 4.43 − 0.19 = 4.24 beats '.' 1.71 + 0.67 = 2.39.">
+    <div class="tok-row"><span class="tok-label">+ noise</span><span class="tok new">"," 4.24</span><span class="tok ">"." 2.39</span></div>
+  </div>
+  <div data-step="Logprobs come from the raw logits: ',' −0.36 and the top 2. The token goes into A's GPU state for step 4.">
+    <div class="tok-row"><span class="tok-label">logprobs</span><span class="tok hit">"," −0.36</span><span class="tok ">top-2: "," −0.36, "." −2.26</span></div>
+  </div>
+</doc-anim>
+<p>"," wins this draw. Over many draws it would win 93.8% of the time: its share of the kept probability after top-p (0.866 / 0.923). B, at temperature 0, skips every stage and takes its row's argmax.</p>
+
+<!-- ═════════════════════ 3 ═════════════════════ -->
+<h2 id="processors">Processors and penalties: counts that live on the GPU</h2>
+<p class="lead">Logits processors change scores before the distribution is shaped. They run in a fixed order: logit bias (adds), penalties (scale and subtract), bad words (block), then any custom processors. Penalties need to know which tokens were already used, and vLLM keeps those counts on the GPU.</p>
+<table class="sp-tab">
+  <tr><th>setting</th><th>rule, per vocabulary token x</th><th>counts</th></tr>
+  <tr><td><span class="tip"><code>repetition_penalty</code><template><h5>Repetition penalty</h5><p>For tokens already in the prompt or output: divide a positive logit by r, multiply a negative one. r = 1.2 makes repeats less likely.</p><p class="tip-more"><a href="#processors">More ›</a></p></template></span> r</td><td>if x is in the prompt or output: logit ÷ r if positive, × r if negative</td><td>prompt and output</td></tr>
+  <tr><td><span class="tip"><code>frequency_penalty</code><template><h5>Frequency / presence penalty</h5><p>Subtract from a token's logit once per time it appears in the output (frequency), or once if it appears at all (presence).</p><p class="tip-more"><a href="#processors">More ›</a></p></template></span> f</td><td>logit − f × (times x appears in the output)</td><td>output only</td></tr>
+  <tr><td><code>presence_penalty</code> p</td><td>logit − p if x appears in the output at all</td><td>output only</td></tr>
+  <tr><td><code>logit_bias</code></td><td>add a fixed value to chosen token ids</td><td>–</td></tr>
+  <tr><td><code>allowed_token_ids</code>, <code>bad_words</code></td><td>block every token not allowed / the last token of a banned word sequence</td><td>–</td></tr>
+  <tr><td><code>min_tokens</code></td><td>block stop tokens until the output is long enough</td><td>output length</td></tr>
+</table>
+<p>The counts are two GPU tensors per request slot. A <b>prompt bitmask</b> holds one bit per vocabulary token: 128,256 bits, about 16 KB. <b>Output counts</b> hold one integer per vocabulary token. The prompt mask is built once by a kernel when the request arrives. After every step, <code>_post_update_kernel</code> adds 1 for each sampled token (<code>vllm/v1/worker/gpu/input_batch.py:613</code>).</p>
+<div class="why"><p><b>Why counts on the GPU?</b> Under async scheduling the CPU plans step N + 1 before step N's token reaches it, so a CPU-side token list is always one step behind. The first V1 runner kept output ids on the CPU, and penalties used placeholder ids until a fix copied the real ones in (<a href="https://github.com/vllm-project/vllm/pull/26467">#26467</a>). <span class="tip">Model Runner<template><h5>Model runner</h5><p>The object inside each worker that turns a <code>SchedulerOutput</code> into GPU tensors, runs the model and samples. The current one is <code>GPUModelRunner</code> from Model Runner V2.</p><p class="tip-more"><a href="../arch-overview-tutorial/arch-overview-tutorial.html#the-model-runner-prepare-run-sample">More ›</a></p></template></span> V2 avoids the problem: the GPU counts its own tokens.</p></div>
+<div class="example" data-label="Example · the counts at work">
+  <ul>
+    <li><b>The prompt bitmask.</b> Token id <i>t</i> is bit <i>t</i> mod 32 of 32-bit word ⌊<i>t</i> / 32⌋. Token id 374, for example, is bit 22 of word 11. The row has 128,256 / 32 = 4,008 words: 16,032 bytes.</li>
+    <li><b>Frequency and presence.</b> Say that later A's output holds "," twice, with <code>frequency_penalty</code> 0.5 and <code>presence_penalty</code> 0.3. The kernel applies the repetition penalty first: 3.1 ÷ 1.2 = 2.58. Then it subtracts 0.5 × 2 = 1.0 and 0.3 once: 1.28. Without the repetition penalty, the logit would be 3.1 − 1.0 − 0.3 = 1.8.</li>
+  </ul>
+</div>
+<p><b>Code walks:</b> <a href="#pw-pen">Appendix W4</a> runs the penalty kernel on A's row, and <a href="#pw-post">W7</a> updates the counts after sampling.</p>
+
+<!-- ═════════════════════ 4 ═════════════════════ -->
+<h2 id="shaping">Temperature, min-p, top-k and top-p</h2>
+<p class="lead">These four settings reshape the distribution before the draw. Temperature rescales every logit; min-p, top-k and top-p cut the tail to −∞. Each stage runs only if some row in the batch uses it.</p>
+<table class="sp-tab">
+  <tr><th>setting</th><th>what it keeps</th><th>A's row</th></tr>
+  <tr><td><code>temperature</code> T</td><td>all tokens, logits ÷ T. Below 1 sharpens; 0 means greedy.</td><td>T = 0.7: "," 0.70 → 0.87</td></tr>
+  <tr><td><code>min_p</code></td><td>tokens with p(x) ≥ min_p · p(top token)</td><td>off (0.05 would keep 2)</td></tr>
+  <tr><td><code>top_k</code></td><td>the k highest logits</td><td>off (0 = whole vocabulary)</td></tr>
+  <tr><td><code>top_p</code></td><td>the smallest top set with total probability ≥ p</td><td class="hi">0.9: keeps 2 tokens</td></tr>
+</table>
+<p>Top-p needs the probabilities in sorted order. A full sort of 128,256 values per row is slow. vLLM's <span class="tip">Triton<template><h5>Triton</h5><p>A Python-like language for writing GPU kernels. Many of vLLM's small kernels are written in it: input preparation, sampling, the <code>TRITON_ATTN</code> attention backend.</p></template></span> kernel instead searches for a pivot value that separates the kept tokens from the rest (the Qrita method, <code>vllm/v1/sample/ops/topk_topp_triton.py</code>). Values tied at the cut need care: a kernel bug once kept too many tied tokens (bug 2, §7).</p>
+<p>A fused path exists too. It needs some row to use top-k or top-p, and every row to sample, with no explicit seed and no processed logprobs. Then one fused <span class="tip">FlashInfer<template><h5>FlashInfer</h5><p>A library of attention and sampling kernels, and one of vLLM's attention backends (<code>--attention-backend FLASHINFER</code>).</p></template></span> kernel does top-k, top-p and the draw (<code>sampler.py:304</code>). In step 3, B is greedy, so the batch takes the Triton path.</p>
+<p><b>Code walks:</b> <a href="#pw-params">Appendix W2</a> runs the stages in order, <a href="#pw-minp">W9</a> shows min-p, and <a href="#pw-sample">W3</a> chooses the path.</p>
+
+<!-- ═════════════════════ 5 ═════════════════════ -->
+<h2 id="gumbel">The draw: Gumbel-max sampling <span class="eli5-tag">ELI5</span></h2>
+<p class="lead">To sample from softmax(logits), add independent <span class="tip">Gumbel<template><h5>Gumbel sampling</h5><p>The Gumbel-max trick: add random Gumbel noise to the logits and take the argmax. This samples from softmax(logits) without sorting or a cumulative sum.</p><p class="tip-more"><a href="#gumbel">More ›</a></p></template></span> noise to each logit and take the argmax. Token x wins with probability exactly softmax(x). No sort, no cumulative sum, no random state: the noise is a hash of the seed, the position and the token id.</p>
+<details class="eli5"><summary>Like a race with random head winds</summary>
+  <p>Each token is a runner whose speed is its logit. Before the race every runner gets a random gust of wind. A fast runner usually still wins, but a slow one sometimes gets a big gust. With this particular kind of gust (Gumbel), each runner wins exactly as often as its softmax probability.</p>
+  <p>Where the picture stops being true: the gusts are not truly random. Each is computed from a hash, so the same seed and position give the same race again.</p>
+</details>
+<pre><code>u_x   = uniform(hash(seed, position, x))      one number per token, no RNG state
+g_x   = −log(−log u_x)                         Gumbel(0, 1) noise
+token = argmax_x ( logit_x / T + g_x )         = a sample from softmax(logit / T)</code></pre>
+<ul>
+  <li><b>Reproducible.</b> With a <code>seed</code>, the same request at the same position draws the same noise, even if the batch around it changes.</li>
+  <li><b>Shared with speculative decoding, with separate noise.</b> A sampling <span class="tip">speculator<template><h5>Speculator (drafter, proposer)</h5><p>The cheap component that guesses the next K tokens: an EAGLE head, MTP (multi-token prediction) layers, an n-gram matcher or a small model. Model Runner V2's classes are named after it: <code>EagleSpeculator</code>, <code>MTPSpeculator</code>.</p><p class="tip-more"><a href="speculative-decoding.html#proposing">More ›</a></p></template></span> and the resample step after a rejection use this kernel too. The speculator adds a salt to the position, so its noise never matches the target's: verification is a probability-ratio test, not a shared-noise match (<code>gumbel.py:15-19</code>, <a href="speculative-decoding.html">deep dive 7</a>).</li>
+  <li><b>Greedy is the same kernel.</b> At temperature 0 the noise is skipped and the result is the plain argmax.</li>
+  <li><b>Two passes.</b> One program per (row, block of the vocabulary) finds a local winner; a second kernel picks the best block. A NaN wins, as in <code>torch.argmax</code>, so bad logits are visible rather than hidden.</li>
+</ul>
+<div class="example" data-label="Example · Gumbel-max matches the softmax">
+  <p>A node script drew 100,000 times from A's six logits after temperature (4.43, 1.71, 1.19, 0.86, 0.29, −0.71), without top-p. Each draw added fresh Gumbel noise and took the argmax.</p>
+  <table class="sp-tab">
+    <tr><th>token</th><th>","</th><th>"."</th><th>" is"</th><th>" and"</th><th>" in"</th><th>"!"</th></tr>
+    <tr><td>softmax</td><td>86.6%</td><td>5.7%</td><td>3.4%</td><td>2.4%</td><td>1.4%</td><td>0.5%</td></tr>
+    <tr><td>argmax won</td><td>86.6%</td><td>5.8%</td><td>3.4%</td><td>2.4%</td><td>1.3%</td><td>0.5%</td></tr>
+  </table>
+  <p>The two rows agree to within sampling noise, with no sort and no cumulative sum.</p>
+</div>
+<p><b>Code walk:</b> <a href="#pw-gumbel">Appendix W5</a> draws A's token.</p>
+
+<!-- ═════════════════════ 6 ═════════════════════ -->
+<h2 id="logprobs">Logprobs, prompt logprobs and seeds</h2>
+<p class="lead">Logprobs report how likely tokens were. By default they come from the raw logits, before penalties, temperature or top-p. So they describe the model, not the shaped distribution the token was drawn from.</p>
+<table class="sp-tab">
+  <tr><th><code>logprobs_mode</code></th><th>what is returned</th><th>A's ","</th></tr>
+  <tr><td><code>raw_logprobs</code> (default)</td><td>log_softmax of the raw logits</td><td class="hi">−0.36</td></tr>
+  <tr><td><code>processed_logprobs</code></td><td>log_softmax after every stage, top-p included</td><td>−0.06 (ln 0.938)</td></tr>
+  <tr><td><code>raw_logits</code> / <code>processed_logits</code></td><td>the logit values themselves</td><td>3.1 / 4.43</td></tr>
+</table>
+<p>A asked for <code>logprobs</code> = 2: the sampled token plus the 2 most likely, from one <code>torch.topk</code> over the row. Asking for processed logprobs also rules out the fused sampler, since it needs the processed row kept.</p>
+<p><b>Prompt logprobs</b> need logits for every prompt token, not just the last. For a 10,000-token prompt that would be [10,000, 128,256] floats, about 5 GB. So vLLM computes them 1,024 rows at a time (<code>vllm/v1/worker/gpu/sample/prompt_logprob.py:20</code>). They are computed only on the chunks that contain the prompt, and never again after a <span class="tip">preemption<template><h5>Preemption</h5><p>When blocks run out, the scheduler takes the newest running request out, frees its blocks and puts it back in the waiting queue. It is recomputed later, not swapped out.</p><p class="tip-more"><a href="continuous-batching.html#preemption-when-the-blocks-run-out">More ›</a></p></template></span> (bug 4).</p>
+<p><b>Seeds.</b> Without a <code>seed</code>, each request gets a random one when it arrives. With <code>n</code> &gt; 1, the front end makes <i>n</i> child requests; with a seed, child <i>i</i> gets seed + <i>i</i>, so the answers differ but each is reproducible.</p>
+<p><b>Code walk:</b> <a href="#pw-lp">Appendix W8</a> computes A's logprobs.</p>
+
+<!-- ═════════════════════ 7 (bugs) ═════════════════════ -->
+<h2 id="bugs">When sampling goes wrong: real bugs and their fixes</h2>
+<p class="lead">Sampling bugs are quiet: the text still looks plausible. Most below are a distribution that is slightly wrong, or a setting that did not reach the kernel.</p>
+<table class="sp-tab">
+  <tr><th>#</th><th>bug</th><th>fix</th></tr>
+  <tr><td>1</td><td>Penalties and bad words ignored real tokens under async scheduling</td><td><a href="https://github.com/vllm-project/vllm/pull/26467">#26467</a> · <a href="https://github.com/vllm-project/vllm/commit/5bc26c438d096bac6148b49f5aec7ac7736d72d0">5bc26c438d</a></td></tr>
+  <tr><td>2</td><td>Top-p kept too many tied tokens</td><td><a href="https://github.com/vllm-project/vllm/pull/62046">#62046</a> · <a href="https://github.com/vllm-project/vllm/commit/ce49c47cbb241b59a32ef110079a5261dbd08e49">ce49c47cbb</a></td></tr>
+  <tr><td>3</td><td>Consecutive seeds gave related samples on CPU</td><td><a href="https://github.com/vllm-project/vllm/pull/60221">#60221</a> · <a href="https://github.com/vllm-project/vllm/commit/fd0216d3b598501e28041d84ed0b7dd16453aac6">fd0216d3b5</a></td></tr>
+  <tr><td>4</td><td>Prompt logprobs broke after a preemption in <span class="tip">prefill<template><h5>Prefill</h5><p>Computing the keys and values (K/V) for the prompt's tokens, many in one step. Decode then adds one token per step. vLLM runs both in one batch.</p><p class="tip-more"><a href="continuous-batching.html#prefill-decode">More ›</a></p></template></span></td><td><a href="https://github.com/vllm-project/vllm/pull/29071">#29071</a> · <a href="https://github.com/vllm-project/vllm/commit/7df331c66b242a3109a95fb434a1badd196966d7">7df331c66b</a></td></tr>
+  <tr><td>5</td><td>The memory profile missed the sampler's float32 copy</td><td><a href="https://github.com/vllm-project/vllm/pull/57926">#57926</a> · <a href="https://github.com/vllm-project/vllm/commit/7f56f453ede3fabd7311dcb6099ca6b6d8c49770">7f56f453ed</a></td></tr>
+  <tr><td>6</td><td><code>n</code> &gt; 1 ignored the model's default sampling settings</td><td><a href="https://github.com/vllm-project/vllm/pull/26005">#26005</a> · <a href="https://github.com/vllm-project/vllm/commit/3b7c20a6b52f8b9510669131c4ce4d8040099f41">3b7c20a6b5</a></td></tr>
+</table>
+
+<h3>1 · Penalties and bad words ignored real tokens under async scheduling</h3>
+<p><b>Symptom.</b> With async scheduling, repetition penalties and bad words had little effect. <b>Cause.</b> The first V1 runner read each request's output ids from the CPU. Under async scheduling those lists held placeholders for the last step's token, so the newest token was never penalised. <b>Fix</b> (<a href="https://github.com/vllm-project/vllm/pull/26467">#26467</a>, <a href="https://github.com/vllm-project/vllm/commit/5bc26c438d096bac6148b49f5aec7ac7736d72d0">5bc26c438d</a>): copy the real sampled ids in when a request uses penalties or bad words. <span class="tip">Model Runner V2<template><h5>MRV2 (Model Runner V2)</h5><p>The rewritten GPU model runner in <code>vllm/v1/worker/gpu/</code>. It keeps per-request state on the GPU and builds each step's inputs with Triton kernels.</p><p class="tip-more"><a href="../arch-overview-tutorial/arch-overview-tutorial.html#model-runner-v2-compared-with-the-first-v1-runne">More ›</a></p></template></span> avoids the issue by counting on the GPU (§3).</p>
+
+<h3>2 · Top-p kept too many tied tokens</h3>
+<p><b>Symptom.</b> With many tokens tied at the top-p cut, more were kept than top-p allows. <b>Cause.</b> The split top-p mask kernel walks a row in blocks of 8,192 entries. It restarted its count of kept boundary copies in every block, so each block could keep its own quota. <b>Fix</b> (<a href="https://github.com/vllm-project/vllm/pull/62046">#62046</a>, <a href="https://github.com/vllm-project/vllm/commit/ce49c47cbb241b59a32ef110079a5261dbd08e49">ce49c47cbb</a>): one line carries the count across blocks.</p>
+
+<h3>3 · Consecutive seeds gave related samples on CPU</h3>
+<p><b>Symptom.</b> On the CPU backend, requests with seeds s and s + 1, as <code>n</code> &gt; 1 produces, sampled related tokens. <b>Cause.</b> The fused CPU Gumbel kernel read its noise from a table at an offset given by the seed. Seed s + 1 saw the same noise shifted by one token. <b>Fix</b> (<a href="https://github.com/vllm-project/vllm/pull/60221">#60221</a>, <a href="https://github.com/vllm-project/vllm/commit/fd0216d3b598501e28041d84ed0b7dd16453aac6">fd0216d3b5</a>): hash (seed, token) for every draw, as the GPU kernel does (§5).</p>
+
+<h3>4 · Prompt logprobs broke after a preemption in prefill</h3>
+<p><b>Symptom.</b> Errors or missing prompt logprobs for long prompts under memory pressure. <b>Cause.</b> Prompt logprobs are gathered chunk by chunk during <span class="tip">chunked prefill<template><h5>Chunked prefill</h5><p>Splitting a long prompt over several steps, one budget-sized chunk at a time, so decodes keep running in between. On by default. The pooling code calls such a step a partial prefill.</p><p class="tip-more"><a href="continuous-batching.html#the-budget-in-real-numbers">More ›</a></p></template></span>. A request preempted between chunks was still listed as owing prompt logprobs but had no rows that step. <b>Fix</b> (<a href="https://github.com/vllm-project/vllm/pull/29071">#29071</a>, <a href="https://github.com/vllm-project/vllm/commit/7df331c66b242a3109a95fb434a1badd196966d7">7df331c66b</a>): track prompt-logprob requests separately and skip those not scheduled. MRV2 also skips requests resumed after their prompt (<code>prompt_logprob.py:147</code>).</p>
+
+<h3>5 · The memory profile missed the sampler's float32 copy</h3>
+<p><b>Symptom.</b> Out-of-memory errors during warm-up, after the KV cache was already sized. <b>Cause.</b> Start-up measures peak memory with a dummy run, then gives the rest to the KV cache. The profiled sampler used default settings, so it skipped processing; warm-up then made the float32 logits copy of W2. <b>Fix</b> (<a href="https://github.com/vllm-project/vllm/pull/57926">#57926</a>, <a href="https://github.com/vllm-project/vllm/commit/7f56f453ede3fabd7311dcb6099ca6b6d8c49770">7f56f453ed</a>): profile once more with the warm-up's settings.</p>
+
+<h3>6 · <code>n</code> &gt; 1 ignored the model's default sampling settings</h3>
+<p><b>Symptom.</b> The same prompt sampled differently with <code>n</code> = 1 and <code>n</code> = 2. <b>Cause.</b> The front end fills unset settings from the model's generation config. For <code>n</code> &gt; 1, the parent request was built from the user's original parameters instead. <b>Fix</b> (<a href="https://github.com/vllm-project/vllm/pull/26005">#26005</a>, <a href="https://github.com/vllm-project/vllm/commit/3b7c20a6b52f8b9510669131c4ce4d8040099f41">3b7c20a6b5</a>): build the children from the completed parameters.</p>
+
+<!-- ═════════════════════ 8 (code walks) ═════════════════════ -->
+<h2 id="appendix">Appendix: code walks, line by line</h2>
+<p class="lead">These walks follow step 3's three logits rows through the real code. A uses temperature 0.7, top_p 0.9, repetition penalty 1.2 and 2 logprobs; B is greedy; C is still prefilling. Start with the call stack.</p>
+<doc-calls title="From logits to tokens" caption="Tap a row to see its code.">
+<script type="text/plain">
+  GPUModelRunner.sample_tokens()                 @ vllm/v1/worker/gpu/model_runner.py:2279
+    GPUModelRunner.sample()                      @ vllm/v1/worker/gpu/model_runner.py:1739   -- logits rows only
+      Sampler.__call__()                         @ vllm/v1/worker/gpu/sample/sampler.py:131  -- W1
+        Sampler.sample()                         @ vllm/v1/worker/gpu/sample/sampler.py:275  -- W3
+          Sampler.apply_sampling_params()        @ vllm/v1/worker/gpu/sample/sampler.py:223  -- W2
+            PenaltiesState.apply()               @ vllm/v1/worker/gpu/sample/penalties.py:88 -- W4
+          apply_top_k_top_p()                    @ vllm/v1/sample/ops/topk_topp_sampler.py:198
+          gumbel_sample()                        @ vllm/v1/worker/gpu/sample/gumbel.py:393   -- W5
+        compute_topk_scores()                    @ vllm/v1/worker/gpu/sample/logprob.py:112  -- W8
+    GPUModelRunner.postprocess_sampled()         @ vllm/v1/worker/gpu/model_runner.py:1821   -- W7
+</script>
+</doc-calls>
+<h3 id="pw-state">W6 · Storing A's settings at admission</h3>
+<doc-anim id="pw-state-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): SamplingStates.add_request(): A's settings go into GPU-visible rows once, at admission.">
+<doc-code src="vllm/v1/worker/gpu/sample/states.py" lines="41-72"></doc-code>
+  <div data-line="42-52" data-step="Write A's settings into its slot's row. top_k 0 means &quot;off&quot;, stored as the vocabulary size."><div class="walk-vars"><span class="tok acc">temp 0.7</span><span class="tok">top_p 0.9</span><span class="tok">top_k 128256</span></div></div>
+  <div data-line="54-58" data-step="No seed given: draw one now. With a seed, the same request gives the same text."><div class="walk-vars"><span class="tok">seed random</span></div></div>
+  <div data-line="60-65" data-step="Logprobs per token: 2 for A; −1 would mean the whole vocabulary."><div class="walk-vars"><span class="tok">num_logprobs 2</span></div></div>
+  <div data-line="67-72" data-step="Return whether A's logits need processing at all: yes, since temperature ≠ 1."><div class="walk-vars"><span class="tok acc">needs processing True</span></div></div>
+</doc-anim>
+<h3 id="pw-call">W1 · <code>Sampler.__call__()</code></h3>
+<doc-anim id="pw-call-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): Sampler.__call__() for step 3's three logits rows (A, B, C).">
+<doc-code src="vllm/v1/worker/gpu/sample/sampler.py" lines="136-221"></doc-code>
+  <div data-line="136-143" data-step="Per-row lookups: which request owns each logits row, and that row's position and token."><div class="walk-vars"><span class="tok acc">rows A, B, C</span><span class="tok">pos [12, 3, 5]</span></div></div>
+  <div data-line="147" data-step="Count NaN logits first, before anything changes them (off by default)."></div>
+  <div data-line="149" data-step="Does any row want logprobs? A asks for 2."><div class="walk-vars"><span class="tok acc">logprobs_dims (2, 0)</span></div></div>
+  <div data-line="151-161" data-step="Process the logits and draw one token per row (W2, W3)."><div class="walk-vars"><span class="tok acc">sampled [",", B's argmax, C's]</span></div></div>
+  <div data-line="168-183" data-step="Logprobs come from the raw logits by default, not the processed ones (§6)."><div class="walk-vars"><span class="tok">mode raw_logprobs</span></div></div>
+  <div data-line="190-196" data-step="C is still prefilling, so its row produces no token: num_sampled is 0 for C."><div class="walk-vars"><span class="tok acc">num_sampled [1, 1, 0]</span></div></div>
+  <div data-line="210-221" data-step="Everything stays on the GPU. The copy to the CPU starts later, without waiting."><div class="walk-vars"><span class="tok">SamplerOutput</span></div></div>
+</doc-anim>
+<h3 id="pw-params">W2 · <code>apply_sampling_params()</code></h3>
+<doc-anim id="pw-params-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): apply_sampling_params(): the processing pipeline, in order.">
+<doc-code src="vllm/v1/worker/gpu/sample/sampler.py" lines="235-273"></doc-code>
+  <div data-line="235-236" data-step="Skip everything if no row needs processing, for example an all-greedy batch. A needs it, so continue."><div class="walk-vars"><span class="tok">needs [A yes, B no, C no]</span></div></div>
+  <div data-line="239" data-step="Copy the logits to float32: processing changes them in place."><div class="walk-vars"><span class="tok acc">[3, 128256] fp32</span></div></div>
+  <div data-line="241-249" data-step="Bundle the row layout for the processors."></div>
+  <div data-line="252-253" data-step="Logit bias, then penalties, then bad words, then any custom processors. The order matters: bias adds, penalties scale."><div class="walk-vars"><span class="tok acc">" is" 1.0 → 0.833</span></div></div>
+  <div data-line="257" data-step="A thinking budget may force the end-of-thinking token. It runs last so nothing can undo it."></div>
+  <div data-line="260-262" data-step="Divide by temperature. B (0) and rows at 1.0 are skipped inside the kernel."><div class="walk-vars"><span class="tok acc">"," 3.1 → 4.43</span></div></div>
+  <div data-line="265" data-step="min-p: drop tokens far below the top one. A does not use it."><div class="walk-vars"><span class="tok">min_p 0</span></div></div>
+  <div data-line="267-268" data-step="From sample(), top-k and top-p are left for the next stage, so a fused sampler can do them."></div>
+</doc-anim>
+<h3 id="pw-pen">W4 · The penalty kernel</h3>
+<doc-anim id="pw-pen-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): _penalties_kernel(): one program per (row, vocabulary block).">
+<doc-code src="vllm/v1/worker/gpu/sample/penalties.py" lines="124-185"></doc-code>
+  <div data-line="124-128" data-step="Load A's three penalty settings."><div class="walk-vars"><span class="tok acc">rep 1.2</span><span class="tok">freq 0</span><span class="tok">pres 0</span></div></div>
+  <div data-line="130-137" data-step="A row without penalties returns before touching the logits."></div>
+  <div data-line="139-143" data-step="Load one block of 8,192 logits."><div class="walk-vars"><span class="tok">block 0</span></div></div>
+  <div data-line="145-149" data-step="How often each token already appears in A's output, kept on the GPU."><div class="walk-vars"><span class="tok">output counts</span></div></div>
+  <div data-line="151-161" data-step="With speculative decoding, also count the drafts before this row."></div>
+  <div data-line="164-173" data-step="Unpack the prompt bitmask: one bit per vocabulary token, set if it appears in the prompt."><div class="walk-vars"><span class="tok acc">" is" in prompt</span></div></div>
+  <div data-line="176-178" data-step="Repetition penalty: divide a positive logit by 1.2, multiply a negative one."><div class="walk-vars"><span class="tok acc">" is" 1.0 → 0.833</span></div></div>
+  <div data-line="181-183" data-step="Frequency penalty subtracts per occurrence, presence penalty once per token."></div>
+  <div data-line="185" data-step="Store the block back."></div>
+</doc-anim>
+<h3 id="pw-minp">W9 · The min-p kernel</h3>
+<doc-anim id="pw-minp-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): _min_p_kernel(): keep tokens within a factor of the best one.">
+<doc-code src="vllm/v1/worker/gpu/sample/min_p.py" lines="17-45"></doc-code>
+  <div data-line="17-21" data-step="Rows without min-p return at once. Say A had min_p = 0.05."><div class="walk-vars"><span class="tok acc">min_p 0.05</span></div></div>
+  <div data-line="23-33" data-step="First pass: the largest logit in the row."><div class="walk-vars"><span class="tok">max 4.43</span></div></div>
+  <div data-line="35" data-step="p(x) ≥ 0.05 · p(max) is the same as logit ≥ max + ln 0.05."><div class="walk-vars"><span class="tok acc">threshold 1.43</span></div></div>
+  <div data-line="36-45" data-step="Second pass: set everything below it to −∞. &quot;,&quot; (4.43) and &quot;.&quot; (1.71) survive."><div class="walk-vars"><span class="tok acc">keep 2</span></div></div>
+</doc-anim>
+<h3 id="pw-sample">W3 · <code>sample()</code>: fused or Triton path</h3>
+<doc-anim id="pw-sample-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): sample() and _sample_random(): choose the path, then draw.">
+<doc-code src="vllm/v1/worker/gpu/sample/sampler.py" lines="287-357"></doc-code>
+  <div data-line="287-297" data-step="Run the pipeline above, stopping before top-k and top-p."><div class="walk-vars"><span class="tok">processed_logits</span></div></div>
+  <div data-line="298-300" data-step="Per-row top-k and top-p, or None when no row uses them."><div class="walk-vars"><span class="tok acc">top_p [0.9, 1, 1]</span><span class="tok">top_k None</span></div></div>
+  <div data-line="304-309" data-step="A fused sampler is allowed only if some row uses top-k or top-p, and every row samples, with no explicit seed and no processed logprobs. B is greedy, so not this time."><div class="walk-vars"><span class="tok acc">fused False</span></div></div>
+  <div data-line="310-312" data-step="The fused path uses FlashInfer (or the XPU kernel) when available."></div>
+  <div data-line="336-342" data-step="(Fused path: one kernel applies top-k/top-p and samples.)"></div>
+  <div data-line="344-346" data-step="Apply top-k and top-p with the Triton pivot kernel: A keeps &quot;,&quot; and &quot;.&quot;."><div class="walk-vars"><span class="tok acc">A keeps 2 of 128,256</span></div></div>
+  <div data-line="347-356" data-step="Draw with Gumbel-max (W5). Temperature was already applied, so the kernel does not divide again."><div class="walk-vars"><span class="tok acc">A → ","</span><span class="tok">B → argmax</span></div></div>
+</doc-anim>
+<h3 id="pw-gumbel">W5 · The Gumbel-max draw</h3>
+<doc-anim id="pw-gumbel-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): gumbel_noised_argmax(): one vocabulary block of A's row.">
+<doc-code src="vllm/v1/worker/gpu/sample/gumbel.py" lines="183-212"></doc-code>
+  <div data-line="189-192" data-step="Divide by temperature here only if no earlier stage did. In A's case it already happened."><div class="walk-vars"><span class="tok">APPLY_TEMPERATURE False</span></div></div>
+  <div data-line="196-197" data-step="Optional float64, for exactness tests; float32 is the default."></div>
+  <div data-line="198-200" data-step="Temperature 0 skips the noise: plain argmax, which is greedy decoding. Drafts get a different salt."><div class="walk-vars"><span class="tok">B: no noise</span></div></div>
+  <div data-line="205-209" data-step="A uniform number from a hash of (seed, position, token id). No random state is kept, so the same seed replays exactly."><div class="walk-vars"><span class="tok acc">u(",") 0.30</span><span class="tok">u(".") 0.60</span></div></div>
+  <div data-line="209" data-step="Turn it into Gumbel noise, −log(−log u)."><div class="walk-vars"><span class="tok">g 0.30 → −0.19</span><span class="tok">g 0.60 → 0.67</span></div></div>
+  <div data-line="210" data-step="Add the noise. Tokens cut by top-p stay at −∞."><div class="walk-vars"><span class="tok acc">"," 4.24</span><span class="tok">"." 2.39</span></div></div>
+  <div data-line="212" data-step="Return this block's best token. A second kernel picks the best block: &quot;,&quot;."><div class="walk-vars"><span class="tok acc">","</span></div></div>
+</doc-anim>
+<h3 id="pw-lp">W8 · Logprobs</h3>
+<doc-anim id="pw-lp-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): compute_topk_scores(): A's logprobs, fast path.">
+<doc-code src="vllm/v1/worker/gpu/sample/logprob.py" lines="122-134"></doc-code>
+  <div data-line="122-123" data-step="Three rows, vocabulary 128,256."></div>
+  <div data-line="125-127" data-step="Column 0 is always the sampled token."><div class="walk-vars"><span class="tok acc">[","]</span></div></div>
+  <div data-line="128-130" data-step="Add the top-2 tokens by raw logit."><div class="walk-vars"><span class="tok">[",", ",", "."]</span></div></div>
+  <div data-line="131-134" data-step="log_softmax at those ids, from the raw logits."><div class="walk-vars"><span class="tok acc">−0.36, −0.36, −2.26</span></div></div>
+</doc-anim>
+<h3 id="pw-post">W7 · After sampling: GPU state and counts</h3>
+<doc-anim id="pw-post-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): _post_update_kernel(): after sampling, update A's state on the GPU.">
+<doc-code src="vllm/v1/worker/gpu/input_batch.py" lines="584-633"></doc-code>
+  <div data-line="584-588" data-step="One program per request; padding rows are skipped."></div>
+  <div data-line="597-604" data-step="The sampled token becomes A's last token, the input of the next step."><div class="walk-vars"><span class="tok acc">last_sampled ","</span><span class="tok">total_len 14</span></div></div>
+  <div data-line="606-611" data-step="Append it to A's token history on the GPU."></div>
+  <div data-line="613-620" data-step="Count it for penalties: &quot;,&quot; now has output count 1. The CPU never has to send this."><div class="walk-vars"><span class="tok acc">count(",") 1</span></div></div>
+  <div data-line="622-633" data-step="Advance num_computed_tokens by the rows computed, minus rejected drafts."><div class="walk-vars"><span class="tok">computed 12 → 13</span></div></div>
+</doc-anim>
+
+<!-- ═════════════════════ refs ═════════════════════ -->
+<h2>References</h2>
+<p class="lead">Each setting comes from a paper or a public API; the vLLM behaviour comes from the code.</p>
+<ul>
+  <li>Holtzman et al., <a href="https://arxiv.org/abs/1904.09751">The Curious Case of Neural Text Degeneration</a> (2019): nucleus (top-p) sampling.</li>
+  <li>Nguyen et al., <a href="https://arxiv.org/abs/2407.01082">Turning Up the Heat: Min-p Sampling</a> (2024).</li>
+  <li>Keskar et al., <a href="https://arxiv.org/abs/1909.05858">CTRL</a> (2019): the repetition penalty used here.</li>
+  <li>Park et al., <a href="https://arxiv.org/abs/2602.01518">Qrita</a>: pivot-based top-k and top-p on GPUs, cited by <code>topk_topp_triton.py</code>.</li>
+  <li>The Gumbel-max trick: Gumbel (1954); Maddison, Tarlow and Minka, <a href="https://arxiv.org/abs/1411.0030">A* Sampling</a> (2014) give a clear modern account.</li>
+  <li>In this repo: <code>vllm/sampling_params.py</code> (every setting and its default), <code>vllm/config/model.py:313</code> (<code>logprobs_mode</code>).</li>
+  <li>The fixes in §7: <a href="https://github.com/vllm-project/vllm/pull/26467">#26467</a>, <a href="https://github.com/vllm-project/vllm/pull/62046">#62046</a>, <a href="https://github.com/vllm-project/vllm/pull/60221">#60221</a>, <a href="https://github.com/vllm-project/vllm/pull/29071">#29071</a>, <a href="https://github.com/vllm-project/vllm/pull/57926">#57926</a>, <a href="https://github.com/vllm-project/vllm/pull/26005">#26005</a>.</li>
+</ul>
+
+<!-- ═════════════════════ glossary ═════════════════════ -->
+<h2>Glossary</h2>
+<dl class="glossary">
+  <dt>logits row</dt><dd>One vector of 128,256 scores for one request's next token.</dd>
+  <dt>logits processor</dt><dd>A stage that changes scores before sampling: logit bias, penalties, bad words, custom plug-ins.</dd>
+  <dt>temperature</dt><dd>Divides every logit; 0 means greedy.</dd>
+  <dt>top-k / top-p / min-p</dt><dd>Keep the k best / the smallest set with total probability p / tokens within a factor of the best.</dd>
+  <dt>Gumbel-max</dt><dd>Sampling by adding Gumbel noise to logits and taking the argmax.</dd>
+  <dt>greedy</dt><dd>Always take the highest logit (temperature 0).</dd>
+  <dt>prompt bitmask / output counts</dt><dd>The GPU-side records of which tokens a request has used, for penalties.</dd>
+  <dt>logprobs / prompt logprobs</dt><dd>Log-probabilities of sampled and top tokens / of every prompt token.</dd>
+  <dt>request slot</dt><dd>The fixed row index a request keeps on the GPU while it runs.</dd>
+</dl>
+
+<!-- ═════════════════════ read the code ═════════════════════ -->
+<h2>Read the code</h2>
+<ol class="read-path">
+  <li><code>vllm/sampling_params.py:271</code> — the settings and their defaults.</li>
+  <li><code>vllm/v1/worker/gpu/sample/sampler.py:42</code> — <code>Sampler</code>: the pipeline order.</li>
+  <li><code>vllm/v1/worker/gpu/sample/states.py:17</code> — <code>SamplingStates</code>: per-slot settings.</li>
+  <li><code>vllm/v1/worker/gpu/sample/penalties.py:107</code> — the penalty kernel.</li>
+  <li><code>vllm/v1/worker/gpu/sample/gumbel.py:172</code> — Gumbel-max.</li>
+  <li><code>vllm/v1/sample/ops/topk_topp_triton.py:1618</code> — top-k and top-p.</li>
+  <li><code>vllm/v1/worker/gpu/sample/logprob.py:112</code> and <code>prompt_logprob.py:33</code> — logprobs.</li>
+  <li><code>vllm/v1/worker/gpu/sample/logits_processor/interface.py</code> — the plug-in interface for custom processors.</li>
+</ol>
+<p class="page-nav">← Previous: <a href="speculative-decoding.html">7 · Speculative decoding</a> · Next: <a href="cpu-gpu-overlap.html">9 · CPU–GPU overlap</a> →</p>
+
+</main>
+</body>
+</html>
