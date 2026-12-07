@@ -1,0 +1,300 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="code-base" content="https://github.com/vllm-project/vllm/blob/6d779a4ff1f8d1e5dd4c7990bb8c314f40b9cba5/">
+<title>PagedAttention Then and Now</title>
+<link rel="stylesheet" href="/home/wangh/.claude/skills/html-design/runtime/htmlplan.css">
+<link rel="stylesheet" href="/home/wangh/.claude/skills/html-design/runtime/htmldesign.css">
+<script src="/home/wangh/.claude/skills/html-design/runtime/htmlplan.js" defer></script>
+<script src="/home/wangh/.claude/skills/html-design/runtime/htmldesign.js" defer></script>
+<style>
+/* page-local styles, prefix cu- (shared by the CUDA tutorial pages) */
+.cu-series { font: 13px/1.6 var(--mono); margin: 10px 0 0; padding: 6px 10px; border-left: 3px solid var(--accent); }
+.cu-series b { color: var(--accent); }
+.cu-fig { margin: 14px 0 18px; }
+.cu-fig img { max-width: 100%; height: auto; display: block; border: 1px solid var(--line); border-radius: 6px; background: #fff; }
+.cu-fig figcaption { font-size: 13px; color: var(--ink-3); margin-top: 6px; }
+.cu-pair { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 14px; align-items: start; }
+.cu-grid { display: grid; gap: 2px; font: 10px/1 var(--mono); margin: 8px 0; }
+.cu-grid > i { font-style: normal; border: 1px solid var(--line); border-radius: 2px; min-height: 16px; display: flex; align-items: center; justify-content: center; color: var(--ink-3); background: var(--card); }
+.cu-grid > b { font: 600 10px/1 var(--mono); color: var(--ink-3); display: flex; align-items: center; justify-content: center; }
+.cu-grid > i.a { background: var(--blue-soft); border-color: var(--blue); color: var(--ink); }
+.cu-grid > i.b { background: var(--purple-soft); border-color: var(--purple); color: var(--ink); }
+.cu-grid > i.c { background: var(--accent-soft); border-color: var(--accent); color: var(--ink); font-weight: 700; }
+.cu-grid > i.d { background: var(--green-soft); border-color: var(--green); color: var(--ink); }
+.cu-grid > i.e { background: var(--amber-soft); border-color: var(--amber); color: var(--ink); }
+.cu-grid > i.x { background: var(--sunk); color: var(--ink-3); opacity: .55; }
+.cu-k16 { grid-template-columns: 34px repeat(16, minmax(14px, 1fr)); max-width: 640px; }
+.cu-q16 { grid-template-columns: 60px repeat(16, minmax(14px, 1fr)); max-width: 640px; }
+.cu-v16 { grid-template-columns: 40px repeat(16, minmax(14px, 1fr)); max-width: 560px; }
+.cu-w4 { grid-template-columns: 70px repeat(3, 1fr); max-width: 520px; font-size: 12px; }
+.cu-w4 > i { min-height: 30px; padding: 3px; text-align: center; }
+.cu-key { display: flex; flex-wrap: wrap; gap: 6px 14px; font-size: 12px; color: var(--ink-3); margin: 4px 0 10px; }
+.cu-key span::before { content: ""; display: inline-block; width: 11px; height: 11px; border-radius: 2px; margin-right: 5px; vertical-align: -1px; border: 1px solid var(--line); }
+.cu-key .a::before { background: var(--blue-soft); border-color: var(--blue); }
+.cu-key .b::before { background: var(--purple-soft); border-color: var(--purple); }
+.cu-key .c::before { background: var(--accent-soft); border-color: var(--accent); }
+.cu-key .d::before { background: var(--green-soft); border-color: var(--green); }
+.cu-key .e::before { background: var(--amber-soft); border-color: var(--amber); }
+.cu-key .x::before { background: var(--sunk); }
+table.cu-t { font-size: 14px; }
+table.cu-t td, table.cu-t th { padding: 4px 9px; }
+table.cu-t td.n, table.cu-t th.n { text-align: right; font-family: var(--mono); white-space: nowrap; }
+table.cu-t code { white-space: nowrap; }
+.cu-math { font: 14px/1.8 var(--mono); background: var(--sunk); border-radius: 6px; padding: 10px 16px; margin: 10px 0; overflow-x: auto; }
+.cu-math i { font-style: italic; }
+.cu-out { font: 12.5px/1.45 var(--mono); background: var(--sunk); border: 1px solid var(--line); border-radius: 6px; padding: 8px 12px; overflow-x: auto; white-space: pre; margin: 8px 0 14px; }
+.cu-out b { color: var(--accent); font-weight: 700; }
+.cu-out .dim { color: var(--ink-3); }
+.cu-try { font-size: 14px; border-left: 3px solid var(--green); padding: 4px 10px; margin: 10px 0; background: var(--green-soft); border-radius: 0 6px 6px 0; }
+.cu-try::before { content: "Try it: "; font-weight: 700; color: var(--green); }
+.cu-chart { width: 100%; max-width: 760px; height: auto; display: block; }
+.cu-chart .cu-grd { stroke: var(--line); stroke-width: 1; }
+.cu-chart .cu-ax1 { stroke: var(--ink-3); stroke-width: 1.5; stroke-dasharray: 5 4; }
+.cu-chart .cu-tk { font: 12px var(--mono); fill: var(--ink-3); }
+.cu-chart .cu-lb { font: 600 13px var(--sans); fill: var(--ink-2); }
+.cu-chart g[data-tip] { cursor: help; }
+</style>
+<body class="design">
+
+<header>
+  <p class="kicker">CUDA tutorial · 06 · then and now</p>
+  <h1>Then and Now: the 2024 Kernel vs Today's Attention Backends</h1>
+  <p class="dek">The same decode query, three ways: the 2024 hand-written CUDA kernel, vLLM's Triton unified-attention kernel, and the FlashAttention kernels (CUTLASS / CuTe). A high-level comparison with pros and cons, and what the history says about why vLLM moved on.</p>
+  <p class="meta">Today's code as of <code>b2c69fecae</code> (links pinned to the identical upstream <code>6d779a4ff1</code>): <code>vllm/v1/attention/backends/triton_attn.py</code>, <code>vllm/v1/attention/ops/triton_unified_attention.py</code>, <code>vllm/v1/attention/backends/flash_attn.py</code> · the 2024 kernel at <a href="https://github.com/vllm-project/vllm/blob/7f5edb5900c4010c1daa5bfeb3829974d3f6dff1/csrc/attention/attention_kernels.cu"><code>7f5edb5900</code></a> · details of today's path: <a href="../attention-tutorial/flash-attention-in-vllm.html">FlashAttention in vLLM</a> · <b>dotted text</b> = hover or tap for a worked example</p>
+  <nav class="cu-series" aria-label="CUDA tutorial">CUDA tutorial: <a href="index.html">00 Roadmap</a> · <a href="01-cuda-basics.html">01 CUDA basics</a> · <a href="02-paged-attention-kernel.html">02 The kernel</a> · <a href="03-performance.html">03 Performance</a> · <a href="04-lab.html">04 Lab</a> · <a href="05-end-to-end.html">05 End to end</a> · <b>06 Today</b> · <a href="07-demo-code-walk.html">07 Demo code walk</a></nav>
+</header>
+
+<main>
+
+<div class="overview">
+  <h4>In one screen</h4>
+  <p><b>What stayed:</b> the paged KV cache, block tables, slot mappings and the max-and-rescale softmax merge. <b>What changed:</b> who computes attention. The 2024 kernel handled one query token per sequence and one query head per thread block, with every multiply on CUDA cores. Today's kernels take a whole mixed batch (prefill chunks and decode tokens) in one launch, handle all query heads of a KV head together, and use tensor cores.</p>
+  <ol>
+    <li><b>The 2024 CUDA kernel</b> — decode only; threads, warps and shuffles written by hand (pages <a href="02-paged-attention-kernel.html">02</a>–<a href="05-end-to-end.html">05</a>).</li>
+    <li><b>Triton unified attention</b> (<code>TritonAttentionImpl</code>) — one kernel for prefill and decode; a program per (query tile, KV head [, segment]); tiles and <code>tl.dot</code> (<a href="#td-triton">§3</a>).</li>
+    <li><b>FlashAttention</b> (<code>FlashAttentionImpl</code>) — FA2/FA3 from vllm-flash-attn, built on CUTLASS / CuTe templates; on Hopper, TMA and warp specialization (<a href="#td-fa">§4</a>).</li>
+    <li><b>Side by side, pros and cons</b> (<a href="#td-table">§5</a>, <a href="#td-proscons">§6</a>), and <b>why the 2024 kernel was retired</b> (<a href="#td-why">§7</a>).</li>
+  </ol>
+  <doc-flow id="td-overview" stack="sched bt old tri fa" caption="One scheduler, one block table, three generations of attention kernels. Click a box for its section.">
+<script type="text/plain">
+legend: blue = shared by all (scheduler side); muted = retired 2026-07; accent = today's backends
+sched = KV cache manager / blocks and slots [blue href=../vllm-inference/kv-cache-manager.html]
+  note: hands every backend a block table: [[7, 2, 9]] in the running example
+bt    = block table + slot mapping / per step [blue href=#td-same]
+  note: same idea since 2023; today's layout differs
+old   = 2024 CUDA kernel / decode only, CUDA cores [muted href=#td-old]
+  note: grid (32, 1, 1) × 128 threads; v2 adds partitions
+tri   = Triton unified attention / prefill + decode [accent href=#td-triton]
+  note: grid (q-blocks, 8 KV heads, segments); tl.dot on tensor cores
+fa    = FlashAttention 2 / 3 / 4 / CUTLASS, CuTe [accent href=#td-fa]
+  note: varlen + block_table; split-KV for long decode
+| sched | bt  | .   |
+| old   | tri | fa  |
+sched -> bt
+bt -> old
+bt -> tri
+bt -> fa
+</script>
+</doc-flow>
+</div>
+
+<div class="example" data-label="Running example (page 00)">
+<p>Llama-3.1-8B-shaped layer in fp16: 32 query heads, 8 KV heads (4 query heads per KV head), head size 128. One decode token of a 37-token sequence whose cache sits in blocks [7, 2, 9] (block size 16 in 2024; today's backends often use larger blocks, and FlashAttention on Hopper defaults differ, see <a href="../attention-tutorial/flash-attention-in-vllm.html#fa-kv">the KV cache inside FlashAttention</a>). Query head 5 reads KV head 1.</p>
+</div>
+
+<h2 id="td-same">What stayed the same</h2>
+<p class="lead">The memory-management half of PagedAttention is unchanged: the scheduler's KV-cache manager hands out fixed-size blocks, every request has a block table, every new token gets a slot, and kernels translate logical positions to physical blocks on the fly. Even the 2024 layout helpers survive in <code>vllm/v1/attention/ops/paged_attn.py</code>. For the running example that means the same block table [[7, 2, 9]] and the same slot 148 for the new token, whichever kernel reads them.</p>
+<doc-code src="vllm/v1/attention/ops/paged_attn.py" lines="15-53" collapsed caption="Today's paged_attn.py: only the cache views and the cache write are left; the attention math moved into the backends.">
+  <doc-pin line="22" tone="info" title="Same x">16 // element size: the 2024 key layout, still used by some backends.</doc-pin>
+  <doc-pin line="43" tone="info" title="Same op">ops.reshape_and_cache, as on page 05.</doc-pin>
+</doc-code>
+<p>The other survivor is the softmax merge: v2's reduce kernel (rescale each partition's sum to the global max, then average) is the same arithmetic as the online softmax in FlashAttention and as the "segments" of the Triton kernel. On page 03 it turned 70.835274 and 488 into weights 0.54769 and 0.45231 (<a href="03-performance.html#perf-v2">v2 merge</a>); the <a href="../attention-tutorial/flashattention-1-explained.html">FlashAttention-1 page</a> builds it up from scratch.</p>
+
+<h2 id="td-old">The 2024 kernel, in one paragraph</h2>
+<p class="lead">One thread block per (query head, sequence[, partition]); 128 threads; thread groups of 2 for the 16-token blocks; 16-byte loads from a key layout made for them; warp shuffles for every reduction; fp32 scores; one query token. Fast for what it did, and the reference for everything on pages 02–05.</p>
+<table class="cu-t">
+<tr><th>Running example</th><th>2024 kernel</th></tr>
+<tr><td>Launch</td><td><code>paged_attention_v1_kernel&lt;&lt;&lt;(32, 1, 1), 128, 1024&gt;&gt;&gt;</code></td></tr>
+<tr><td>Who handles head 5</td><td>thread block (5,0,0): 4 warps, one per KV block (warp 3 idle)</td></tr>
+<tr><td>KV head 1 is read by</td><td>4 thread blocks (heads 4–7), each loading all 37 tokens</td></tr>
+<tr><td>Math units</td><td>CUDA cores: fp32 FMAs for QK, packed fp16 for LV</td></tr>
+<tr><td>Prefill tokens</td><td>not supported: other kernels (xFormers, Triton prefix-prefill)</td></tr>
+</table>
+
+<h2 id="td-triton">Triton unified attention: tiles instead of threads <span class="eli5-tag">ELI5</span></h2>
+<p class="lead"><code>TritonAttentionImpl.forward</code> makes one call, <code>unified_attention(...)</code>, for the whole batch: prefill chunks and decode tokens together, described by <code>cu_seqlens_q</code>, <code>seqused_k</code> and the block table. A Triton "program" (the counterpart of a thread block) owns a tile of query rows for one KV head and walks the KV cache tile by tile, reading the block table per tile, with <code>tl.dot</code> for both matrix products.</p>
+<details class="eli5"><summary>Like describing a mural by its tiles instead of by each painter's brush strokes</summary>
+<p>In CUDA you tell every painter (thread) which pixel to touch and when to pass paint to a neighbour (shuffles). In Triton you describe the work tile by tile: "load this 16 × 128 tile of queries, this tile of keys, multiply them"; the compiler decides which painter does which pixel and uses the big rollers (tensor cores) when it can.</p>
+<p>Where the picture stops: you still choose tile sizes, the grid and the memory layout, and a bad choice is as slow in Triton as in CUDA.</p>
+</details>
+<doc-code src="vllm/v1/attention/backends/triton_attn.py" lines="661-676" caption="The backend's view of the cache today: one tensor, logical (B, H, N, 2·head_size) order, split into key and value views.">
+  <doc-pin line="661" tone="info" title="Layout">Blocks, KV heads, slots, then K and V side by side: no x dimension.</doc-pin>
+  <doc-pin line="674" tone="info" title="Views">key_cache, value_cache: [num_blocks, block_size, num_kv_heads, head_size] after the transpose.</doc-pin>
+</doc-code>
+<doc-code src="vllm/v1/attention/ops/triton_unified_attention.py" lines="566-573" caption="Inside the kernel: for each KV tile, look up the physical block in the block table, as the 2024 kernel did per warp.">
+  <doc-pin line="570" tone="info" title="Per-tile lookup">block_tables_ptr + seq offset // BLOCK_SIZE: token 20 → entry 1 → block 2.</doc-pin>
+</doc-code>
+<ul>
+<li><b>GQA in one program.</b> <code>BLOCK_M = 16</code> rows hold <code>BLOCK_Q = 16 / 4 = 4</code> query tokens × 4 query heads of one KV head (lines 1125–1128), so KV head 1's keys are loaded once for heads 4–7. The 2024 kernel loaded them 4 times (75% L2 hits on page 03).</li>
+<li><b>Decode split over segments.</b> For small decode batches the kernel runs in "3D" mode, grid (q-blocks, KV heads, 16 segments), and <code>reduce_segments</code> merges the segments: the same idea as v2's partitions, chosen by <code>seq_threshold_3D = 128 // num_kv_heads</code> (= 16 here) instead of a 512-pair rule (<code>triton_attn.py:136</code>, <code>triton_unified_attention.py:1282-1299</code>).</li>
+<li><b>Running example:</b> 1 sequence × ceil(1 / 4) = 1 query block ≤ 16, so 3D mode with grid (1, 8, 16): 128 programs, one per (KV head, segment), each covering about 37 / 16 tokens.</li>
+<li><b>Line by line:</b> the kernel is walked with numbers on <a href="../attention-tutorial/flash-attention-in-vllm.html#fa-bt-walk">FlashAttention in vLLM, "Walk the K/V tiles through the block table"</a>; this page does not repeat it.</li>
+</ul>
+
+<h2 id="td-fa">FlashAttention backend: CUTLASS / CuTe templates, tensor cores, TMA</h2>
+<p class="lead">On NVIDIA GPUs vLLM's default backend calls <code>flash_attn_varlen_func</code> from vllm-flash-attn with the batch's <code>cu_seqlens_q</code>, sequence lengths and <code>block_table</code>. Inside, FlashAttention-2 (Ampere/Ada) and FlashAttention-3 (Hopper) are C++ template kernels built on CUTLASS and CuTe: warp-level matrix instructions, on Hopper the TMA copy engine and warp specialization (producer warps load, consumer warps compute). Long decodes use split-KV plus a combine step.</p>
+<p>For our decode token the call would carry a block table like [[7, 2, 9]] and a sequence length of 37 tokens. All of this is explained, with the running example of that page, in <a href="../attention-tutorial/flash-attention-in-vllm.html#fa-kv">FlashAttention in vLLM</a>; the parts that answer "how does it read the paged cache" are:</p>
+<ul>
+<li><a href="../attention-tutorial/flash-attention-in-vllm.html#fa-kv-write">The write</a> — <code>reshape_and_cache_flash</code>, the successor of the 2024 cache write.</li>
+<li><a href="../attention-tutorial/flash-attention-in-vllm.html#fa-kv-call">The call</a> — what FlashAttention is told per step.</li>
+<li><a href="../attention-tutorial/flash-attention-in-vllm.html#fa-kv-read">The read inside FA3</a> — the paged loader.</li>
+<li><a href="../attention-tutorial/flash-attention-in-vllm.html#fa-kv-fa2">FA2's split-KV kernel</a> and <a href="../attention-tutorial/flash-attention-in-vllm.html#fa-kv-split">the combine step</a> — today's v2.</li>
+<li><a href="../attention-tutorial/flash-attention-in-vllm.html#pagedattention-vs-flashattention-not-alternative">PagedAttention vs FlashAttention: not alternatives</a> — why "paged" and "flash" combine.</li>
+</ul>
+<doc-note tone="info">This tutorial does not walk the CUTLASS kernels line by line: they are thousands of lines of templates. The FlashAttention paper pages (<a href="../attention-tutorial/flashattention-2-explained.html">FA-2</a>, <a href="../attention-tutorial/flashattention-3-explained.html">FA-3</a>, <a href="../attention-tutorial/flashattention-4-explained.html">FA-4</a>) explain the algorithms; the <a href="../attention-tutorial/fa1_fused_demo.cu">fa1_fused_demo.cu</a> program (<a href="../attention-tutorial/flashattention-1-explained.html#fa1-fusion">explained here</a>) is the next hands-on CUDA step after this tutorial.</doc-note>
+
+<h2 id="td-table">Side by side</h2>
+<p class="lead">The three implementations on the questions that matter for a serving engine. The 2024 kernel wins on simplicity and on how little machinery it needs; today's kernels win on everything a modern batch asks for.</p>
+<doc-anim id="td-anim" caption="Head 5's decode query (37 tokens, KV head 1) in each implementation. Step with › .">
+  <div data-step="2024 CUDA: thread block (5,0,0) alone; its 4 warps take blocks 7, 2, 9; KV head 1 is also read by thread blocks 4, 6 and 7.">
+    <div class="cu-out">grid (32, 1, 1) × 128 threads   → 32 thread blocks, 4 of them read KV head 1
+QK: 37 dot products on CUDA cores, one per thread group
+LV: 8 fp32 accumulators per thread, warp + shared-memory reductions</div>
+  </div>
+  <div data-step="Triton: one program per (query block, KV head, segment) loads KV head 1's tiles once for heads 4–7, and multiplies with tl.dot.">
+    <div class="cu-out">grid (1, 8, 16) → 128 programs; program (0, 1, s) serves heads 4–7
+S = Q[16 × 128] · K_tileᵀ  with tl.dot (tensor cores)
+segments merged by reduce_segments (same rescale rule as v2)</div>
+  </div>
+  <div data-step="FlashAttention: the varlen call carries the whole batch; tiles move with TMA on Hopper; split-KV and a combine step for long decodes.">
+    <div class="cu-out">flash_attn_varlen_func(q, k_cache, v_cache, cu_seqlens_q, seqused_k, block_table=[[7, 2, 9]], …)
+FA3 can pack the query heads of one KV head into one tile (pack_gqa)
+see flash-attention-in-vllm.html#fa-kv-worked for a worked decode</div>
+  </div>
+</doc-anim>
+<table class="cu-t" id="td-cmp">
+<tr><th></th><th>2024 CUDA kernel</th><th>Triton unified attention</th><th>FlashAttention (vllm-flash-attn)</th></tr>
+<tr><td>Queries per sequence</td><td>exactly 1 (decode)</td><td>any: prefill chunks and decode in one launch</td><td>any (varlen)</td></tr>
+<tr><td>Programming model</td><td>CUDA C++: threads, warps, shuffles by hand</td><td>Triton: tiles; compiler maps to threads</td><td>CUDA C++ on CUTLASS / CuTe templates (FA4: CuTe DSL in Python)</td></tr>
+<tr><td>Unit of work</td><td>thread block per (head, seq, partition)</td><td>program per (q-tile, KV head, segment)</td><td>CTA per (q-tile, KV head, split)</td></tr>
+<tr><td>KV layout</td><td>K: [blocks, heads, d/x, slots, x]; V: [blocks, heads, d, slots]</td><td>[blocks, slots, heads, d] views of one tensor</td><td>[blocks, slots, heads, d] (see <a href="../attention-tutorial/flash-attention-in-vllm.html#fa-kv">FA in vLLM</a>)</td></tr>
+<tr><td>GQA</td><td>each query head re-reads its KV head</td><td>query heads of a KV head share tiles</td><td>FA3 can pack the query heads of a KV head into one tile (<code>pack_gqa</code>)</td></tr>
+<tr><td>Math units</td><td>CUDA cores</td><td>tensor cores (<code>tl.dot</code>)</td><td>tensor cores (MMA / WGMMA / tcgen05)</td></tr>
+<tr><td>Long contexts</td><td>v2: 512-token partitions + reduce kernel</td><td>3D mode: 16 softmax segments + <code>reduce_segments</code></td><td>split-KV + combine</td></tr>
+<tr><td>fp8 KV cache</td><td>yes (e4m3 / e5m2, per-tensor scale)</td><td>yes, plus per-token-head int8 / fp8 / int4 modes</td><td>yes (FA3), with descale factors</td></tr>
+<tr><td>Hardware</td><td>NVIDIA + ROCm (HIP)</td><td>any GPU Triton targets (NVIDIA, AMD, Intel)</td><td>NVIDIA (ROCm has its own FA)</td></tr>
+<tr><td>Size of the code</td><td>~1,000 lines, one file</td><td>~1,600 lines of Python/Triton</td><td>large template libraries</td></tr>
+</table>
+
+<h2 id="td-proscons">Pros and cons</h2>
+<p class="lead">Each implementation is the right answer to a different question. The 2024 kernel answered "decode fast with no dependencies"; today's kernels answer "one launch for a mixed, quantized, long-context batch on several vendors' GPUs".</p>
+<table class="cu-t">
+<tr><th>Implementation</th><th>Pros</th><th>Cons</th></tr>
+<tr><td><b>2024 CUDA kernel</b></td><td>Small, self-contained, readable top to bottom; on the running example (37 tokens) its head-5 row 0.604980 … matches double precision to 6.6 × 10⁻⁴; no external library; near memory bandwidth for decode (511 GB/s of ~600 here); runs unmodified on a 2025 GPU; easy to debug with printf, cuda-gdb, sanitizer.</td><td>Decode only, so mixed batches need two attention kernels; no tensor cores; GQA re-reads; hand-tuned constants (THREAD_GROUP_SIZE, 512-token partitions, the v1/v2 rule) do not adapt to new GPUs (page 03 found 3 wrong picks on this GPU); template explosion and long builds; a special key layout every writer must follow.</td></tr>
+<tr><td><b>Triton unified attention</b></td><td>One kernel for prefill and decode; portable across vendors; tile-level code is short and tunable per GPU (configs by head size and query length); tensor cores; GQA sharing; many quantization modes.</td><td>Depends on the Triton compiler and its version; JIT compilation at start-up; peak speed often below hand-tuned CUDA on the newest NVIDIA GPUs; harder to see exactly what each thread does.</td></tr>
+<tr><td><b>FlashAttention</b></td><td>Highest throughput on NVIDIA data-center GPUs (TMA, warp specialization, FP8 on Hopper/Blackwell); varlen + paged in one call; maintained with the upstream FlashAttention project.</td><td>Heavy C++ templates (CUTLASS / CuTe), long builds, per-architecture code paths; NVIDIA-specific; the hardest of the three to read or modify.</td></tr>
+</table>
+
+<h2 id="td-why">Why vLLM retired the 2024 kernel</h2>
+<p class="lead">The commits say little about motives: the deletion PR's whole description is "It is time." What the history and the code do show is that the kernel lost its callers. vLLM's V1 engine schedules prefill chunks and decode tokens in one batch and calls one attention function for all of them; the 2024 kernel handles one query token per sequence, so only V0 backends used it, and they were removed.</p>
+<p>The running example (one decode token, 37 tokens, head 5) is exactly the case the kernel served well; a V1 batch that mixes it with a prefill chunk is the case it could not serve.</p>
+<table class="cu-t">
+<tr><th>Date</th><th>Change</th><th>What it means for the kernel</th></tr>
+<tr><td>2024-10-22</td><td><a href="https://github.com/vllm-project/vllm/commit/6c5af09b39">6c5af09b39</a> "[V1] Implement vLLM V1 [1/N]" (#9289)</td><td>The V1 prototype's attention backend calls <code>flash_attn_varlen_func</code> with <code>cu_seqlens_q</code> and <code>block_table</code> (<a href="https://github.com/vllm-project/vllm/blob/7f5edb5900c4010c1daa5bfeb3829974d3f6dff1/vllm/v1/attention/backends/flash_attn.py#L205-L217">at 7f5edb5900</a>): no paged decode kernel needed.</td></tr>
+<tr><td>2024-11-11</td><td><a href="https://github.com/vllm-project/vllm/commit/812c981fa0">812c981fa0</a> (#10091)</td><td>Split into v1 and v2 files "to speed up compilation when template instantiation explodes".</td></tr>
+<tr><td>2025-03-15</td><td><a href="https://github.com/vllm-project/vllm/commit/d4d93db2c5">d4d93db2c5</a> "V1 Enablement Oracle" (#13726)</td><td>"enables V1 by default"; V0 and its XFormers decode path become the fallback.</td></tr>
+<tr><td>2025-03-21</td><td><a href="https://github.com/vllm-project/vllm/commit/f8a08cb90d">f8a08cb90d</a> (#14071)</td><td>The Triton attention backend becomes available on NVIDIA GPUs.</td></tr>
+<tr><td>2025-09-21</td><td><a href="https://github.com/vllm-project/vllm/commit/bc6e542d9f">bc6e542d9f</a> "Remove V0 attention backends" (#25351)</td><td>XFormers, ROCm-V0, Torch SDPA and block-sparse backends, the kernel's callers, are gone.</td></tr>
+<tr><td>2025-11-28</td><td><a href="https://github.com/vllm-project/vllm/commit/6f9d81d03b">6f9d81d03b</a> (#28043)</td><td>"After v0 deprecation, most of helper functions in PagedAttention are no longer used": <code>forward_decode</code> removed.</td></tr>
+<tr><td>2026-05-29</td><td><a href="https://github.com/vllm-project/vllm/commit/22a58640b4">22a58640b4</a> (#43717)</td><td>Files moved to <code>csrc/libtorch_stable/attention/</code> (stable ABI migration) — still compiled, still tested.</td></tr>
+<tr><td>2026-07-02</td><td><a href="https://github.com/vllm-project/vllm/commit/d715b3aa1e">d715b3aa1e</a> "Delete PagedAttention" (#47361)</td><td>Kernel files, the ops in <code>_custom_ops.py</code> and their tests deleted. Before it, only tests and a benchmark still called <code>ops.paged_attention_v1</code>.</td></tr>
+</table>
+<doc-note tone="warn">Reasons this page does <b>not</b> claim, because no commit or PR states them: that the kernel was too slow, or that it was wrong. Page 03's measurements show it was close to memory bandwidth for the decode case it was built for. The verifiable reasons are structural: one query per sequence (V1 batches are mixed), no tensor cores (needed once prefill shares the kernel), and the cost of compiling and maintaining hundreds of template instances (#10091).</doc-note>
+
+<h2 id="td-next">Where to go next</h2>
+<p class="lead">Having followed one decode query (head 5, 37 tokens) through a real CUDA kernel line by line, the natural next steps are the algorithms today's kernels implement and the code that calls them.</p>
+<ol>
+<li><a href="../attention-tutorial/flashattention-1-explained.html#fa1-fusion">FlashAttention-1, the fused CUDA kernel</a> and its runnable <a href="../attention-tutorial/fa1_fused_demo.cu">fa1_fused_demo.cu</a>: tiling and online softmax, the step from "one query" to "a tile of queries".</li>
+<li><a href="../attention-tutorial/flash-attention-in-vllm.html">FlashAttention in vLLM</a>: the Triton kernel line by line and the FA KV-cache path.</li>
+<li><a href="../attention-tutorial/pagedattention-explained.html">The PagedAttention paper</a>, for the memory-management half that did not change.</li>
+<li><a href="../vllm-inference/kv-cache-manager.html">The KV cache manager</a>, which produces the block tables every kernel reads.</li>
+</ol>
+
+<h2 id="td-glossary">Glossary</h2>
+<p class="lead">Terms used for today's kernels.</p>
+<dl class="glossary">
+<dt>unified attention</dt><dd>vLLM's Triton kernel that handles prefill and decode tokens of a batch in one launch.</dd>
+<dt>program (Triton)</dt><dd>One instance of a Triton kernel, like a CUDA thread block.</dd>
+<dt>tile</dt><dd>A fixed-size block of a matrix that one program loads and computes on.</dd>
+<dt>tl.dot</dt><dd>Triton's matrix multiply of two tiles; compiled to tensor-core instructions.</dd>
+<dt>segments (3D mode)</dt><dd>Triton's split of a long KV range across programs, merged by <code>reduce_segments</code>: today's v2.</dd>
+<dt>split-KV</dt><dd>FlashAttention's split of the KV range across CTAs, merged by a combine kernel.</dd>
+<dt>CUTLASS / CuTe</dt><dd>NVIDIA's C++ template libraries for GEMM-like kernels; CuTe describes layouts and copies.</dd>
+<dt>TMA</dt><dd>Tensor Memory Accelerator: Hopper's hardware copy engine for tiles.</dd>
+<dt>warp specialization</dt><dd>Some warps only load data, others only compute.</dd>
+<dt>V0 / V1</dt><dd>vLLM's old and new engine architectures; V1 default since March 2025.</dd>
+</dl>
+
+<h2 id="td-read">Read the code</h2>
+<p class="lead">Today's code, at the pinned commit.</p>
+<ol class="read-path">
+<li><code>vllm/v1/attention/backends/triton_attn.py:596-753</code> — <code>TritonAttentionImpl.forward</code>.</li>
+<li><code>vllm/v1/attention/ops/triton_unified_attention.py:990-1580</code> — <code>unified_attention</code>: tile sizes, 2D vs 3D, the grid.</li>
+<li><code>vllm/v1/attention/ops/triton_unified_attention.py:296-838</code> — <code>kernel_unified_attention</code>.</li>
+<li><code>vllm/v1/attention/backends/flash_attn.py:1154-1300</code> — <code>FlashAttentionImpl</code>.</li>
+<li><code>vllm/v1/attention/ops/paged_attn.py:15-53</code> — what is left of <code>PagedAttention</code>.</li>
+</ol>
+<nav class="chapters"><a href="05-end-to-end.html">← 05 End to end</a><a href="07-demo-code-walk.html">07 Demo code walk →</a></nav>
+
+<!-- cu:defs: shared hover cards for the CUDA tutorial; filled into span.tip[data-cu-s] by the script below. Edit in every page or re-run the injector. -->
+<div hidden id="cu-defs">
+<template data-cu-def="kernel"><h5>Kernel</h5><p>A C++ function marked <code>__global__</code> that runs on the GPU. The CPU launches it once; the GPU runs it in many threads at the same time, each thread with its own <code>threadIdx</code> and <code>blockIdx</code>.</p><p><b>Example:</b> <code>paged_attention_v1_kernel</code> runs in 32 × 128 = 4,096 threads for the running example.</p></template>
+<template data-cu-def="launch"><h5>Kernel launch</h5><p>The CPU asks the GPU to run a kernel: <code>kernel&lt;&lt;&lt;grid, block, shared_bytes, stream&gt;&gt;&gt;(args)</code>. The call queues the work and returns at once; it does not wait for the GPU.</p><p><b>Example:</b> <code>paged_attention_v1_kernel&lt;&lt;&lt;(32,1,1), 128, 1024, stream&gt;&gt;&gt;(…)</code>.</p></template>
+<template data-cu-def="grid"><h5>Grid</h5><p>All the thread blocks of one launch, numbered in up to three dimensions. Inside the kernel <code>gridDim</code> holds its size.</p><p><b>Example:</b> the 2024 kernel's grid is (num_heads, num_seqs, max_num_partitions) = (32, 1, 1): 32 thread blocks, one per query head.</p></template>
+<template data-cu-def="tblock"><h5>Thread block</h5><p>A group of up to 1,024 threads that runs on one SM, can share that SM's shared memory and can wait for each other with <code>__syncthreads()</code>. Not a KV-cache block: this tutorial says "thread block" for the GPU one and "block" for the cache one.</p><p><b>Example:</b> thread block (5,0,0) has 128 threads and computes head 5 of sequence 0.</p></template>
+<template data-cu-def="warp"><h5>Warp</h5><p>32 threads with consecutive <code>threadIdx.x</code> that the SM schedules together: one instruction is issued for all 32 at once. Warp w holds threads 32w … 32w + 31.</p><p><b>Example:</b> threads 32–63 are warp 1. In the QK loop warp 1 takes KV block index 1 (physical block 2, tokens 16–31).</p></template>
+<template data-cu-def="lane"><h5>Lane</h5><p>A thread's position inside its warp: <code>threadIdx.x % 32</code>, from 0 to 31. Warp shuffles name threads by lane.</p><p><b>Example:</b> thread 41 is lane 9 of warp 1.</p></template>
+<template data-cu-def="simt"><h5>SIMT</h5><p>Single instruction, multiple threads: the 32 lanes of a warp run the same instruction, each on its own registers. When an <code>if</code> splits a warp (divergence), the two sides run one after the other with the other lanes masked off.</p><p><b>Example:</b> in <code>if (thread_group_offset == 0) { logits[…] = qk; }</code> the 16 odd lanes of each warp wait while the 16 even lanes store.</p></template>
+<template data-cu-def="tid"><h5>threadIdx, blockIdx, blockDim, gridDim</h5><p>Built-in variables every thread can read: its index in the thread block, the thread block's index in the grid, and the two sizes. Each has <code>.x</code>, <code>.y</code>, <code>.z</code>.</p><p><b>Example:</b> for our thread, <code>threadIdx.x = 41</code>, <code>blockIdx = (5, 0, 0)</code>, <code>blockDim.x = 128</code>, <code>gridDim = (32, 1, 1)</code>.</p></template>
+<template data-cu-def="sm"><h5>SM (streaming multiprocessor)</h5><p>One of the GPU's processors. It holds registers, shared memory and L1 cache, and runs several thread blocks at once. A thread block never moves between SMs.</p><p><b>Example:</b> the RTX 5070 Ti Laptop GPU used here has 46 SMs (an H100 has 132), each with 64 Ki registers and 100 KiB of shared memory.</p></template>
+<template data-cu-def="gmem"><h5>Global memory</h5><p>The GPU's main memory (GDDR on this laptop, HBM on data-center GPUs). Every thread can read it; it outlives kernels; it is the slowest level. Reads go through the L2 cache in 32-byte sectors.</p><p><b>Example:</b> <code>q</code>, <code>k_cache</code>, <code>v_cache</code>, <code>block_tables</code> and <code>out</code> live here. This laptop GPU copies 450–600 GB/s, depending on its clock state.</p></template>
+<template data-cu-def="smem"><h5>Shared memory</h5><p>Fast on-chip memory of an SM, shared by the threads of one thread block and gone when the block ends. Declared <code>__shared__</code>; sized at compile time, or at launch for <code>extern __shared__</code> (dynamic) arrays.</p><p><b>Example:</b> thread block (5,0,0) keeps <code>q_vecs</code> (256 bytes), <code>red_smem</code> (32 bytes) and the dynamic <code>logits</code> / <code>out_smem</code> buffer (1,024 bytes) here.</p></template>
+<template data-cu-def="dsmem"><h5>Dynamic shared memory</h5><p>A shared array declared <code>extern __shared__ char shared_mem[];</code> whose size is the third launch argument, so one compiled kernel serves any sequence length.</p><p><b>Example:</b> v1 asks for max(48 × 4, 2 × 128 × 4) = 1,024 bytes for 37 tokens; for 8,192 tokens it would be 32,768 bytes.</p></template>
+<template data-cu-def="reg"><h5>Registers</h5><p>Each thread's private, fastest storage. Local variables and small fixed-size arrays live here when the compiler knows every index at compile time. Too many registers per thread means fewer warps fit on an SM.</p><p><b>Example:</b> <code>k_vecs[16]</code> and <code>accs[8]</code> are in registers; the 2024 kernel uses 40 registers per thread on sm_120.</p></template>
+<template data-cu-def="coalesce"><h5>Coalesced access</h5><p>When the 32 lanes of a warp read neighbouring addresses, the hardware merges them into a few 32-byte sectors. Scattered addresses need one sector each, so most fetched bytes are wasted.</p><p><b>Example:</b> in one key load step the 16 thread groups of warp 1 read 16 × 16 = 256 contiguous bytes: 8 sectors, no waste. The <code>copy</code> demo: coalesced reads run 4–5× faster than strided ones (602 vs 134 GB/s in one run, 461 vs 95 GB/s in a slower clock state).</p></template>
+<template data-cu-def="sector"><h5>Sector and transaction</h5><p>Global memory is read in 32-byte sectors (four per 128-byte cache line). A warp's load becomes as many sector requests as distinct sectors it touches.</p><p><b>Example:</b> 32 lanes × 8-byte <code>K_vec</code> loads = 256 bytes = 8 sectors when coalesced.</p></template>
+<template data-cu-def="vecload"><h5>Vectorized load</h5><p>One instruction that loads 8 or 16 bytes into a thread's registers, instead of one 2-byte value at a time. The address must be aligned to the load size.</p><p><b>Example:</b> <code>K_vec</code> is <code>uint2</code> (4 fp16 values, 8 bytes); <code>V_vec</code> is <code>uint4</code> (8 fp16 values, 16 bytes). Replacing them with 2-byte loads made the demo 25% slower (1,325 µs vs 1,058 µs).</p></template>
+<template data-cu-def="vectype"><h5>Vec type</h5><p>The kernel's name for a small fixed-size group of elements that are loaded and multiplied together. <code>Vec&lt;scalar_t, N&gt;::Type</code> maps to a CUDA vector type of the right size.</p><p><b>Example:</b> <code>Vec&lt;uint16_t, 4&gt;::Type</code> is <code>uint2</code>; <code>Vec&lt;uint16_t, 8&gt;::Type</code> is <code>uint4</code> (dtype_float16.cuh).</p></template>
+<template data-cu-def="bank"><h5>Bank conflict</h5><p>Shared memory is split into 32 banks of 4-byte words. If two lanes of a warp touch different words in the same bank, the accesses run one after the other.</p><p><b>Example:</b> the <code>bank</code> demo: stride 32 (all lanes in one bank) is about 14× slower than stride 1 (8.61 vs 0.61 ms; 15.93 vs 1.11 ms in a slower clock state).</p></template>
+<template data-cu-def="shfl"><h5>Warp shuffle</h5><p><code>__shfl_xor_sync(mask, v, m)</code> returns the value of <code>v</code> held by lane <code>lane ^ m</code>. Lanes swap registers directly, with no shared memory and no barrier. Repeating it with m = 16, 8, 4, 2, 1 adds (or maxes) across all 32 lanes.</p><p><b>Example:</b> thread 40 (partial 16) and thread 41 (partial 8) exchange with m = 1 and both get 24.</p></template>
+<template data-cu-def="sync"><h5>__syncthreads()</h5><p>A barrier for one thread block: no thread passes it until all threads of the block reach it, and their earlier shared-memory writes are then visible to all.</p><p><b>Example:</b> after the query copy, so no thread reads <code>q_vecs</code> before it is filled; the kernel body calls it at 6 places, two of them inside a loop.</p></template>
+<template data-cu-def="occ"><h5>Occupancy</h5><p>Active warps on an SM divided by the most it can hold (48 on sm_120). Registers per thread, shared memory per block and threads per block each cap it. More warps let the SM hide memory latency by switching between them.</p><p><b>Example:</b> the 2024 kernel on 64 sequences × 2,048 tokens: 40 registers × 128 threads lets 12 blocks fit by registers, 8 KiB of logits per block lets 10 fit by shared memory; Nsight Compute reports 83% theoretical and 80% achieved occupancy.</p></template>
+<template data-cu-def="tmpl"><h5>Template constants</h5><p>Template parameters such as <code>HEAD_SIZE</code> are fixed when the kernel is compiled. Loops over them unroll fully, arrays sized by them fit in registers, and divisions by them become shifts. The price: one compiled kernel per combination.</p><p><b>Example:</b> 8 head sizes × 3 block sizes × 2 sparsity flags × 3 cache types per dtype: the 2024 file compiled hundreds of kernels.</p></template>
+<template data-cu-def="unroll"><h5>#pragma unroll</h5><p>Asks the compiler to copy a loop's body once per iteration, so there is no loop counter and the array indices become constants (and the arrays can live in registers).</p><p><b>Example:</b> <code>for (int j = 0; j &lt; NUM_VECS_PER_THREAD; j++)</code> becomes 16 straight-line loads.</p></template>
+<template data-cu-def="restrict"><h5>__restrict__</h5><p>A promise that a pointer is the only way the function reaches that memory, so the compiler may keep values in registers and reorder loads.</p><p><b>Example:</b> <code>const cache_t* __restrict__ k_cache</code>.</p></template>
+<template data-cu-def="lb"><h5>__launch_bounds__</h5><p>An attribute that tells the compiler the most threads a kernel will be launched with (and optionally how many blocks should fit per SM), so it can budget registers. The 2024 kernel does not use it; the tutorial's demo kernel does.</p><p><b>Example:</b> <code>__global__ void __launch_bounds__(128) paged_attention_demo_kernel(…)</code>.</p></template>
+<template data-cu-def="fp16"><h5>fp16, bf16 and fp8</h5><p>fp16 and bf16 are 2-byte floats (bf16 has fp32's exponent range, fp16 more precision). fp8 (e4m3 or e5m2) is 1 byte. The 2024 kernel stores fp16 as <code>uint16_t</code>, bf16 as <code>__nv_bfloat16</code> and an fp8 cache as <code>uint8_t</code> with a scale.</p><p><b>Example:</b> 0.5 in fp16 is the bit pattern 0x3800; cuda-gdb shows <code>k_vecs[0] = {x = 0x38003800, …}</code>.</p></template>
+<template data-cu-def="half2"><h5>half2 math</h5><p>Two fp16 values packed in one 32-bit register; one instruction (<code>mul.f16x2</code>, <code>add.f16x2</code>, <code>fma.rn.f16x2</code>) works on both halves.</p><p><b>Example:</b> the LV dot product multiplies 8 probabilities by 8 values with 4 <code>mul.f16x2</code> and adds them with 3 <code>add.f16x2</code>.</p></template>
+<template data-cu-def="stream"><h5>CUDA stream</h5><p>A queue of GPU work. Launches on one stream run in order; the CPU only enqueues them and goes on.</p><p><b>Example:</b> the launcher launches on <code>at::cuda::getCurrentCUDAStream()</code>, PyTorch's current stream, so the kernel runs after the rotary and cache-write kernels queued before it.</p></template>
+<template data-cu-def="tg"><h5>Thread group</h5><p>The 2024 kernel's own unit (not a CUDA term): <code>THREAD_GROUP_SIZE = max(32 / BLOCK_SIZE, 1)</code> neighbouring threads that together compute one query–key dot product, so one warp covers one KV block per step.</p><p><b>Example:</b> BLOCK_SIZE 16 → groups of 2. Threads 40 and 41 form thread group 20 and handle token 20.</p></template>
+<template data-cu-def="kvblock"><h5>Block (KV cache)</h5><p>vLLM's unit of KV-cache memory: room for <code>BLOCK_SIZE</code> tokens of one layer, for all KV heads. A sequence's block table lists its blocks in order.</p><p><b>Example:</b> the running example's 37 tokens use blocks [7, 2, 9]; block 9 holds tokens 32–36 in slots 144–148.</p></template>
+<template data-cu-def="blocktable"><h5>Block table</h5><p>Per sequence, the list of physical block numbers in logical order: entry i holds tokens i × BLOCK_SIZE … i × BLOCK_SIZE + 15. The kernel gets one int32 row per sequence.</p><p><b>Example:</b> <code>block_tables = [[7, 2, 9]]</code>: token 20 is logical block 1 → physical block 2, slot 4.</p></template>
+<template data-cu-def="slot"><h5>Slot</h5><p>A token's place in the whole KV cache: <code>physical_block × BLOCK_SIZE + offset</code>. The cache-write kernel gets one slot per new token (<code>slot_mapping</code>).</p><p><b>Example:</b> the new decode token (position 36) goes to slot 9 × 16 + 4 = 148.</p></template>
+<template data-cu-def="partition"><h5>Partition (v2)</h5><p>In <code>paged_attention_v2</code>, a 512-token slice of one sequence. Each (head, sequence, partition) gets its own thread block; a second kernel merges the partitions.</p><p><b>Example:</b> 1,000 tokens → 2 partitions: tokens 0–511 and 512–999.</p></template>
+<template data-cu-def="async"><h5>Asynchronous launch</h5><p>A kernel launch returns to the CPU as soon as the work is queued. The CPU learns that the GPU finished only when it synchronizes (for example <code>cudaDeviceSynchronize()</code>, or a PyTorch copy to the CPU).</p><p><b>Example:</b> <code>ops.paged_attention_v1</code> returns in microseconds; the output is valid when a later kernel on the same stream reads it.</p></template>
+</div>
+<script>
+(function () {
+  var defs = {};
+  document.querySelectorAll('#cu-defs template[data-cu-def]').forEach(function (t) { defs[t.getAttribute('data-cu-def')] = t; });
+  document.querySelectorAll('span.tip[data-cu-s]').forEach(function (el) {
+    var t = el.querySelector(':scope > template'), d = defs[el.getAttribute('data-cu-s')];
+    if (t && d && !t.content.childNodes.length) t.content.appendChild(d.content.cloneNode(true));
+  });
+})();
+</script>
+<!-- /cu:defs -->
+</main>
+</body>
+</html>

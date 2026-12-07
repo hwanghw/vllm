@@ -4144,7 +4144,7 @@ with H heads, each with its own W_Q^h, W_K^h, W_V^h:
   <li><b>Repeat</b> over trillions of tokens. The weights slowly settle on values that predict text well, and that is when <code>W_Q</code> "learns" what to look for and <code>W_K</code> what to advertise.</li>
 </ol>
 <p>The result is saved as checkpoint files (usually <code>*.safetensors</code> on Hugging Face) with names like <code>model.layers.0.self_attn.q_proj.weight</code>. At start-up each vLLM worker loads them; a worker is the process that drives one GPU. <code>GPUModelRunner.load_model()</code> (<code>vllm/v1/worker/gpu/model_runner.py:407</code>) asks a model loader to read the files and copy every tensor into the matching layer. The file keeps <code>q_proj</code>, <code>k_proj</code> and <code>v_proj</code> separate, and vLLM stacks them into one <span class="tip"><code>qkv_proj</code><template><h5>qkv_proj</h5><p>One layer's q, k and v projection as one matmul: [n, 4096] → [n, 6144] for Llama-3-8B (4,096 for q, 1,024 each for k and v).</p></template></span> so one matrix multiply makes q, k and v together:</p>
-<doc-code src="vllm/model_executor/models/llama.py" lines="348-353" caption="LlamaModel.hf_to_vllm_mapper: three checkpoint weights become three slices of one vLLM weight." file="vllm/model_executor/models/llama.py" start="348" sha="b2c69fecae"><script type="text/plain">    hf_to_vllm_mapper = WeightsMapper(
+<doc-code src="vllm/model_executor/models/llama.py" lines="348-353" caption="LlamaModel.hf_to_vllm_mapper: three checkpoint weights become three slices of one vLLM weight." file="vllm/model_executor/models/llama.py" start="348" sha="df7a56aeaa"><script type="text/plain">    hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_stacked={
             # weight_name: (param_name, shard_id)
             ".q_proj": (".qkv_proj", "q"),
@@ -4345,7 +4345,7 @@ with H heads, each with its own W_Q^h, W_K^h, W_V^h:
   <p>Attention returns a tensor of the same shape it was given, which is why layers can be stacked.</p>
 </div>
 <p>The same chain in vLLM's Llama model, one line per step:</p>
-<doc-code src="vllm/model_executor/models/llama.py" lines="229-233" caption="LlamaAttention.forward(): X·[W_Q | W_K | W_V], split, add position, attention, W_O." file="vllm/model_executor/models/llama.py" start="229" sha="b2c69fecae"><script type="text/plain">        qkv, _ = self.qkv_proj(hidden_states)
+<doc-code src="vllm/model_executor/models/llama.py" lines="229-233" caption="LlamaAttention.forward(): X·[W_Q | W_K | W_V], split, add position, attention, W_O." file="vllm/model_executor/models/llama.py" start="229" sha="df7a56aeaa"><script type="text/plain">        qkv, _ = self.qkv_proj(hidden_states)
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
         q, k = self.rotary_emb(positions, q, k)
         attn_output = self.attn(q, k, v)
@@ -4531,7 +4531,7 @@ lg -> smp
 
 <h3>Is vLLM decoder-only?</h3>
 <p>vLLM is <b>built and optimized</b> for decoder-only generation, but it also runs encoder-decoder models (for example Whisper, <code>vllm/model_executor/models/whisper.py</code>) and encoder-only embedding models (<code>runner_type == "pooling"</code>). The attention layer says so:</p>
-<doc-code src="vllm/v1/attention/backend.py" lines="34-46" caption="AttentionType: four kinds of attention. Every Attention module defaults to DECODER." file="vllm/v1/attention/backend.py" start="34" sha="b2c69fecae"><script type="text/plain">class AttentionType(StrEnum):
+<doc-code src="vllm/v1/attention/backend.py" lines="34-46" caption="AttentionType: four kinds of attention. Every Attention module defaults to DECODER." file="vllm/v1/attention/backend.py" start="34" sha="df7a56aeaa"><script type="text/plain">class AttentionType(StrEnum):
     """Attention type.
     Use string to be compatible with `torch.compile`.
     """
@@ -4661,7 +4661,7 @@ h_out = h_mid + FFN(norm(h_mid))        # each token on its own</code></pre>
 <figcaption>The residual stream of "The cat sat". Each orange line is one token's vector rising through the layers. In each attention band the blue arrows show which tokens a token reads: itself (dashed) and every earlier token, never a later one. The result is added at ⊕. The FFN then adds its own update for each token separately. Only the last token's final vector goes to <code>lm_head</code>.</figcaption>
 </figure>
 <p>In vLLM's Llama the stream is the variable <code>residual</code>. Each <span class="tip">RMSNorm<template><h5>RMSNorm</h5><p>Root-mean-square normalisation: divide a vector by its root mean square, then multiply by learned weights. It keeps the hidden state's scale stable; Llama applies it before attention and before the MLP (multilayer perceptron).</p></template></span> call first adds the previous block's output to it, then normalises a copy for the next block:</p>
-<doc-code src="vllm/model_executor/models/llama.py" lines="313-330" caption="LlamaDecoderLayer.forward(): residual is the stream; the norm layers add into it." file="vllm/model_executor/models/llama.py" start="313" sha="b2c69fecae"><script type="text/plain">    def forward(
+<doc-code src="vllm/model_executor/models/llama.py" lines="313-330" caption="LlamaDecoderLayer.forward(): residual is the stream; the norm layers add into it." file="vllm/model_executor/models/llama.py" start="313" sha="df7a56aeaa"><script type="text/plain">    def forward(
         self,
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
@@ -4898,7 +4898,7 @@ h_out = h_mid + FFN(norm(h_mid))        # each token on its own</code></pre>
 
 <h4>RoPE in vLLM</h4>
 <p>In Llama, RoPE is one line between the projection and attention: <code>q, k = self.rotary_emb(positions, q, k)</code> (<code>vllm/model_executor/models/llama.py:231</code>, shown in §3). <code>rotary_emb</code> comes from <code>get_rope()</code> with <code>is_neox_style=True</code> (<code>llama.py:241-248</code>). At start-up the layer computes every θ_i and a table of cos and sin for every position up to <code>max_position_embeddings</code> (8,192 for Llama-3-8B):</p>
-<doc-code src="vllm/model_executor/layers/rotary_embedding/base.py" lines="81-104" caption="RotaryEmbeddingBase: the frequencies θ_i and the cos/sin table, computed once at start-up." file="vllm/model_executor/layers/rotary_embedding/base.py" start="81" sha="b2c69fecae"><script type="text/plain">    def _compute_inv_freq(self, base: float) -> torch.Tensor:
+<doc-code src="vllm/model_executor/layers/rotary_embedding/base.py" lines="81-104" caption="RotaryEmbeddingBase: the frequencies θ_i and the cos/sin table, computed once at start-up." file="vllm/model_executor/layers/rotary_embedding/base.py" start="81" sha="df7a56aeaa"><script type="text/plain">    def _compute_inv_freq(self, base: float) -> torch.Tensor:
         """Compute the inverse frequency."""
         # NOTE(woosuk): To exactly match the HF implementation, we need to
         # use CPU to compute the cache and then move it to GPU. However, we
@@ -4929,7 +4929,7 @@ h_out = h_mid + FFN(norm(h_mid))        # each token on its own</code></pre>
 <p>Each step, <code>RotaryEmbedding.forward_native()</code> and <code>forward_cuda()</code> (<code>base.py:210</code>, <code>:236</code>) both call the <span class="tip">vLLM IR op<template><h5>vLLM IR op</h5><p>An operation declared once in <code>vllm/ir/</code> with a plain PyTorch definition. Faster implementations ("providers"), such as vLLM's C++ kernel, register for the same op, and vLLM picks one for the platform. Example: <code>rotary_embedding</code> has the Python definition walked below and a CUDA kernel.</p></template></span> <code>rotary_embedding</code>. On NVIDIA GPUs it runs a C++ kernel (<code>vllm/kernels/vllm_c.py:131</code>, <code>csrc/pos_encoding_kernels.cu</code>); the walk below steps through the op's Python definition, which computes the same thing.</p>
 <p>The toy has head_size 4, so two pairs, and a base of 4, so θ = [1, 0.5]: pair 1 is the clock above. Two tokens sit at positions 1 and 3, and both have q = k = <code>[1, 1, 0, 0]</code> before rotation.</p>
 <doc-anim id="rope-walk" bubble caption="Click the code or the bubble to step (Shift+click goes back): the rotary_embedding op on 2 tokens, head_size 4, θ = [1, 0.5].">
-<doc-code src="vllm/ir/ops/rotary_embedding.py" lines="16-71" file="vllm/ir/ops/rotary_embedding.py" start="16" sha="b2c69fecae"><script type="text/plain">def _rotate(x: Tensor, cos: Tensor, sin: Tensor, is_neox: bool) -> Tensor:
+<doc-code src="vllm/ir/ops/rotary_embedding.py" lines="16-71" file="vllm/ir/ops/rotary_embedding.py" start="16" sha="df7a56aeaa"><script type="text/plain">def _rotate(x: Tensor, cos: Tensor, sin: Tensor, is_neox: bool) -> Tensor:
     """Rotate contiguous halves (NeoX) or interleaved pairs (GPT-J)."""
     cos = cos.unsqueeze(-2).to(x.dtype)
     sin = sin.unsqueeze(-2).to(x.dtype)
@@ -5088,7 +5088,7 @@ sm -> out : write once
 <!-- ═════════════════════ 7 ═════════════════════ -->
 <h2>PagedAttention: storing the cache in pages <span class="eli5-tag">ELI5</span></h2>
 <p class="lead">Reserving one contiguous slab per request for the maximum length wastes 60–80% of KV memory. PagedAttention stores each request's K/V in small fixed-size <b>blocks</b> anywhere in memory, mapped by a <b>block table</b> — like an operating system's virtual memory — so waste falls under 4%.</p>
-<p class="pt-go">The paper, explained: <a href="pagedattention-explained.html">PagedAttention Explained</a> and <a href="vllm-blog-2023-explained.html">the vLLM launch blog</a>.</p>
+<p class="pt-go">The paper, explained: <a href="pagedattention-explained.html">PagedAttention Explained</a> and <a href="vllm-blog-2023-explained.html">the vLLM launch blog</a>. The original CUDA kernel, line by line and runnable: <a href="../cuda-tutorial/index.html">the CUDA tutorial</a>.</p>
 
 <details class="eli5"><summary>Like seating groups in a restaurant</summary>
   <p>The old way reserved a 20-seat table for every party, even a party of 3, because you never knew how many more would come. PagedAttention seats people at small 4-seat tables anywhere in the room, adding a table only when a party grows, and keeps a seating chart (the block table).</p>

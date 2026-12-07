@@ -1,0 +1,525 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="code-base" content="https://github.com/vllm-project/vllm/blob/7f5edb5900c4010c1daa5bfeb3829974d3f6dff1/">
+<title>PagedAttention CUDA Lab</title>
+<link rel="stylesheet" href="/home/wangh/.claude/skills/html-design/runtime/htmlplan.css">
+<link rel="stylesheet" href="/home/wangh/.claude/skills/html-design/runtime/htmldesign.css">
+<script src="/home/wangh/.claude/skills/html-design/runtime/htmlplan.js" defer></script>
+<script src="/home/wangh/.claude/skills/html-design/runtime/htmldesign.js" defer></script>
+<style>
+/* page-local styles, prefix cu- (shared by the CUDA tutorial pages) */
+.cu-series { font: 13px/1.6 var(--mono); margin: 10px 0 0; padding: 6px 10px; border-left: 3px solid var(--accent); }
+.cu-series b { color: var(--accent); }
+.cu-fig { margin: 14px 0 18px; }
+.cu-fig img { max-width: 100%; height: auto; display: block; border: 1px solid var(--line); border-radius: 6px; background: #fff; }
+.cu-fig figcaption { font-size: 13px; color: var(--ink-3); margin-top: 6px; }
+.cu-pair { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 14px; align-items: start; }
+.cu-grid { display: grid; gap: 2px; font: 10px/1 var(--mono); margin: 8px 0; }
+.cu-grid > i { font-style: normal; border: 1px solid var(--line); border-radius: 2px; min-height: 16px; display: flex; align-items: center; justify-content: center; color: var(--ink-3); background: var(--card); }
+.cu-grid > b { font: 600 10px/1 var(--mono); color: var(--ink-3); display: flex; align-items: center; justify-content: center; }
+.cu-grid > i.a { background: var(--blue-soft); border-color: var(--blue); color: var(--ink); }
+.cu-grid > i.b { background: var(--purple-soft); border-color: var(--purple); color: var(--ink); }
+.cu-grid > i.c { background: var(--accent-soft); border-color: var(--accent); color: var(--ink); font-weight: 700; }
+.cu-grid > i.d { background: var(--green-soft); border-color: var(--green); color: var(--ink); }
+.cu-grid > i.e { background: var(--amber-soft); border-color: var(--amber); color: var(--ink); }
+.cu-grid > i.x { background: var(--sunk); color: var(--ink-3); opacity: .55; }
+.cu-k16 { grid-template-columns: 34px repeat(16, minmax(14px, 1fr)); max-width: 640px; }
+.cu-q16 { grid-template-columns: 60px repeat(16, minmax(14px, 1fr)); max-width: 640px; }
+.cu-v16 { grid-template-columns: 40px repeat(16, minmax(14px, 1fr)); max-width: 560px; }
+.cu-w4 { grid-template-columns: 70px repeat(3, 1fr); max-width: 520px; font-size: 12px; }
+.cu-w4 > i { min-height: 30px; padding: 3px; text-align: center; }
+.cu-key { display: flex; flex-wrap: wrap; gap: 6px 14px; font-size: 12px; color: var(--ink-3); margin: 4px 0 10px; }
+.cu-key span::before { content: ""; display: inline-block; width: 11px; height: 11px; border-radius: 2px; margin-right: 5px; vertical-align: -1px; border: 1px solid var(--line); }
+.cu-key .a::before { background: var(--blue-soft); border-color: var(--blue); }
+.cu-key .b::before { background: var(--purple-soft); border-color: var(--purple); }
+.cu-key .c::before { background: var(--accent-soft); border-color: var(--accent); }
+.cu-key .d::before { background: var(--green-soft); border-color: var(--green); }
+.cu-key .e::before { background: var(--amber-soft); border-color: var(--amber); }
+.cu-key .x::before { background: var(--sunk); }
+table.cu-t { font-size: 14px; }
+table.cu-t td, table.cu-t th { padding: 4px 9px; }
+table.cu-t td.n, table.cu-t th.n { text-align: right; font-family: var(--mono); white-space: nowrap; }
+table.cu-t code { white-space: nowrap; }
+.cu-math { font: 14px/1.8 var(--mono); background: var(--sunk); border-radius: 6px; padding: 10px 16px; margin: 10px 0; overflow-x: auto; }
+.cu-math i { font-style: italic; }
+.cu-out { font: 12.5px/1.45 var(--mono); background: var(--sunk); border: 1px solid var(--line); border-radius: 6px; padding: 8px 12px; overflow-x: auto; white-space: pre; margin: 8px 0 14px; }
+.cu-out b { color: var(--accent); font-weight: 700; }
+.cu-out .dim { color: var(--ink-3); }
+.cu-try { font-size: 14px; border-left: 3px solid var(--green); padding: 4px 10px; margin: 10px 0; background: var(--green-soft); border-radius: 0 6px 6px 0; }
+.cu-try::before { content: "Try it: "; font-weight: 700; color: var(--green); }
+.cu-chart { width: 100%; max-width: 760px; height: auto; display: block; }
+.cu-chart .cu-grd { stroke: var(--line); stroke-width: 1; }
+.cu-chart .cu-ax1 { stroke: var(--ink-3); stroke-width: 1.5; stroke-dasharray: 5 4; }
+.cu-chart .cu-tk { font: 12px var(--mono); fill: var(--ink-3); }
+.cu-chart .cu-lb { font: 600 13px var(--sans); fill: var(--ink-2); }
+.cu-chart g[data-tip] { cursor: help; }
+</style>
+<body class="design">
+
+<header>
+  <p class="kicker">CUDA tutorial · 04 · lab</p>
+  <h1>Lab: Run It, Debug It, Watch It</h1>
+  <p class="dek">Build the tutorial's three programs, run the original 2024 kernel and a simplified copy on the running example, make the GPU print what thread 41 does, catch bugs with compute-sanitizer, stop inside the kernel with cuda-gdb, and measure it with Nsight Compute. Every output below is real, from an RTX 5070 Ti Laptop GPU under WSL2.</p>
+  <p class="meta">Files: <a href="code/Makefile">code/Makefile</a> · <a href="code/paged_attention_demo.cu">paged_attention_demo.cu</a> · <a href="code/original-2024/harness/run_original.cu">original-2024/harness/run_original.cu</a> · <a href="code/cuda_basics.cu">cuda_basics.cu</a> · <a href="code/running_example.h">running_example.h</a> · <a href="code/debug/gdb-demo.cmd">debug/*.cmd</a> · <a href="code/sweep_v1_v2.sh">sweep_v1_v2.sh</a> · tools: CUDA 13.1 (<code>nvcc</code>, <code>compute-sanitizer</code>, <code>cuda-gdb</code>, <code>ncu</code> 2025.4, <code>cuobjdump</code>), driver 596.13</p>
+  <nav class="cu-series" aria-label="CUDA tutorial">CUDA tutorial: <a href="index.html">00 Roadmap</a> · <a href="01-cuda-basics.html">01 CUDA basics</a> · <a href="02-paged-attention-kernel.html">02 The kernel</a> · <a href="03-performance.html">03 Performance</a> · <b>04 Lab</b> · <a href="05-end-to-end.html">05 End to end</a> · <a href="06-today.html">06 Today</a> · <a href="07-demo-code-walk.html">07 Demo code walk</a></nav>
+</header>
+
+<main>
+
+<div class="overview">
+  <h4>In one screen</h4>
+  <p>Three programs, one running example (37 tokens in blocks [7, 2, 9], head 5, thread 41). <b>All the tools below worked on this machine</b>, including the GPU debugger and the profiler under WSL2.</p>
+  <ol>
+    <li><b>Build and run</b> — <code>make</code>, then <code>./paged_attention_demo</code> and <code>./run_original</code>: both print out[5] = [0.604980, 0.608887, …] and PASS (<a href="#lab-build">§1</a>, <a href="#lab-original">§2</a>).</li>
+    <li><b>Watch one thread</b> — <code>--trace</code>: device <code>printf</code> from thread block (5,0,0) shows addresses, partial sums, maxima, the softmax and the LV sums (<a href="#lab-printf">§3</a>).</li>
+    <li><b>Catch bugs</b> — compute-sanitizer memcheck (a broken block table) and racecheck (a missing barrier) (<a href="#lab-sanitizer">§4</a>).</li>
+    <li><b>Stop inside the kernel</b> — cuda-gdb, non-interactive, on the demo and on the original (<a href="#lab-gdb">§5</a>).</li>
+    <li><b>Measure</b> — registers and shared memory from the compiler, Nsight Compute, and experiments: load width, block size, head size, v1 vs v2 (<a href="#lab-profile">§6</a>–<a href="#lab-v1v2">§8</a>).</li>
+  </ol>
+  <doc-flow id="lab-overview" stack="src build run trace san gdb prof" caption="The lab's tools around the same two programs. Click a box for its section.">
+<script type="text/plain">
+legend: blue = source files; accent = what you run; green = what each tool shows
+src   = code/*.cu / demo, harness, basics [blue href=#lab-build]
+  note: make all: three programs; make debug: -G builds for cuda-gdb
+build = nvcc -O2 -lineinfo / -arch=sm_120 [blue href=#lab-build]
+  note: -lineinfo lets sanitizer and ncu name source lines
+run   = run the example / demo and original [accent href=#lab-original]
+  note: out[5][0:8] = 0.604980 0.608887 …  PASS (max error 0.00066)
+trace = --trace / device printf [green href=#lab-printf]
+  note: thread 41: k_ptr = k_cache + 34848, qk = 2.121320
+san   = compute-sanitizer / memcheck, racecheck [green href=#lab-sanitizer]
+  note: block id 100000 → 1,025 invalid 8-byte reads
+gdb   = cuda-gdb / break, switch thread, print [green href=#lab-gdb]
+  note: print/x k_vecs[0] → {x = 0x38003800, …}
+prof  = ncu, ptxas -v / speed, occupancy [green href=#lab-profile]
+  note: 40 registers, 80% occupancy, L2 hit 75%
+| src   | build | run  |
+| trace | san   | gdb  |
+| prof  | .     | .    |
+src -> build
+build -> run
+run -> trace
+run -> san
+run -> gdb
+run -> prof
+</script>
+</doc-flow>
+</div>
+
+<div class="example" data-label="Running example (page 00)">
+<p>Llama-3.1-8B-shaped layer, fp16, 32 query heads, 8 KV heads, head size 128, BLOCK_SIZE 16. One sequence of 37 tokens, block table [7, 2, 9], 16 cache blocks in the demo. Pattern data: q = 0.5 / 0.25, keys peaking at token 20 for KV head 1, v[t][d] = t / 32 + d / 256, NaN in unused slots. The two programs share it through <a href="code/running_example.h"><code>running_example.h</code></a>, which also computes a double-precision reference.</p>
+</div>
+
+<h2 id="lab-build">Build</h2>
+<p class="lead">One <code>make</code> builds the three programs for the GPU you name in <code>ARCH</code>. <code>-lineinfo</code> keeps source-line information in the binary without slowing it down, so the sanitizer and the profiler can point at lines.</p>
+<div class="cu-out">$ cd codedocs/cuda-tutorial/code
+$ nvidia-smi --query-gpu=name,compute_cap --format=csv     <span class="dim"># → NVIDIA GeForce RTX 5070 Ti Laptop GPU, 12.0</span>
+$ make ARCH=sm_120          <span class="dim"># sm_80 A100, sm_89 RTX 40xx, sm_90 H100</span>
+/usr/local/cuda/bin/nvcc -O2 -lineinfo -arch=sm_120 -o cuda_basics cuda_basics.cu
+/usr/local/cuda/bin/nvcc -O2 -lineinfo -arch=sm_120 -o paged_attention_demo paged_attention_demo.cu
+/usr/local/cuda/bin/nvcc -O2 -lineinfo -arch=sm_120 -std=c++17 -Ioriginal-2024/harness/shim -o run_original original-2024/harness/run_original.cu
+$ make debug               <span class="dim"># -G -g builds for cuda-gdb: device code unoptimized</span></div>
+<p>The first run of each program uses the running example (37 tokens, blocks [7, 2, 9]) and prints head 5's output row, <code>0.604980 0.608887 …</code>.</p>
+<table class="cu-t">
+<tr><th>Program</th><th>What it is</th><th class="n">build time here</th></tr>
+<tr><td><code>paged_attention_demo</code></td><td>The tutorial's simplified copy of the kernel (~300 lines of kernel code): same layout, same thread mapping, v1 and v2 + reduce, fp16 only. Adds <code>--trace</code>, <code>--scalar-loads</code>, <code>--no-nan-guard</code>, <code>--bad-block-id</code>.</td><td class="n">6 s</td></tr>
+<tr><td><code>run_original</code></td><td>The 2024 <code>attention_kernels.cu</code>, unmodified, <code>#include</code>d by a harness that calls its host functions <code>paged_attention_v1()</code> / <code>paged_attention_v2()</code> through a 3-header torch shim (<a href="code/original-2024/README.md">README</a>).</td><td class="n">14 s</td></tr>
+<tr><td><code>cuda_basics</code></td><td>Seven tiny kernels for <a href="01-cuda-basics.html">page 01</a>: ids, props, copy, shuffle, smem, race, bank.</td><td class="n">3 s</td></tr>
+</table>
+
+<h2 id="lab-original">Run both kernels and check them</h2>
+<p class="lead">Both programs build the same paged cache, run the kernel, copy the output back and compare all 4,096 output values (32 heads × 128) with plain attention computed in double precision on the CPU. They agree with each other bit for bit and with the reference to 6.6 × 10⁻⁴, about one fp16 rounding step.</p>
+<!--gen:run-demo--><div class="cu-out">$ ./paged_attention_demo
+demo kernel: v1, num_seqs=1 num_heads=32 num_kv_heads=8 head_size=128 block_size=16 seq_len=37, pattern data
+grid (32, 1, 1), block 128 threads; block_table[0] = [7, 2, 9]
+out[seq 0][head 5][0:8] = 0.604980 0.608887 0.612793 0.616699 0.620605 0.624512 0.628418 0.632324
+ref[seq 0][head 5][0:8] = 0.605051 0.608957 0.612863 0.616769 0.620676 0.624582 0.628488 0.632394
+max |out - ref| over 4096 values = 0.00066  -&gt;  PASS</div><!--/gen:run-demo-->
+<!--gen:run-orig--><div class="cu-out">$ ./run_original
+original 2024 kernel (vLLM 7f5edb5900): paged_attention_v1, num_seqs=1 num_heads=32 num_kv_heads=8 head_size=128 block_size=16 seq_len=37 pattern data
+block_table[0] = [7, 2, 9]
+vLLM 2024 heuristic (paged_attn.py) would pick v1
+v1: grid (32, 1, 1), block 128 threads
+out[seq 0][head 5][0:8] = 0.604980 0.608887 0.612793 0.616699 0.620605 0.624512 0.628418 0.632324
+ref[seq 0][head 5][0:8] = 0.605051 0.608957 0.612863 0.616769 0.620676 0.624582 0.628488 0.632394
+max |out - ref| over 4096 values = 0.00066  -&gt;  PASS</div><!--/gen:run-orig-->
+<p>The second program is the real thing: <code>paged_attention_v1()</code> at line 808 of the 2024 file picks the template for fp16 / block size 16 / head size 128, sets the dynamic shared memory and launches <code>paged_attention_v1_kernel</code> with grid (32, 1, 1) and 128 threads, exactly as vLLM did (<a href="05-end-to-end.html#e2e-cpp">page 05</a>). No compatibility patch was needed for sm_120. With a longer context the same request switches to v2, like vLLM's heuristic:</p>
+<!--gen:run-orig-v2--><div class="cu-out">$ ./run_original --seq-len 1000
+original 2024 kernel (vLLM 7f5edb5900): paged_attention_v2, num_seqs=1 num_heads=32 num_kv_heads=8 head_size=128 block_size=16 seq_len=1000 pattern data
+block_table[0] = [7, 2, 9, 10, 1, 6, 26, 16, ...]
+vLLM 2024 heuristic (paged_attn.py) would pick v2
+v2: grid (32, 1, 2) + reduce grid (32, 1)
+out[seq 0][head 5][0:8] = 0.943848 0.947754 0.951660 0.955566 0.959473 0.963379 0.967285 0.971191
+ref[seq 0][head 5][0:8] = 0.944185 0.948092 0.951998 0.955904 0.959810 0.963717 0.967623 0.971529
+max |out - ref| over 4096 values = 0.00118  -&gt;  PASS</div><!--/gen:run-orig-v2-->
+<p>The output changes because the sequence is different (1,000 tokens, values wrap every 64 tokens), not because v2 computes differently; <code>--force-v 2</code> on 37 tokens prints the v1 numbers.</p>
+
+<h2 id="lab-printf">Watch one thread with printf</h2>
+<p class="lead">Device code can call <code>printf</code>. The demo guards every call with <code>TR(condition, …)</code>, which prints only from thread block (5,0,0) when you pass <code>--trace</code> and only from the threads the condition names: 40 and 41 for the key, lane 0 of each warp for the maxima, thread 0 for the softmax, lanes 8 and 9 for the LV sums.</p>
+<!--gen:run-demo-trace--><div class="cu-out">$ ./paged_attention_demo --trace
+demo kernel: v1, num_seqs=1 num_heads=32 num_kv_heads=8 head_size=128 block_size=16 seq_len=37, pattern data
+grid (32, 1, 1), block 128 threads; block_table[0] = [7, 2, 9]
+[setup] head 5 -&gt; kv_head 1 | THREAD_GROUP_SIZE=2 VEC_SIZE=4 NUM_VECS_PER_THREAD=16 x=8 NUM_WARPS=4
+[max] warp 3: qk_max after the in-warp shuffle = -3.40282e+38
+[max] warp 0: qk_max after the in-warp shuffle = 1.45841
+[max] warp 2: qk_max after the in-warp shuffle = 0.53033
+[Q] thread 41 (warp 1, lane 9, thread group 20, offset 1) uses row q_vecs[1][*]: q_vecs[1][0] = q[4..7] = (0.2500 0.2500 0.2500 0.2500), loaded by thread 1
+[K] thread 40: block_idx 1 -&gt; physical block 2 (block_table[1]), slot 4, token 20, k_ptr = k_cache + 34848
+[K] thread 41: block_idx 1 -&gt; physical block 2 (block_table[1]), slot 4, token 20, k_ptr = k_cache + 34848
+[K] thread 40 j= 0 vec_idx= 0 offset1= 0 offset2=0 -&gt; element 34848 (byte 69696) = k[20][0..3] = (0.5000 ...)  partial=1.0000
+[K] thread 41 j= 0 vec_idx= 1 offset1= 0 offset2=4 -&gt; element 34852 (byte 69704) = k[20][4..7] = (0.5000 ...)  partial=0.5000
+[K] thread 40 j= 1 vec_idx= 2 offset1= 1 offset2=0 -&gt; element 34976 (byte 69952) = k[20][8..11] = (0.5000 ...)  partial=2.0000
+[K] thread 41 j= 1 vec_idx= 3 offset1= 1 offset2=4 -&gt; element 34980 (byte 69960) = k[20][12..15] = (0.5000 ...)  partial=1.0000
+[K] thread 40 j=15 vec_idx=30 offset1=15 offset2=0 -&gt; element 36768 (byte 73536) = k[20][120..123] = (0.5000 ...)  partial=16.0000
+[K] thread 41 j=15 vec_idx=31 offset1=15 offset2=4 -&gt; element 36772 (byte 73544) = k[20][124..127] = (0.5000 ...)  partial=8.0000
+[QK] thread 40: own partial 16.0000, after shuffle-xor sum 24.0000, times scale 0.08838835 -&gt; qk = 2.121320
+[QK] thread 41: own partial 8.0000, after shuffle-xor sum 24.0000, times scale 0.08838835 -&gt; qk = 2.121320
+[max] warp 1: qk_max after the in-warp shuffle = 2.12132
+[softmax] qk_max = 2.121320  exp_sum = 13.895473  inv_sum = 0.071966
+[LV] thread 104 (warp 3): row 4 summed over this warp's tokens = 0.000000
+[LV] thread 105 (warp 3): row 4 summed over this warp's tokens = 0.000000
+[LV] thread 72 (warp 2): row 4 summed over this warp's tokens = 0.061234
+[LV] thread 73 (warp 2): row 4 summed over this warp's tokens = 0.061234
+[LV] thread 41: block_idx 1 (physical 2), tokens 24..31, row 4: element 34888, p = (0.0424 0.0371 ... 0.0167), v = (0.7656 0.7969 ... 0.9844), dot = 0.190369
+[softmax] p[0] = 0.008627  p[16] = 0.042345  p[20] = 0.071966  p[36] = 0.008627
+[LV] thread 40 (warp 1): row 4 summed over this warp's tokens = 0.471741
+[LV] thread 41 (warp 1): row 4 summed over this warp's tokens = 0.471741
+[LV] thread 8 (warp 0): row 4 summed over this warp's tokens = 0.087749
+[LV] thread 9 (warp 0): row 4 summed over this warp's tokens = 0.087749
+[out] thread 8 (warp 0) writes out[4] = 0.620724 (all warps added)
+out[seq 0][head 5][0:8] = 0.604980 0.608887 0.612793 0.616699 0.620605 0.624512 0.628418 0.632324
+ref[seq 0][head 5][0:8] = 0.605051 0.608957 0.612863 0.616769 0.620676 0.624582 0.628488 0.632394
+max |out - ref| over 4096 values = 0.00066  -&gt;  PASS</div><!--/gen:run-demo-trace-->
+<p>How to read it, against <a href="02-paged-attention-kernel.html">page 02</a>:</p>
+<ul>
+<li><b>Order is not program order.</b> Warps run independently, and the printf buffer is flushed when the kernel ends, so warp 3's max (−3.40282e+38: it had no block) appears before the query line of warp 1. Within one thread the order is kept.</li>
+<li><b>[K]</b> lines show the address arithmetic of <a href="02-paged-attention-kernel.html#pk-key">§5</a>: <code>k_ptr = k_cache + 34848</code>, then +128 elements per step; thread 40 reads offset2 0, thread 41 offset2 4.</li>
+<li><b>[QK]</b>: 16 + 8 = 24 after the shuffle, × 0.08838835 = 2.121320.</li>
+<li><b>[max]</b> and <b>[softmax]</b>: the warp maxima 1.45841 / 2.12132 / 0.53033 / −FLT_MAX, then qk_max 2.121320, exp_sum 13.895473.</li>
+<li><b>[LV]</b>: thread 41's first 8-token dot product 0.190369, the per-warp row-4 sums, and <b>[out]</b> 0.620724 → written as fp16 0.620605 (out[4] in the last lines).</li>
+</ul>
+<doc-note tone="info"><b>printf costs registers.</b> With the <code>printf</code> calls compiled in, the demo kernel needs a 96-byte stack; <code>nvcc -DDEMO_TRACE=0</code> removes them. Use <code>printf</code> on small launches only: each call goes through a 1 MiB buffer by default (<code>cudaDeviceSetLimit(cudaLimitPrintfFifoSize, …)</code> raises it).</doc-note>
+
+<h3 id="lab-dump">Print every number: <code>--dump</code></h3>
+<p><code>--trace</code> prints a few values per step. <code>--dump</code> prints all of them for head 5 (or <code>--head N</code>): the inputs as the kernel sees them, all 48 scores, the 37 exponentials and weights, and every output row next to the CPU reference. <code>make dump</code> builds both programs and runs the demo and <code>./run_original --dump</code>, so you can check that they agree on all 4,096 outputs. These are the numbers in the tables of <a href="05-end-to-end.html#e2e-data">page 05</a> and <a href="07-demo-code-walk.html#dw-data">page 07</a>.</p>
+<div class="cu-out">$ ./paged_attention_demo --dump | grep -E '^\[dump\] (kv_head 1 token 20 |(qk|exp|p) 20 |qk_max|exp_sum|inv_sum)'
+[dump] kv_head 1 token 20 block 2 slot 4 k_elem 34848 v_elem 34820
+[dump] qk 20 2.1213202
+[dump] qk_max 2.1213202
+[dump] exp 20 1.0000000
+[dump] exp_sum 13.8954735
+[dump] p 20 0.0719659 fp16 0.0719604
+[dump] inv_sum 0.0719659 sum_p 0.9999998 sum_p_fp16 1.0000153
+$ diff &lt;(./paged_attention_demo --dump | grep 'out head') &lt;(./run_original --dump | grep 'out head') &amp;&amp; echo same
+same</div>
+
+<h2 id="lab-sanitizer">Catch bugs with compute-sanitizer</h2>
+<p class="lead">compute-sanitizer runs the program with instrumented memory accesses. <b>memcheck</b> reports every out-of-bounds or misaligned global access with the thread, the block and the source line; <b>racecheck</b> reports shared-memory hazards between threads that no barrier orders. Both kernels are clean; two planted bugs show what a report looks like.</p>
+<div class="cu-out">$ compute-sanitizer --tool memcheck ./paged_attention_demo     <span class="dim"># same for ./run_original</span>
+…
+========= ERROR SUMMARY: 0 errors
+$ compute-sanitizer --tool racecheck ./paged_attention_demo
+…
+========= RACECHECK SUMMARY: 0 hazards displayed (0 errors, 0 warnings)</div>
+<p><b>Bug 1: a corrupt block table.</b> <code>--bad-block-id 100000</code> replaces block 9 with block 100,000, far past the 16 allocated blocks, the kind of bug a wrong block table causes in a real server:</p>
+<!--gen:run-memcheck-bad--><div class="cu-out">$ /usr/local/cuda/bin/compute-sanitizer --tool memcheck --print-limit 2 ./paged_attention_demo --bad-block-id 100000
+========= COMPUTE-SANITIZER
+demo kernel: v1, num_seqs=1 num_heads=32 num_kv_heads=8 head_size=128 block_size=16 seq_len=37, pattern data
+grid (32, 1, 1), block 128 threads; block_table[0] = [7, 2, 100000]
+========= Invalid __global__ read of size 8 bytes
+=========     at HVec&lt;T1&gt; load&lt;(int)4, (bool)1&gt;(const __half *)+0xf50 in paged_attention_demo.cu:36
+=========     by thread (64,0,0) in block (0,0,0)
+=========     Access to 0x7d0302000 is out of bounds
+=========     and is 3274708416 bytes after the nearest allocation at 0x70d000a00 of size 65 bytes
+=========         Device Frame: void paged_attention_demo_kernel&lt;(int)128, (int)16, (int)128, (int)0, (bool)1&gt;(float *, float *, __half *, const __half *, const __half  …
+=========     Saved host backtrace up to driver entry point at kernel launch time
+=========         Host Frame: void launch&lt;128, 16, true&gt;(ex::Example const&amp;, Dev const&amp;, bool, bool, Trace) [0x10c62] in paged_attention_demo
+=========         Host Frame: main [0xa864] in paged_attention_demo
+========= 
+========= Invalid __global__ read of size 8 bytes
+=========     at HVec&lt;T1&gt; load&lt;(int)4, (bool)1&gt;(const __half *)+0xf50 in paged_attention_demo.cu:36
+=========     by thread (65,0,0) in block (0,0,0)
+=========     Access to 0x7d0302008 is out of bounds
+=========     and is 3274708424 bytes after the nearest allocation at 0x70d000a00 of size 65 bytes
+=========         Device Frame: void paged_attention_demo_kernel&lt;(int)128, (int)16, (int)128, (int)0, (bool)1&gt;(float *, float *, __half *, const __half *, const __half  …
+=========     Saved host backtrace up to driver entry point at kernel launch time
+=========         Host Frame: void launch&lt;128, 16, true&gt;(ex::Example const&amp;, Dev const&amp;, bool, bool, Trace) [0x10c62] in paged_attention_demo
+=========         Host Frame: main [0xa864] in paged_attention_demo
+========= 
+CUDA error unknown error at paged_attention_demo.cu:499
+========= Target application returned an error
+========= ERROR SUMMARY: 1025 errors
+========= ERROR SUMMARY: 1023 errors were not printed. Use --print-limit option to adjust the number of printed errors</div><!--/gen:run-memcheck-bad-->
+<p>Thread 64 is lane 0 of warp 2, the warp that takes logical block 2 (<a href="02-paged-attention-kernel.html#pk-key">page 02 §5</a>); the failing line is the 8-byte key load. Without the sanitizer the program dies with "an illegal memory access was encountered" and no location (the <a href="https://github.com/vllm-project/vllm/tree/6d779a4ff1f8d1e5dd4c7990bb8c314f40b9cba5/.agents/skills">vLLM debug-ima skill</a> describes the same hunt on a full server).</p>
+<p><b>Bug 2: a missing <code>__syncthreads()</code>.</b> <code>cuda_basics race</code> lets warp 0 read the four warp sums before warps 1–3 have written them:</p>
+<!--gen:run-racecheck-race--><div class="cu-out">$ /usr/local/cuda/bin/compute-sanitizer --tool racecheck ./cuda_basics race
+========= COMPUTE-SANITIZER
+========= Error: Race reported between Write access at void block_sum&lt;(bool)0&gt;(const float *, float *)+0x170 in cuda_basics.cu:63
+=========     and Read access at void block_sum&lt;(bool)0&gt;(const float *, float *)+0x190 in cuda_basics.cu:65 [12 hazards]
+========= 
+sum of 128 ones = 96 (without __syncthreads)
+========= RACECHECK SUMMARY: 1 hazard displayed (1 error, 0 warnings)</div><!--/gen:run-racecheck-race-->
+<p>The sum is right on this run, by luck of timing; racecheck still finds the hazard between the write at line 63 and the read at line 65. The 2024 kernel's barriers at lines 320, 449, 467 and 480 prevent exactly this.</p>
+
+<h2 id="lab-gdb">Stop inside the kernel with cuda-gdb <span class="eli5-tag">ELI5</span></h2>
+<p class="lead">cuda-gdb is gdb with GPU threads. A breakpoint in device code stops the whole GPU; you then choose which of the 4,096 threads to look at with <code>cuda block (5,0,0) thread (41,0,0)</code> and print its variables. Build with <code>make debug</code> (<code>-G</code>: device code unoptimized) so every variable exists.</p>
+<details class="eli5"><summary>Like pausing a stadium wave and asking one spectator what they are holding</summary><p>A breakpoint freezes all 4,096 threads at once, wherever each one is. You then walk up to one seat (block 5, thread 41) and ask what is in its hands (its registers). Its neighbours may be at a different line: some already sat down (finished a loop), some are still standing.</p><p>Where the picture stops: the GPU stops whole warps, and the 32 threads of a warp are at the same instruction unless the code diverged.</p></details>
+<doc-anim id="lab-gdbanim" caption="The non-interactive cuda-gdb session on the original kernel, message by message. Step with › .">
+<doc-seq>
+<script type="text/plain">
+participants: you "script" gdb "cuda-gdb" host "CPU" gpu "GPU"
+you -> gdb : run
+gdb -> host : start process
+host -> gpu : launch v1 kernel (32 x 128)
+gpu --> gdb : stop at kernel entry
+you -> gdb : break …:297 if block 5, thread 41
+you -> gdb : continue
+gpu --> gdb : thread 41 of (5,0,0) at line 297
+you -> gdb : print qk, print/x k_vecs[0]
+gdb --> you : 2.12132025, {0x38003800, …}
+</script>
+</doc-seq>
+<script type="text/plain">
+step The batch file starts the program under cuda-gdb.
+  msg 1
+step The harness launches paged_attention_v1_kernel: 32 thread blocks of 128 threads.
+  msg 3
+step With break_on_launch, the GPU stops at the kernel's first line, so its code is now loaded.
+  msg 4
+step Now a conditional breakpoint on line 297 can be set: only thread 41 of thread block 5 triggers it.
+  msg 5
+step Continue: the GPU runs until that one thread reaches line 297, then everything stops.
+  msg 7
+step Print the thread's variables: its score and its first key vec, in raw fp16 bits.
+  msg 9
+</script>
+</doc-anim>
+<p>The command file for the original kernel (<a href="code/debug/gdb-orig.cmd"><code>debug/gdb-orig.cmd</code></a>). Device breakpoints can only be set once the kernel's code is loaded, so it stops at the first kernel launch, sets conditional breakpoints, and continues:</p>
+<doc-code title="code/debug/gdb-orig.cmd" lang="text">
+<script type="text/plain">
+set pagination off
+set cuda break_on_launch application
+run
+break attention_kernels.cu:297 if blockIdx.x == 5 && threadIdx.x == 41
+set cuda break_on_launch none
+continue
+cuda kernel block thread
+print token_idx
+print physical_block_number
+print physical_block_offset
+print qk
+print/x k_vecs[0]
+print/x k_vecs[15]
+print/x q_vecs[thread_group_offset][0]
+print kv_head_idx
+print VEC_SIZE
+print NUM_VECS_PER_THREAD
+print x
+break attention_kernels.cu:484 if blockIdx.x == 5 && threadIdx.x == 8
+continue
+print accs
+print qk_max
+print exp_sum
+print logits[20]
+delete
+continue
+</script>
+</doc-code>
+<div class="cu-out">$ make debug &amp;&amp; cuda-gdb -batch -x debug/gdb-orig.cmd ./run_original_dbg</div>
+<!--gen:run-cuda-gdb-orig--><div class="cu-out">$ /usr/local/cuda/bin/cuda-gdb -batch -x gdb-orig.cmd ./run_original_dbg
+[Switching focus to CUDA kernel 0, grid 1, block (0,0,0), thread (0,0,0), device 0, sm 0, warp 0, lane 0]
+CUDA thread hit application kernel entry function breakpoint, vllm::paged_attention_v1_kernel&lt;unsigned short, unsigned short, 128, 16, 128, (vllm::Fp8KVCacheDataType)0, …
+521	      /* exp_sums */ nullptr, /* max_logits */ nullptr, out, q, k_cache,
+Breakpoint 1 at 0x4d30: attention_kernels.cu:297. (18 locations)
+[Switching focus to CUDA kernel 0, grid 1, block (5,0,0), thread (41,0,0), device 0, sm 21, warp 1, lane 9]
+CUDA thread hit Breakpoint 1.18, vllm::paged_attention_kernel&lt;unsigned short, unsigned short, 128, 16, 128, (vllm::Fp8KVCacheDataType)0, false, 0&gt; (exp_sums=0x0 &lt;vllm:: …
+297	      qk += (alibi_slope != 0) ? alibi_slope * (token_idx - seq_len + 1) : 0;
+kernel 0, block (5,0,0), thread (41,0,0)
+$1 = 20
+$2 = 2
+$3 = 4
+$4 = 2.12132025
+$5 = {x = 0x38003800, y = 0x38003800}
+$6 = {x = 0x38003800, y = 0x38003800}
+$7 = {x = 0x34003400, y = 0x34003400}
+$8 = 1
+$9 = 4
+$10 = 16
+$11 = 8
+Breakpoint 2 at 0xbd70: attention_kernels.cu:484. (20 locations)
+[Switching focus to CUDA kernel 0, grid 1, block (5,0,0), thread (8,0,0), device 0, sm 21, warp 0, lane 8]
+CUDA thread hit Breakpoint 2.20, vllm::paged_attention_kernel&lt;unsigned short, unsigned short, 128, 16, 128, (vllm::Fp8KVCacheDataType)0, false, 0&gt; (exp_sums=0x0 &lt;vllm:: …
+484	  if (warp_idx == 0) {
+$12 = {0.620662689, 0.682987213, 0.745536804, 0.808135986, 0.870491028, 0.933197021, 0.995544434, 1.05818176}
+$13 = 2.12132025
+$14 = 13.8954735
+$15 = 0.513427734
+original 2024 kernel (vLLM 7f5edb5900): paged_attention_v1, num_seqs=1 num_heads=32 num_kv_heads=8 head_size=128 block_size=16 seq_len=37 pattern data
+block_table[0] = [7, 2, 9]
+vLLM 2024 heuristic (paged_attn.py) would pick v1
+v1: grid (32, 1, 1), block 128 threads
+out[seq 0][head 5][0:8] = 0.604980 0.609375 0.612793 0.616699 0.620605 0.624512 0.628418 0.632324
+ref[seq 0][head 5][0:8] = 0.605051 0.608957 0.612863 0.616769 0.620676 0.624582 0.628488 0.632394
+max |out - ref| over 4096 values = 0.000977  -&gt;  PASS</div><!--/gen:run-cuda-gdb-orig-->
+<ul>
+<li><code>$1</code>–<code>$4</code>: thread 41 is on token 20, physical block 2, slot 4, and its <code>qk</code> is 2.12132025.</li>
+<li><code>$5</code>–<code>$7</code>: the kernel stores fp16 as <code>uint16_t</code>, so gdb shows raw bits: <code>0x3800</code> is 0.5 (key), <code>0x3400</code> is 0.25 (thread 41's query row).</li>
+<li><code>$12</code>: thread 8's <code>accs</code> after the reductions, rows 4, 20, …, 116: 0.6207, 0.6830, … (each 16 rows adds 16 / 256 = 0.0625).</li>
+<li><code>$15</code>: <code>logits[20]</code> is no longer 0.071966: the same shared memory now holds <code>out_smem</code>, the cross-warp partial sums (<a href="02-paged-attention-kernel.html#pk-lv">page 02 §9</a>).</li>
+<li>The output differs from the <code>-O2</code> build in one value (0.609375 vs 0.608887): <code>-G</code> turns off optimizations such as fused multiply-adds, which changes rounding.</li>
+</ul>
+<details class="quiz"><summary>The demo's gdb run shows <code>red_smem = {0, 0, 0, -3.40282347e+38, …}</code> while thread 41 is still in the QK loop. Why is only entry 3 set?</summary><p>Warp 3 had no block to process, skipped the loop, did its in-warp max (still −FLT_MAX) and wrote <code>red_smem[3]</code>; it now waits at the <code>__syncthreads()</code> at line 320. <code>info cuda warps</code> in the same session shows warp 3 at a different program counter from warps 0–2 (<a href="code/debug/gdb-demo.cmd">gdb-demo.cmd</a>).</p></details>
+
+<h2 id="lab-profile">Measure: registers, shared memory, Nsight Compute</h2>
+<p class="lead">The compiler reports each kernel's registers and shared memory; Nsight Compute (<code>ncu</code>) replays a kernel with hardware counters and reports how busy memory and SMs were, the occupancy and the cache hit rates. On this WSL2 machine the counters were available; on some systems they need administrator rights (<code>ERR_NVGPUCTRPERM</code>).</p>
+<p>The running example itself (37 tokens, 32 thread blocks, ~10 µs per call) is too small to profile usefully, so the profile below uses the same layer shape with 64 sequences × 2,048 tokens.</p>
+<!--gen:run-cuobjdump--><div class="cu-out">$ cuobjdump -res-usage run_original | grep -A1 paged_attention_v1_kernelIttLi128ELi16
+ Function _ZN4vllm25paged_attention_v1_kernelIttLi128ELi16ELi128ELNS_18Fp8KVCacheDataTypeE0ELb0EEEvPT_PKS2_PKT0_S8_ifPKiSA_iPKfiiiffiiiii:
+  REG:40 STACK:0 SHARED:1312 LOCAL:0 CONSTANT[0]:1008 TEXTURE:0 SURFACE:0 SAMPLER:0</div><!--/gen:run-cuobjdump-->
+<!--gen:run-ptxas--><div class="cu-out">$ make ptxas   # nvcc -O2 -lineinfo -arch=sm_120 -Xptxas -v …, v1 kernel for head 128 / block 16 shown
+ptxas info    : Compiling entry function '_Z27paged_attention_demo_kernelILi128ELi16ELi128ELi0ELb1EEvPfS0_P6__halfPKS1_S4_S4_ifPKiS6_iiiib5Trace' for 'sm_120'
+ptxas info    : Used 56 registers, used 1 barriers, 96 bytes cumulative stack size, 288 bytes smem</div><!--/gen:run-ptxas-->
+<p>SHARED 1,312 = 288 bytes of static shared memory (<code>q_vecs</code> 256 + <code>red_smem</code> 32) + 1 KiB the driver reserves per block. The dynamic <code>logits</code> buffer is added at launch.</p>
+<!--gen:run-ncu-orig-excerpt--><div class="cu-out">$ ncu --section SpeedOfLight --section Occupancy --section LaunchStats --section MemoryWorkloadAnalysis -k regex:paged_attention_v1_kernel ./run_original --random --num …
+  void paged_attention_v1_kernel&lt;unsigned short, unsigned short, 128, 16, 128, 0, 0&gt;… (32, 64, 1)x(128, 1, 1), Context 1, Stream 7, Device 0, CC 12.
+    Memory Throughput                 %        89.17
+    DRAM Throughput                   %        68.59
+    Duration                         ms         2.32
+    L2 Cache Throughput               %        89.47
+    Compute (SM) Throughput           %        27.48
+    L1/TEX Hit Rate                                   %         2.60
+    L2 Hit Rate                                       %        75.01
+    Grid Size                                                   2048
+    Registers Per Thread             register/thread              40
+    Dynamic Shared Memory Per Block      Kbyte/block            8.19
+    Static Shared Memory Per Block        byte/block             288
+    Waves Per SM                                                4.45
+    Block Limit Registers                 block           12
+    Block Limit Shared Mem                block           10
+    Theoretical Occupancy                     %        83.33
+    Achieved Occupancy                        %        79.77</div><!--/gen:run-ncu-orig-excerpt-->
+<ul>
+<li><b>Memory Throughput 89%, DRAM 69%, Compute 27%</b>: memory-bound, as expected (<a href="03-performance.html#perf-bound">page 03</a>).</li>
+<li><b>L2 Hit Rate 75%</b>: 4 query heads read each KV head, so 3 of 4 reads hit L2.</li>
+<li><b>Occupancy</b>: shared memory (8 KiB of logits for 2,048 tokens) limits it to 10 blocks per SM, 83% theoretical, 80% achieved.</li>
+<li><b>Duration 2.32 ms</b> vs 1.05 ms in the timed run: ncu locks the clocks at base speed (950 MHz here) for repeatable counters. Compare ratios, not absolute times. It also flushes the caches before each profiled kernel (<code>--cache-control all</code>), so it measures a cold L2; add <code>--cache-control none</code> to profile a warm repeat (<a href="03-performance.html#perf-l2">page 03</a>).</li>
+</ul>
+
+<h2 id="lab-experiments">Experiments to try, with the results here</h2>
+<p class="lead">Each row is one command on the demo or the original with 64 sequences × 2,048 tokens of random data (537 MB of K and V), 100 timed calls. Change one thing at a time and predict before you run.</p>
+<p>537 MB is 14 times the L2 cache, so these rows do not depend on whether L2 is flushed between calls (a later session measured <code>run_original</code> at 1,151.7 µs warm and 1,149.9 µs with <code>--cold</code>); the last two rows do.</p>
+<table class="cu-t">
+<tr><th>Experiment</th><th>Command</th><th class="n">Time</th><th>What it shows</th></tr>
+<tr><td>baseline (demo)</td><td><code>./paged_attention_demo --random --num-seqs 64 --seq-len 2048 --iters 100</code></td><td class="n">1,058 µs</td><td>507 GB/s</td></tr>
+<tr><td>original 2024 kernel</td><td><code>./run_original --random --num-seqs 64 --seq-len 2048 --iters 100</code></td><td class="n">1,051 µs</td><td>the demo is a faithful copy</td></tr>
+<tr><td>2-byte loads</td><td>add <code>--scalar-loads</code></td><td class="n">1,325 µs</td><td>vector loads matter (<a href="03-performance.html#perf-coalesce">page 03</a>)</td></tr>
+<tr><td>BLOCK_SIZE 8</td><td>add <code>--block-size 8</code></td><td class="n">1,255 µs</td><td>thread groups of 4, 4-byte key loads</td></tr>
+<tr><td>BLOCK_SIZE 32</td><td>add <code>--block-size 32</code></td><td class="n">1,230 µs</td><td>thread groups of 1, 16-byte key loads; fewer, larger blocks per warp</td></tr>
+<tr><td>head size 64</td><td>add <code>--head-size 64</code></td><td class="n">566 µs</td><td>half the bytes, half the time</td></tr>
+<tr><td>head size 256</td><td>add <code>--head-size 256</code></td><td class="n">2,412 µs</td><td>twice the bytes</td></tr>
+<tr><td>one long sequence, v1</td><td><code>./paged_attention_demo --random --seq-len 4096 --iters 200 --v1 [--cold]</code></td><td class="n">145.0 µs warm<br>286.6 µs cold</td><td>32 thread blocks for 46 SMs; its 16 MiB of K and V fit in L2, so the warm loop is twice as fast</td></tr>
+<tr><td>same, v2</td><td>… <code>--v2 [--cold]</code></td><td class="n">39.8 µs warm<br>63.9 µs cold</td><td>256 thread blocks: 3.6× faster warm, 4.5× cold</td></tr>
+<tr><td>no NaN guard</td><td><code>./paged_attention_demo --no-nan-guard</code></td><td class="n">–</td><td>out = nan … FAIL: 0 × NaN = NaN</td></tr>
+</table>
+<!--gen:run-demo-noguard--><div class="cu-out">$ ./paged_attention_demo --no-nan-guard
+demo kernel: v1, num_seqs=1 num_heads=32 num_kv_heads=8 head_size=128 block_size=16 seq_len=37, pattern data, NaN guard OFF
+grid (32, 1, 1), block 128 threads; block_table[0] = [7, 2, 9]
+out[seq 0][head 5][0:8] = nan nan nan nan nan nan nan nan
+ref[seq 0][head 5][0:8] = 0.605051 0.608957 0.612863 0.616769 0.620676 0.624582 0.628488 0.632394
+max |out - ref| over 4096 values = nan  -&gt;  FAIL</div><!--/gen:run-demo-noguard-->
+<div class="cu-try"><b>Warm vs cold L2.</b> Time v1 for one sequence at 8,192 and 16,384 tokens, with and without <code>--cold</code>: <code>./run_original --no-ref --seq-len 8192 --force-v 1 --iters 100 --cold</code>. Predict first: 8,192 tokens of K and V are 32 MiB, 16,384 are 64 MiB, the L2 holds 36 MiB. Here (median of 5 processes): 240.5 µs warm and 484.0 µs cold at 8,192; 963.2 and 962.5 µs at 16,384. The warm loop makes doubling the context look like 4× the time; cold it is 2×. Explained on <a href="03-performance.html#perf-l2">page 03</a>.</div>
+<div class="cu-try">Change <code>q_val</code> in <code>running_example.h</code> so head 5 attends to token 36 only, predict the output row, rebuild and compare. Or set <code>kNaN</code> to 0 and run <code>--no-nan-guard</code> again: why does the output become correct?</div>
+
+<h2 id="lab-v1v2">Reproduce the v1 vs v2 sweep</h2>
+<p class="lead">The sweep behind <a href="03-performance.html#perf-measure">page 03's chart</a> runs the original v1 and v2 kernels (<code>--force-v 1|2</code>) for 512 … 32,768 tokens and 1, 8, 64 sequences, and prints which version vLLM's 2024 heuristic would pick. Each cell is timed with a cold L2 (<code>--cold</code>: a 72 MiB buffer is read before every call) and warm. It takes about 72 seconds and needs ~2.5 GB of GPU memory.</p>
+<div class="cu-out">$ ./sweep_v1_v2.sh ./run_original | tee sweep.csv
+batch,seq_len,heuristic,v1_cold_us,v2_cold_us,cold_speedup,v1_warm_us,v2_warm_us,warm_speedup
+1,512,v1,40.90,44.64,0.92,20.48,22.27,0.92
+1,1024,v2,71.65,43.68,1.64,34.50,26.27,1.31
+1,2048,v2,137.15,42.66,3.21,65.02,28.38,2.29
+1,4096,v2,317.34,48.03,6.61,122.50,37.38,3.28
+1,8192,v2,527.65,73.89,7.14,240.10,64.48,3.72
+1,16384,v2,1050.98,129.79,8.10,1051.52,131.30,8.01
+1,32768,v2,fail,291.07,-,fail,290.85,-
+…
+64,8192,v1,10955.71,3924.06,2.79,10945.15,3907.23,2.80
+$ ncu -k regex:paged_attention --metrics gpu__time_duration.sum,launch__grid_size,launch__waves_per_multiprocessor,launch__occupancy_limit_shared_mem,sm__warps_active.avg.pct_of_peak_sustained_active,dram__throughput.avg.pct_of_peak_sustained_elapsed,lts__t_sector_hit_rate.pct ./run_original --no-ref --num-seqs 1 --seq-len 8192 --force-v 1</div>
+<p>Run it several times. Within one process the times are steady.</p>
+<p>Between processes they are not: this laptop GPU sets its own clocks (<code>nvidia-smi</code> showed SM clocks anywhere from 405 to 2,797 MHz and memory at 11,001 or 14,001 MHz across runs), and a process tends to land on one of a few speed levels: 64 × 2,048 v2 took 919, 1,105 or 1,444 µs in different runs. Page 03 uses the median of nine runs. Locking the clocks (<code>nvidia-smi -lgc</code>, administrator rights) would remove most of this. <code>fail</code> means v1's launch was refused: 32,768 tokens need 128 KiB of logits in one thread block, more than the 99 KiB allowed.</p>
+
+<h2 id="lab-glossary">Glossary</h2>
+<p class="lead">The tools and flags used in the lab.</p>
+<dl class="glossary">
+<dt>-lineinfo</dt><dd>nvcc flag: keep source-line tables in optimized code, for sanitizer and profiler reports.</dd>
+<dt>-G</dt><dd>nvcc flag: device debug info, device optimizations off. Needed to see every variable in cuda-gdb; changes timing and rounding.</dd>
+<dt>-Xptxas -v</dt><dd>Ask the device assembler to print registers, stack and shared memory per kernel.</dd>
+<dt>cuobjdump -res-usage</dt><dd>Print the same resource numbers from a finished binary.</dd>
+<dt>compute-sanitizer</dt><dd>CUDA's runtime checker: memcheck, racecheck, initcheck, synccheck.</dd>
+<dt>cuda-gdb</dt><dd>gdb for CUDA: breakpoints in kernels, <code>cuda block … thread …</code> to switch threads, <code>info cuda warps</code>.</dd>
+<dt>Nsight Compute (ncu)</dt><dd>Kernel profiler with hardware counters; replays each kernel several times ("passes").</dd>
+<dt>device printf</dt><dd><code>printf</code> inside a kernel; output appears when the kernel ends.</dd>
+</dl>
+
+<h2 id="lab-read">Read the code</h2>
+<p class="lead">The lab's files, in the order to read them.</p>
+<ol class="read-path">
+<li><a href="code/running_example.h">code/running_example.h</a> — the data, the cache layout and the CPU reference.</li>
+<li><a href="code/paged_attention_demo.cu">code/paged_attention_demo.cu</a> — the demo kernel with <code>TR(…)</code> traces and <code>--dump</code>, walked line by line on <a href="07-demo-code-walk.html">page 07</a>; compare with <code>csrc/attention/attention_kernels.cu:90-496</code>.</li>
+<li><a href="code/original-2024/harness/run_original.cu">code/original-2024/harness/run_original.cu</a> and <a href="code/original-2024/harness/shim/torch/all.h">shim/torch/all.h</a> — how the 2024 file runs without PyTorch.</li>
+<li><a href="code/debug/gdb-demo.cmd">code/debug/gdb-demo.cmd</a>, <a href="code/debug/gdb-orig.cmd">gdb-orig.cmd</a> — the cuda-gdb sessions.</li>
+<li><a href="code/sweep_v1_v2.sh">code/sweep_v1_v2.sh</a> — the v1/v2 sweep.</li>
+</ol>
+<nav class="chapters"><a href="03-performance.html">← 03 Performance</a><a href="05-end-to-end.html">05 End to end →</a></nav>
+
+<!-- cu:defs: shared hover cards for the CUDA tutorial; filled into span.tip[data-cu-s] by the script below. Edit in every page or re-run the injector. -->
+<div hidden id="cu-defs">
+<template data-cu-def="kernel"><h5>Kernel</h5><p>A C++ function marked <code>__global__</code> that runs on the GPU. The CPU launches it once; the GPU runs it in many threads at the same time, each thread with its own <code>threadIdx</code> and <code>blockIdx</code>.</p><p><b>Example:</b> <code>paged_attention_v1_kernel</code> runs in 32 × 128 = 4,096 threads for the running example.</p></template>
+<template data-cu-def="launch"><h5>Kernel launch</h5><p>The CPU asks the GPU to run a kernel: <code>kernel&lt;&lt;&lt;grid, block, shared_bytes, stream&gt;&gt;&gt;(args)</code>. The call queues the work and returns at once; it does not wait for the GPU.</p><p><b>Example:</b> <code>paged_attention_v1_kernel&lt;&lt;&lt;(32,1,1), 128, 1024, stream&gt;&gt;&gt;(…)</code>.</p></template>
+<template data-cu-def="grid"><h5>Grid</h5><p>All the thread blocks of one launch, numbered in up to three dimensions. Inside the kernel <code>gridDim</code> holds its size.</p><p><b>Example:</b> the 2024 kernel's grid is (num_heads, num_seqs, max_num_partitions) = (32, 1, 1): 32 thread blocks, one per query head.</p></template>
+<template data-cu-def="tblock"><h5>Thread block</h5><p>A group of up to 1,024 threads that runs on one SM, can share that SM's shared memory and can wait for each other with <code>__syncthreads()</code>. Not a KV-cache block: this tutorial says "thread block" for the GPU one and "block" for the cache one.</p><p><b>Example:</b> thread block (5,0,0) has 128 threads and computes head 5 of sequence 0.</p></template>
+<template data-cu-def="warp"><h5>Warp</h5><p>32 threads with consecutive <code>threadIdx.x</code> that the SM schedules together: one instruction is issued for all 32 at once. Warp w holds threads 32w … 32w + 31.</p><p><b>Example:</b> threads 32–63 are warp 1. In the QK loop warp 1 takes KV block index 1 (physical block 2, tokens 16–31).</p></template>
+<template data-cu-def="lane"><h5>Lane</h5><p>A thread's position inside its warp: <code>threadIdx.x % 32</code>, from 0 to 31. Warp shuffles name threads by lane.</p><p><b>Example:</b> thread 41 is lane 9 of warp 1.</p></template>
+<template data-cu-def="simt"><h5>SIMT</h5><p>Single instruction, multiple threads: the 32 lanes of a warp run the same instruction, each on its own registers. When an <code>if</code> splits a warp (divergence), the two sides run one after the other with the other lanes masked off.</p><p><b>Example:</b> in <code>if (thread_group_offset == 0) { logits[…] = qk; }</code> the 16 odd lanes of each warp wait while the 16 even lanes store.</p></template>
+<template data-cu-def="tid"><h5>threadIdx, blockIdx, blockDim, gridDim</h5><p>Built-in variables every thread can read: its index in the thread block, the thread block's index in the grid, and the two sizes. Each has <code>.x</code>, <code>.y</code>, <code>.z</code>.</p><p><b>Example:</b> for our thread, <code>threadIdx.x = 41</code>, <code>blockIdx = (5, 0, 0)</code>, <code>blockDim.x = 128</code>, <code>gridDim = (32, 1, 1)</code>.</p></template>
+<template data-cu-def="sm"><h5>SM (streaming multiprocessor)</h5><p>One of the GPU's processors. It holds registers, shared memory and L1 cache, and runs several thread blocks at once. A thread block never moves between SMs.</p><p><b>Example:</b> the RTX 5070 Ti Laptop GPU used here has 46 SMs (an H100 has 132), each with 64 Ki registers and 100 KiB of shared memory.</p></template>
+<template data-cu-def="gmem"><h5>Global memory</h5><p>The GPU's main memory (GDDR on this laptop, HBM on data-center GPUs). Every thread can read it; it outlives kernels; it is the slowest level. Reads go through the L2 cache in 32-byte sectors.</p><p><b>Example:</b> <code>q</code>, <code>k_cache</code>, <code>v_cache</code>, <code>block_tables</code> and <code>out</code> live here. This laptop GPU copies 450–600 GB/s, depending on its clock state.</p></template>
+<template data-cu-def="smem"><h5>Shared memory</h5><p>Fast on-chip memory of an SM, shared by the threads of one thread block and gone when the block ends. Declared <code>__shared__</code>; sized at compile time, or at launch for <code>extern __shared__</code> (dynamic) arrays.</p><p><b>Example:</b> thread block (5,0,0) keeps <code>q_vecs</code> (256 bytes), <code>red_smem</code> (32 bytes) and the dynamic <code>logits</code> / <code>out_smem</code> buffer (1,024 bytes) here.</p></template>
+<template data-cu-def="dsmem"><h5>Dynamic shared memory</h5><p>A shared array declared <code>extern __shared__ char shared_mem[];</code> whose size is the third launch argument, so one compiled kernel serves any sequence length.</p><p><b>Example:</b> v1 asks for max(48 × 4, 2 × 128 × 4) = 1,024 bytes for 37 tokens; for 8,192 tokens it would be 32,768 bytes.</p></template>
+<template data-cu-def="reg"><h5>Registers</h5><p>Each thread's private, fastest storage. Local variables and small fixed-size arrays live here when the compiler knows every index at compile time. Too many registers per thread means fewer warps fit on an SM.</p><p><b>Example:</b> <code>k_vecs[16]</code> and <code>accs[8]</code> are in registers; the 2024 kernel uses 40 registers per thread on sm_120.</p></template>
+<template data-cu-def="coalesce"><h5>Coalesced access</h5><p>When the 32 lanes of a warp read neighbouring addresses, the hardware merges them into a few 32-byte sectors. Scattered addresses need one sector each, so most fetched bytes are wasted.</p><p><b>Example:</b> in one key load step the 16 thread groups of warp 1 read 16 × 16 = 256 contiguous bytes: 8 sectors, no waste. The <code>copy</code> demo: coalesced reads run 4–5× faster than strided ones (602 vs 134 GB/s in one run, 461 vs 95 GB/s in a slower clock state).</p></template>
+<template data-cu-def="sector"><h5>Sector and transaction</h5><p>Global memory is read in 32-byte sectors (four per 128-byte cache line). A warp's load becomes as many sector requests as distinct sectors it touches.</p><p><b>Example:</b> 32 lanes × 8-byte <code>K_vec</code> loads = 256 bytes = 8 sectors when coalesced.</p></template>
+<template data-cu-def="vecload"><h5>Vectorized load</h5><p>One instruction that loads 8 or 16 bytes into a thread's registers, instead of one 2-byte value at a time. The address must be aligned to the load size.</p><p><b>Example:</b> <code>K_vec</code> is <code>uint2</code> (4 fp16 values, 8 bytes); <code>V_vec</code> is <code>uint4</code> (8 fp16 values, 16 bytes). Replacing them with 2-byte loads made the demo 25% slower (1,325 µs vs 1,058 µs).</p></template>
+<template data-cu-def="vectype"><h5>Vec type</h5><p>The kernel's name for a small fixed-size group of elements that are loaded and multiplied together. <code>Vec&lt;scalar_t, N&gt;::Type</code> maps to a CUDA vector type of the right size.</p><p><b>Example:</b> <code>Vec&lt;uint16_t, 4&gt;::Type</code> is <code>uint2</code>; <code>Vec&lt;uint16_t, 8&gt;::Type</code> is <code>uint4</code> (dtype_float16.cuh).</p></template>
+<template data-cu-def="bank"><h5>Bank conflict</h5><p>Shared memory is split into 32 banks of 4-byte words. If two lanes of a warp touch different words in the same bank, the accesses run one after the other.</p><p><b>Example:</b> the <code>bank</code> demo: stride 32 (all lanes in one bank) is about 14× slower than stride 1 (8.61 vs 0.61 ms; 15.93 vs 1.11 ms in a slower clock state).</p></template>
+<template data-cu-def="shfl"><h5>Warp shuffle</h5><p><code>__shfl_xor_sync(mask, v, m)</code> returns the value of <code>v</code> held by lane <code>lane ^ m</code>. Lanes swap registers directly, with no shared memory and no barrier. Repeating it with m = 16, 8, 4, 2, 1 adds (or maxes) across all 32 lanes.</p><p><b>Example:</b> thread 40 (partial 16) and thread 41 (partial 8) exchange with m = 1 and both get 24.</p></template>
+<template data-cu-def="sync"><h5>__syncthreads()</h5><p>A barrier for one thread block: no thread passes it until all threads of the block reach it, and their earlier shared-memory writes are then visible to all.</p><p><b>Example:</b> after the query copy, so no thread reads <code>q_vecs</code> before it is filled; the kernel body calls it at 6 places, two of them inside a loop.</p></template>
+<template data-cu-def="occ"><h5>Occupancy</h5><p>Active warps on an SM divided by the most it can hold (48 on sm_120). Registers per thread, shared memory per block and threads per block each cap it. More warps let the SM hide memory latency by switching between them.</p><p><b>Example:</b> the 2024 kernel on 64 sequences × 2,048 tokens: 40 registers × 128 threads lets 12 blocks fit by registers, 8 KiB of logits per block lets 10 fit by shared memory; Nsight Compute reports 83% theoretical and 80% achieved occupancy.</p></template>
+<template data-cu-def="tmpl"><h5>Template constants</h5><p>Template parameters such as <code>HEAD_SIZE</code> are fixed when the kernel is compiled. Loops over them unroll fully, arrays sized by them fit in registers, and divisions by them become shifts. The price: one compiled kernel per combination.</p><p><b>Example:</b> 8 head sizes × 3 block sizes × 2 sparsity flags × 3 cache types per dtype: the 2024 file compiled hundreds of kernels.</p></template>
+<template data-cu-def="unroll"><h5>#pragma unroll</h5><p>Asks the compiler to copy a loop's body once per iteration, so there is no loop counter and the array indices become constants (and the arrays can live in registers).</p><p><b>Example:</b> <code>for (int j = 0; j &lt; NUM_VECS_PER_THREAD; j++)</code> becomes 16 straight-line loads.</p></template>
+<template data-cu-def="restrict"><h5>__restrict__</h5><p>A promise that a pointer is the only way the function reaches that memory, so the compiler may keep values in registers and reorder loads.</p><p><b>Example:</b> <code>const cache_t* __restrict__ k_cache</code>.</p></template>
+<template data-cu-def="lb"><h5>__launch_bounds__</h5><p>An attribute that tells the compiler the most threads a kernel will be launched with (and optionally how many blocks should fit per SM), so it can budget registers. The 2024 kernel does not use it; the tutorial's demo kernel does.</p><p><b>Example:</b> <code>__global__ void __launch_bounds__(128) paged_attention_demo_kernel(…)</code>.</p></template>
+<template data-cu-def="fp16"><h5>fp16, bf16 and fp8</h5><p>fp16 and bf16 are 2-byte floats (bf16 has fp32's exponent range, fp16 more precision). fp8 (e4m3 or e5m2) is 1 byte. The 2024 kernel stores fp16 as <code>uint16_t</code>, bf16 as <code>__nv_bfloat16</code> and an fp8 cache as <code>uint8_t</code> with a scale.</p><p><b>Example:</b> 0.5 in fp16 is the bit pattern 0x3800; cuda-gdb shows <code>k_vecs[0] = {x = 0x38003800, …}</code>.</p></template>
+<template data-cu-def="half2"><h5>half2 math</h5><p>Two fp16 values packed in one 32-bit register; one instruction (<code>mul.f16x2</code>, <code>add.f16x2</code>, <code>fma.rn.f16x2</code>) works on both halves.</p><p><b>Example:</b> the LV dot product multiplies 8 probabilities by 8 values with 4 <code>mul.f16x2</code> and adds them with 3 <code>add.f16x2</code>.</p></template>
+<template data-cu-def="stream"><h5>CUDA stream</h5><p>A queue of GPU work. Launches on one stream run in order; the CPU only enqueues them and goes on.</p><p><b>Example:</b> the launcher launches on <code>at::cuda::getCurrentCUDAStream()</code>, PyTorch's current stream, so the kernel runs after the rotary and cache-write kernels queued before it.</p></template>
+<template data-cu-def="tg"><h5>Thread group</h5><p>The 2024 kernel's own unit (not a CUDA term): <code>THREAD_GROUP_SIZE = max(32 / BLOCK_SIZE, 1)</code> neighbouring threads that together compute one query–key dot product, so one warp covers one KV block per step.</p><p><b>Example:</b> BLOCK_SIZE 16 → groups of 2. Threads 40 and 41 form thread group 20 and handle token 20.</p></template>
+<template data-cu-def="kvblock"><h5>Block (KV cache)</h5><p>vLLM's unit of KV-cache memory: room for <code>BLOCK_SIZE</code> tokens of one layer, for all KV heads. A sequence's block table lists its blocks in order.</p><p><b>Example:</b> the running example's 37 tokens use blocks [7, 2, 9]; block 9 holds tokens 32–36 in slots 144–148.</p></template>
+<template data-cu-def="blocktable"><h5>Block table</h5><p>Per sequence, the list of physical block numbers in logical order: entry i holds tokens i × BLOCK_SIZE … i × BLOCK_SIZE + 15. The kernel gets one int32 row per sequence.</p><p><b>Example:</b> <code>block_tables = [[7, 2, 9]]</code>: token 20 is logical block 1 → physical block 2, slot 4.</p></template>
+<template data-cu-def="slot"><h5>Slot</h5><p>A token's place in the whole KV cache: <code>physical_block × BLOCK_SIZE + offset</code>. The cache-write kernel gets one slot per new token (<code>slot_mapping</code>).</p><p><b>Example:</b> the new decode token (position 36) goes to slot 9 × 16 + 4 = 148.</p></template>
+<template data-cu-def="partition"><h5>Partition (v2)</h5><p>In <code>paged_attention_v2</code>, a 512-token slice of one sequence. Each (head, sequence, partition) gets its own thread block; a second kernel merges the partitions.</p><p><b>Example:</b> 1,000 tokens → 2 partitions: tokens 0–511 and 512–999.</p></template>
+<template data-cu-def="async"><h5>Asynchronous launch</h5><p>A kernel launch returns to the CPU as soon as the work is queued. The CPU learns that the GPU finished only when it synchronizes (for example <code>cudaDeviceSynchronize()</code>, or a PyTorch copy to the CPU).</p><p><b>Example:</b> <code>ops.paged_attention_v1</code> returns in microseconds; the output is valid when a later kernel on the same stream reads it.</p></template>
+</div>
+<script>
+(function () {
+  var defs = {};
+  document.querySelectorAll('#cu-defs template[data-cu-def]').forEach(function (t) { defs[t.getAttribute('data-cu-def')] = t; });
+  document.querySelectorAll('span.tip[data-cu-s]').forEach(function (el) {
+    var t = el.querySelector(':scope > template'), d = defs[el.getAttribute('data-cu-s')];
+    if (t && d && !t.content.childNodes.length) t.content.appendChild(d.content.cloneNode(true));
+  });
+})();
+</script>
+<!-- /cu:defs -->
+</main>
+</body>
+</html>

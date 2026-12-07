@@ -3896,6 +3896,8 @@ kern -> pb : read K, V
 
 <p>In the paper's notation, key block <i>j</i> is <span class="tip" data-pa-s="Kj"><code>K_j</code><template></template></span> = <code>(k_(j−1)B+1, …, k_jB)</code>: B keys of width <span class="tip" data-pa-s="d">d<template></template></span>, a B × d matrix. <span class="tip" data-pa-s="Vj"><code>V_j</code><template></template></span> holds the same B tokens' values, B × <span class="tip" data-pa-s="dv">d_v<template></template></span>. Here B is the block size (<code>block_size</code>), as everywhere in the paper.</p>
 
+<p class="pt-go">The vLLM kernel that did this from 2023 to 2026, line by line and runnable, with one decode step's real addresses and values: <a href="../cuda-tutorial/02-paged-attention-kernel.html">CUDA tutorial, page 02</a>.</p>
+
 <p>For the query <span class="tip" data-pa-s="q"><i>q_i</i><template></template></span> (1 × d), block <i>j</i> contributes a row of scores <span class="tip" data-pa-s="Aij"><code>A_ij</code><template></template></span>, (1 × d)·(d × B) → 1 × B before the softmax. The output is the sum over blocks of <code>V_j · A_ijᵀ</code>; the paper writes vectors as columns, so in rows this is (1 × B)·(B × d_v) → 1 × d_v. Written by block or by token, it is the same sum; only the order in which memory is read changes.</p>
 
 <div class="example" data-label="Running example · request A after 10 tokens, block_size 4">
@@ -4194,6 +4196,8 @@ step Finished sequences give their blocks back; the next iteration can use them 
   <tr><td><b>Fused block copy</b></td><td>All <span class="tip" data-pa-s="cow">copy-on-write<template></template></span> copies of one iteration in one launch</td><td>Many small <code>cudaMemcpyAsync</code> calls would cost more than the copies</td></tr>
 </table>
 
+<p>The fused block read and attention is the kernel the <a href="../cuda-tutorial/index.html">CUDA tutorial</a> walks line by line (one warp per block: <a href="../cuda-tutorial/02-paged-attention-kernel.html#pk-key">page 02</a>; its speed and its v1 / v2 variants measured: <a href="../cuda-tutorial/03-performance.html">page 03</a>). The fused block write is <code>reshape_and_cache</code> (<a href="../cuda-tutorial/05-end-to-end.html#e2e-write">page 05</a>).</p>
+
 <figure class="pa-fig" id="pa-figabl">
 <svg viewBox="0 0 1080 306" class="pa-svg" role="img" aria-label="Two line charts, values read approximately off the paper's plots. 1: normalized latency against block size 1 to 256. ShareGPT is lowest from 16 to 128; Alpaca is lowest at 16 and 32 and rises to 18.3 at 256. 2: time of one preemption. Recompute stays near 37 milliseconds at every block size; swapping in and out costs about 137 milliseconds at block size 1 and falls to about 33 at 256."><line x1="540" y1="10" x2="540" y2="300" class="pa-axis"/><circle cx="18" cy="20" r="13" class="pa-num"/><text x="18" y="25" text-anchor="middle" class="pa-numt">1</text><text x="38" y="26" text-anchor="start" class="pa-h">Block size vs end-to-end latency (Fig. 18b)</text><line x1="60" y1="254" x2="510" y2="254" class="pa-grid"/><text x="54" y="258" text-anchor="end" class="pa-xs">0</text><line x1="60" y1="220" x2="510" y2="220" class="pa-grid"/><text x="54" y="224" text-anchor="end" class="pa-xs">1</text><line x1="60" y1="186" x2="510" y2="186" class="pa-grid"/><text x="54" y="190" text-anchor="end" class="pa-xs">2</text><line x1="60" y1="152" x2="510" y2="152" class="pa-grid"/><text x="54" y="156" text-anchor="end" class="pa-xs">3</text><line x1="60" y1="118" x2="510" y2="118" class="pa-grid"/><text x="54" y="122" text-anchor="end" class="pa-xs">4</text><line x1="60" y1="84" x2="510" y2="84" class="pa-grid"/><text x="54" y="88" text-anchor="end" class="pa-xs">5</text><line x1="60" y1="254" x2="510" y2="254" class="pa-axis"/><text x="85" y="270" text-anchor="middle" class="pa-xs">1</text><text x="135" y="270" text-anchor="middle" class="pa-xs">2</text><text x="185" y="270" text-anchor="middle" class="pa-xs">4</text><text x="235" y="270" text-anchor="middle" class="pa-xs">8</text><text x="285" y="270" text-anchor="middle" class="pa-xs">16</text><text x="335" y="270" text-anchor="middle" class="pa-xs">32</text><text x="385" y="270" text-anchor="middle" class="pa-xs">64</text><text x="435" y="270" text-anchor="middle" class="pa-xs">128</text><text x="485" y="270" text-anchor="middle" class="pa-xs">256</text><text x="285" y="288" text-anchor="middle" class="pa-n">block size (tokens)</text><text x="26" y="74" text-anchor="start" class="pa-n">s/token, normalized</text><polyline points="85,175.8 135,189.4 185,189.4 235,233.6 285,250.6 335,250.6 385,250.6 435,247.2 485,206.4" class="pa-l1"/><g data-tip="ShareGPT, block size 1: ≈ 2.3 s/token" tabindex="0"><circle cx="85" cy="175.8" r="4" class="pa-d1"/></g><g data-tip="ShareGPT, block size 2: ≈ 1.9 s/token" tabindex="0"><circle cx="135" cy="189.4" r="4" class="pa-d1"/></g><g data-tip="ShareGPT, block size 4: ≈ 1.9 s/token" tabindex="0"><circle cx="185" cy="189.4" r="4" class="pa-d1"/></g><g data-tip="ShareGPT, block size 8: ≈ 0.6 s/token" tabindex="0"><circle cx="235" cy="233.6" r="4" class="pa-d1"/></g><g data-tip="ShareGPT, block size 16: ≈ 0.1 s/token" tabindex="0"><circle cx="285" cy="250.6" r="4" class="pa-d1"/></g><g data-tip="ShareGPT, block size 32: ≈ 0.1 s/token" tabindex="0"><circle cx="335" cy="250.6" r="4" class="pa-d1"/></g><g data-tip="ShareGPT, block size 64: ≈ 0.1 s/token" tabindex="0"><circle cx="385" cy="250.6" r="4" class="pa-d1"/></g><g data-tip="ShareGPT, block size 128: ≈ 0.2 s/token" tabindex="0"><circle cx="435" cy="247.2" r="4" class="pa-d1"/></g><g data-tip="ShareGPT, block size 256: ≈ 1.4 s/token" tabindex="0"><circle cx="485" cy="206.4" r="4" class="pa-d1"/></g><polyline points="85,131.6 135,189.4 185,182.6 235,230.2 285,233.6 335,237 385,189.4 435,90.8 485,84" class="pa-l2"/><g data-tip="Alpaca, block size 1: ≈ 3.6 s/token" tabindex="0"><circle cx="85" cy="131.6" r="4" class="pa-d2"/></g><g data-tip="Alpaca, block size 2: ≈ 1.9 s/token" tabindex="0"><circle cx="135" cy="189.4" r="4" class="pa-d2"/></g><g data-tip="Alpaca, block size 4: ≈ 2.1 s/token" tabindex="0"><circle cx="185" cy="182.6" r="4" class="pa-d2"/></g><g data-tip="Alpaca, block size 8: ≈ 0.7 s/token" tabindex="0"><circle cx="235" cy="230.2" r="4" class="pa-d2"/></g><g data-tip="Alpaca, block size 16: ≈ 0.6 s/token" tabindex="0"><circle cx="285" cy="233.6" r="4" class="pa-d2"/></g><g data-tip="Alpaca, block size 32: ≈ 0.5 s/token" tabindex="0"><circle cx="335" cy="237" r="4" class="pa-d2"/></g><g data-tip="Alpaca, block size 64: ≈ 1.9 s/token" tabindex="0"><circle cx="385" cy="189.4" r="4" class="pa-d2"/></g><g data-tip="Alpaca, block size 128: ≈ 4.8 s/token" tabindex="0"><circle cx="435" cy="90.8" r="4" class="pa-d2"/></g><g data-tip="Alpaca, block size 256: ≈ 18.3 s/token" tabindex="0"><circle cx="485" cy="84" r="5" class="pa-d2"/><text x="477" y="88" text-anchor="end" class="pa-xs">18.3 ↑</text></g><rect x="40" y="42" width="12" height="4" rx="1" class="pa-k1"/><text x="58" y="48" text-anchor="start" class="pa-xs">ShareGPT</text><rect x="130" y="42" width="12" height="4" rx="1" class="pa-k2"/><text x="148" y="48" text-anchor="start" class="pa-xs">Alpaca</text><text x="236" y="48" text-anchor="start" class="pa-xs">lower is better · 16 and 32 are good for both</text><circle cx="558" cy="20" r="13" class="pa-num"/><text x="558" y="25" text-anchor="middle" class="pa-numt">2</text><text x="578" y="26" text-anchor="start" class="pa-h">Recompute vs swap, one preemption (Fig. 19a)</text><line x1="600" y1="254" x2="1050" y2="254" class="pa-grid"/><text x="594" y="258" text-anchor="end" class="pa-xs">0</text><line x1="600" y1="211.5" x2="1050" y2="211.5" class="pa-grid"/><text x="594" y="215.5" text-anchor="end" class="pa-xs">35</text><line x1="600" y1="169" x2="1050" y2="169" class="pa-grid"/><text x="594" y="173" text-anchor="end" class="pa-xs">70</text><line x1="600" y1="126.5" x2="1050" y2="126.5" class="pa-grid"/><text x="594" y="130.5" text-anchor="end" class="pa-xs">105</text><line x1="600" y1="84" x2="1050" y2="84" class="pa-grid"/><text x="594" y="88" text-anchor="end" class="pa-xs">140</text><line x1="600" y1="254" x2="1050" y2="254" class="pa-axis"/><text x="625" y="270" text-anchor="middle" class="pa-xs">1</text><text x="675" y="270" text-anchor="middle" class="pa-xs">2</text><text x="725" y="270" text-anchor="middle" class="pa-xs">4</text><text x="775" y="270" text-anchor="middle" class="pa-xs">8</text><text x="825" y="270" text-anchor="middle" class="pa-xs">16</text><text x="875" y="270" text-anchor="middle" class="pa-xs">32</text><text x="925" y="270" text-anchor="middle" class="pa-xs">64</text><text x="975" y="270" text-anchor="middle" class="pa-xs">128</text><text x="1025" y="270" text-anchor="middle" class="pa-xs">256</text><text x="825" y="288" text-anchor="middle" class="pa-n">block size (tokens)</text><text x="566" y="74" text-anchor="start" class="pa-n">time (ms)</text><polyline points="625,210.3 675,209.1 725,209.1 775,207.9 825,207.9 875,207.9 925,207.9 975,207.9 1025,206.6" class="pa-l1"/><g data-tip="recompute, block size 1: ≈ 36 ms" tabindex="0"><circle cx="625" cy="210.3" r="4" class="pa-d1"/></g><g data-tip="recompute, block size 2: ≈ 37 ms" tabindex="0"><circle cx="675" cy="209.1" r="4" class="pa-d1"/></g><g data-tip="recompute, block size 4: ≈ 37 ms" tabindex="0"><circle cx="725" cy="209.1" r="4" class="pa-d1"/></g><g data-tip="recompute, block size 8: ≈ 38 ms" tabindex="0"><circle cx="775" cy="207.9" r="4" class="pa-d1"/></g><g data-tip="recompute, block size 16: ≈ 38 ms" tabindex="0"><circle cx="825" cy="207.9" r="4" class="pa-d1"/></g><g data-tip="recompute, block size 32: ≈ 38 ms" tabindex="0"><circle cx="875" cy="207.9" r="4" class="pa-d1"/></g><g data-tip="recompute, block size 64: ≈ 38 ms" tabindex="0"><circle cx="925" cy="207.9" r="4" class="pa-d1"/></g><g data-tip="recompute, block size 128: ≈ 38 ms" tabindex="0"><circle cx="975" cy="207.9" r="4" class="pa-d1"/></g><g data-tip="recompute, block size 256: ≈ 39 ms" tabindex="0"><circle cx="1025" cy="206.6" r="4" class="pa-d1"/></g><polyline points="625,87.6 675,145.9 725,179.9 775,196.9 825,205.4 875,209.1 925,211.5 975,212.7 1025,213.9" class="pa-l2"/><g data-tip="swap in + out, block size 1: ≈ 137 ms" tabindex="0"><circle cx="625" cy="87.6" r="4" class="pa-d2"/></g><g data-tip="swap in + out, block size 2: ≈ 89 ms" tabindex="0"><circle cx="675" cy="145.9" r="4" class="pa-d2"/></g><g data-tip="swap in + out, block size 4: ≈ 61 ms" tabindex="0"><circle cx="725" cy="179.9" r="4" class="pa-d2"/></g><g data-tip="swap in + out, block size 8: ≈ 47 ms" tabindex="0"><circle cx="775" cy="196.9" r="4" class="pa-d2"/></g><g data-tip="swap in + out, block size 16: ≈ 40 ms" tabindex="0"><circle cx="825" cy="205.4" r="4" class="pa-d2"/></g><g data-tip="swap in + out, block size 32: ≈ 37 ms" tabindex="0"><circle cx="875" cy="209.1" r="4" class="pa-d2"/></g><g data-tip="swap in + out, block size 64: ≈ 35 ms" tabindex="0"><circle cx="925" cy="211.5" r="4" class="pa-d2"/></g><g data-tip="swap in + out, block size 128: ≈ 34 ms" tabindex="0"><circle cx="975" cy="212.7" r="4" class="pa-d2"/></g><g data-tip="swap in + out, block size 256: ≈ 33 ms" tabindex="0"><circle cx="1025" cy="213.9" r="4" class="pa-d2"/></g><rect x="580" y="42" width="12" height="4" rx="1" class="pa-k1"/><text x="598" y="48" text-anchor="start" class="pa-xs">recompute</text><rect x="680" y="42" width="12" height="4" rx="1" class="pa-k2"/><text x="698" y="48" text-anchor="start" class="pa-xs">swap in + out</text></svg>
 <figcaption>Our drawing of paper Fig. 18b and Fig. 19a. The values are read approximately off the paper's plots; hover a point for it.</figcaption>
@@ -4334,7 +4338,7 @@ kvm -> wn : ids + tables
     BlockPool.free_blocks()                   @ vllm/v1/core/block_pool.py:812  -- ref_cnt − 1
 </script>
 
-<script type="text/plain" data-excerpt="vllm/v1/engine/core.py:710" data-start="704" data-sha="b2c69fecae">
+<script type="text/plain" data-excerpt="vllm/v1/engine/core.py:710" data-start="704" data-sha="df7a56aeaa">
     def _should_throttle_prefills(self) -> bool:
         """Whether to defer prefills this step, to run them every Nth step.
         Overridden by the DP engine core to align across ranks."""
@@ -4349,7 +4353,7 @@ kvm -> wn : ids + tables
         """
         # Check for any requests remaining in the scheduler - unfinished,
 </script>
-<script type="text/plain" data-excerpt="vllm/v1/core/kv_cache_manager.py:428" data-start="422" data-sha="b2c69fecae">
+<script type="text/plain" data-excerpt="vllm/v1/core/kv_cache_manager.py:428" data-start="422" data-sha="df7a56aeaa">
 
         num_local = per_group_hits[fa_group_id]
         blocks = self.create_kv_cache_blocks(computed)
@@ -4364,7 +4368,7 @@ kvm -> wn : ids + tables
         new_computed_blocks: KVCacheBlocks | None = None,
         num_lookahead_tokens: int = 0,
 </script>
-<script type="text/plain" data-excerpt="vllm/v1/core/block_pool.py:681" data-start="675" data-sha="b2c69fecae">
+<script type="text/plain" data-excerpt="vllm/v1/core/block_pool.py:681" data-start="675" data-sha="df7a56aeaa">
         assert dst_block.block_id not in self.cached_block_hashes_by_block
         num_tokens = src_block.block_hash_num_tokens
         for block_hash in self._remove_cached_block_hashes(src_block):
@@ -4379,7 +4383,7 @@ kvm -> wn : ids + tables
         Args:
             num_blocks: The number of blocks to allocate.
 </script>
-<script type="text/plain" data-excerpt="vllm/v1/worker/gpu/block_table.py:247" data-start="241" data-sha="b2c69fecae">
+<script type="text/plain" data-excerpt="vllm/v1/worker/gpu/block_table.py:247" data-start="241" data-sha="df7a56aeaa">
 
     def clear_input_block_tables(self) -> None:
         for block_table in self.input_block_tables:
@@ -4394,7 +4398,7 @@ kvm -> wn : ids + tables
         num_tokens_padded: int,
         out: torch.Tensor | None = None,
 </script>
-<script type="text/plain" data-excerpt="vllm/v1/attention/backends/flash_attn.py:1549" data-start="1543" data-sha="b2c69fecae">
+<script type="text/plain" data-excerpt="vllm/v1/attention/backends/flash_attn.py:1549" data-start="1543" data-sha="df7a56aeaa">
         # Skip this if sharing KV cache with an earlier attention layer.
         # NOTE(woosuk): Here, key and value are padded while slot_mapping is
         # not padded. However, we don't need to do key[:num_actual_tokens]
@@ -4409,7 +4413,7 @@ kvm -> wn : ids + tables
             slot_mapping,
             self.kv_cache_dtype,
 </script>
-<script type="text/plain" data-excerpt="vllm/v1/attention/backends/flash_attn.py:1509" data-start="1503" data-sha="b2c69fecae">
+<script type="text/plain" data-excerpt="vllm/v1/attention/backends/flash_attn.py:1509" data-start="1503" data-sha="df7a56aeaa">
                 seqused_k=seqused_k,
                 max_seqlen_k=max_seqlen_k,
                 softmax_scale=self.scale,
@@ -4424,7 +4428,7 @@ kvm -> wn : ids + tables
                 k_descale=k_descale,
                 v_descale=v_descale,
 </script>
-<script type="text/plain" data-excerpt="vllm/v1/core/block_pool.py:812" data-start="806" data-sha="b2c69fecae">
+<script type="text/plain" data-excerpt="vllm/v1/core/block_pool.py:812" data-start="806" data-sha="df7a56aeaa">
                 self.metrics_collector.on_block_accessed(block)
 
     def is_block_writable(self, block: KVCacheBlock) -> bool:
@@ -4444,7 +4448,7 @@ kvm -> wn : ids + tables
 <p>The walk below runs the slot computation on a batch with both of this page's requests. A is at decode step 2 (input "brought", position 8, block table <code>[7, 1, 3]</code>) and B is in prefill (6 tokens, block table <code>[5, 2]</code>). <span class="tip" data-pa-s="bs"><code>block_size</code><template></template></span> is 4, as in the pictures; the real default is 64.</p>
 
 <doc-anim id="pa-slot-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): _compute_slot_mappings_kernel() for A (1 token) and B (6 tokens).">
-<doc-code src="vllm/v1/worker/gpu/block_table.py" lines="352-432" file="vllm/v1/worker/gpu/block_table.py" start="352" sha="b2c69fecae"><script type="text/plain">def _compute_slot_mappings_kernel(
+<doc-code src="vllm/v1/worker/gpu/block_table.py" lines="352-432" file="vllm/v1/worker/gpu/block_table.py" start="352" sha="df7a56aeaa"><script type="text/plain">def _compute_slot_mappings_kernel(
     max_num_tokens,
     idx_mapping,  # [num_reqs]
     query_start_loc,  # [num_reqs + 1]
@@ -4544,7 +4548,7 @@ kvm -> wn : ids + tables
 <p>Two pages already walk the next steps line by line. One is the CUDA scatter that writes K and V to these slots (<a href="../vllm-inference/vllm-inference.html#scatter">How vLLM Does Inference, the scatter</a>); the other is the Triton kernel's block-table read (<a href="../vllm-inference/vllm-inference.html#block-table-read">the read</a>). Allocation and freeing are walked in <a href="../vllm-inference/kv-cache-manager.html#kw-alloc">the KV cache manager's appendix</a>. One request from prefill to decode, through the scheduler, the block table and FlashAttention: <a href="../vllm-inference/kv-cache-manager.html#big-picture">deep dive 2, §8</a> and <a href="../vllm-inference/model-execution.html#big-picture">deep dive 3, §8</a>.</p>
 
 <p>Copy-on-write in today's code is small enough to read in one piece:</p>
-<doc-code src="vllm/v1/core/single_type_kv_cache_manager.py" lines="510-538" caption="allocate_new_blocks(): a partial prefix-cache hit gets a private copy of the shared tail block, then the request gets ceil(num_tokens / block_size) blocks in all." file="vllm/v1/core/single_type_kv_cache_manager.py" start="510" sha="b2c69fecae"><script type="text/plain">        cow_blocks: list[KVCacheBlock] = []
+<doc-code src="vllm/v1/core/single_type_kv_cache_manager.py" lines="510-538" caption="allocate_new_blocks(): a partial prefix-cache hit gets a private copy of the shared tail block, then the request gets ceil(num_tokens / block_size) blocks in all." file="vllm/v1/core/single_type_kv_cache_manager.py" start="510" sha="df7a56aeaa"><script type="text/plain">        cow_blocks: list[KVCacheBlock] = []
         if request_id in self._partial_hit_reqs:
             # Partial hit: redirect the shared tail to a private CoW block.
             # Replacing in place keeps the length-based allocation below

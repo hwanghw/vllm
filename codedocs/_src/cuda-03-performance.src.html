@@ -1,0 +1,403 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="code-base" content="https://github.com/vllm-project/vllm/blob/7f5edb5900c4010c1daa5bfeb3829974d3f6dff1/">
+<title>PagedAttention Performance Tricks</title>
+<link rel="stylesheet" href="/home/wangh/.claude/skills/html-design/runtime/htmlplan.css">
+<link rel="stylesheet" href="/home/wangh/.claude/skills/html-design/runtime/htmldesign.css">
+<script src="/home/wangh/.claude/skills/html-design/runtime/htmlplan.js" defer></script>
+<script src="/home/wangh/.claude/skills/html-design/runtime/htmldesign.js" defer></script>
+<style>
+/* page-local styles, prefix cu- (shared by the CUDA tutorial pages) */
+.cu-series { font: 13px/1.6 var(--mono); margin: 10px 0 0; padding: 6px 10px; border-left: 3px solid var(--accent); }
+.cu-series b { color: var(--accent); }
+.cu-fig { margin: 14px 0 18px; }
+.cu-fig img { max-width: 100%; height: auto; display: block; border: 1px solid var(--line); border-radius: 6px; background: #fff; }
+.cu-fig figcaption { font-size: 13px; color: var(--ink-3); margin-top: 6px; }
+.cu-pair { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 14px; align-items: start; }
+.cu-grid { display: grid; gap: 2px; font: 10px/1 var(--mono); margin: 8px 0; }
+.cu-grid > i { font-style: normal; border: 1px solid var(--line); border-radius: 2px; min-height: 16px; display: flex; align-items: center; justify-content: center; color: var(--ink-3); background: var(--card); }
+.cu-grid > b { font: 600 10px/1 var(--mono); color: var(--ink-3); display: flex; align-items: center; justify-content: center; }
+.cu-grid > i.a { background: var(--blue-soft); border-color: var(--blue); color: var(--ink); }
+.cu-grid > i.b { background: var(--purple-soft); border-color: var(--purple); color: var(--ink); }
+.cu-grid > i.c { background: var(--accent-soft); border-color: var(--accent); color: var(--ink); font-weight: 700; }
+.cu-grid > i.d { background: var(--green-soft); border-color: var(--green); color: var(--ink); }
+.cu-grid > i.e { background: var(--amber-soft); border-color: var(--amber); color: var(--ink); }
+.cu-grid > i.x { background: var(--sunk); color: var(--ink-3); opacity: .55; }
+.cu-k16 { grid-template-columns: 34px repeat(16, minmax(14px, 1fr)); max-width: 640px; }
+.cu-q16 { grid-template-columns: 60px repeat(16, minmax(14px, 1fr)); max-width: 640px; }
+.cu-v16 { grid-template-columns: 40px repeat(16, minmax(14px, 1fr)); max-width: 560px; }
+.cu-w4 { grid-template-columns: 70px repeat(3, 1fr); max-width: 520px; font-size: 12px; }
+.cu-w4 > i { min-height: 30px; padding: 3px; text-align: center; }
+.cu-key { display: flex; flex-wrap: wrap; gap: 6px 14px; font-size: 12px; color: var(--ink-3); margin: 4px 0 10px; }
+.cu-key span::before { content: ""; display: inline-block; width: 11px; height: 11px; border-radius: 2px; margin-right: 5px; vertical-align: -1px; border: 1px solid var(--line); }
+.cu-key .a::before { background: var(--blue-soft); border-color: var(--blue); }
+.cu-key .b::before { background: var(--purple-soft); border-color: var(--purple); }
+.cu-key .c::before { background: var(--accent-soft); border-color: var(--accent); }
+.cu-key .d::before { background: var(--green-soft); border-color: var(--green); }
+.cu-key .e::before { background: var(--amber-soft); border-color: var(--amber); }
+.cu-key .x::before { background: var(--sunk); }
+table.cu-t { font-size: 14px; }
+table.cu-t td, table.cu-t th { padding: 4px 9px; }
+table.cu-t td.n, table.cu-t th.n { text-align: right; font-family: var(--mono); white-space: nowrap; }
+table.cu-t code { white-space: nowrap; }
+table.cu-tight { font-size: 13px; }
+table.cu-tight td, table.cu-tight th { padding: 4px 5px; }
+.cu-math { font: 14px/1.8 var(--mono); background: var(--sunk); border-radius: 6px; padding: 10px 16px; margin: 10px 0; overflow-x: auto; }
+.cu-math i { font-style: italic; }
+.cu-out { font: 12.5px/1.45 var(--mono); background: var(--sunk); border: 1px solid var(--line); border-radius: 6px; padding: 8px 12px; overflow-x: auto; white-space: pre; margin: 8px 0 14px; }
+.cu-out b { color: var(--accent); font-weight: 700; }
+.cu-out .dim { color: var(--ink-3); }
+.cu-try { font-size: 14px; border-left: 3px solid var(--green); padding: 4px 10px; margin: 10px 0; background: var(--green-soft); border-radius: 0 6px 6px 0; }
+.cu-try::before { content: "Try it: "; font-weight: 700; color: var(--green); }
+.cu-chart { width: 100%; max-width: 760px; height: auto; display: block; }
+.cu-chart .cu-grd { stroke: var(--line); stroke-width: 1; }
+.cu-chart .cu-ax1 { stroke: var(--ink-3); stroke-width: 1.5; stroke-dasharray: 5 4; }
+.cu-chart .cu-tk { font: 12px var(--mono); fill: var(--ink-3); }
+.cu-chart .cu-lb { font: 600 13px var(--sans); fill: var(--ink-2); }
+.cu-chart g[data-tip] { cursor: help; }
+</style>
+<body class="design">
+
+<header>
+  <p class="kicker">CUDA tutorial · 03 · why the 2024 kernel is fast</p>
+  <h1>Performance: What Each Trick Buys, and v1 vs v2 Measured</h1>
+  <p class="dek">Decode attention is a memory-bound read of the KV cache. Every trick in the 2024 kernel serves one goal: keep the GPU's memory system busy with useful bytes. This page explains each trick with the running example, measures it on an RTX 5070 Ti Laptop GPU, and compares the kernel's two versions, v1 and v2, side by side.</p>
+  <p class="meta">Code: <code>csrc/attention/attention_kernels.cu</code> at <code>7f5edb5900</code> (both versions in one file) and the later split files <a href="code/split-2026/README.md">code/split-2026/</a> · measurements: <a href="code/original-2024/README.md">the original kernel</a> run through <code>run_original</code>, CUDA 13.1, driver 596.13, 46 SMs, WSL2 · <b>dotted text</b> = hover or tap for a worked example</p>
+  <nav class="cu-series" aria-label="CUDA tutorial">CUDA tutorial: <a href="index.html">00 Roadmap</a> · <a href="01-cuda-basics.html">01 CUDA basics</a> · <a href="02-paged-attention-kernel.html">02 The kernel</a> · <b>03 Performance</b> · <a href="04-lab.html">04 Lab</a> · <a href="05-end-to-end.html">05 End to end</a> · <a href="06-today.html">06 Today</a> · <a href="07-demo-code-walk.html">07 Demo code walk</a></nav>
+</header>
+
+<main>
+
+<div class="overview">
+  <h4>In one screen</h4>
+  <p><b>The budget:</b> one decode step reads every cached key and value once and does about one multiply-add per byte read, so the speed limit is memory bandwidth (this laptop GPU copies 450–600 GB/s, depending on its clock state). The 2024 kernel reaches about <b>510 GB/s</b> on 64 sequences × 2,048 tokens. <b>The tricks</b> that get it there:</p>
+  <ol>
+    <li><b>Coalesced 16-byte key reads</b> — the thread-group size and the <code>x</code> layout make a warp read 256 contiguous bytes per step (<a href="#perf-coalesce">§2</a>); 2-byte loads instead cost 25%.</li>
+    <li><b>16-byte value reads and register accumulators</b> — transposed value blocks, 8 accumulators per thread (<a href="#perf-value">§3</a>).</li>
+    <li><b>On-chip reuse</b> — query in shared memory once, reductions in registers with warp shuffles, one shared buffer reused for two jobs (<a href="#perf-onchip">§4</a>).</li>
+    <li><b>Compile-time shapes</b> — templates unroll every loop; the price is hundreds of kernels and long builds (<a href="#perf-templates">§5</a>).</li>
+    <li><b>v2: split long contexts into 512-token partitions</b> — up to 8.1× faster for one long sequence (cold L2), slower for short ones (<a href="#perf-v2">§6</a>, <a href="#perf-measure">§7</a>).</li>
+    <li><b>What it leaves on the table</b> — query heads that share a KV head each re-read it, no tensor cores, one query token only (<a href="#perf-limits">§8</a>).</li>
+  </ol>
+  <doc-flow id="perf-overview" stack="hbm l2 sm reg out" caption="Where the bytes of one decode step go. Hover a box for the running example's numbers; click for its section.">
+<script type="text/plain">
+legend: db blue = global memory; green = on-chip memory; accent = what the kernel optimizes; -> = data path
+hbm = KV cache in global memory / 4 KiB per block per KV head [db blue href=#perf-coalesce]
+  note: running example: 37 tokens × 8 KV heads × 512 B (K+V) = 151,552 bytes
+l2  = L2 cache / 36 MiB here [green href=#perf-limits]
+  note: 4 query heads per KV head: 75% of reads hit L2 (Nsight Compute)
+sm  = shared memory / q_vecs, logits, red_smem [green href=#perf-onchip]
+  note: 256 + 32 + 1,024 bytes per thread block
+reg = registers / k_vecs, accs [accent href=#perf-value]
+  note: 40 per thread; 16 key vecs, 8 fp32 accumulators
+out = out / 128 fp16 per head [db blue href=#perf-v2]
+  note: v1 writes once; v2 writes per partition, then reduces
+| hbm | l2  |
+| reg | sm  |
+| out | .   |
+hbm -> l2 : 32-byte sectors
+l2 -> reg : 8/16-byte loads
+reg -> sm : scores
+sm -> reg : q, probabilities
+reg -> out : fp16
+</script>
+</doc-flow>
+</div>
+
+<div class="example" data-label="Running example (page 00)">
+<p>Llama-3.1-8B-shaped layer in fp16: 32 query heads, 8 KV heads, head size 128, BLOCK_SIZE 16, 128 threads per thread block. One sequence of 37 tokens in blocks [7, 2, 9]; we follow head 5 (KV head 1) and thread 41. For timing, the same layer shape with more sequences and longer contexts and random data (the pattern data gives the same times).</p>
+</div>
+
+<h2 id="perf-bound">Where the time goes: a memory-bound kernel <span class="eli5-tag">ELI5</span></h2>
+<p class="lead">For each 2-byte key or value element the kernel does one multiply-add. A GPU can do hundreds of multiply-adds in the time it takes to fetch one byte from global memory, so the arithmetic is almost free and the question is only how close the kernel gets to the memory's speed.</p>
+<details class="eli5"><summary>Like a cashier who scans faster than the conveyor belt delivers groceries</summary>
+<p>The cashier (the SM's math units) could scan a hundred items a second, but the belt (global memory) brings ten. Speeding up the scanning changes nothing; the only wins are a fuller belt (every fetched byte used), more belts running at once (more warps and thread blocks waiting on memory), and not sending the same item twice.</p>
+<p>Where the picture stops: the GPU's "belt" delivers in 32-byte trays (sectors), so a request for 2 bytes still costs a whole tray unless the neighbours want the rest of it.</p>
+</details>
+<div class="example" data-label="Running example · bytes and math">
+<p>One decode step, one layer: the kernel reads 37 tokens × 8 KV heads × 128 dims × 2 bytes × 2 (K and V) = <b>151,552 bytes</b> of cache (each byte once from memory; the 4 query heads that share a KV head re-read it, mostly from L2). It does 32 heads × 37 tokens × 128 × 2 (QK and LV) = 303,104 multiply-adds: two per unique byte. In its fast clock state this RTX 5070 Ti Laptop GPU copies about 600 GB/s (<code>cuda_basics copy</code>), so 151,552 bytes need at least 0.25 µs; the launch itself costs more. With 64 sequences × 2,048 tokens (537 MB) the kernel takes 1,051 µs: 511 GB/s, 85% of the copy speed measured in the same session.</p>
+</div>
+
+<h2 id="perf-coalesce">Coalesced, vectorized key reads</h2>
+<p class="lead">A warp's 32 loads are served by 32-byte memory sectors, so the kernel arranges that, at each step, the 32 lanes read 256 contiguous bytes: 16 thread groups × one 16-byte chunk, each split into two 8-byte loads. That is 8 sectors, all bytes used. Without the special layout the same reads would touch 16 separate places.</p>
+<p>Three choices work together (<a href="02-paged-attention-kernel.html#pk-key">page 02 §5</a> walks the addresses):</p>
+<ul>
+<li><b>THREAD_GROUP_SIZE = 32 / BLOCK_SIZE</b> makes one warp exactly cover one KV block: 16 groups for 16 tokens.</li>
+<li><b>VEC_SIZE</b> makes one thread group read 16 bytes per step: 2 threads × 4 halves × 2 bytes. Each thread does one 8-byte <span class="tip" data-cu-s="vecload">vectorized load<template></template></span>.</li>
+<li><b>The <code>x</code> dimension of the key layout</b> puts the same 8 dims of the 16 tokens of a block next to each other. So the 16 groups' chunks form one 256-byte run: elements 34,816–34,943 for chunk row 0 of block 2, KV head 1.</li>
+</ul>
+<table class="cu-t"><caption>Measured on 64 sequences × 2,048 tokens, random data, demo kernel (<code>runs/exp-*.txt</code>).</caption>
+<tr><th>Variant</th><th class="n">time</th><th class="n">GB/s</th></tr>
+<tr><td>8-byte key loads, 16-byte value loads (as in the original)</td><td class="n">1,058 µs</td><td class="n">507</td></tr>
+<tr><td><code>--scalar-loads</code>: every load 2 bytes</td><td class="n">1,325 µs</td><td class="n">405</td></tr>
+<tr><td>original 2024 kernel, same shape</td><td class="n">1,051 µs</td><td class="n">511</td></tr>
+<tr><td>plain coalesced copy of 256 MiB (<code>cuda_basics copy</code>)</td><td class="n">–</td><td class="n">602</td></tr>
+</table>
+<div class="why"><ul>
+<li><b>Why vector loads help even though scalar loads are also coalesced:</b> with 2-byte loads the same bytes arrive in the same sectors, but the warp issues 4–8 times as many load instructions, and each needs its own address arithmetic and register slot. The memory system sees more, smaller requests and gets less work in flight per warp. 25% slower here.</li>
+<li><b>The trade-off:</b> the key layout is unusual ([…, head_size/x, block_size, x]). Every writer must use it: <code>reshape_and_cache</code> computes the same index (<a href="05-end-to-end.html#e2e-write">page 05</a>). Today's backends use a plain [num_blocks, block_size, num_kv_heads, head_size]-style layout and get coalescing from tiles instead (<a href="06-today.html">page 06</a>).</li>
+</ul></div>
+<div class="cu-try"><code>./paged_attention_demo --random --num-seqs 64 --seq-len 2048 --iters 100 --scalar-loads</code> (<a href="04-lab.html#lab-experiments">page 04</a>).</div>
+
+<h2 id="perf-value">Values: transposed blocks, 16-byte loads, register accumulators</h2>
+<p class="lead">For values each lane loads 8 tokens of one head row (16 bytes) and adds their weighted sum to one of 8 fp32 accumulators kept in registers. Pairs of lanes cover a row, so a warp covers 16 rows per step and a whole 128 × 16 block in 8 steps, again reading contiguous memory.</p>
+<ul>
+<li><b>Layout:</b> value blocks are [head_size][block_size], so 8 consecutive slots of one row are 16 contiguous bytes; 32 lanes read rows 0–15 of a block: 512 contiguous bytes per step (<a href="02-paged-attention-kernel.html#pk-value">page 02 §8</a>).</li>
+<li><b>Register blocking:</b> each thread owns <code>NUM_ROWS_PER_THREAD = 8</code> rows (4, 20, …, 116 for thread 41) and keeps 8 accumulators for them across all blocks. Nothing goes to memory until the final reduction.</li>
+<li><b>One probability load per block:</b> the 8 probabilities of a lane's tokens are converted to fp16 once per block (<code>logits_vec</code>) and reused for all 8 rows.</li>
+</ul>
+<doc-note tone="info"><b>Precision vs speed.</b> The 8-element product inside <code>dot(logits_vec, v_vec)</code> runs in packed fp16 (<span class="tip" data-cu-s="half2">half2<template></template></span>): 4 multiplies and 3 adds for 8 elements, then one fp32 add into <code>accs</code>. The scores and the softmax stay fp32 (<code>logits</code> is a float array, "for better accuracy", line 193). The result matches double-precision attention to 6.6 × 10⁻⁴ on the running example.</doc-note>
+
+<h2 id="perf-onchip">On-chip reuse: query once, reductions in registers, one buffer twice</h2>
+<p class="lead">Data that many threads need is fetched once into shared memory; data that only a few threads combine never leaves registers. For the running example the thread block keeps 1,312 bytes of shared memory and needs no global memory for any intermediate result.</p>
+<table class="cu-t">
+<tr><th>Trick</th><th>Saves</th><th>Costs</th></tr>
+<tr><td>Query in <code>q_vecs</code> (256 bytes), read by all 64 thread groups</td><td>63 of 64 query reads from global memory</td><td>one <code>__syncthreads()</code></td></tr>
+<tr><td>Thread-group dot product finished with <span class="tip" data-cu-s="shfl">one shuffle<template></template></span> (mask 1)</td><td>a shared-memory round trip and a barrier per key</td><td>THREAD_GROUP_SIZE must be a power of 2 within a warp</td></tr>
+<tr><td>Max and sum: shuffles in the warp, 4 floats in <code>red_smem</code>, shuffles again</td><td>a full block-wide tree in shared memory</td><td>2 barriers per reduction</td></tr>
+<tr><td><code>logits</code> and <code>out_smem</code> share one dynamic buffer: max(48 × 4, 2 × 128 × 4) = 1,024 bytes</td><td>half the shared memory, so more thread blocks fit per SM</td><td>a barrier before reuse (line 449)</td></tr>
+<tr><td>LV reduction: shuffle over 2 lanes, then halving rounds over warps</td><td>writes only the 3 upper-warp partial rows to shared memory</td><td>2 rounds × 2 barriers</td></tr>
+</table>
+<p>The doc's softmax and LV sections show these reductions with the numbers: max 2.121320, sum 13.895473, row 4 = 0.087749 + 0.471741 + 0.061234 (<a href="02-paged-attention-kernel.html#pk-softmax">page 02 §7</a>, <a href="02-paged-attention-kernel.html#pk-lv">§9</a>).</p>
+
+<h2 id="perf-templates">Compile-time shapes, registers and occupancy</h2>
+<p class="lead">HEAD_SIZE, BLOCK_SIZE and NUM_THREADS are template arguments, so every loop bound is a constant: the compiler unrolls the loops, keeps <code>k_vecs[16]</code> and <code>accs[8]</code> in registers and replaces divisions by shifts. The kernel needs 40 registers per thread, few enough for 12 thread blocks per SM.</p>
+<p>The running example runs the instance <code>&lt;uint16_t, uint16_t, 128, 16, 128, kAuto, false&gt;</code> with grid (32, 1, 1); for 37 tokens its 32 thread blocks need 1,024 bytes of dynamic shared memory each.</p>
+<table class="cu-t"><caption>Resource use on sm_120 (<code>cuobjdump -res-usage</code>, <code>-Xptxas -v</code>, Nsight Compute).</caption>
+<tr><th>Kernel</th><th class="n">registers</th><th class="n">static shared</th><th>notes</th></tr>
+<tr><td>2024 <code>paged_attention_v1_kernel&lt;uint16_t, uint16_t, 128, 16, 128, kAuto, false&gt;</code></td><td class="n">40</td><td class="n">288 B</td><td>+1 KiB reserved by the driver per block</td></tr>
+<tr><td>same, block-sparse variant</td><td class="n">56</td><td class="n">288 B</td><td>extra index arithmetic</td></tr>
+<tr><td>2024 <code>paged_attention_v2_reduce_kernel</code> (head 128)</td><td class="n">39</td><td class="n">32 B</td><td></td></tr>
+<tr><td>tutorial demo kernel, with <code>--trace</code> printf compiled in</td><td class="n">56</td><td class="n">288 B</td><td>96-byte stack for printf</td></tr>
+<tr><td>tutorial demo kernel, <code>-DDEMO_TRACE=0</code></td><td class="n">94</td><td class="n">288 B</td><td>the compiler spends registers on more loads in flight; same speed</td></tr>
+</table>
+<p><span class="tip" data-cu-s="occ">Occupancy<template></template></span> on 64 sequences × 2,048 tokens (8 KiB of logits per block): registers allow 12 blocks per SM, shared memory 10, so 40 of 48 warps: 83% theoretical, 80% achieved. That is enough to keep the memory system busy; the demo variant with 94 registers has lower occupancy and runs at the same speed.</p>
+<div class="why"><ul>
+<li><b>The price of templates:</b> one kernel per (dtype, cache type, head size, block size, sparsity) for v1 and again for v2: 3 × 3 × 8 × 3 × 2 = 432 each. Compile time "explodes", which is why #10091 split the file into a v1 and a v2 file in November 2024. The tutorial's harness compiles only fp16 by narrowing the dispatch macro: 14 s instead of minutes.</li>
+<li><b>Only listed sizes run.</b> A model with head size 72 got "Unsupported head size". Adding a size meant another set of kernels.</li>
+</ul></div>
+
+<h2 id="perf-v2">v1 and v2: the same kernel, one or many thread blocks per sequence</h2>
+<p class="lead">v1 gives each (head, sequence) one thread block that walks the whole context. v2 cuts the context into 512-token partitions, gives each partition its own thread block, and then runs a second, small kernel that merges the partitions' results with the same max-and-rescale rule as the softmax. Both versions are in the 2024 file; the later split put them in <code>paged_attention_v1.cu</code> and <code>paged_attention_v2.cu</code> around one shared <code>attention_kernels.cuh</code> (<a href="code/split-2026/README.md">kept here, with provenance</a>).</p>
+
+<h3 id="perf-v2-diff">The code, side by side</h3>
+<table class="cu-t">
+<tr><th></th><th>v1</th><th>v2</th></tr>
+<tr><td>Kernels launched</td><td><code>paged_attention_v1_kernel</code></td><td><code>paged_attention_v2_kernel</code> + <code>paged_attention_v2_reduce_kernel</code></td></tr>
+<tr><td>Grid</td><td>(num_heads, num_seqs, 1) = (32, 1, 1)</td><td>(num_heads, num_seqs, max_num_partitions); reduce: (num_heads, num_seqs)</td></tr>
+<tr><td>PARTITION_SIZE</td><td>0 → <code>USE_PARTITIONING</code> false</td><td>512 (launcher template default, line 850)</td></tr>
+<tr><td>Token range of a thread block</td><td>all: [0, seq_len)</td><td>[512 p, min(512 (p + 1), seq_len)); blocks past the end return at once (line 116)</td></tr>
+<tr><td>Extra buffers</td><td>none (<code>exp_sums</code>, <code>max_logits</code> = nullptr)</td><td><code>tmp_out</code> [num_seqs, num_heads, P, head_size], <code>exp_sums</code> and <code>max_logits</code> [num_seqs, num_heads, P] fp32</td></tr>
+<tr><td>Writes per (head, seq)</td><td>128 values to <code>out</code></td><td>P × (128 values + 2 floats), then 128 values</td></tr>
+<tr><td>Dynamic shared memory</td><td>max(padded seq_len × 4, 1,024): grows with the context, 32 KiB at 8,192 tokens</td><td>max(512 × 4, 1,024) = 2 KiB, any length; reduce: 2 × P × 4</td></tr>
+<tr><td><code>cudaFuncSetAttribute</code> for &gt; 48 KiB</td><td>yes (line 674)</td><td>no: never needs it</td></tr>
+</table>
+<doc-code src="csrc/attention/attention_kernels.cu" ref="7f5edb5900c4010c1daa5bfeb3829974d3f6dff1" lines="111-136" hl="114-118,122-123,126-127" caption="The only difference inside the shared kernel body: which blocks and tokens a thread block owns.">
+  <doc-pin line="116" tone="info" title="Empty partition">v2 at 1,000 tokens: partitions 0 and 1 work; with max_seq_len 8,192 in a CUDA graph, partitions 2–15 of a short sequence exit here.</doc-pin>
+  <doc-pin line="123" tone="info" title="32 blocks per partition">512 / 16.</doc-pin>
+  <doc-pin line="127" tone="info" title="start_block_idx">Partition 1 of 1,000 tokens: block 32, token 512.</doc-pin>
+</doc-code>
+<doc-code src="csrc/attention/attention_kernels.cu" ref="7f5edb5900c4010c1daa5bfeb3829974d3f6dff1" lines="348-357" caption="v2 only: each partition saves its own max and sum for the reduce kernel.">
+  <doc-pin line="353" tone="info" title="max_logits[0][5][p]">p = 0: 2.121320; p = 1: 0.0.</doc-pin>
+  <doc-pin line="356" tone="info" title="exp_sums[0][5][p]">p = 0: 70.835274; p = 1: 488.0.</doc-pin>
+</doc-code>
+<p>Each partition's output in <code>tmp_out</code> is normalized with its <em>own</em> max and sum. The reduce kernel fixes that: it finds the global max, rescales every partition's sum to it, and takes the weighted average of the partition outputs.</p>
+<doc-code src="csrc/attention/attention_kernels.cu" ref="7f5edb5900c4010c1daa5bfeb3829974d3f6dff1" lines="564-669" collapsed hl="582-594,611-615,644-651,661-667" caption="paged_attention_v2_reduce_kernel: one thread block per (head, sequence), 128 threads.">
+  <doc-pin line="582" tone="info" title="One partition">Copy tmp_out to out and stop (the 37-token case under v2).</doc-pin>
+  <doc-pin line="614" tone="info" title="Global max">max(2.121320, 0.0) = 2.121320.</doc-pin>
+  <doc-pin line="646" tone="info" title="Rescale">488 × e^(0 − 2.121320) = 58.4982.</doc-pin>
+  <doc-pin line="651" tone="info" title="Global sum">70.835274 + 58.4982 = 129.3334.</doc-pin>
+  <doc-pin line="664" tone="ok" title="Weighted average">0.936035 × 0.54769 + 0.953125 × 0.45231 = 0.943765.</doc-pin>
+</doc-code>
+<div class="example" data-label="Running example, grown to 1,000 tokens · the v2 merge for head 5, dim 0">
+<p>The same request after 1,000 tokens: <code>max_num_partitions = ceil(1000 / 512) = 2</code>, grid (32, 1, 2). The demo prints what each partition left behind (<code>./paged_attention_demo --seq-len 1000 --trace</code>):</p>
+<div class="cu-out">[v2] head 5 partition 0 (tokens 0..511): max_logits = 2.121320  exp_sums = 70.835274  tmp_out[0:4] = 0.936035 0.939941 0.943848 0.947754
+[v2] head 5 partition 1 (tokens 512..999): max_logits = 0.000000  exp_sums = 488.000000  tmp_out[0:4] = 0.953125 0.957031 0.960938 0.964844
+out[seq 0][head 5][0:8] = <b>0.943848</b> 0.947754 0.951660 0.955566 0.959473 0.963379 0.967285 0.971191</div>
+<p>Partition 1's 488 tokens all have key 0, so every score is 0, its max is 0 and its sum is 488 × e⁰. Rescaled to the global max: 488 × e<sup>−2.121320</sup> = 58.4982. Global sum 70.835274 + 58.4982 = 129.3334, weights 0.54769 and 0.45231. out[0] = 0.936035 × 0.54769 + 0.953125 × 0.45231 = 0.943765 → fp16 <b>0.943848</b>, as printed. The original kernel prints the same row (<code>./run_original --seq-len 1000</code>).</p>
+</div>
+<doc-anim id="perf-merge" caption="How v2 builds out[5][0] for the 1,000-token sequence from its two partitions. Step with › .">
+  <div data-step="Two thread blocks (partitions 0 and 1 of head 5) run at the same time, each a full v1-style pass over its 512 tokens.">
+    <table class="cu-t"><tr><th>partition</th><th>tokens</th><th class="n">max_logits</th><th class="n">exp_sums</th><th class="n">tmp_out[0]</th></tr>
+    <tr><td>0</td><td>0–511</td><td class="n">2.121320</td><td class="n">70.835274</td><td class="n">0.936035</td></tr>
+    <tr><td>1</td><td>512–999</td><td class="n">0.000000</td><td class="n">488.000000</td><td class="n">0.953125</td></tr></table>
+  </div>
+  <div data-step="The reduce kernel takes the larger max and rescales each partition sum to it: e to the power (own max minus global max).">
+    <div class="cu-out">global max = max(2.121320, 0.0) = 2.121320
+partition 0: 70.835274 × e^(2.121320 − 2.121320) = 70.835274
+partition 1: 488       × e^(0.0      − 2.121320) = 58.4982</div>
+  </div>
+  <div data-step="The global sum is 129.3334; each partition weighs its sum divided by it.">
+    <div class="cu-out">w0 = 70.835274 / 129.3334 = 0.54769
+w1 = 58.4982   / 129.3334 = 0.45231</div>
+  </div>
+  <div data-step="out[0] is the weighted average of the two partition outputs, rounded to fp16: 0.943848, the value both programs print.">
+    <div class="cu-out">0.936035 × 0.54769 + 0.953125 × 0.45231 = 0.943765 → fp16 <b>0.943848</b></div>
+  </div>
+</doc-anim>
+<p>The launchers differ in grid, buffers and shared memory; v2 launches two kernels back to back on the same stream:</p>
+<doc-code src="csrc/attention/attention_kernels.cu" ref="7f5edb5900c4010c1daa5bfeb3829974d3f6dff1" lines="886-901" hl="888-897" caption="paged_attention_v2_launcher: two grids, two shared-memory sizes. Compare v1's lines 725–735 (one grid, shared memory that grows with max_seq_len).">
+  <doc-pin line="888" tone="info" title="Partitions">ceil(max_seq_len / 512).</doc-pin>
+  <doc-pin line="889" tone="info" title="Fixed logits buffer">512 × 4 = 2 KiB, whatever the length.</doc-pin>
+  <doc-pin line="897" tone="info" title="Reduce shared memory">2 floats per partition.</doc-pin>
+</doc-code>
+
+<h3 id="perf-heuristic">Who chose v1 or v2: the Python heuristic</h3>
+<doc-code src="vllm/attention/ops/paged_attn.py" ref="7f5edb5900c4010c1daa5bfeb3829974d3f6dff1" lines="114-127" hl="117-118,126-127" caption="PagedAttention.forward_decode at 7f5edb5900. Two rules: v2 above 8,192 tokens; otherwise v1 if there is one partition or more than 512 (sequence, head) pairs.">
+  <doc-pin line="117" tone="info" title="Partitions">37 tokens → 1; 1,000 → 2.</doc-pin>
+  <doc-pin line="125" tone="warn" title="Shared memory">v1 needs 4 bytes per token in one thread block; v1 fails above ~25,000 tokens on this GPU.</doc-pin>
+  <doc-pin line="127" tone="info" title="Enough work?">num_seqs × num_heads &gt; 512: e.g. 17 sequences × 32 heads.</doc-pin>
+</doc-code>
+<p>The comment above the rule says why: with one partition v2's reduce is pure overhead; with many sequences or heads "there is enough work to parallelize" for v1; above 8,192 tokens v1 runs short of shared memory. It also says "TODO(woosuk): Tune this heuristic." The running example (37 tokens, 1 partition) runs v1. The same request at 1,000 tokens runs v2, because 1 × 32 = 32 pairs is not more than 512.</p>
+<doc-note tone="info"><b>CUDA graphs change the choice.</b> With CUDA graphs on (the V0 default), decode batches were captured with <code>max_decode_seq_len = max_seq_len_to_capture</code> (8,192 by default), so a batch of 1 always ran v2 with 16 partitions, and all but the partitions that cover real tokens returned at line 116 (<a href="05-end-to-end.html#e2e-graphs">page 05</a>).</doc-note>
+
+<h2 id="perf-measure">v1 vs v2, measured: when partitions pay off, and why <span class="eli5-tag">ELI5</span></h2>
+<p class="lead">On this GPU, with the L2 cache emptied before every call as it is inside a real model, v2 is up to 8.1× faster than v1 for one long sequence, about even for 64 sequences of up to 2,048 tokens, and 3–10% slower at 512 tokens, where it has only one partition. The reason is how many thread blocks each version gives the GPU's 46 SMs, and, for long contexts, how much shared memory each v1 thread block holds.</p>
+<details class="eli5"><summary>Like one reader per book versus a team splitting each book into chapters</summary>
+<p>v1 hands each book (a sequence's attention for one head) to one reader. With 32 books and 46 tables, 14 tables sit empty and every reader reads the whole book alone. v2 splits each book into 512-page chapters, gives each chapter its own reader, and at the end one person combines the chapter notes. With long books that fills every table; with short books the combining step is extra work for nothing.</p>
+<p>Where the picture stops: a GPU table (an SM) seats several readers at once, as many as its registers and shared memory allow, and readers who wait for pages let the others work.</p>
+</details>
+<p>The sweep runs the <b>original 2024 kernels</b> unmodified through <code>run_original --force-v 1|2</code> for context lengths 512 … 32,768 and 1, 8 and 64 sequences (32 query heads, 8 KV heads, head size 128, fp16, BLOCK_SIZE 16). </p>
+<p>Each call is timed twice: <b>cold</b>, with the 36 MiB L2 cache flushed before the call (<code>--cold</code>), and <b>warm</b>, with the same call repeated so that inputs that fit stay in L2 (<a href="#perf-l2">why both</a>). A run times 10–200 calls after 10 warm-up calls and reports the median call; each cell below is the median of 9 runs of the whole sweep. Reproduce with <code>code/sweep_v1_v2.sh ./run_original</code> (<a href="04-lab.html#lab-v1v2">page 04</a>).</p>
+<figure class="cu-fig" id="perf-chart">
+<!--gen:v1v2chart--><svg viewBox="0 0 720 360" class="cu-chart" role="img" aria-label="v2 speedup over v1 versus context length for batch 1, 8 and 64, cold L2 (solid) and warm L2 (dashed)"><line x1="70" x2="690" y1="300" y2="300" class="cu-grd"/><text x="62" y="304" text-anchor="end" class="cu-tk">0.5×</text><line x1="70" x2="690" y1="246" y2="246" class="cu-ax1"/><text x="62" y="250" text-anchor="end" class="cu-tk">1×</text><line x1="70" x2="690" y1="192" y2="192" class="cu-grd"/><text x="62" y="196" text-anchor="end" class="cu-tk">2×</text><line x1="70" x2="690" y1="138" y2="138" class="cu-grd"/><text x="62" y="142" text-anchor="end" class="cu-tk">4×</text><line x1="70" x2="690" y1="84" y2="84" class="cu-grd"/><text x="62" y="88" text-anchor="end" class="cu-tk">8×</text><line x1="70" x2="690" y1="30" y2="30" class="cu-grd"/><text x="62" y="34" text-anchor="end" class="cu-tk">16×</text><text x="70" y="320" text-anchor="middle" class="cu-tk">512</text><text x="173.33333333333331" y="320" text-anchor="middle" class="cu-tk">1k</text><text x="276.66666666666663" y="320" text-anchor="middle" class="cu-tk">2k</text><text x="380" y="320" text-anchor="middle" class="cu-tk">4k</text><text x="483.3333333333333" y="320" text-anchor="middle" class="cu-tk">8k</text><text x="586.6666666666667" y="320" text-anchor="middle" class="cu-tk">16k</text><text x="690" y="320" text-anchor="middle" class="cu-tk">32k</text><text x="380" y="354" text-anchor="middle" class="cu-lb">context length (tokens per sequence)</text><text x="16" y="165" transform="rotate(-90 16 165)" text-anchor="middle" class="cu-lb">v1 time ÷ v2 time</text><text x="690" y="240" text-anchor="end" class="cu-tk">above the line: v2 is faster</text><line x1="80" x2="110" y1="34" y2="34" stroke="var(--ink-2)" stroke-width="2.5"/><text x="116" y="38" class="cu-tk">cold L2 (as in a model)</text><line x1="360" x2="390" y1="34" y2="34" stroke="var(--ink-2)" stroke-width="1.5" stroke-dasharray="5 4"/><text x="396" y="38" class="cu-tk">warm L2 (repeated call)</text><polyline fill="none" stroke="var(--blue)" stroke-width="1.5" stroke-dasharray="5 4" opacity="0.8" points="70,258.6611236963992 173.33333333333331,224.96339216481283 276.66666666666663,181.11177149683888 380,153.93691391935695 483.3333333333333,143.65365844800144 586.6666666666667,90.70787659430164"/><polyline fill="none" stroke="var(--blue)" stroke-width="2.5" points="70,251.65365844800144 173.33333333333331,207.46042599845862 276.66666666666663,155.1410419432308 380,112.065683409059 483.3333333333333,92.64218227556529 586.6666666666667,83.12845605661633"/><g data-tip="batch 1, 512 tokens (K+V 2 MiB)&#10;cold L2: v1 38.9 µs, v2 41.9 µs → 0.93×&#10;warm L2: v1 20.4 µs, v2 24.1 µs → 0.85×&#10;vLLM 2024 heuristic picks v1" tabindex="0"><circle cx="70" cy="251.65365844800144" r="6" stroke="var(--blue)" stroke-width="2.5" fill="var(--card)"/></g><g data-tip="batch 1, 1024 tokens (K+V 4 MiB)&#10;cold L2: v1 71.7 µs, v2 43.7 µs → 1.64×&#10;warm L2: v1 34.5 µs, v2 26.3 µs → 1.31×&#10;vLLM 2024 heuristic picks v2" tabindex="0"><circle cx="173.33333333333331" cy="207.46042599845862" r="6" stroke="var(--blue)" stroke-width="2.5" fill="var(--blue)"/></g><g data-tip="batch 1, 2048 tokens (K+V 8 MiB)&#10;cold L2: v1 137.3 µs, v2 42.8 µs → 3.21×&#10;warm L2: v1 65 µs, v2 28.3 µs → 2.30×&#10;vLLM 2024 heuristic picks v2" tabindex="0"><circle cx="276.66666666666663" cy="155.1410419432308" r="6" stroke="var(--blue)" stroke-width="2.5" fill="var(--blue)"/></g><g data-tip="batch 1, 4096 tokens (K+V 16 MiB)&#10;cold L2: v1 268.1 µs, v2 48 µs → 5.58×&#10;warm L2: v1 122.5 µs, v2 37.6 µs → 3.26×&#10;vLLM 2024 heuristic picks v2" tabindex="0"><circle cx="380" cy="112.065683409059" r="6" stroke="var(--blue)" stroke-width="2.5" fill="var(--blue)"/></g><g data-tip="batch 1, 8192 tokens (K+V 32 MiB)&#10;cold L2: v1 528.9 µs, v2 73.9 µs → 7.16×&#10;warm L2: v1 240.3 µs, v2 64.5 µs → 3.72×&#10;vLLM 2024 heuristic picks v2" tabindex="0"><circle cx="483.3333333333333" cy="92.64218227556529" r="6" stroke="var(--blue)" stroke-width="2.5" fill="var(--blue)"/></g><g data-tip="batch 1, 16384 tokens (K+V 64 MiB)&#10;cold L2: v1 1,051.9 µs, v2 130 µs → 8.09×&#10;warm L2: v1 964.2 µs, v2 131.3 µs → 7.34×&#10;vLLM 2024 heuristic picks v2" tabindex="0"><circle cx="586.6666666666667" cy="83.12845605661633" r="6" stroke="var(--blue)" stroke-width="2.5" fill="var(--blue)"/></g><text x="596.6666666666667" y="87.12845605661633" class="cu-lb" fill="var(--blue)">batch 1</text><g data-tip="batch 1, 32768 tokens&#10;v1 cannot launch: 128 KiB of logits > 99 KiB shared memory&#10;v2 290.8 µs (cold)" tabindex="0"><text x="698" y="266" text-anchor="end" class="cu-lb" fill="var(--blue)">✕ v1 fails</text></g><polyline fill="none" stroke="var(--purple)" stroke-width="1.5" stroke-dasharray="5 4" opacity="0.8" points="70,257.74993749392183 173.33333333333331,289.7921734829391 276.66666666666663,235.11177149683886 380,180.43726051094623 483.3333333333333,151.12074468859717 586.6666666666667,111.23246121830027"/><polyline fill="none" stroke="var(--purple)" stroke-width="2.5" points="70,253.34732367710552 173.33333333333331,230.5084180194393 276.66666666666663,236.478570277415 380,180.102182436504 483.3333333333333,150.89059523847254 586.6666666666667,111.37071419550276"/><g data-tip="batch 8, 512 tokens (K+V 16 MiB)&#10;cold L2: v1 49.1 µs, v2 53.9 µs → 0.91×&#10;warm L2: v1 32.5 µs, v2 37.6 µs → 0.86×&#10;vLLM 2024 heuristic picks v1" tabindex="0"><circle cx="70" cy="253.34732367710552" r="6" stroke="var(--purple)" stroke-width="2.5" fill="var(--card)"/></g><g data-tip="batch 8, 1024 tokens (K+V 32 MiB)&#10;cold L2: v1 90.1 µs, v2 73.9 µs → 1.22×&#10;warm L2: v1 60.3 µs, v2 105.8 µs → 0.57×&#10;vLLM 2024 heuristic picks v2" tabindex="0"><circle cx="173.33333333333331" cy="230.5084180194393" r="6" stroke="var(--purple)" stroke-width="2.5" fill="var(--purple)"/></g><g data-tip="batch 8, 2048 tokens (K+V 64 MiB)&#10;cold L2: v1 172 µs, v2 151.7 µs → 1.13×&#10;warm L2: v1 173.7 µs, v2 151.2 µs → 1.15×&#10;vLLM 2024 heuristic picks v2" tabindex="0"><circle cx="276.66666666666663" cy="236.478570277415" r="6" stroke="var(--purple)" stroke-width="2.5" fill="var(--purple)"/></g><g data-tip="batch 8, 4096 tokens (K+V 128 MiB)&#10;cold L2: v1 567.2 µs, v2 243.4 µs → 2.33×&#10;warm L2: v1 566.9 µs, v2 244.4 µs → 2.32×&#10;vLLM 2024 heuristic picks v2" tabindex="0"><circle cx="380" cy="180.102182436504" r="6" stroke="var(--purple)" stroke-width="2.5" fill="var(--purple)"/></g><g data-tip="batch 8, 8192 tokens (K+V 256 MiB)&#10;cold L2: v1 1,608.5 µs, v2 474.3 µs → 3.39×&#10;warm L2: v1 1,608 µs, v2 475.7 µs → 3.38×&#10;vLLM 2024 heuristic picks v2" tabindex="0"><circle cx="483.3333333333333" cy="150.89059523847254" r="6" stroke="var(--purple)" stroke-width="2.5" fill="var(--purple)"/></g><g data-tip="batch 8, 16384 tokens (K+V 512 MiB)&#10;cold L2: v1 6,181.9 µs, v2 1,097.4 µs → 5.63×&#10;warm L2: v1 6,183.5 µs, v2 1,097.3 µs → 5.64×&#10;vLLM 2024 heuristic picks v2" tabindex="0"><circle cx="586.6666666666667" cy="111.37071419550276" r="6" stroke="var(--purple)" stroke-width="2.5" fill="var(--purple)"/></g><text x="596.6666666666667" y="115.37071419550276" class="cu-lb" fill="var(--purple)">batch 8</text><g data-tip="batch 8, 32768 tokens&#10;v1 cannot launch: 128 KiB of logits > 99 KiB shared memory&#10;v2 2,191.6 µs (cold)" tabindex="0"><text x="698" y="286" text-anchor="end" class="cu-lb" fill="var(--purple)">✕ v1 fails</text></g><polyline fill="none" stroke="var(--accent)" stroke-width="1.5" stroke-dasharray="5 4" opacity="0.8" points="70,248.37294076973023 173.33333333333331,247.5739026656139 276.66666666666663,243.69720577994133 380,227.37926116213816 483.3333333333333,165.78695133280692"/><polyline fill="none" stroke="var(--accent)" stroke-width="2.5" points="70,248.37294076973023 173.33333333333331,247.5739026656139 276.66666666666663,264.3640738462716 380,227.37926116213816 483.3333333333333,166.065683409059"/><g data-tip="batch 64, 512 tokens (K+V 128 MiB)&#10;cold L2: v1 282.5 µs, v2 291 µs → 0.97×&#10;warm L2: v1 284.3 µs, v2 292.5 µs → 0.97×&#10;vLLM 2024 heuristic picks v1" tabindex="0"><circle cx="70" cy="248.37294076973023" r="6" stroke="var(--accent)" stroke-width="2.5" fill="var(--card)"/></g><g data-tip="batch 64, 1024 tokens (K+V 256 MiB)&#10;cold L2: v1 559.7 µs, v2 570.4 µs → 0.98×&#10;warm L2: v1 560.7 µs, v2 571.5 µs → 0.98×&#10;vLLM 2024 heuristic picks v1" tabindex="0"><circle cx="173.33333333333331" cy="247.5739026656139" r="6" stroke="var(--accent)" stroke-width="2.5" fill="var(--card)"/></g><g data-tip="batch 64, 2048 tokens (K+V 512 MiB)&#10;cold L2: v1 1,139.7 µs, v2 1,442 µs → 0.79×&#10;warm L2: v1 1,139.4 µs, v2 1,105.5 µs → 1.03×&#10;vLLM 2024 heuristic picks v1" tabindex="0"><circle cx="276.66666666666663" cy="264.3640738462716" r="6" stroke="var(--accent)" stroke-width="2.5" fill="var(--card)"/></g><g data-tip="batch 64, 4096 tokens (K+V 1024 MiB)&#10;cold L2: v1 2,800.6 µs, v2 2,199.7 µs → 1.27×&#10;warm L2: v1 2,802.4 µs, v2 2,200.5 µs → 1.27×&#10;vLLM 2024 heuristic picks v1" tabindex="0"><circle cx="380" cy="227.37926116213816" r="6" stroke="var(--accent)" stroke-width="2.5" fill="var(--card)"/></g><g data-tip="batch 64, 8192 tokens (K+V 2048 MiB)&#10;cold L2: v1 10,947.2 µs, v2 3,924.1 µs → 2.79×&#10;warm L2: v1 10,948 µs, v2 3,907.2 µs → 2.80×&#10;vLLM 2024 heuristic picks v1" tabindex="0"><circle cx="483.3333333333333" cy="166.065683409059" r="6" stroke="var(--accent)" stroke-width="2.5" fill="var(--card)"/></g><text x="493.3333333333333" y="170.065683409059" class="cu-lb" fill="var(--accent)">batch 64</text></svg><!--/gen:v1v2chart-->
+<figcaption>v2's speedup over v1 (v1 time ÷ v2 time; above the 1× line v2 is faster). Solid lines and points: cold L2; dashed lines: warm L2. Filled points: the 2024 heuristic picks v2; hollow: it picks v1. Hover a point for both sets of times. At 32,768 tokens v1 cannot launch. The warm dip at 8 × 1,024 is run-to-run noise (see under the table).</figcaption>
+</figure>
+<!--gen:v1v2table--><table class="cu-t cu-tight"><tr><th>batch</th><th class="n">tokens</th><th class="n">K+V MiB</th><th>picks</th><th class="n">v1 cold</th><th class="n">v2 cold</th><th class="n">cold ×</th><th class="n">v1 warm</th><th class="n">v2 warm</th><th class="n">warm ×</th></tr><tr><td>1</td><td class="n">512</td><td class="n">2</td><td>v1 ✓</td><td class="n">38.9</td><td class="n">41.9</td><td class="n">0.93×</td><td class="n">20.4</td><td class="n">24.1</td><td class="n">0.85×</td></tr><tr><td>1</td><td class="n">1,024</td><td class="n">4</td><td>v2 ✓</td><td class="n">71.7</td><td class="n">43.7</td><td class="n">1.64×</td><td class="n">34.5</td><td class="n">26.3</td><td class="n">1.31×</td></tr><tr><td>1</td><td class="n">2,048</td><td class="n">8</td><td>v2 ✓</td><td class="n">137.3</td><td class="n">42.8</td><td class="n">3.21×</td><td class="n">65.0</td><td class="n">28.3</td><td class="n">2.30×</td></tr><tr><td>1</td><td class="n">4,096</td><td class="n">16</td><td>v2 ✓</td><td class="n">268.1</td><td class="n">48.0</td><td class="n">5.58×</td><td class="n">122.5</td><td class="n">37.6</td><td class="n">3.26×</td></tr><tr><td>1</td><td class="n">8,192</td><td class="n">32</td><td>v2 ✓</td><td class="n">528.9</td><td class="n">73.9</td><td class="n">7.16×</td><td class="n">240.3</td><td class="n">64.5</td><td class="n">3.72×</td></tr><tr><td>1</td><td class="n">16,384</td><td class="n">64</td><td>v2 ✓</td><td class="n">1,051.9</td><td class="n">130.0</td><td class="n">8.09×</td><td class="n">964.2</td><td class="n">131.3</td><td class="n">7.34×</td></tr><tr><td>1</td><td class="n">32,768</td><td class="n">128</td><td>v2 ✓</td><td class="n">fails</td><td class="n">290.8</td><td class="n">–</td><td class="n">fails</td><td class="n">290.4</td><td class="n">–</td></tr><tr><td>8</td><td class="n">512</td><td class="n">16</td><td>v1 ✓</td><td class="n">49.1</td><td class="n">53.9</td><td class="n">0.91×</td><td class="n">32.5</td><td class="n">37.6</td><td class="n">0.86×</td></tr><tr><td>8</td><td class="n">1,024</td><td class="n">32</td><td>v2 ✓</td><td class="n">90.1</td><td class="n">73.9</td><td class="n">1.22×</td><td class="n">60.3</td><td class="n">105.8</td><td class="n">0.57×</td></tr><tr><td>8</td><td class="n">2,048</td><td class="n">64</td><td>v2 ✓</td><td class="n">172.0</td><td class="n">151.7</td><td class="n">1.13×</td><td class="n">173.7</td><td class="n">151.2</td><td class="n">1.15×</td></tr><tr><td>8</td><td class="n">4,096</td><td class="n">128</td><td>v2 ✓</td><td class="n">567.2</td><td class="n">243.4</td><td class="n">2.33×</td><td class="n">566.9</td><td class="n">244.4</td><td class="n">2.32×</td></tr><tr><td>8</td><td class="n">8,192</td><td class="n">256</td><td>v2 ✓</td><td class="n">1,608.5</td><td class="n">474.3</td><td class="n">3.39×</td><td class="n">1,608.0</td><td class="n">475.7</td><td class="n">3.38×</td></tr><tr><td>8</td><td class="n">16,384</td><td class="n">512</td><td>v2 ✓</td><td class="n">6,181.9</td><td class="n">1,097.4</td><td class="n">5.63×</td><td class="n">6,183.5</td><td class="n">1,097.3</td><td class="n">5.64×</td></tr><tr><td>8</td><td class="n">32,768</td><td class="n">1,024</td><td>v2 ✓</td><td class="n">fails</td><td class="n">2,191.6</td><td class="n">–</td><td class="n">fails</td><td class="n">2,194.1</td><td class="n">–</td></tr><tr><td>64</td><td class="n">512</td><td class="n">128</td><td>v1 ✓</td><td class="n">282.5</td><td class="n">291.0</td><td class="n">0.97×</td><td class="n">284.3</td><td class="n">292.5</td><td class="n">0.97×</td></tr><tr><td>64</td><td class="n">1,024</td><td class="n">256</td><td>v1 ✓</td><td class="n">559.7</td><td class="n">570.4</td><td class="n">0.98×</td><td class="n">560.7</td><td class="n">571.5</td><td class="n">0.98×</td></tr><tr><td>64</td><td class="n">2,048</td><td class="n">512</td><td>v1 ✓</td><td class="n">1,139.7</td><td class="n">1,442.0</td><td class="n">0.79×</td><td class="n">1,139.4</td><td class="n">1,105.5</td><td class="n">1.03×</td></tr><tr><td>64</td><td class="n">4,096</td><td class="n">1,024</td><td>v1 ✗</td><td class="n">2,800.6</td><td class="n">2,199.7</td><td class="n">1.27×</td><td class="n">2,802.4</td><td class="n">2,200.5</td><td class="n">1.27×</td></tr><tr><td>64</td><td class="n">8,192</td><td class="n">2,048</td><td>v1 ✗</td><td class="n">10,947.2</td><td class="n">3,924.1</td><td class="n">2.79×</td><td class="n">10,948.0</td><td class="n">3,907.2</td><td class="n">2.80×</td></tr></table><!--/gen:v1v2table-->
+<p class="cu-key"><span class="x">Times in µs; × = v1 time ÷ v2 time, the v2 speedup. Picks: the 2024 heuristic's choice. ✓ = the heuristic picks the version that is faster with a cold L2 on this GPU, ✗ = it does not. K+V MiB = the unique key and value bytes one call reads (batch × tokens × 4,096 bytes); up to 32 MiB they fit in the 36 MiB L2, so only those rows differ between cold and warm. Noise: on this laptop GPU a process tends to stay at one of a few speed levels (64 × 2,048 v2 took 919, 1,105 or 1,444 µs in different runs), so treat ratios within about 1.3× of each other as equal.</span></p>
+
+<h3 id="perf-l2">Warm or cold L2: the benchmark trap behind a "4×" <span class="eli5-tag">ELI5</span></h3>
+<p class="lead">A loop that calls the same kernel on the same inputs finds those inputs in the L2 cache if they fit. Inside a model that never happens: between two decode steps of layer 0, the other 31 layers read their own KV caches and about 15 GiB of weights, so layer 0's K and V come from DRAM. A warm benchmark measures a cache the real kernel never sees.</p>
+<details class="eli5"><summary>Like timing a cook who finds every ingredient still on the counter from the last dish</summary>
+<p>Cook the same dish twice in a row and the second time everything is already on the counter (L2); in a restaurant, other dishes have cleared the counter, and the cook walks to the store room (DRAM) each time. A small dish fits on the counter; a big one does not, so its second cooking is no faster.</p>
+<p>Where the picture stops: the counter is shared by all 46 SMs, and the GPU decides what to keep on it, not the kernel.</p>
+</details>
+<p>The sweep showed it first as an anomaly: for one sequence, v1 took 240 µs at 8,192 tokens and 961 µs at 16,384, <b>4× for twice the work</b>, while Nsight Compute measured 1.00 → 1.99 ms, 2×. One sequence has 8 KV heads × 128 dims × 2 bytes × 2 (K and V) = 4 KiB per token, so 8,192 tokens are 32 MiB (fits in the 36 MiB L2) and 16,384 tokens are 64 MiB (does not). The same v1 call, warm and cold, median of 5 processes each (<code>run_original --no-ref --seq-len L --force-v 1 --iters 100 [--cold]</code>):</p>
+<table class="cu-t">
+<tr><th class="n">tokens</th><th class="n">K+V MiB</th><th class="n">warm µs</th><th class="n">cold µs</th><th class="n">cold ÷ warm</th></tr>
+<tr><td class="n">2,048</td><td class="n">8</td><td class="n">65.1</td><td class="n">149.5</td><td class="n">2.3</td></tr>
+<tr><td class="n">4,096</td><td class="n">16</td><td class="n">122.5</td><td class="n">291.6</td><td class="n">2.4</td></tr>
+<tr><td class="n">8,192</td><td class="n">32</td><td class="n">240.5</td><td class="n">484.0</td><td class="n">2.0</td></tr>
+<tr><td class="n">9,216</td><td class="n">36</td><td class="n">370.3</td><td class="n">544.7</td><td class="n">1.5</td></tr>
+<tr><td class="n">10,240</td><td class="n">40</td><td class="n">594.4</td><td class="n">604.1</td><td class="n">1.0</td></tr>
+<tr><td class="n">12,288</td><td class="n">48</td><td class="n">724.6</td><td class="n">723.9</td><td class="n">1.0</td></tr>
+<tr><td class="n">16,384</td><td class="n">64</td><td class="n">963.2</td><td class="n">962.5</td><td class="n">1.0</td></tr>
+</table>
+<ul>
+<li><b>The cause is L2 residency.</b> Warm, the time doubles from 4,096 to 8,192 tokens (122.5 → 240.5 µs), jumps at 9,216 tokens (exactly 36 MiB, more than L2 can keep next to everything else), and from 10,240 tokens on it equals the cold time. 8,192 → 16,384 crosses that edge, hence 4.0×. Cold, the same step is 484.0 → 962.5 µs: 2.0×.</li>
+<li><b>Nsight Compute agrees once you know its default.</b> <code>ncu</code> flushes all caches before each profiled kernel (<code>--cache-control all</code>), so it always measures cold. DRAM reads equal the unique bytes: 16.8, 33.6 and 67.6 MB at 4,096, 8,192 and 16,384 tokens. The 75% L2 hit rate is only the reuse between the 4 query heads that share a KV head. With <code>--cache-control none --clock-control none</code> the 4,096-token call reads 0.37 MB from DRAM, hits L2 99.7% of the time and takes 146 µs instead of 284 µs.</li>
+<li><b>Not the clocks.</b> <code>nvidia-smi</code> sampled 2,797 MHz SM and 14,001 MHz memory clocks during both the 8,192- and the 16,384-token warm loops. With clocks locked at base (959 MHz) and caches flushed, Nsight Compute scales 2× (1.00 → 1.99 ms), and so does the cold free-running timing.</li>
+<li><b>Why it hits v1 hardest.</b> With one sequence v1 has 32 thread blocks, so few loads are in flight and each warp mostly waits. Its speed is set by how long a load takes, and L2 answers faster than DRAM: warm v1 reads 140 GB/s, cold 70 GB/s.</li>
+<li><b>Why v2's speedup halves when warm.</b> v2's 512 thread blocks keep enough loads in flight to approach DRAM bandwidth either way (8,192 tokens: 64.5 µs warm, 73.9 µs cold). So the warm loop flatters v1 more than v2: 3.7× warm, 7.2× cold.</li>
+</ul>
+<doc-note tone="info"><b>Benchmarking rule.</b> Know your working set and your L2 size (<code>cudaDevAttrL2CacheSize</code>: 36 MiB here, 50 MiB on an H100, 40 MiB on an A100). If the kernel's real inputs are not cache-resident, evict them before each timed call: read or write a buffer at least twice the L2 size (what <code>--cold</code> does, and what Triton's <code>do_bench</code> does by zeroing a 256 MB buffer), or rotate through enough copies of the inputs. Time only the kernel, not the flush, and report which mode you used.</doc-note>
+
+<h3 id="perf-why">Why: blocks per SM, shared memory per block, and the reduce</h3>
+<p>Nsight Compute on four representative shapes (one call each; Nsight locks the clocks at base speed and flushes the caches first, so its times are longer than the sweep's but correspond to the cold columns):</p>
+<table class="cu-t">
+<tr><th>shape</th><th>kernel</th><th class="n">thread blocks</th><th class="n">waves on 46 SMs</th><th class="n">blocks/SM allowed by shared mem</th><th class="n">achieved occupancy</th><th class="n">DRAM throughput</th><th class="n">time (ncu)</th></tr>
+<tr><td rowspan="3">1 × 8,192</td><td>v1</td><td class="n">32</td><td class="n">0.35</td><td class="n">2</td><td class="n">8.4%</td><td class="n">6.6%</td><td class="n">1.00 ms</td></tr>
+<tr><td>v2</td><td class="n">512</td><td class="n">0.93</td><td class="n">29</td><td class="n">89.6%</td><td class="n">42.6%</td><td class="n">153.9 µs</td></tr>
+<tr><td>v2 reduce</td><td class="n">32</td><td class="n">0.06</td><td class="n">25</td><td class="n">8.3%</td><td class="n">3.3%</td><td class="n">8.8 µs</td></tr>
+<tr><td rowspan="2">1 × 16,384</td><td>v1</td><td class="n">32</td><td class="n">0.70</td><td class="n">1</td><td class="n">8.3%</td><td class="n">6.5%</td><td class="n">2.00 ms</td></tr>
+<tr><td>v2 (+ reduce 10.8 µs)</td><td class="n">1,024</td><td class="n">1.86</td><td class="n">29</td><td class="n">93.6%</td><td class="n">44.6%</td><td class="n">292.5 µs</td></tr>
+<tr><td rowspan="2">64 × 2,048</td><td>v1</td><td class="n">2,048</td><td class="n">4.45</td><td class="n">10</td><td class="n">80.1%</td><td class="n">44.3%</td><td class="n">2.31 ms</td></tr>
+<tr><td>v2 (+ reduce 24.1 µs)</td><td class="n">8,192</td><td class="n">14.84</td><td class="n">29</td><td class="n">98.5%</td><td class="n">47.3%</td><td class="n">2.18 ms</td></tr>
+<tr><td rowspan="2">64 × 8,192</td><td>v1</td><td class="n">2,048</td><td class="n">22.26</td><td class="n">2</td><td class="n">16.6%</td><td class="n">15.0%</td><td class="n">21.39 ms</td></tr>
+<tr><td>v2 (+ reduce 43.7 µs)</td><td class="n">32,768</td><td class="n">59.36</td><td class="n">29</td><td class="n">99.0%</td><td class="n">47.5%</td><td class="n">8.66 ms</td></tr>
+</table>
+<ul>
+<li><b>Few sequences, long context → v1 starves the GPU.</b> One sequence gives v1 only 32 thread blocks (one per head) for 46 SMs, and each walks 8,192 tokens alone: 4 warps per busy SM, 8% occupancy, DRAM 6.6% busy. v2's 512 thread blocks fill every SM (90% occupancy) and keep 6.5× more memory traffic in flight. Result (cold): 7.2× faster at 8,192 tokens, 8.1× at 16,384.</li>
+<li><b>Many sequences, long context → v1's shared memory limits it.</b> 64 × 8,192 gives v1 plenty of blocks (2,048), but each holds 32 KiB of logits, so only 2 fit per SM (100 KiB): 16.6% occupancy and 15% DRAM. v2's blocks need 2 KiB each. The heuristic picks v1 here (64 × 32 = 2,048 pairs &gt; 512), and v2 is 2.8× faster on this GPU.</li>
+<li><b>Many sequences, moderate context → about even.</b> At 64 × 2,048 v1 already has 4.45 waves and 80% occupancy; v2's extra parallelism adds little (DRAM 44% → 47%) and pays for the reduce (24 µs) and for writing <code>tmp_out</code>. Measured 1.03× warm and 0.79× cold, but v2's time at this shape lands on one of three levels from run to run (919, 1,105 or 1,444 µs) while v1's stays at 1,140 µs: a tie.</li>
+<li><b>Short contexts → v2 is pure overhead.</b> At 512 tokens there is one partition, so v2 does v1's work plus a reduce launch that only copies <code>tmp_out</code> to <code>out</code>: 0.91–0.97× cold (v1 38.9 µs vs v2 41.9 µs for one sequence) and 0.85–0.97× warm. That is why the heuristic forces v1 when there is one partition.</li>
+<li><b>Where the heuristic misses on this GPU:</b> 64 × 4,096 and 64 × 8,192 (picks v1, v2 is 1.27× and 2.79× faster, cold). A warm benchmark would add 8 × 1,024 and 64 × 2,048 to the list, both within the noise. Its fixed "512 pairs" threshold ignores the context length's effect on v1's shared memory, and it was written for data-center GPUs with more SMs (108 on an A100); its own comment asks for tuning.</li>
+</ul>
+
+<h2 id="perf-limits">What the 2024 design leaves on the table</h2>
+<p class="lead">Three limits come from the one-query, one-head-per-thread-block design. Today's kernels remove them, which is part of why vLLM replaced this one (<a href="06-today.html">page 06</a>).</p>
+<ul>
+<li><b>Grouped-query attention re-reads K and V.</b> Heads 4–7 all read KV head 1, but each in its own thread block. Nsight Compute shows a 75% L2 hit rate on every shape above: 3 of the 4 reads come from L2, not DRAM, so the cost is L2 bandwidth rather than DRAM bandwidth. vLLM's Triton kernel instead handles all query heads of a KV head in one program and loads each K/V tile once (<a href="../attention-tutorial/flash-attention-in-vllm.html#fa-bt-walk">FlashAttention in vLLM, the block-table walk</a>).</li>
+<li><b>No tensor cores.</b> Every multiply runs on the CUDA cores, one thread at a time. With one query row that costs little (the kernel is memory-bound), but it rules out the same kernel for prefill or for several query tokens (speculative decoding, chunked prefill), where the math grows with the number of query tokens.</li>
+<li><b>One query token per sequence.</b> The thread mapping assumes it, so prefill and decode need different kernels, and a mixed batch needs two launches.</li>
+</ul>
+<div class="cu-try">Block size and head size also move the numbers: 64 × 2,048 tokens takes 1,255 µs with BLOCK_SIZE 8, 1,058 µs with 16 and 1,230 µs with 32 (demo kernel); head size 64 halves the bytes and the time (566 µs), 256 doubles them (2,412 µs). Commands on <a href="04-lab.html#lab-experiments">page 04</a>.</div>
+
+<h2 id="perf-glossary">Glossary</h2>
+<p class="lead">Performance words used on this page; CUDA basics are on <a href="01-cuda-basics.html">page 01</a>.</p>
+<dl class="glossary">
+<dt>memory-bound</dt><dd>Limited by bytes moved, not by math: here about 2 multiply-adds per byte.</dd>
+<dt>sector</dt><dd>32 bytes, the unit in which global memory is read.</dd>
+<dt>occupancy</dt><dd>Active warps per SM ÷ 48 on this GPU.</dd>
+<dt>wave</dt><dd>One round of thread blocks that fits on all SMs at once; "waves per SM" = blocks ÷ (blocks that fit at once).</dd>
+<dt>partition</dt><dd>A 512-token slice of one sequence in v2, with its own thread block.</dd>
+<dt>reduce kernel</dt><dd><code>paged_attention_v2_reduce_kernel</code>: merges the partitions with the global max and rescaled sums.</dd>
+<dt>tmp_out, exp_sums, max_logits</dt><dd>v2's per-partition output (fp16), sum and max (fp32).</dd>
+<dt>L2 hit rate</dt><dd>Share of memory requests served from the 36 MiB L2 cache instead of DRAM.</dd>
+<dt>warm / cold L2</dt><dd>Benchmark modes: warm repeats the call so inputs that fit stay in L2; cold evicts them before each call, as a real model step does (<a href="#perf-l2">above</a>).</dd>
+</dl>
+
+<h2 id="perf-read">Read the code</h2>
+<p class="lead">The parts of the 2024 file this page relies on, in order.</p>
+<ol class="read-path">
+<li><code>csrc/attention/attention_kernels.cu:689-770</code> — v1 launcher: grid, shared memory, head-size switch.</li>
+<li><code>csrc/attention/attention_kernels.cu:848-934</code> — v2 launcher: two grids, two launches.</li>
+<li><code>csrc/attention/attention_kernels.cu:529-669</code> — v2 kernel wrapper and reduce kernel.</li>
+<li><a href="https://github.com/vllm-project/vllm/blob/7f5edb5900c4010c1daa5bfeb3829974d3f6dff1/vllm/attention/ops/paged_attn.py#L114-L190"><code>vllm/attention/ops/paged_attn.py</code> lines 114–190</a> — the heuristic and the v2 buffers.</li>
+<li><a href="code/split-2026/README.md">code/split-2026/</a> — the same code as separate v1 and v2 files, last version before deletion.</li>
+<li><a href="code/sweep_v1_v2.sh">code/sweep_v1_v2.sh</a> — the measurement.</li>
+</ol>
+<nav class="chapters"><a href="02-paged-attention-kernel.html">← 02 The kernel</a><a href="04-lab.html">04 Lab →</a></nav>
+
+<!-- cu:defs: shared hover cards for the CUDA tutorial; filled into span.tip[data-cu-s] by the script below. Edit in every page or re-run the injector. -->
+<div hidden id="cu-defs">
+<template data-cu-def="kernel"><h5>Kernel</h5><p>A C++ function marked <code>__global__</code> that runs on the GPU. The CPU launches it once; the GPU runs it in many threads at the same time, each thread with its own <code>threadIdx</code> and <code>blockIdx</code>.</p><p><b>Example:</b> <code>paged_attention_v1_kernel</code> runs in 32 × 128 = 4,096 threads for the running example.</p></template>
+<template data-cu-def="launch"><h5>Kernel launch</h5><p>The CPU asks the GPU to run a kernel: <code>kernel&lt;&lt;&lt;grid, block, shared_bytes, stream&gt;&gt;&gt;(args)</code>. The call queues the work and returns at once; it does not wait for the GPU.</p><p><b>Example:</b> <code>paged_attention_v1_kernel&lt;&lt;&lt;(32,1,1), 128, 1024, stream&gt;&gt;&gt;(…)</code>.</p></template>
+<template data-cu-def="grid"><h5>Grid</h5><p>All the thread blocks of one launch, numbered in up to three dimensions. Inside the kernel <code>gridDim</code> holds its size.</p><p><b>Example:</b> the 2024 kernel's grid is (num_heads, num_seqs, max_num_partitions) = (32, 1, 1): 32 thread blocks, one per query head.</p></template>
+<template data-cu-def="tblock"><h5>Thread block</h5><p>A group of up to 1,024 threads that runs on one SM, can share that SM's shared memory and can wait for each other with <code>__syncthreads()</code>. Not a KV-cache block: this tutorial says "thread block" for the GPU one and "block" for the cache one.</p><p><b>Example:</b> thread block (5,0,0) has 128 threads and computes head 5 of sequence 0.</p></template>
+<template data-cu-def="warp"><h5>Warp</h5><p>32 threads with consecutive <code>threadIdx.x</code> that the SM schedules together: one instruction is issued for all 32 at once. Warp w holds threads 32w … 32w + 31.</p><p><b>Example:</b> threads 32–63 are warp 1. In the QK loop warp 1 takes KV block index 1 (physical block 2, tokens 16–31).</p></template>
+<template data-cu-def="lane"><h5>Lane</h5><p>A thread's position inside its warp: <code>threadIdx.x % 32</code>, from 0 to 31. Warp shuffles name threads by lane.</p><p><b>Example:</b> thread 41 is lane 9 of warp 1.</p></template>
+<template data-cu-def="simt"><h5>SIMT</h5><p>Single instruction, multiple threads: the 32 lanes of a warp run the same instruction, each on its own registers. When an <code>if</code> splits a warp (divergence), the two sides run one after the other with the other lanes masked off.</p><p><b>Example:</b> in <code>if (thread_group_offset == 0) { logits[…] = qk; }</code> the 16 odd lanes of each warp wait while the 16 even lanes store.</p></template>
+<template data-cu-def="tid"><h5>threadIdx, blockIdx, blockDim, gridDim</h5><p>Built-in variables every thread can read: its index in the thread block, the thread block's index in the grid, and the two sizes. Each has <code>.x</code>, <code>.y</code>, <code>.z</code>.</p><p><b>Example:</b> for our thread, <code>threadIdx.x = 41</code>, <code>blockIdx = (5, 0, 0)</code>, <code>blockDim.x = 128</code>, <code>gridDim = (32, 1, 1)</code>.</p></template>
+<template data-cu-def="sm"><h5>SM (streaming multiprocessor)</h5><p>One of the GPU's processors. It holds registers, shared memory and L1 cache, and runs several thread blocks at once. A thread block never moves between SMs.</p><p><b>Example:</b> the RTX 5070 Ti Laptop GPU used here has 46 SMs (an H100 has 132), each with 64 Ki registers and 100 KiB of shared memory.</p></template>
+<template data-cu-def="gmem"><h5>Global memory</h5><p>The GPU's main memory (GDDR on this laptop, HBM on data-center GPUs). Every thread can read it; it outlives kernels; it is the slowest level. Reads go through the L2 cache in 32-byte sectors.</p><p><b>Example:</b> <code>q</code>, <code>k_cache</code>, <code>v_cache</code>, <code>block_tables</code> and <code>out</code> live here. This laptop GPU copies 450–600 GB/s, depending on its clock state.</p></template>
+<template data-cu-def="smem"><h5>Shared memory</h5><p>Fast on-chip memory of an SM, shared by the threads of one thread block and gone when the block ends. Declared <code>__shared__</code>; sized at compile time, or at launch for <code>extern __shared__</code> (dynamic) arrays.</p><p><b>Example:</b> thread block (5,0,0) keeps <code>q_vecs</code> (256 bytes), <code>red_smem</code> (32 bytes) and the dynamic <code>logits</code> / <code>out_smem</code> buffer (1,024 bytes) here.</p></template>
+<template data-cu-def="dsmem"><h5>Dynamic shared memory</h5><p>A shared array declared <code>extern __shared__ char shared_mem[];</code> whose size is the third launch argument, so one compiled kernel serves any sequence length.</p><p><b>Example:</b> v1 asks for max(48 × 4, 2 × 128 × 4) = 1,024 bytes for 37 tokens; for 8,192 tokens it would be 32,768 bytes.</p></template>
+<template data-cu-def="reg"><h5>Registers</h5><p>Each thread's private, fastest storage. Local variables and small fixed-size arrays live here when the compiler knows every index at compile time. Too many registers per thread means fewer warps fit on an SM.</p><p><b>Example:</b> <code>k_vecs[16]</code> and <code>accs[8]</code> are in registers; the 2024 kernel uses 40 registers per thread on sm_120.</p></template>
+<template data-cu-def="coalesce"><h5>Coalesced access</h5><p>When the 32 lanes of a warp read neighbouring addresses, the hardware merges them into a few 32-byte sectors. Scattered addresses need one sector each, so most fetched bytes are wasted.</p><p><b>Example:</b> in one key load step the 16 thread groups of warp 1 read 16 × 16 = 256 contiguous bytes: 8 sectors, no waste. The <code>copy</code> demo: coalesced reads run 4–5× faster than strided ones (602 vs 134 GB/s in one run, 461 vs 95 GB/s in a slower clock state).</p></template>
+<template data-cu-def="sector"><h5>Sector and transaction</h5><p>Global memory is read in 32-byte sectors (four per 128-byte cache line). A warp's load becomes as many sector requests as distinct sectors it touches.</p><p><b>Example:</b> 32 lanes × 8-byte <code>K_vec</code> loads = 256 bytes = 8 sectors when coalesced.</p></template>
+<template data-cu-def="vecload"><h5>Vectorized load</h5><p>One instruction that loads 8 or 16 bytes into a thread's registers, instead of one 2-byte value at a time. The address must be aligned to the load size.</p><p><b>Example:</b> <code>K_vec</code> is <code>uint2</code> (4 fp16 values, 8 bytes); <code>V_vec</code> is <code>uint4</code> (8 fp16 values, 16 bytes). Replacing them with 2-byte loads made the demo 25% slower (1,325 µs vs 1,058 µs).</p></template>
+<template data-cu-def="vectype"><h5>Vec type</h5><p>The kernel's name for a small fixed-size group of elements that are loaded and multiplied together. <code>Vec&lt;scalar_t, N&gt;::Type</code> maps to a CUDA vector type of the right size.</p><p><b>Example:</b> <code>Vec&lt;uint16_t, 4&gt;::Type</code> is <code>uint2</code>; <code>Vec&lt;uint16_t, 8&gt;::Type</code> is <code>uint4</code> (dtype_float16.cuh).</p></template>
+<template data-cu-def="bank"><h5>Bank conflict</h5><p>Shared memory is split into 32 banks of 4-byte words. If two lanes of a warp touch different words in the same bank, the accesses run one after the other.</p><p><b>Example:</b> the <code>bank</code> demo: stride 32 (all lanes in one bank) is about 14× slower than stride 1 (8.61 vs 0.61 ms; 15.93 vs 1.11 ms in a slower clock state).</p></template>
+<template data-cu-def="shfl"><h5>Warp shuffle</h5><p><code>__shfl_xor_sync(mask, v, m)</code> returns the value of <code>v</code> held by lane <code>lane ^ m</code>. Lanes swap registers directly, with no shared memory and no barrier. Repeating it with m = 16, 8, 4, 2, 1 adds (or maxes) across all 32 lanes.</p><p><b>Example:</b> thread 40 (partial 16) and thread 41 (partial 8) exchange with m = 1 and both get 24.</p></template>
+<template data-cu-def="sync"><h5>__syncthreads()</h5><p>A barrier for one thread block: no thread passes it until all threads of the block reach it, and their earlier shared-memory writes are then visible to all.</p><p><b>Example:</b> after the query copy, so no thread reads <code>q_vecs</code> before it is filled; the kernel body calls it at 6 places, two of them inside a loop.</p></template>
+<template data-cu-def="occ"><h5>Occupancy</h5><p>Active warps on an SM divided by the most it can hold (48 on sm_120). Registers per thread, shared memory per block and threads per block each cap it. More warps let the SM hide memory latency by switching between them.</p><p><b>Example:</b> the 2024 kernel on 64 sequences × 2,048 tokens: 40 registers × 128 threads lets 12 blocks fit by registers, 8 KiB of logits per block lets 10 fit by shared memory; Nsight Compute reports 83% theoretical and 80% achieved occupancy.</p></template>
+<template data-cu-def="tmpl"><h5>Template constants</h5><p>Template parameters such as <code>HEAD_SIZE</code> are fixed when the kernel is compiled. Loops over them unroll fully, arrays sized by them fit in registers, and divisions by them become shifts. The price: one compiled kernel per combination.</p><p><b>Example:</b> 8 head sizes × 3 block sizes × 2 sparsity flags × 3 cache types per dtype: the 2024 file compiled hundreds of kernels.</p></template>
+<template data-cu-def="unroll"><h5>#pragma unroll</h5><p>Asks the compiler to copy a loop's body once per iteration, so there is no loop counter and the array indices become constants (and the arrays can live in registers).</p><p><b>Example:</b> <code>for (int j = 0; j &lt; NUM_VECS_PER_THREAD; j++)</code> becomes 16 straight-line loads.</p></template>
+<template data-cu-def="restrict"><h5>__restrict__</h5><p>A promise that a pointer is the only way the function reaches that memory, so the compiler may keep values in registers and reorder loads.</p><p><b>Example:</b> <code>const cache_t* __restrict__ k_cache</code>.</p></template>
+<template data-cu-def="lb"><h5>__launch_bounds__</h5><p>An attribute that tells the compiler the most threads a kernel will be launched with (and optionally how many blocks should fit per SM), so it can budget registers. The 2024 kernel does not use it; the tutorial's demo kernel does.</p><p><b>Example:</b> <code>__global__ void __launch_bounds__(128) paged_attention_demo_kernel(…)</code>.</p></template>
+<template data-cu-def="fp16"><h5>fp16, bf16 and fp8</h5><p>fp16 and bf16 are 2-byte floats (bf16 has fp32's exponent range, fp16 more precision). fp8 (e4m3 or e5m2) is 1 byte. The 2024 kernel stores fp16 as <code>uint16_t</code>, bf16 as <code>__nv_bfloat16</code> and an fp8 cache as <code>uint8_t</code> with a scale.</p><p><b>Example:</b> 0.5 in fp16 is the bit pattern 0x3800; cuda-gdb shows <code>k_vecs[0] = {x = 0x38003800, …}</code>.</p></template>
+<template data-cu-def="half2"><h5>half2 math</h5><p>Two fp16 values packed in one 32-bit register; one instruction (<code>mul.f16x2</code>, <code>add.f16x2</code>, <code>fma.rn.f16x2</code>) works on both halves.</p><p><b>Example:</b> the LV dot product multiplies 8 probabilities by 8 values with 4 <code>mul.f16x2</code> and adds them with 3 <code>add.f16x2</code>.</p></template>
+<template data-cu-def="stream"><h5>CUDA stream</h5><p>A queue of GPU work. Launches on one stream run in order; the CPU only enqueues them and goes on.</p><p><b>Example:</b> the launcher launches on <code>at::cuda::getCurrentCUDAStream()</code>, PyTorch's current stream, so the kernel runs after the rotary and cache-write kernels queued before it.</p></template>
+<template data-cu-def="tg"><h5>Thread group</h5><p>The 2024 kernel's own unit (not a CUDA term): <code>THREAD_GROUP_SIZE = max(32 / BLOCK_SIZE, 1)</code> neighbouring threads that together compute one query–key dot product, so one warp covers one KV block per step.</p><p><b>Example:</b> BLOCK_SIZE 16 → groups of 2. Threads 40 and 41 form thread group 20 and handle token 20.</p></template>
+<template data-cu-def="kvblock"><h5>Block (KV cache)</h5><p>vLLM's unit of KV-cache memory: room for <code>BLOCK_SIZE</code> tokens of one layer, for all KV heads. A sequence's block table lists its blocks in order.</p><p><b>Example:</b> the running example's 37 tokens use blocks [7, 2, 9]; block 9 holds tokens 32–36 in slots 144–148.</p></template>
+<template data-cu-def="blocktable"><h5>Block table</h5><p>Per sequence, the list of physical block numbers in logical order: entry i holds tokens i × BLOCK_SIZE … i × BLOCK_SIZE + 15. The kernel gets one int32 row per sequence.</p><p><b>Example:</b> <code>block_tables = [[7, 2, 9]]</code>: token 20 is logical block 1 → physical block 2, slot 4.</p></template>
+<template data-cu-def="slot"><h5>Slot</h5><p>A token's place in the whole KV cache: <code>physical_block × BLOCK_SIZE + offset</code>. The cache-write kernel gets one slot per new token (<code>slot_mapping</code>).</p><p><b>Example:</b> the new decode token (position 36) goes to slot 9 × 16 + 4 = 148.</p></template>
+<template data-cu-def="partition"><h5>Partition (v2)</h5><p>In <code>paged_attention_v2</code>, a 512-token slice of one sequence. Each (head, sequence, partition) gets its own thread block; a second kernel merges the partitions.</p><p><b>Example:</b> 1,000 tokens → 2 partitions: tokens 0–511 and 512–999.</p></template>
+<template data-cu-def="async"><h5>Asynchronous launch</h5><p>A kernel launch returns to the CPU as soon as the work is queued. The CPU learns that the GPU finished only when it synchronizes (for example <code>cudaDeviceSynchronize()</code>, or a PyTorch copy to the CPU).</p><p><b>Example:</b> <code>ops.paged_attention_v1</code> returns in microseconds; the output is valid when a later kernel on the same stream reads it.</p></template>
+</div>
+<script>
+(function () {
+  var defs = {};
+  document.querySelectorAll('#cu-defs template[data-cu-def]').forEach(function (t) { defs[t.getAttribute('data-cu-def')] = t; });
+  document.querySelectorAll('span.tip[data-cu-s]').forEach(function (el) {
+    var t = el.querySelector(':scope > template'), d = defs[el.getAttribute('data-cu-s')];
+    if (t && d && !t.content.childNodes.length) t.content.appendChild(d.content.cloneNode(true));
+  });
+})();
+</script>
+<!-- /cu:defs -->
+</main>
+</body>
+</html>
