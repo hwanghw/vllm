@@ -1,6 +1,6 @@
 """Print the CUDA kernels SDPA launches: example B padded to d=8, and a [1, 8, 1024, 128] case.
 
-Source of the kernel names in flash-attention-in-vllm.html, §3 "Which GPU kernels run".
+Source of the kernel names in 03-flash-attention-in-vllm.html, §3 "Which GPU kernels run".
 
 Usage: ~/venv-cuda/bin/python cuda_kernels.py
 """

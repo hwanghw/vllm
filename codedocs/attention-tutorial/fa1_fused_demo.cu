@@ -1,7 +1,7 @@
 // Unfused vs fused attention in plain CUDA: three kernels with S and P in global memory
 // (HBM), against one FlashAttention-style kernel that keeps every tile on chip.
 //
-// Used by flashattention-1-explained.html, "What a fused kernel is, in CUDA" (#fa1-fusion).
+// Used by 05-flashattention-1-explained.html, "What a fused kernel is, in CUDA" (#fa1-fusion).
 // Teaching code: float32, no tensor cores, one thread per query row. It is far slower than
 // the real FlashAttention; it shows the structure and the HBM traffic, not the speed.
 //

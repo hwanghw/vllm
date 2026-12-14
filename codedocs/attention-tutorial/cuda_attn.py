@@ -1,6 +1,6 @@
 """Run the page's attention sketches on CUDA, then compare with PyTorch's FlashAttention kernel.
 
-Source of the numbers in flash-attention-in-vllm.html, §3 "The same code on an NVIDIA GPU".
+Source of the numbers in 03-flash-attention-in-vllm.html, §3 "The same code on an NVIDIA GPU".
 Prints one line per check: ENV, A (sketches on GPU), B (example B through SDPA backends),
 C (kernel names), D (time and memory as n grows).
 

@@ -41,4 +41,7 @@ make run_original && ./run_original                 # running example, v1
 ./run_original --dump                               # + all 32 output rows and the CPU reference
 ./run_original --random --num-seqs 64 --seq-len 2048 --iters 100
 ./run_original --no-ref --seq-len 8192 --force-v 1 --iters 100 --cold   # time with L2 flushed before each call
+./run_original --head-size 96                       # head sizes the 2024 dispatch compiles: 64 80 96 112 120 128 192 256
+./run_original --head-size 160                      # -> TORCH_CHECK failed: Unsupported head size: 160
+./run_original --help                               # every flag
 ```

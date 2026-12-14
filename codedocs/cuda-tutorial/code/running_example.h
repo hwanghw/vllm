@@ -210,7 +210,7 @@ inline bool arg_flag(int argc, char** argv, const char* name) {
 }
 
 
-// Timing, in two modes (the lesson is on page 03, #perf-l2). Before each timed call
+// Timing, in two modes (the lesson is on page 07, #perf-l2). Before each timed call
 // the GPU runs an untimed ~0.1 ms kernel, so the CPU can queue the next launches
 // ahead and the events measure only the call:
 //   warm: gpu_wait_kernel just waits; inputs smaller than the L2 cache (36 MiB on

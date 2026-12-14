@@ -7,13 +7,16 @@
 // unless you build with -DPA_FULL_DISPATCH, a narrower dtype dispatch that only
 // compiles the fp16 / "auto" cache case (the full one compiles ~860 kernels).
 //
-// Build (from code/):   see Makefile target `original`
+// Build (from code/):   make run_original
 // Run:                  ./run_original                  running example, v1
 //                       ./run_original --seq-len 1000   long enough for v2
 //                       ./run_original --random         random data
 //                       ./run_original --seq-len 8192 --iters 200 [--cold]
 //                         time it; --cold evicts the L2 cache before each call
 //                       ./run_original --dump           + all 32 output rows and the reference
+//                       ./run_original --head-size 96   another head size (only the ones the
+//                         2024 dispatch compiles: 64 80 96 112 120 128 192 256)
+//                       ./run_original --help           every flag
 // Part of the vLLM CUDA tutorial (codedocs/cuda-tutorial). Apache-2.0.
 #include <torch/all.h>   // shim/torch/all.h
 #include "../csrc/quantization/fp8/nvidia/quant_utils.cuh"
@@ -29,9 +32,15 @@
 #include "../../running_example.h"
 
 int main(int argc, char** argv) {
+  if (ex::arg_flag(argc, argv, "--help")) {
+    printf("usage: %s [--seq-len 37] [--num-seqs 1] [--head-size 128] [--random] [--dump]\n"
+           "          [--force-v 1|2] [--no-ref] [--iters N [--cold]]\n", argv[0]);
+    return 0;
+  }
   ex::Config c;
   c.num_seqs = ex::arg_int(argc, argv, "--num-seqs", 1);
   c.seq_len = ex::arg_int(argc, argv, "--seq-len", 37);
+  c.head_size = ex::arg_int(argc, argv, "--head-size", 128);   // the 2024 dispatch rejects others
   c.random = ex::arg_flag(argc, argv, "--random");
   int iters = ex::arg_int(argc, argv, "--iters", 0);
   int force = ex::arg_int(argc, argv, "--force-v", 0);   // 1 or 2 overrides the heuristic

@@ -5,16 +5,16 @@ Code baseline: commit `b2c69fecae` (`/home/wangh/src/myvllm/vllm`).
 
 | # | Topic | Becomes | Status |
 |---|---|---|---|
-| 1 | Speculative decoding | deep dive 7, `vllm-inference/speculative-decoding.html` | done 2026-11-30 (source `speculative-decoding.src.html`, generator kept in the session scratchpad) |
-| 2 | The sampler (temperature, penalties, top-k/top-p, Gumbel, logprobs, prompt logprobs, min_tokens) | deep dive 8, `vllm-inference/sampling.html` | done 2026-12-01 (source `sampling.src.html`) |
-| 3 | Structured output, and in general how CPU and GPU work is scheduled to keep the GPU busy (async scheduling, bitmask on CPU while GPU runs, async output copy, batch queue) | deep dive 9, `vllm-inference/cpu-gpu-overlap.html` | done 2026-12-01 |
-| 4 | Compiler fusion passes (`vllm/compilation/passes/`) | deep dive 10, `vllm-inference/fusion-passes.html` | done 2026-12-01 |
+| 1 | Speculative decoding | deep dive 7, `vllm-inference/14-speculative-decoding.html` | done 2026-11-30 (source `speculative-decoding.src.html`, generator kept in the session scratchpad) |
+| 2 | The sampler (temperature, penalties, top-k/top-p, Gumbel, logprobs, prompt logprobs, min_tokens) | deep dive 8, `vllm-inference/07-sampling.html` | done 2026-12-01 (source `sampling.src.html`) |
+| 3 | Structured output, and in general how CPU and GPU work is scheduled to keep the GPU busy (async scheduling, bitmask on CPU while GPU runs, async output copy, batch queue) | deep dive 9, `vllm-inference/06-cpu-gpu-overlap.html` | done 2026-12-01 |
+| 4 | Compiler fusion passes (`vllm/compilation/passes/`) | deep dive 10, `vllm-inference/11-fusion-passes.html` | done 2026-12-01 |
 | 5 | How the MoE kernel is chosen (`fused_moe/oracle/`, `modular_kernel.py`, prepare / experts / finalize) | new §6 "Which kernel runs the experts" + walks M6–M8 in deep dive 4 (`moe-vs-dense`) | done 2026-12-01 |
-| 6 | KV offloading (`v1/kv_offload/`, `v1/simple_kv_offload/`) | deep dive 11 in two parts: 11A `vllm-inference/kv-offloading-simple.html` (SimpleCPUOffloadConnector), 11B `vllm-inference/kv-offloading.html` (OffloadingConnector) | done 2026-12-01; split into parts A and B 2026-12-04 (sources `kv-offloading-simple.src.html`, `kv-offloading.src.html`) |
-| 7 | Pooling and embedding models (`v1/pool`, `worker/gpu/pool`) | deep dive 12, `vllm-inference/pooling.html` | done 2026-12-01 |
-| 8 | Start-up path (load weights → profile → size KV cache → compile → capture → warm-up) | deep dive 13, `vllm-inference/startup.html` | done 2026-12-01 |
-| 9 | LoRA serving (`vllm/lora/`, `num_active_loras` in graph dispatch) | deep dive 14, `vllm-inference/lora.html` | done 2026-12-01 |
-| 10 | Quantization (`layers/quantization/`, `kernels/linear/`, FP8 / INT4 / FP4 formats, kernel choice per GPU, FP8 KV cache) | deep dive 15, `vllm-inference/quantization.html` | done 2026-12-04 (source `quantization.src.html`; report `QUANT-REPORT.md`) |
+| 6 | KV offloading (`v1/kv_offload/`, `v1/simple_kv_offload/`) | deep dive 11 in two parts: 11A `vllm-inference/08-kv-offloading-simple.html` (SimpleCPUOffloadConnector), 11B `vllm-inference/09-kv-offloading.html` (OffloadingConnector) | done 2026-12-01; split into parts A and B 2026-12-04 (sources `kv-offloading-simple.src.html`, `kv-offloading.src.html`) |
+| 7 | Pooling and embedding models (`v1/pool`, `worker/gpu/pool`) | deep dive 12, `vllm-inference/17-pooling.html` | done 2026-12-01 |
+| 8 | Start-up path (load weights → profile → size KV cache → compile → capture → warm-up) | deep dive 13, `vllm-inference/02-startup.html` | done 2026-12-01 |
+| 9 | LoRA serving (`vllm/lora/`, `num_active_loras` in graph dispatch) | deep dive 14, `vllm-inference/16-lora.html` | done 2026-12-01 |
+| 10 | Quantization (`layers/quantization/`, `kernels/linear/`, FP8 / INT4 / FP4 formats, kernel choice per GPU, FP8 KV cache) | deep dive 15, `vllm-inference/10-quantization.html` | done 2026-12-04 (source `quantization.src.html`; report `QUANT-REPORT.md`) |
 
 Not in this round (from the review, may come later): multimodal encoder scheduling, front-end
 request path (input/output processor, stop strings, parallel sampling, aborts), metrics, sleep mode,
