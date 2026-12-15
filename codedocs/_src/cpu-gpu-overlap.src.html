@@ -28,14 +28,14 @@
   <p class="kicker">vLLM inference · deep dive 9 of 15</p>
   <h1>Keeping the GPU Busy: CPU–GPU Overlap and Structured Output</h1>
   <p class="dek">Every step needs CPU work: planning the batch, building grammar masks, turning tokens into text. If the GPU waits for any of it, throughput drops. This page shows how vLLM hides CPU work behind GPU work, and what structured output adds, since its mask depends on the token the GPU has just produced.</p>
-  <p class="meta">Code as of <code>b2c69fecae</code> · <code>vllm/v1/engine/core.py</code>, <code>vllm/v1/structured_output/</code>, <code>vllm/v1/worker/gpu/</code> · part of <a href="01-vllm-inference.html">How vLLM Does Inference</a></p>
+  <p class="meta">Code as of <code>b2c69fecae</code> · <code>vllm/v1/engine/core.py</code>, <code>vllm/v1/structured_output/</code>, <code>vllm/v1/worker/gpu/</code> · part of <a href="00-vllm-inference.html">How vLLM Does Inference</a></p>
 </header>
 
 <main>
 
 <div class="overview">
   <h4>In one screen</h4>
-  <p>A <span class="tip">decode<template><h5>Decode</h5><p>Generating one new token per request per step, attending to all the request's cached keys and values (K/V).</p><p class="tip-more"><a href="03-continuous-batching.html#prefill-decode">More ›</a></p></template></span> step of a small model takes a few milliseconds on the GPU. CPU work per step is of the same order, so running the two one after the other can leave the GPU idle a third of the time or more. vLLM overlaps them with six techniques:</p>
+  <p>A <span class="tip">decode<template><h5>Decode</h5><p>Generating one new token per request per step, attending to all the request's cached keys and values (K/V).</p><p class="tip-more"><a href="01-continuous-batching.html#prefill-decode">More ›</a></p></template></span> step of a small model takes a few milliseconds on the GPU. CPU work per step is of the same order, so running the two one after the other can leave the GPU idle a third of the time or more. vLLM overlaps them with six techniques:</p>
   <ol>
     <li><b>Separate processes</b> — tokenizing, <span class="tip">detokenizing<template><h5>Detokenize</h5><p>Turn token ids back into text. The front end does it, so EngineCore never waits on it.</p></template></span> and HTTP run in the API server, not next to the scheduler (§1).</li>
     <li><b>Non-blocking calls</b> — the forward pass starts, and the CPU builds grammar masks while it runs (§2).</li>
@@ -93,13 +93,13 @@ core --> pool : compile
 <!-- ═════════════════════ 3 ═════════════════════ -->
 <h2 id="async">Async scheduling: plan ahead, keep the queue full</h2>
 <p class="lead">With async scheduling, the default, the engine keeps up to two steps in flight. It plans and sends step N + 1 before step N's tokens come back. The workers run them back to back, so the GPU never waits for the scheduler.</p>
-<p>The EngineCore holds a <b>batch queue</b> of steps sent but not yet finished. Its size is <code>max_concurrent_batches</code> = <span class="tip">PP<template><h5>PP (pipeline parallelism)</h5><p>Consecutive layers go to different GPUs (stages), and hidden states pass from stage to stage. Little communication, so it works across nodes.</p><p class="tip-more"><a href="12-distributed.html#pipeline-parallelism-layers-in-stages">More ›</a></p></template></span> size + <code>async_scheduling_depth</code> − 1, which is 1 + 2 − 1 = 2 without pipeline parallelism (<code>vllm/config/vllm.py:660</code>). Each call of <code>step_with_batch_queue()</code> does this:</p>
+<p>The EngineCore holds a <b>batch queue</b> of steps sent but not yet finished. Its size is <code>max_concurrent_batches</code> = <span class="tip">PP<template><h5>PP (pipeline parallelism)</h5><p>Consecutive layers go to different GPUs (stages), and hidden states pass from stage to stage. Little communication, so it works across nodes.</p><p class="tip-more"><a href="05-distributed.html#pipeline-parallelism-layers-in-stages">More ›</a></p></template></span> size + <code>async_scheduling_depth</code> − 1, which is 1 + 2 − 1 = 2 without pipeline parallelism (<code>vllm/config/vllm.py:660</code>). Each call of <code>step_with_batch_queue()</code> does this:</p>
 <ol>
   <li><b>Plan and send</b> a step if there is work (the queue always has room here).</li>
   <li><b>If the queue still has room</b>, return without waiting.</li>
   <li><b>If it is now full</b>, wait for the oldest step and apply its tokens.</li>
 </ol>
-<p>Planning ahead means the CPU does not know step N's tokens when it plans step N + 1. The scheduler counts them as <b>placeholders</b>, and the GPU feeds them in itself: last step's sampled token goes straight into the next step's <code>input_ids</code> (<a href="03-continuous-batching.html#two-steps-in-flight-async-scheduling">deep dive 1, §8</a>). Speculative drafts work the same way (<a href="14-speculative-decoding.html#async-drafts">deep dive 7, §7</a>).</p>
+<p>Planning ahead means the CPU does not know step N's tokens when it plans step N + 1. The scheduler counts them as <b>placeholders</b>, and the GPU feeds them in itself: last step's sampled token goes straight into the next step's <code>input_ids</code> (<a href="01-continuous-batching.html#two-steps-in-flight-async-scheduling">deep dive 1, §8</a>). Speculative drafts work the same way (<a href="07-speculative-decoding.html#async-drafts">deep dive 7, §7</a>).</p>
 <h3 id="queue-anim">The batch queue, loop by loop</h3>
 <p>With depth 2, the first call only fills the queue. Every later call plans one step and collects the oldest one, so the queue holds one or two steps.</p>
 <doc-anim id="ov-queue" caption="Press play: three calls of step_with_batch_queue() with no structured output. Oldest step on the right.">
@@ -139,10 +139,10 @@ core --> pool : compile
 <ol>
   <li><b>Compile once, off the loop.</b> A new structured-output request starts in <code>WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR</code> while a thread pool compiles its grammar. The scheduler checks <code>done()</code> without blocking and admits the request when ready (bug 3).</li>
   <li><b>Fill masks during the forward pass.</b> <code>get_grammar_bitmask()</code> asks each grammar to fill its row(s). Large batches fill rows in parallel threads (<code>vllm/v1/structured_output/__init__.py:387</code>).</li>
-  <li><b>Apply on the GPU.</b> The rows travel with the <code>sample_tokens()</code> call. The worker copies them on a side stream, and a kernel masks the <span class="tip">logits<template><h5>Logits</h5><p>One raw score per vocabulary entry for the next token: 128,256 numbers for Llama-3. Softmax turns them into probabilities; the sampler picks from them.</p><p class="tip-more"><a href="05-model-execution.html#logits-and-sampling">More ›</a></p></template></span> before sampling (<a href="07-sampling.html">deep dive 8</a>).</li>
+  <li><b>Apply on the GPU.</b> The rows travel with the <code>sample_tokens()</code> call. The worker copies them on a side stream, and a kernel masks the <span class="tip">logits<template><h5>Logits</h5><p>One raw score per vocabulary entry for the next token: 128,256 numbers for Llama-3. Softmax turns them into probabilities; the sampler picks from them.</p><p class="tip-more"><a href="03-model-execution.html#logits-and-sampling">More ›</a></p></template></span> before sampling (<a href="08-sampling.html">deep dive 8</a>).</li>
   <li><b>Advance when tokens return.</b> <code>update_from_output()</code> feeds each new token to its grammar (<code>accept_tokens()</code>).</li>
 </ol>
-<p>With <span class="tip">speculative decoding<template><h5>Speculative decoding</h5><p>A fast speculator (drafter) guesses the next few tokens; the model checks them all in one step and keeps the ones it agrees with. The output is unchanged, and a decode step can yield several tokens.</p><p class="tip-more"><a href="14-speculative-decoding.html#why-guessing-helps">More ›</a></p></template></span>, J needs one row per draft plus one. The manager accepts each draft into the grammar to mask the next position, then rolls back. Drafts that break the grammar are trimmed, or rejected during verification.</p>
+<p>With <span class="tip">speculative decoding<template><h5>Speculative decoding</h5><p>A fast speculator (drafter) guesses the next few tokens; the model checks them all in one step and keeps the ones it agrees with. The output is unchanged, and a decode step can yield several tokens.</p><p class="tip-more"><a href="07-speculative-decoding.html#why-guessing-helps">More ›</a></p></template></span>, J needs one row per draft plus one. The manager accepts each draft into the grammar to mask the next position, then rolls back. Drafts that break the grammar are trimmed, or rejected during verification.</p>
 <p><b>Code walks:</b> <a href="#ow-mask">Appendix W4</a> fills J's row and <a href="#ow-apply">W5</a> applies it on the GPU.</p>
 
 <!-- ═════════════════════ 5 ═════════════════════ -->
@@ -170,12 +170,12 @@ w --> core : tokens of N + 1
 <p class="lead">A GPU kernel launch returns at once; the CPU only waits when it reads a GPU result. vLLM keeps such reads out of the step loop: inputs are built on the GPU, settings sit in host memory the GPU can read, and results come back on a side stream.</p>
 <table class="ov-tab">
   <tr><th>technique</th><th>what it avoids</th><th>where</th></tr>
-  <tr><td><b>GPU-resident request state</b>: token ids, <span class="tip"><code>num_computed_tokens</code><template><h5>num_computed_tokens</h5><p>How many of a request's tokens already have their keys and values (K/V) in the cache. Each step the scheduler closes the gap to the tokens the request has: A at 12 of 13 gets 1.</p><p class="tip-more"><a href="03-continuous-batching.html#schedule-step-by-step">More ›</a></p></template></span>, last sampled token</td><td>rebuilding inputs on the CPU every step</td><td><code>vllm/v1/worker/gpu/states.py</code></td></tr>
+  <tr><td><b>GPU-resident request state</b>: token ids, <span class="tip"><code>num_computed_tokens</code><template><h5>num_computed_tokens</h5><p>How many of a request's tokens already have their keys and values (K/V) in the cache. Each step the scheduler closes the gap to the tokens the request has: A at 12 of 13 gets 1.</p><p class="tip-more"><a href="01-continuous-batching.html#schedule-step-by-step">More ›</a></p></template></span>, last sampled token</td><td>rebuilding inputs on the CPU every step</td><td><code>vllm/v1/worker/gpu/states.py</code></td></tr>
   <tr><td><b><code>UvaBackedTensor</code></b>: pinned host memory the GPU reads directly</td><td>a copy for small, rarely changed tables such as sampling settings</td><td><code>buffer_utils.py:146</code></td></tr>
   <tr><td><b><code>StagedWriteTensor</code></b>: changes collected on the CPU, applied by one kernel</td><td>many small host-to-device copies</td><td><code>buffer_utils.py:169</code></td></tr>
   <tr><td><b>CPU upper bounds</b> such as <code>seq_lens_cpu_upper_bound</code></td><td>reading exact lengths from the GPU when drafts may be rejected</td><td><code>model_runner.py:1640</code></td></tr>
   <tr><td><b><code>AsyncOutput</code></b>: tokens copied on a side stream, waited for only when needed</td><td>the CPU waiting for sampling to finish</td><td><code>async_utils.py:117</code></td></tr>
-  <tr><td><b>CUDA graphs</b></td><td>hundreds of kernel launches from Python per step</td><td><a href="05-model-execution.html">deep dive 3</a></td></tr>
+  <tr><td><b>CUDA graphs</b></td><td>hundreds of kernel launches from Python per step</td><td><a href="03-model-execution.html">deep dive 3</a></td></tr>
 </table>
 <p>A hidden sync is easy to add: one <code>.item()</code>, <code>.tolist()</code> or <code>.cpu()</code> on a GPU tensor makes the CPU wait for all queued GPU work. Set <code>VLLM_GPU_SYNC_CHECK=warn</code> or <code>error</code> to make PyTorch report every such sync (<code>vllm/utils/gpu_sync_debug.py</code>). Bug 6 was found this way.</p>
 <p><b>Code walk:</b> <a href="#ow-async">Appendix W6</a> follows <code>AsyncOutput</code>.</p>
@@ -323,7 +323,7 @@ w --> core : tokens of N + 1
   <li><code>vllm/v1/worker/gpu/async_utils.py:117</code> — <code>AsyncOutput</code>; <code>buffer_utils.py</code> — UVA and staged writes.</li>
   <li><code>vllm/utils/gpu_sync_debug.py</code> — finding hidden syncs.</li>
 </ol>
-<p class="page-nav">← Previous: <a href="07-sampling.html">8 · Sampling</a> · Next: <a href="11-fusion-passes.html">10 · Compiler fusion passes</a> →</p>
+<p class="page-nav">← Previous: <a href="08-sampling.html">8 · Sampling</a> · Next: <a href="10-fusion-passes.html">10 · Compiler fusion passes</a> →</p>
 
 </main>
 </body>

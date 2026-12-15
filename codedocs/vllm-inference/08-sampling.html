@@ -2,7 +2,7 @@
 <html data-htmlplan-packed lang="en">
 <meta charset="utf-8">
 <meta name="code-base" content="https://github.com/vllm-project/vllm/blob/6d779a4ff1f8d1e5dd4c7990bb8c314f40b9cba5/">
-<title>Quantization in vLLM</title>
+<title>Sampling in vLLM</title>
 <style data-htmlplan>
 /* htmlplan — one stylesheet for every coding artifact.
    Tokens first; everything else reads from them. Light + dark.
@@ -3837,1300 +3837,917 @@ window.addEventListener('hashchange', () => { const hid = decodeURIComponent(loc
 
 </script>
 <style>
-.qz-tab td, .qz-tab th { font-size: 14px; }
-.qz-tab td.hi { background: var(--accent-soft); font-weight: 600; }
-.qz-tab td.num { font-family: var(--mono); text-align: right; }
-.qz-grid { display: inline-grid; gap: 3px; margin: 6px 14px 6px 0; vertical-align: top; font: 13px var(--mono); }
-.qz-grid span { display: block; min-width: 3.2em; padding: 3px 4px; text-align: center; border: 1px solid var(--line); border-radius: 4px; background: var(--surface, transparent); }
-.qz-grid span.s { background: var(--accent-soft); border-color: var(--accent); font-weight: 600; }
-.qz-grid span.lab { border: 0; background: none; color: var(--ink-3); font-size: 12px; }
-.qz-grid span.g2 { background: color-mix(in srgb, var(--accent-soft) 45%, transparent); }
-.qz-figs { display: flex; flex-wrap: wrap; gap: 6px 28px; margin: 8px 0; }
-.qz-fig b { display: block; font-size: 13px; color: var(--ink-3); font-weight: 600; }
-.qz-cap { font-size: 13px; color: var(--ink-3); margin: 2px 0 10px; }
+.sp-tab td, .sp-tab th { font-size: 14px; }
+.sp-tab td.hi { background: var(--accent-soft); font-weight: 600; }
+.sp-tab td.cut { color: var(--ink-3); text-decoration: line-through; }
 </style>
 <body class="design">
 
 <header>
-  <p class="kicker">vLLM inference · deep dive 15 of 15</p>
-  <h1>Quantization in vLLM</h1>
-  <p class="dek">Quantization stores weights, activations or the KV cache in 8 or 4 bits plus a few scale factors. vLLM reads the checkpoint's quantization config, gives every layer a quantization method, repacks the weights once at load time, and then runs the same forward pass with a different matrix-multiply kernel.</p>
-  <p class="meta">Code as of <code>b2c69fecae</code> · <code>vllm/model_executor/layers/quantization/</code>, <code>vllm/model_executor/kernels/linear/</code>, <code>csrc/quantization/</code> · part of <a href="01-vllm-inference.html">How vLLM Does Inference</a></p>
+  <p class="kicker">vLLM inference · deep dive 8 of 15</p>
+  <h1>Sampling in vLLM</h1>
+  <p class="dek">The model ends each step with one score per vocabulary token for every request that needs a token. The sampler turns those scores into tokens, following each request's own settings: penalties, temperature, top-k, top-p, min-p, seeds and logprobs. In vLLM all of it runs on the GPU, for the whole batch at once.</p>
+  <p class="meta">Code as of <code>b2c69fecae</code> · Model Runner V2 (<code>vllm/v1/worker/gpu/sample/</code>) · part of <a href="00-vllm-inference.html">How vLLM Does Inference</a></p>
 </header>
 
 <main>
 
 <div class="overview">
   <h4>In one screen</h4>
-  <p><b>The problem:</b> Llama-3-8B's weights take 14.96 GiB in <span class="tip">bf16<template><h5>bf16</h5><p>16-bit floating point with float32's exponent range: 2 bytes per number. Most models are served in it.</p></template></span>, and a <span class="tip">decode<template><h5>Decode</h5><p>Generating one new token per request per step, attending to all the request's cached keys and values (K/V).</p><p class="tip-more"><a href="03-continuous-batching.html#prefill-decode">More ›</a></p></template></span> step must read all of them from GPU memory for every handful of tokens. <b>The key idea:</b> store each number as a small integer or float code. Keep one <b>scale</b> per tensor, row or group, and multiply it back in inside the matrix-multiply kernel.</p>
+  <p>Each request carries a <code>SamplingParams</code>. vLLM copies those settings into GPU-visible rows once, when the request arrives. Every step, one pipeline of <span class="tip">GPU kernels<template><h5>Kernel (GPU)</h5><p>A function that runs on the GPU across thousands of threads at once. One forward pass of Llama-3-8B launches several hundred of them.</p></template></span> processes all rows of the batch:</p>
   <ol>
-    <li><b>Formats and scales</b>: INT8, INT4, <span class="tip">FP8<template><h5>FP8</h5><p>8-bit floating point, 1 byte per number. Weights, activations or the key/value (KV) cache can be stored in it, with a scale factor that keeps values in range.</p><p class="tip-more"><a href="#fmt-fp8">More ›</a></p></template></span> (<span class="tip">E4M3<template><h5>E4M3</h5><p>The FP8 (8-bit floating point) layout vLLM uses for weights, activations and the key/value (KV) cache: 1 sign, 4 exponent and 3 mantissa bits. Largest value 448; between 1 and 2 the steps are 1/8, so 0.33 is stored as 0.34375.</p><p class="tip-more"><a href="#fmt-fp8">More ›</a></p></template></span>), FP4 (<span class="tip">NVFP4<template><h5>NVFP4</h5><p>NVIDIA's 4-bit float: E2M1 values (2 exponent bits, 1 mantissa bit: 0, 0.5, 1, 1.5, 2, 3, 4, 6) in blocks of 16, each block with an E4M3 scale (8-bit float: 4 exponent, 3 mantissa bits), plus one FP32 (32-bit float) scale per tensor. About 4.5 bits per value; FP4 (4-bit floating point) tensor cores on Blackwell.</p><p class="tip-more"><a href="#fmt-fp4">More ›</a></p></template></span>, <span class="tip">MXFP4<template><h5>MXFP4</h5><p>The Open Compute Project (OCP) Microscaling 4-bit float: E2M1 values (2 exponent bits, 1 mantissa bit) in blocks of 32, each with a power-of-two scale (E8M0: 8 exponent bits, no mantissa). gpt-oss ships in it.</p><p class="tip-more"><a href="#fmt-fp4">More ›</a></p></template></span>), with one scale per tensor, channel, token, group or block (§2, §3).</li>
-    <li><b>Config and registry</b>: the checkpoint's <code>quantization_config</code> or <code>--quantization</code> picks a <code>QuantizationConfig</code> class (§4).</li>
-    <li><b>Quantization method per layer</b>: every linear, <span class="tip">MoE<template><h5>MoE (mixture of experts)</h5><p>The MLP (multilayer perceptron) is replaced by many small MLPs (experts), and a router picks a few per token. Qwen3-30B-A3B has 128 experts per layer and uses 8 per token.</p><p class="tip-more"><a href="15-moe-vs-dense.html#dense-and-moe-in-one-layer">More ›</a></p></template></span> and attention layer gets a <span class="tip"><code>QuantizeMethodBase</code><template><h5>QuantizeMethodBase</h5><p>The per-layer quantization method: <code>create_weights()</code>, <code>process_weights_after_loading()</code> and <code>apply()</code>. Linear layers get a <code>LinearMethodBase</code>, mixture-of-experts (MoE) layers a <code>FusedMoEMethodBase</code>.</p><p class="tip-more"><a href="#loading">More ›</a></p></template></span> that creates its weights, post-processes them after loading and runs <code>apply()</code> (§4).</li>
-    <li><b>Kernel choice</b>: at load time each method walks a per-GPU priority list: <span class="tip">CUTLASS<template><h5>CUTLASS</h5><p>NVIDIA's C++ template library for GEMM and attention kernels.</p></template></span>, <span class="tip">FlashInfer<template><h5>FlashInfer</h5><p>A library of attention and sampling kernels, and one of vLLM's attention backends (<code>--attention-backend FLASHINFER</code>).</p></template></span>, <span class="tip">Machete<template><h5>Machete</h5><p>A mixed-input GEMM kernel for Hopper (SM90) built on CUTLASS: 4- or 8-bit weights, 16-bit activations. vLLM picks it before Marlin on an H100.</p><p class="tip-more"><a href="#int4-kernels">More ›</a></p></template></span>, <span class="tip">Marlin<template><h5>Marlin</h5><p>A mixed-input GEMM kernel: 4- or 8-bit weights expanded to bf16 or fp16 on the fly. Built for Ampere, runs from SM75 (compute capability 7.5, Turing); vLLM's default W4A16 (4-bit weights, 16-bit activations) kernel on GPUs other than Hopper, and its W8A16 (8-bit weights, 16-bit activations) path for FP8 (8-bit floating point) on an A100.</p><p class="tip-more"><a href="#int4-kernels">More ›</a></p></template></span>, <span class="tip">Triton<template><h5>Triton</h5><p>A Python-like language for writing GPU kernels. Many of vLLM's small kernels are written in it: input preparation, sampling, the <code>TRITON_ATTN</code> attention backend.</p></template></span> and others (§5, §6).</li>
-    <li><b>Beyond linear layers</b>: MoE experts and the FP8 KV cache reuse the same scales idea (§7).</li>
+    <li><b>Logits</b> — <span class="tip"><code>lm_head</code><template><h5>lm_head</h5><p>The last linear layer: hidden state [4096] → logits [128,256] for Llama-3-8B. vLLM runs it only on the rows that need a token.</p><p class="tip-more"><a href="03-model-execution.html#logits-and-sampling">More ›</a></p></template></span> runs only on the rows that need a token: one per request (§1).</li>
+    <li><b>Processors</b> — logit bias, then penalties from token counts kept on the GPU, then bad words and custom processors (§3).</li>
+    <li><b>Shape the distribution</b> — <span class="tip">temperature<template><h5>Temperature</h5><p>Every logit is divided by T before the softmax. Below 1 the top tokens gain; above 1 the tail gains; 0 means greedy.</p><p class="tip-more"><a href="#shaping">More ›</a></p></template></span>, <span class="tip">min-p<template><h5>min-p</h5><p>Keep only tokens whose probability is at least min_p times the top token's. 0.05 keeps tokens within a factor of 20 of the best.</p><p class="tip-more"><a href="#shaping">More ›</a></p></template></span>, then top-k and <span class="tip">top-p<template><h5>top-k / top-p</h5><p>top-k keeps the k most likely tokens; top-p keeps the smallest set whose probabilities add up to p. The sampler then picks among them.</p><p class="tip-more"><a href="#shaping">More ›</a></p></template></span> (§4).</li>
+    <li><b>Draw</b> — Gumbel-max: add hashed random noise and take the argmax. Temperature 0 skips the noise: <span class="tip">greedy<template><h5>Greedy decoding</h5><p>Always take the highest-scoring token (temperature 0). vLLM skips all processing and the noise for such rows.</p><p class="tip-more"><a href="#gumbel">More ›</a></p></template></span> (§5).</li>
+    <li><b>Report</b> — <span class="tip">logprobs<template><h5>Logprobs</h5><p>Log-probabilities of the sampled token, and optionally of the top alternatives, returned to the client on request.</p><p class="tip-more"><a href="#logprobs">More ›</a></p></template></span> from the raw logits, and the new token goes into the request's GPU state for the next step (§6).</li>
   </ol>
-  <doc-flow id="qz-flow" caption="One FP8 linear layer at run time. The weight was quantized once, offline or at load; the activation is quantized every step; the scales are multiplied back inside the GEMM." dashed="once, at load time">
+  <doc-flow id="sp-pipe" caption="One row's path. Each stage is skipped when no row in the batch uses it." dashed="side output">
 <script type="text/plain">
-x    = Activation x / [8, 4096] bf16
-qx   = Quantize x / fp8 + 8 scales [accent]
-w    = Weight W / fp8 + 1 scale
-gemm = Scaled GEMM / codes, then scales [accent]
-y    = Output y / [8, 6144] bf16
-| x   | qx   | gemm |
-| .   | w    | y    |
-x -> qx
-qx -> gemm : fp8
-w --> gemm : fp8
-gemm -> y : bf16
+logits = Logits / 1 row per request
+proc   = Processors / bias · penalties · bad words
+temp   = Temperature / and min-p
+topkp  = Top-k, top-p / pivot search
+draw   = Gumbel-max / or argmax [accent]
+lp     = Logprobs / from raw logits
+| logits | proc  | temp |
+| lp     | draw  | topkp |
+logits -> proc
+proc -> temp
+temp -> topkp
+topkp -> draw
+logits --> lp : raw
 </script>
   </doc-flow>
 </div>
 
 <!-- ═════════════════════ 1 ═════════════════════ -->
-<h2 id="why">Why quantize: bytes, bandwidth and KV capacity <span class="eli5-tag">ELI5</span></h2>
-<p class="lead">A decode step is <span class="tip">memory-bound<template><h5>Memory-bound</h5><p>The time goes to reading data, such as the weights and the key/value (KV) cache, while the math units wait. A step with a few decode tokens is memory-bound: it reads all 16 GB of Llama-3-8B's weights for very little math.</p><p class="tip-more"><a href="03-continuous-batching.html#prefill-decode">More ›</a></p></template></span>: it reads every weight once to make one token per request. Halving the bytes per weight nearly halves that time, and every byte saved on weights or KV cache becomes room for more tokens in the cache.</p>
-<details class="eli5"><summary>Like moving house with smaller boxes</summary>
-  <p>Every trip of the moving van (one decode step) must carry all your books (the weights). If you could photocopy each book at half size, the van makes the same trip carrying half the weight, so it goes faster. You also free half the garage (GPU memory) for other things (the KV cache).</p>
-  <p>Where the picture stops being true: a half-size copy is slightly blurry. Quantization loses a little precision, and the scales are how vLLM keeps that loss small.</p>
-</details>
-<p>The numbers below are for Llama-3-8B. It has 8.03 B parameters, 6.98 B of them in the linear layers: 7 projections in each of 32 layers, fused into 4 vLLM layers (<span class="tip"><code>qkv_proj</code><template><h5>qkv_proj</h5><p>One layer's q, k and v projection as one matmul: [n, 4096] → [n, 6144] for Llama-3-8B (4,096 for q, 1,024 each for k and v).</p></template></span>, <span class="tip"><code>o_proj</code><template><h5>o_proj</h5><p>The attention output projection, [n, 4096] → [n, 4096]. It mixes the heads; under tensor parallelism (TP) it ends with an all-reduce.</p></template></span>, <span class="tip"><code>gate_up_proj</code><template><h5>gate_up_proj</h5><p>The first projection of the MLP (multilayer perceptron), gate and up fused: [n, 4096] → [n, 28,672] for Llama-3-8B.</p></template></span>, <span class="tip"><code>down_proj</code><template><h5>down_proj</h5><p>The last projection of the MLP (multilayer perceptron): [n, 14,336] → [n, 4096]. Under tensor parallelism (TP) it ends with an all-reduce.</p></template></span>). The <span class="tip">embedding table<template><h5>Embedding table</h5><p>A [vocabulary, d_model] matrix. Row t is the starting vector of token id t.</p></template></span> and <span class="tip"><code>lm_head</code><template><h5>lm_head</h5><p>The last linear layer: hidden state [4096] → logits [128,256] for Llama-3-8B. vLLM runs it only on the rows that need a token.</p><p class="tip-more"><a href="05-model-execution.html#logits-and-sampling">More ›</a></p></template></span> stay bf16 in all three rows, as common recipes leave them unquantized. The <span class="tip">H100<template><h5>H100</h5><p>NVIDIA Hopper data-center GPU: 80 GB of high-bandwidth memory (HBM) at 3.35 TB/s and about 990 TFLOPS of dense bf16.</p></template></span> reads 3.35 TB/s from <span class="tip">HBM<template><h5>HBM</h5><p>The GPU's main memory: 80 GB on an H100, read at about 3.35 TB/s. Weights, activations and the key/value (KV) cache live here. CUDA calls it global memory; the vLLM pages often just say GPU memory.</p><p class="tip-more"><a href="../attention-tutorial/03-flash-attention-in-vllm.html#the-gpu-words-you-need">More ›</a></p></template></span> (NVIDIA's datasheet). A decode step reads the linear layers and <code>lm_head</code>, but only a few rows of the embedding table.</p>
-<div class="example" data-label="Example · Llama-3-8B weights on one H100">
-<table class="qz-tab">
-  <tr><th>weights</th><th>bytes per linear weight</th><th>weights in memory</th><th>read per decode step</th><th>time to read</th><th>decode bound, batch 1</th></tr>
-  <tr><td>bf16</td><td class="num">2</td><td class="num">14.96 GiB</td><td class="num">13.98 GiB</td><td class="num">4.48 ms</td><td class="num">≤ 223 tok/s</td></tr>
-  <tr><td>FP8 (<span class="tip">W8A8<template><h5>W8A8</h5><p>8-bit weights and 8-bit activations (FP8 or INT8: 8-bit float or 8-bit integer), so the GEMM itself runs on 8-bit tensor cores. FP8 W8A8 usually has per-tensor or per-channel weight scales and dynamic per-token activation scales.</p><p class="tip-more"><a href="#granularity">More ›</a></p></template></span>)</td><td class="num">1</td><td class="num">8.46 GiB</td><td class="num">7.48 GiB</td><td class="num">2.40 ms</td><td class="num">≤ 417 tok/s</td></tr>
-  <tr><td class="hi">INT4, group 128 (<span class="tip">W4A16<template><h5>W4A16</h5><p>4-bit weights, 16-bit activations: the GEMM expands the weights to bf16 inside the kernel. GPTQ and AWQ (activation-aware weight quantization) checkpoints, served by Machete or Marlin. Saves memory traffic, not math.</p><p class="tip-more"><a href="#int4">More ›</a></p></template></span>)</td><td class="num">0.5 + 2/128</td><td class="num">5.31 GiB</td><td class="num">4.33 GiB</td><td class="num">1.39 ms</td><td class="num">≤ 720 tok/s</td></tr>
-</table>
-<p>A decode step cannot be faster than the time to read its weights. Batch 1 is the extreme case. With 64 requests in the batch the weights are still read once per step, so each request still waits about that long per token.</p>
+<h2 id="where">Where sampling happens</h2>
+<p class="lead">Sampling is the second half of a step. <code>sample_tokens()</code> computes logits for one row per request, applies the <span class="tip">structured-output<template><h5>Structured output</h5><p>Forcing the output to match a grammar, such as a JSON schema or a regex, by masking disallowed tokens at every step.</p><p class="tip-more"><a href="09-cpu-gpu-overlap.html#structured-output">More ›</a></p></template></span> mask, and hands the rows to the <code>Sampler</code>, or to the <span class="tip">rejection sampler<template><h5>Rejection sampling</h5><p>Accept each draft with probability min(1, p/q), where p is the target's distribution and q the speculator's. At the first rejection, draw a replacement from what p has left over. The output follows p exactly.</p><p class="tip-more"><a href="07-speculative-decoding.html#rejection-sampling">More ›</a></p></template></span> when drafts must be verified.</p>
+<p>Take step 3 of the running example: 8 token rows, A and B decoding and C prefilling. Only the last row of each request needs a token, so <span class="tip"><code>logits_indices</code><template><h5>logits_indices</h5><p>The rows that need logits: the last row of each request, [0, 1, 7] in step 3. Only these rows go through <code>lm_head</code>.</p></template></span> = [0, 1, 7]. <code>lm_head</code> runs on those 3 rows: logits [3, 128,256] instead of [8, 128,256]. C's row is computed but its token is dropped, because C's prompt is not finished.</p>
+<div class="example" data-label="Example · step 3's three rows and their settings">
+  <table class="sp-tab">
+    <tr><th>row</th><th>request</th><th>settings</th><th>what happens</th></tr>
+    <tr><td>0</td><td>A</td><td>temperature 0.7, top_p 0.9, repetition_penalty 1.2, logprobs 2</td><td>the full pipeline</td></tr>
+    <tr><td>1</td><td>B</td><td>temperature 0 (greedy)</td><td>no processing; argmax</td></tr>
+    <tr><td>2</td><td>C</td><td>defaults</td><td>sampled, then dropped: still prefilling</td></tr>
+  </table>
 </div>
-<p>The KV cache gets the same treatment. One token of Llama-3-8B's cache holds K and V for 32 layers × 8 <span class="tip">KV heads<template><h5>KV head</h5><p>A key/value head. With grouped-query attention (GQA) there are fewer KV heads than query heads: Llama-3-8B stores 8 KV heads of 128 numbers per token per layer.</p></template></span> × 128 numbers: 128 KiB in bf16, 64 KiB in FP8. A toy block of 4 tokens is 512 KiB or 256 KiB.</p>
-<div class="example" data-label="Example · 60 GiB of an H100 shared by weights and KV cache">
-<table class="qz-tab">
-  <tr><th>weights</th><th>KV cache</th><th>left for the cache</th><th>tokens that fit</th><th>requests of 4,096 tokens</th></tr>
-  <tr><td>bf16</td><td>bf16</td><td class="num">45.04 GiB</td><td class="num">368,987</td><td class="num">90</td></tr>
-  <tr><td>FP8</td><td>bf16</td><td class="num">51.54 GiB</td><td class="num">422,235</td><td class="num">103</td></tr>
-  <tr><td>FP8</td><td>FP8</td><td class="num">51.54 GiB</td><td class="num">844,471</td><td class="num">206</td></tr>
-  <tr><td>INT4 g128</td><td>FP8</td><td class="num">54.69 GiB</td><td class="num">896,055</td><td class="num">218</td></tr>
-</table>
-<p>Requests A, B and C need 13, 4 and 6 slots in step 3; at these sizes they would never notice. At 4,096 tokens each, the FP8 cache doubles how many requests can run at once. That is often the real limit on throughput (<a href="05-model-execution.html#quantization-smaller-numbers-same-path">deep dive 3, §7</a>).</p>
-</div>
-<div class="why"><ul>
-  <li><b>Why not quantize everything to 4 bits?</b> <span class="tip">Prefill<template><h5>Prefill</h5><p>Computing the keys and values (K/V) for the prompt's tokens, many in one step. Decode then adds one token per step. vLLM runs both in one batch.</p><p class="tip-more"><a href="03-continuous-batching.html#prefill-decode">More ›</a></p></template></span> is <span class="tip">compute-bound<template><h5>Compute-bound</h5><p>The math units are the limit, not memory. A 2,000-token prefill chunk is compute-bound on an H100.</p><p class="tip-more"><a href="03-continuous-batching.html#prefill-decode">More ›</a></p></template></span>. 4-bit weights with bf16 activations still do bf16 math, so they save nothing there (§6). FP8 W8A8 also halves the math time, because FP8 <span class="tip">tensor cores<template><h5>Tensor cores</h5><p>Matrix-multiply units inside each streaming multiprocessor (SM). They do most of the math in linear layers and attention; Triton's <code>tl.dot</code> runs on them. Their instructions are MMAs (matrix multiply-accumulate).</p></template></span> run at twice the bf16 rate (1,979 vs 989 dense <span class="tip">TFLOPS<template><h5>TFLOPS</h5><p>Trillion floating-point operations per second. An H100 does about 990 TFLOPS of dense bf16 matrix math.</p></template></span> on an H100). Each format trades accuracy, memory and speed differently.</li>
-</ul></div>
+<p>The settings are not sent every step. When a request is admitted, <code>Sampler.add_request()</code> writes them into one row per request slot, in tensors the GPU can read directly (<code>UvaBackedTensor</code>). Each step only passes the request-slot numbers. Kernels then look up "row 0 belongs to request slot 5, temperature 0.7".</p>
+<div class="why"><p><b>Why per-slot tables on the GPU?</b> The batch changes every step, and the CPU is often a step ahead under <span class="tip">async scheduling<template><h5>Async scheduling</h5><p>The CPU plans step N+1 while the GPU still runs step N, so the GPU never waits for the scheduler. On by default.</p><p class="tip-more"><a href="01-continuous-batching.html#two-steps-in-flight-async-scheduling">More ›</a></p></template></span>. Copying every request's settings each step would cost CPU time and a transfer. A small table that changes only on admission costs neither.</p></div>
+<h3 id="where-order">One sampling step, in order</h3>
+<p>In step 3, <code>sample_tokens()</code> calls these parts in this order. Everything stays on the GPU until the copy at the end, and that copy does not block the next step.</p>
+<doc-seq caption="Step 3: from hidden states to tokens. Only the async copy crosses to the CPU.">
+<script type="text/plain">
+participants: mr "Model runner" lm "lm_head" sp "Sampler"
+mr -> lm : hidden rows [0, 1, 7]
+lm --> mr : logits [3, 128256]
+mr -> mr : grammar bitmask (if any)
+mr -> sp : logits + slot ids
+sp -> sp : process, shape, draw
+sp --> mr : tokens [",", B, C]
+mr -> mr : start async copy to CPU
+mr -> mr : post_update on the GPU: last token, counts
+</script>
+</doc-seq>
+<p><b>Code walk:</b> <a href="#pw-state">Appendix W6</a> stores A's settings; <a href="#pw-call">W1</a> follows <code>Sampler.__call__()</code>.</p>
 
 <!-- ═════════════════════ 2 ═════════════════════ -->
-<h2 id="formats">The number formats, by hand <span class="eli5-tag">ELI5</span></h2>
-<p class="lead">Every format stores a code q and recovers the value as q × scale (minus a <span class="tip">zero point<template><h5>Zero point</h5><p>In asymmetric integer quantization, the code that stands for 0: value = (code − zero point) × scale. AWQ (activation-aware weight quantization) stores one per group; symmetric GPTQ uses a fixed 8.</p></template></span> for asymmetric integers). Integers spread their codes evenly; floats crowd them near zero. The scale stretches the codes over the data's range, so <i>where</i> the scale is shared decides most of the error.</p>
-<details class="eli5"><summary>Like a ruler with few marks and a zoom knob</summary>
-  <p>A 4-bit code is a ruler with only 15 marks. You choose how long the ruler is (the scale): long enough that the biggest value still fits, short enough that the marks are close together. One ruler for a whole room (per-tensor) is coarse; one ruler per shelf (<span class="tip">per-channel<template><h5>Per-channel scale</h5><p>One weight scale per output channel (column of W): 6,144 scales for Llama-3-8B's <code>qkv_proj</code>. It can be applied to the finished GEMM output.</p></template></span> or per-group) fits each shelf better.</p>
-  <p>Where the picture stops being true: FP8 and FP4 rulers have uneven marks, dense near zero and sparse far away, so they keep small values more precisely.</p>
-</details>
-
-<h3 id="fmt-int">Integers: scale and zero point</h3>
-<p>A <b>symmetric</b> INT4 code is an integer in [−7, 7] and the value is q × s, with s = max|w| / 7. An <b>asymmetric</b> code is in [0, 15] with a <b>zero point</b> z: value = (q − z) × s, with s = (max − min) / 15. GPTQ checkpoints are symmetric and store q + 8 as an unsigned nibble (vLLM's type <code>uint4b8</code>, "4 bits, bias 8"). AWQ checkpoints are asymmetric and store z per group (<code>uint4</code>).</p>
-<p>The toy tile below is a weight with 2 output channels (rows) and 8 inputs (columns). Row 1 has outliers in its first 4 inputs, as real LLM channels often do. It uses symmetric INT4 and a <b>group size</b> of 4; real checkpoints use 128.</p>
-<div class="example" data-label="Worked example · one 2 × 8 weight tile in INT4, three ways">
-<table class="qz-tab">
-  <tr><th></th><th colspan="8">W (row 0 / row 1)</th></tr>
-  <tr><td>row 0</td><td>0.12</td><td>−0.50</td><td>0.33</td><td>0.05</td><td>0.20</td><td>−0.15</td><td>0.40</td><td>−0.30</td></tr>
-  <tr><td>row 1</td><td>2.40</td><td>−1.10</td><td>0.70</td><td>−3.00</td><td>0.10</td><td>0.25</td><td>−0.20</td><td>0.05</td></tr>
-</table>
-<table class="qz-tab">
-  <tr><th>granularity</th><th>scales</th><th>row 0 codes</th><th>row 1 codes</th><th>mean |error|</th></tr>
-  <tr><td>per-tensor</td><td>one: 3.00 / 7 = 0.4286</td><td>0 −1 1 0 0 0 1 −1</td><td>6 −3 2 −7 0 1 0 0</td><td class="num">0.1181</td></tr>
-  <tr><td>per-channel</td><td>row 0: 0.50 / 7 = 0.0714<br>row 1: 0.4286</td><td>2 −7 5 1 3 −2 6 −4</td><td>6 −3 2 −7 0 1 0 0</td><td class="num">0.0737</td></tr>
-  <tr><td class="hi">per-group (4)</td><td>row 0: 0.0714, 0.0571<br>row 1: 0.4286, 0.0357</td><td>2 −7 5 1 4 −3 7 −5</td><td>6 −3 2 −7 3 7 −6 1</td><td class="num">0.0429</td></tr>
-</table>
-<p>Dequantized, per-tensor turns row 0 into 0, −0.43, 0.43, 0, 0, 0, 0.43, −0.43: half its values vanish. Per-channel gives row 0 its own scale, and per-group rescues row 1's quiet second half (0.10 → 0.107, 0.25 → 0.25).</p>
-<p><b>Asymmetric</b>, row 0 group 0: min −0.50, max 0.33, s = 0.83 / 15 = 0.0553, z = round(0.50 / 0.0553) = 9. Codes 11, 0, 15, 10 decode to 0.111, −0.498, 0.332, 0.055: the full 16 codes cover the group's real range. <b>GPTQ</b> stores row 1 group 0's symmetric codes 6, −3, 2, −7 as nibbles 14, 5, 10, 1.</p>
-</div>
-<doc-anim id="qz-gran-anim" caption="Press play: the same 2 × 8 tile quantized with finer and finer scales. Highlighted codes are the ones that change.">
-  <div data-step="Per-tensor: one scale 0.4286 for all 16 numbers. Row 0's small values round to 0 or ±1.">
-    <div class="tok-row"><span class="tok-label">row 0</span><span class="tok gone">0</span><span class="tok">−1</span><span class="tok">1</span><span class="tok gone">0</span><span class="tok gone">0</span><span class="tok gone">0</span><span class="tok">1</span><span class="tok">−1</span></div>
-    <div class="tok-row"><span class="tok-label">row 1</span><span class="tok">6</span><span class="tok">−3</span><span class="tok">2</span><span class="tok">−7</span><span class="tok gone">0</span><span class="tok">1</span><span class="tok gone">0</span><span class="tok gone">0</span></div>
-    <div class="tok-row"><span class="tok-label">error</span><span class="tok acc">mean 0.1181</span></div>
+<h2 id="one-row">Follow one row: A picks ","</h2>
+<p class="lead">Request A's text ends "… The capital of France is Paris": step 2 sampled " Paris", and step 3 picks the token after it. The example shrinks the vocabulary to 6 tokens so every number fits on screen. The real row has 128,256 entries, and every stage below runs over all of them.</p>
+<doc-anim id="sp-row" caption="Press play: A's logits row through the pipeline (6 of 128,256 tokens shown).">
+  <div data-step="Raw logits from lm_head. ',' leads, but every token has some chance.">
+    <div class="tok-row"><span class="tok-label">raw logits</span><span class="tok ">"," 3.1</span><span class="tok ">"." 1.2</span><span class="tok ">" is" 1.0</span><span class="tok ">" and" 0.6</span><span class="tok ">" in" 0.2</span><span class="tok ">"!" −0.5</span></div>
   </div>
-  <div data-step="Per-channel: row 0 gets scale 0.0714 and uses all 15 codes. Row 1 is unchanged.">
-    <div class="tok-row"><span class="tok-label">row 0</span><span class="tok new">2</span><span class="tok new">−7</span><span class="tok new">5</span><span class="tok new">1</span><span class="tok new">3</span><span class="tok new">−2</span><span class="tok new">6</span><span class="tok new">−4</span></div>
-    <div class="tok-row"><span class="tok-label">row 1</span><span class="tok">6</span><span class="tok">−3</span><span class="tok">2</span><span class="tok">−7</span><span class="tok gone">0</span><span class="tok">1</span><span class="tok gone">0</span><span class="tok gone">0</span></div>
-    <div class="tok-row"><span class="tok-label">error</span><span class="tok acc">mean 0.0737</span></div>
+  <div data-step="Repetition penalty 1.2: ' is' appears in A's prompt, so its positive logit is divided by 1.2.">
+    <div class="tok-row"><span class="tok-label">penalties</span><span class="tok ">"," 3.1</span><span class="tok ">"." 1.2</span><span class="tok acc">" is" 0.83</span><span class="tok ">" and" 0.6</span><span class="tok ">" in" 0.2</span><span class="tok ">"!" −0.5</span></div>
   </div>
-  <div data-step="Per-group of 4: row 1's second group gets its own scale 0.0357, so its small values survive.">
-    <div class="tok-row"><span class="tok-label">row 0</span><span class="tok">2</span><span class="tok">−7</span><span class="tok">5</span><span class="tok">1</span><span class="tok new">4</span><span class="tok new">−3</span><span class="tok new">7</span><span class="tok new">−5</span></div>
-    <div class="tok-row"><span class="tok-label">row 1</span><span class="tok">6</span><span class="tok">−3</span><span class="tok">2</span><span class="tok">−7</span><span class="tok new">3</span><span class="tok new">7</span><span class="tok new">−6</span><span class="tok new">1</span></div>
-    <div class="tok-row"><span class="tok-label">error</span><span class="tok acc">mean 0.0429</span><span class="tok">4 scales instead of 1</span></div>
+  <div data-step="Temperature 0.7: divide every logit by 0.7. Below 1 this sharpens the distribution.">
+    <div class="tok-row"><span class="tok-label">÷ 0.7</span><span class="tok acc">"," 4.43</span><span class="tok acc">"." 1.71</span><span class="tok acc">" is" 1.19</span><span class="tok acc">" and" 0.86</span><span class="tok acc">" in" 0.29</span><span class="tok acc">"!" −0.71</span></div>
+    <div class="tok-row"><span class="tok-label">softmax</span><span class="tok ">"," 0.866</span><span class="tok ">"." 0.057</span><span class="tok ">" is" 0.034</span><span class="tok ">" and" 0.024</span><span class="tok ">" in" 0.014</span><span class="tok ">"!" 0.005</span></div>
+  </div>
+  <div data-step="Top-p 0.9: keep the smallest set of top tokens whose probabilities add up to at least 0.9: ',' + '.' = 0.923.">
+    <div class="tok-row"><span class="tok-label">top-p 0.9</span><span class="tok new">"," ✓</span><span class="tok new">"." ✓</span><span class="tok gone">" is" −∞</span><span class="tok gone">" and" −∞</span><span class="tok gone">" in" −∞</span><span class="tok gone">"!" −∞</span></div>
+  </div>
+  <div data-step="Gumbel-max: add noise −log(−log u) to each kept logit and take the largest. ',' 4.43 − 0.19 = 4.24 beats '.' 1.71 + 0.67 = 2.39.">
+    <div class="tok-row"><span class="tok-label">+ noise</span><span class="tok new">"," 4.24</span><span class="tok ">"." 2.39</span></div>
+  </div>
+  <div data-step="Logprobs come from the raw logits: ',' −0.36 and the top 2. The token goes into A's GPU state for step 4.">
+    <div class="tok-row"><span class="tok-label">logprobs</span><span class="tok hit">"," −0.36</span><span class="tok ">top-2: "," −0.36, "." −2.26</span></div>
   </div>
 </doc-anim>
-
-<h3 id="fmt-fp8">FP8: E4M3 and E5M2</h3>
-<p>An <b>E4M3</b> number has 1 sign bit, 4 exponent bits and 3 mantissa bits. Between 1 and 2 it has 8 values: 1, 1.125, 1.25 … 1.875. Its largest value is 448 and its smallest is 2<sup>−9</sup> ≈ 0.00195. <b>E5M2</b> trades a mantissa bit for range: 4 values between 1 and 2, up to 57,344. vLLM uses E4M3 (<code>torch.float8_e4m3fn</code>) for weights and activations. Once a scale sets the range, precision matters more.</p>
-<div class="example" data-label="Worked example · rounding to FP8">
-<table class="qz-tab">
-  <tr><th>value</th><th>E4M3</th><th>E5M2</th><th>why</th></tr>
-  <tr><td class="num">0.33</td><td class="num">0.34375</td><td class="num">0.3125</td><td>steps near 0.33: 1/32 in E4M3, 1/16 in E5M2</td></tr>
-  <tr><td class="num">3.3</td><td class="num">3.25</td><td class="num">3.5</td><td>steps near 3: 0.25 vs 0.5</td></tr>
-  <tr><td class="num">300</td><td class="num">288</td><td class="num">320</td><td>steps near 300: 32 vs 64</td></tr>
-  <tr><td class="num">1,000</td><td class="num">448 (clamped)</td><td class="num">1,024</td><td>out of E4M3's range: this is what the scale prevents</td></tr>
-</table>
-<p>Take a per-tensor scale s = 3.00 / 448 = 0.006696. Row 0 of the toy tile becomes codes 18, −72, 48, 7.5, 30, −22, 60, −44. They decode to 0.1205, −0.4821, 0.3214, 0.0502 … Every value lands within about 3% of the original. FP8's uneven marks do what per-channel INT4 needed extra scales for.</p>
-</div>
-
-<h3 id="fmt-fp4">FP4 with block scales: NVFP4 and MXFP4</h3>
-<p>A 4-bit float (<b>E2M1</b>) has only 8 magnitudes: 0, 0.5, 1, 1.5, 2, 3, 4, 6. That is too coarse for a whole tensor, so both FP4 formats give every small block its own scale. <b>NVFP4</b> uses blocks of 16 values, an E4M3 scale per block and one FP32 scale per tensor. <b>MXFP4</b> (the OCP Microscaling format) uses blocks of 32 and a power-of-two scale (E8M0).</p>
-<div class="example" data-label="Worked example · one block of 16 weights in FP4">
-<p>Block: 0.12, −0.50, 0.33, 0.05, 0.20, −0.15, 0.40, −0.30, 0.90, −0.05, 0.61, 0.27, −0.72, 0.08, 0.18, −0.44. max |w| = 0.90.</p>
-<table class="qz-tab">
-  <tr><th>format</th><th>block scale</th><th>codes</th><th>0.90 decodes to</th><th>mean |error|</th></tr>
-  <tr><td class="hi">NVFP4</td><td>0.90 / 6 = 0.15 → E4M3 0.15625</td><td>1 −3 2 0.5 1.5 −1 3 −2 6 −0.5 4 1.5 −4 0.5 1 −3</td><td class="num">0.9375</td><td class="num">0.0313</td></tr>
-  <tr><td>MXFP4</td><td>2<sup>⌊log2 0.90⌋ − 2</sup> = 2<sup>−3</sup> = 0.125</td><td>1 −4 3 0.5 1.5 −1 3 −2 6 −0.5 4 2 −6 0.5 1.5 −4</td><td class="num">0.75 (clipped: 7.2 &gt; 6)</td><td class="num">0.0364</td></tr>
-</table>
-<p>The power-of-two scale cannot fit the block maximum, so 0.90 clips to 0.75. NVFP4's finer scale costs 4.5 bits per weight (4 + 8/16); MXFP4 costs 4.25 (4 + 8/32).</p>
-</div>
+<p>"," wins this draw. Over many draws it would win 93.8% of the time: its share of the kept probability after top-p (0.866 / 0.923). B, at temperature 0, skips every stage and takes its row's argmax.</p>
 
 <!-- ═════════════════════ 3 ═════════════════════ -->
-<h2 id="granularity">Granularity and activations <span class="eli5-tag">ELI5</span></h2>
-<p class="lead">Weights are known before serving, so their scales are fixed in the checkpoint. Activations change every step, so their scales are either calibrated once (static) or measured on the fly (dynamic). The names W8A8, W4A16 and so on say how many bits the weights (W) and activations (A) get.</p>
-<details class="eli5"><summary>Like exchange rates</summary>
-  <p>A per-tensor scale is one exchange rate for the whole world. Per-channel is one rate per country; per-group is one per city. A static activation scale is a rate printed in last year's guidebook; a dynamic one is today's rate, looked up at the counter for each traveller (token).</p>
-  <p>Where the picture stops being true: looking up today's rate costs a small kernel per layer; vLLM often fuses it into the norm before the layer (§5).</p>
-</details>
-<p>The pictures use a toy <code>qkv_proj</code> slice: x is [tokens, K], W is [K, N]. Highlighted cells are scales; each one is shared by the values beside it.</p>
-<div class="qz-figs"><div class="qz-fig"><b>1 · per-token: x [3 tokens, K]</b><div class="qz-grid" style="grid-template-columns: repeat(4, auto)"><span>·</span><span>·</span><span>·</span><span class="s">s₀</span><span>·</span><span>·</span><span>·</span><span class="s">s₁</span><span>·</span><span>·</span><span>·</span><span class="s">s₂</span></div></div><div class="qz-fig"><b>2 · per-channel: W [K, 3]</b><div class="qz-grid" style="grid-template-columns: repeat(3, auto)"><span>·</span><span>·</span><span>·</span><span>·</span><span>·</span><span>·</span><span>·</span><span>·</span><span>·</span><span class="s">s₀</span><span class="s">s₁</span><span class="s">s₂</span></div></div><div class="qz-fig"><b>3 · per-group: W, groups of 2 rows</b><div class="qz-grid" style="grid-template-columns: repeat(3, auto)"><span>·</span><span>·</span><span>·</span><span>·</span><span>·</span><span>·</span><span class="s">g₀</span><span class="s">g₀</span><span class="s">g₀</span><span>·</span><span>·</span><span>·</span><span>·</span><span>·</span><span>·</span><span class="s">g₁</span><span class="s">g₁</span><span class="s">g₁</span></div></div></div>
-<p class="qz-cap">The scale cells (highlighted) sit after the values that share them. 1: one scale per row of x. 2: one scale per output column of W. 3: one scale per column for every group of K rows (2 here, 128 in real checkpoints). Block-wise FP8 shares one scale per 128 × 128 tile of W, and per 1 × 128 slice of x.</p>
-<table class="qz-tab">
-  <tr><th>name</th><th>weights</th><th>activations</th><th><span class="tip">GEMM<template><h5>GEMM</h5><p>General matrix multiply, C = A × B. Every linear layer is one: Llama-3-8B's <code>qkv_proj</code> is [tokens, 4096] × [4096, 6144].</p></template></span> runs in</th><th>typical source</th></tr>
-  <tr><td><b>FP8 W8A8</b></td><td>FP8, per-tensor or per-channel</td><td>FP8, dynamic per-token (or static per-tensor)</td><td>FP8 tensor cores</td><td><span class="tip">llm-compressor<template><h5>llm-compressor</h5><p>The vLLM project's library for quantizing models (FP8, INT8, INT4, NVFP4: 8-bit float, 8- and 4-bit integer, NVIDIA's 4-bit float) with recipes such as <code>FP8_DYNAMIC</code> or GPTQ <code>W4A16</code>. It writes compressed-tensors checkpoints.</p><p class="tip-more"><a href="#making">More ›</a></p></template></span> <code>FP8_DYNAMIC</code>, ModelOpt FP8, <code>--quantization fp8_per_tensor</code></td></tr>
-  <tr><td>FP8 block</td><td>FP8, 128 × 128 blocks</td><td>FP8, dynamic 1 × 128 groups</td><td>FP8 tensor cores</td><td>DeepSeek-V3, Qwen3-FP8 (<code>quant_method: fp8</code> + <code>weight_block_size</code>)</td></tr>
-  <tr><td>INT8 W8A8</td><td>INT8, per-channel</td><td>INT8, per-token (SmoothQuant-style)</td><td>INT8 tensor cores</td><td>llm-compressor <code>W8A8</code></td></tr>
-  <tr><td class="hi"><b>W4A16</b></td><td>INT4, group 128</td><td>bf16 (not quantized)</td><td>bf16, weights expanded in the kernel</td><td>GPTQ, AWQ, llm-compressor <code>W4A16</code></td></tr>
-  <tr><td><span class="tip">W8A16<template><h5>W8A16</h5><p>8-bit weights, 16-bit activations. An FP8 (8-bit floating point) checkpoint on an A100, which has no FP8 tensor cores, runs this way through Marlin.</p><p class="tip-more"><a href="#granularity">More ›</a></p></template></span></td><td>FP8 or INT8</td><td>bf16</td><td>bf16</td><td>FP8 checkpoints on GPUs without FP8 math (A100)</td></tr>
-  <tr><td>NVFP4 W4A4</td><td>FP4, 16-blocks</td><td>FP4, 16-blocks, dynamic</td><td>FP4 tensor cores (Blackwell)</td><td>ModelOpt <code>NVFP4</code>, llm-compressor <code>NVFP4</code></td></tr>
+<h2 id="processors">Processors and penalties: counts that live on the GPU</h2>
+<p class="lead">Logits processors change scores before the distribution is shaped. They run in a fixed order: logit bias (adds), penalties (scale and subtract), bad words (block), then any custom processors. Penalties need to know which tokens were already used, and vLLM keeps those counts on the GPU.</p>
+<table class="sp-tab">
+  <tr><th>setting</th><th>rule, per vocabulary token x</th><th>counts</th></tr>
+  <tr><td><span class="tip"><code>repetition_penalty</code><template><h5>Repetition penalty</h5><p>For tokens already in the prompt or output: divide a positive logit by r, multiply a negative one. r = 1.2 makes repeats less likely.</p><p class="tip-more"><a href="#processors">More ›</a></p></template></span> r</td><td>if x is in the prompt or output: logit ÷ r if positive, × r if negative</td><td>prompt and output</td></tr>
+  <tr><td><span class="tip"><code>frequency_penalty</code><template><h5>Frequency / presence penalty</h5><p>Subtract from a token's logit once per time it appears in the output (frequency), or once if it appears at all (presence).</p><p class="tip-more"><a href="#processors">More ›</a></p></template></span> f</td><td>logit − f × (times x appears in the output)</td><td>output only</td></tr>
+  <tr><td><code>presence_penalty</code> p</td><td>logit − p if x appears in the output at all</td><td>output only</td></tr>
+  <tr><td><code>logit_bias</code></td><td>add a fixed value to chosen token ids</td><td>–</td></tr>
+  <tr><td><code>allowed_token_ids</code>, <code>bad_words</code></td><td>block every token not allowed / the last token of a banned word sequence</td><td>–</td></tr>
+  <tr><td><code>min_tokens</code></td><td>block stop tokens until the output is long enough</td><td>output length</td></tr>
 </table>
-<p>In the code each combination is a <code>QuantKey</code>: a dtype plus a scale description. <code>kFp8StaticTensorSym</code> is a per-tensor weight scale; <code>kFp8DynamicTokenSym</code> is a per-token activation scale measured each step (<code>vllm/model_executor/layers/quantization/utils/quant_utils.py</code>). <b>Static</b> scales are calibrated once and stored in the checkpoint as <code>input_scale</code>. <b>Dynamic</b> scales cost one extra small kernel per layer, but never clip an unusual token and need no calibration data.</p>
-<div class="why"><ul>
-  <li><b>Why per-token for activations but per-channel for weights?</b> In x · W, a scale can only be pulled out of the sum if it is constant along K, the dimension being summed. Per-token and per-channel scales both are. So the GEMM applies them to the finished sum: y[t, n] = s_x[t] · s_w[n] · Σ<sub>k</sub> q_x[t, k] q_w[k, n]. Group scales change along K and must be applied inside the loop (§6).</li>
-  <li><b>Why SmoothQuant and AWQ exist:</b> activation outliers sit in a few channels. SmoothQuant moves part of that range into the weights before quantizing; AWQ protects the weight channels that see large activations. Both happen when the checkpoint is made; vLLM only loads the result.</li>
-</ul></div>
+<p>The counts are two GPU tensors per request slot. A <b>prompt bitmask</b> holds one bit per vocabulary token: 128,256 bits, about 16 KB. <b>Output counts</b> hold one integer per vocabulary token. The prompt mask is built once by a kernel when the request arrives. After every step, <code>_post_update_kernel</code> adds 1 for each sampled token (<code>vllm/v1/worker/gpu/input_batch.py:613</code>).</p>
+<div class="why"><p><b>Why counts on the GPU?</b> Under async scheduling the CPU plans step N + 1 before step N's token reaches it, so a CPU-side token list is always one step behind. The first V1 runner kept output ids on the CPU, and penalties used placeholder ids until a fix copied the real ones in (<a href="https://github.com/vllm-project/vllm/pull/26467">#26467</a>). <span class="tip">Model Runner<template><h5>Model runner</h5><p>The object inside each worker that turns a <code>SchedulerOutput</code> into GPU tensors, runs the model and samples. The current one is <code>GPUModelRunner</code> from Model Runner V2.</p><p class="tip-more"><a href="../arch-overview-tutorial/arch-overview-tutorial.html#the-model-runner-prepare-run-sample">More ›</a></p></template></span> V2 avoids the problem: the GPU counts its own tokens.</p></div>
+<div class="example" data-label="Example · the counts at work">
+  <ul>
+    <li><b>The prompt bitmask.</b> Token id <i>t</i> is bit <i>t</i> mod 32 of 32-bit word ⌊<i>t</i> / 32⌋. Token id 374, for example, is bit 22 of word 11. The row has 128,256 / 32 = 4,008 words: 16,032 bytes.</li>
+    <li><b>Frequency and presence.</b> Say that later A's output holds "," twice, with <code>frequency_penalty</code> 0.5 and <code>presence_penalty</code> 0.3. The kernel applies the repetition penalty first: 3.1 ÷ 1.2 = 2.58. Then it subtracts 0.5 × 2 = 1.0 and 0.3 once: 1.28. Without the repetition penalty, the logit would be 3.1 − 1.0 − 0.3 = 1.8.</li>
+  </ul>
+</div>
+<p><b>Code walks:</b> <a href="#pw-pen">Appendix W4</a> runs the penalty kernel on A's row, and <a href="#pw-post">W7</a> updates the counts after sampling.</p>
 
 <!-- ═════════════════════ 4 ═════════════════════ -->
-<h2 id="loading">How vLLM loads a quantized model</h2>
-<p class="lead">Quantization is decided before the model is built. vLLM reads the checkpoint's <code>quantization_config</code>, picks a <code>QuantizationConfig</code> class from a registry, and every layer asks that config for its own quantization method. The method creates the layer's parameters, the loader fills them, and <code>process_weights_after_loading()</code> turns them into the chosen kernel's layout.</p>
-<p>The running example for §4–§5 is a Llama-3-8B FP8 checkpoint whose <code>config.json</code> says <code>{"quant_method": "fp8", "activation_scheme": "dynamic"}</code>. Each linear layer stores FP8 weights with one scale per tensor; activations are quantized per token at run time.</p>
-<doc-class id="qz-classes" caption="The interfaces. A config makes methods; a method owns a kernel object chosen at load time. MoE layers use FusedMoEMethodBase, a sibling of LinearMethodBase.">
-<script type="text/plain">
-abstract QuantizationConfig @ vllm/model_executor/layers/quantization/base_config.py:121  # one per checkpoint
-  from_config(config)
-  !get_quant_method(layer, prefix)
-  get_min_capability()
-abstract QuantizeMethodBase @ vllm/model_executor/layers/quantization/base_config.py:26  # one per layer
-  !create_weights(layer, …)
-  process_weights_after_loading(layer)
-  !apply(layer, x)
-class Fp8Config @ vllm/model_executor/layers/quantization/fp8.py:92 [accent]
-  activation_scheme: "dynamic"
-  weight_block_size: None
-abstract LinearMethodBase @ vllm/model_executor/layers/linear.py:127
-  create_weights(layer, in, out_sizes, …)
-class BaseKVCacheMethod @ vllm/model_executor/layers/quantization/kv_cache.py:45  # attention layers
-  create_weights(layer)
-class Fp8LinearMethod @ vllm/model_executor/layers/quantization/fp8.py:235 [accent]
-  fp8_linear: kernel object
-  activation_quant_key
-abstract FP8ScaledMMLinearKernel @ vllm/model_executor/kernels/linear/scaled_mm/ScaledMMLinearKernel.py:76
-  !apply_weights(layer, x)
-  apply_scaled_mm(A, B, As, Bs)
-class CutlassFP8ScaledMMLinearKernel @ vllm/model_executor/kernels/linear/scaled_mm/cutlass.py:154 [green]
-  apply_scaled_mm(...)
-
-QuantizationConfig <|-- Fp8Config
-QuantizeMethodBase <|-- LinearMethodBase
-QuantizeMethodBase <|-- BaseKVCacheMethod
-LinearMethodBase <|-- Fp8LinearMethod
-Fp8Config ..> Fp8LinearMethod : get_quant_method
-Fp8LinearMethod *-- FP8ScaledMMLinearKernel : fp8_linear
-FP8ScaledMMLinearKernel <|-- CutlassFP8ScaledMMLinearKernel
-
-| QuantizationConfig | QuantizeMethodBase      | .                 |
-| Fp8Config          | LinearMethodBase        | BaseKVCacheMethod |
-| .                  | Fp8LinearMethod         | .                 |
-| .                  | FP8ScaledMMLinearKernel | .                 |
-| .                  | CutlassFP8ScaledMMLinearKernel | .          |
-</script>
-
-<script type="text/plain" data-excerpt="vllm/model_executor/layers/quantization/base_config.py:121" data-start="121" data-sha="cffd47b14a">
-class QuantizationConfig(ABC):
-    """Base class for quantization configs."""
-
-    _ignore_unexpected_suffixes = (
-        ".q_scale",
-        ".k_scale",
-        ".v_scale",
-        ".q_zero_point",
-        ".k_zero_point",
-        ".v_zero_point",
-    )
-    """Suffixes of quantization parameters that may be present in the checkpoint but
-    not in the model, and should be ignored if unexpected during loading. These are used
-    after remapping, so should be in vLLM format (e.g. .q_scale, not .q.scale)."""
-    online_quantization_config: "OnlineQuantizationConfig | None" = None
-</script>
-<script type="text/plain" data-excerpt="vllm/model_executor/layers/quantization/base_config.py:26" data-start="26" data-sha="cffd47b14a">
-class QuantizeMethodBase(ABC):
-    """Base class for different quantized methods."""
-
-    requires_device_loading: bool = True
-    """Whether post-load processing requires parameters on the target device."""
-
-    uses_meta_device: bool = False
-    """
-    Whether this method creates weights on meta device for online quantization.
-    When True, weights are created on meta device and quantized layer-wise
-    in process_weights_after_loading, reducing peak memory during loading.
-    """
-
-    supports_pre_processed_weights: bool = False
-    """
-</script>
-<script type="text/plain" data-excerpt="vllm/model_executor/layers/quantization/fp8.py:92" data-start="92" data-sha="cffd47b14a">
-class Fp8Config(QuantizationConfig):
-    """Config class for FP8."""
-
-    def __init__(
-        self,
-        is_checkpoint_fp8_serialized: bool = True,
-        activation_scheme: str = "dynamic",
-        ignored_layers: list[str] | None = None,
-        weight_block_size: list[int] | None = None,
-        store_dtype: str | None = None,
-    ) -> None:
-        super().__init__()
-
-        self.is_checkpoint_fp8_serialized = is_checkpoint_fp8_serialized
-        if not is_checkpoint_fp8_serialized:
-</script>
-<script type="text/plain" data-excerpt="vllm/model_executor/layers/linear.py:127" data-start="127" data-sha="cffd47b14a">
-class LinearMethodBase(QuantizeMethodBase):
-    """Base class for different (maybe quantized) linear methods."""
-
-    @abstractmethod
-    def create_weights(
-        self,
-        layer: torch.nn.Module,
-        input_size_per_partition: int,
-        output_partition_sizes: list[int],
-        input_size: int,
-        output_size: int,
-        params_dtype: torch.dtype,
-        **extra_weight_attrs,
-    ):
-        """Create weights for a linear layer.
-</script>
-<script type="text/plain" data-excerpt="vllm/model_executor/layers/quantization/kv_cache.py:45" data-start="45" data-sha="cffd47b14a">
-class BaseKVCacheMethod(QuantizeMethodBase):
-    """Quant method that adds `_k_scale` and `_v_scale` attributes to the
-    Attention layer to support loading those scaling factors from checkpoints.
-    The k/v_scale will be used to:
-        - quantize k/v_cache entries before saving them to the cache
-        - dequantize k/v_cache entries before fetching them from the cache
-
-    Args:
-        quant_config: the appropriate QuantizationConfig
-
-    """
-
-    supports_pre_processed_weights = True
-
-    def __init__(self, quant_config: QuantizationConfig):
-</script>
-<script type="text/plain" data-excerpt="vllm/model_executor/layers/quantization/fp8.py:235" data-start="235" data-sha="cffd47b14a">
-class Fp8LinearMethod(LinearMethodBase):
-    """Linear method for FP8.
-    Supports loading FP8 checkpoints with static weight scale and
-    dynamic/static activation scale.
-
-    Limitations:
-    1. Only support float8_e4m3fn data type due to the limitation of
-       torch._scaled_mm (https://github.com/pytorch/pytorch/blob/2e48b39603411a41c5025efbe52f89560b827825/aten/src/ATen/native/cuda/Blas.cpp#L854-L856)
-
-    Args:
-        quant_config: The quantization config.
-
-    """
-
-    supports_pre_processed_weights = True
-</script>
-<script type="text/plain" data-excerpt="vllm/model_executor/kernels/linear/scaled_mm/ScaledMMLinearKernel.py:76" data-start="76" data-sha="cffd47b14a">
-class FP8ScaledMMLinearKernel(
-    ScaledMMLinearKernel[FP8ScaledMMLinearLayerConfig, _FP8ParamsT], ABC
-):
-    def __init__(
-        self, c: FP8ScaledMMLinearLayerConfig, layer_param_names: Sequence[str]
-    ) -> None:
-        act_scale_descriptor = c.activation_quant_key.scale
-        self.quant_fp8 = QuantFP8(
-            static=act_scale_descriptor.static,
-            group_shape=act_scale_descriptor.group_shape,
-            num_token_padding=self.get_output_padding(),
-        )
-        self.fp8_dtype = current_platform.fp8_dtype()
-        super().__init__(c, layer_param_names)
-
-</script>
-<script type="text/plain" data-excerpt="vllm/model_executor/kernels/linear/scaled_mm/cutlass.py:154" data-start="154" data-sha="cffd47b14a">
-class CutlassFP8ScaledMMLinearKernel(FP8ScaledMMLinearKernel):
-    def __init__(
-        self, c: FP8ScaledMMLinearLayerConfig, layer_param_names: Sequence[str]
-    ) -> None:
-        self.logical_output_size = c.weight_shape[0]
-        super().__init__(c, layer_param_names)
-
-    @classmethod
-    def is_supported(
-        cls, compute_capability: int | None = None
-    ) -> tuple[bool, str | None]:
-        if not cutlass_fp8_supported():
-            return False, "CUTLASS FP8 kernels not available"
-        return True, None
-
-</script></doc-class>
-<doc-anim id="qz-load" caption="Press play: loading the FP8 checkpoint, for one qkv_proj layer of the running example.">
-<doc-seq>
-<script type="text/plain">
-participants: eng "Config" cfg "Fp8Config" layer "qkv_proj" meth "Fp8Linear…"
-eng -> eng : read quantization_config
-eng -> eng : _verify_quantization(): "fp8"
-eng -> cfg : get_quant_config(): from_config()
---- model __init__, each of 32 layers ---
-layer -> cfg : get_quant_method(layer, prefix)
-cfg --> layer : Fp8LinearMethod
-layer -> meth : create_weights([4096, 1024, 1024])
-meth -> meth : init_fp8_linear_kernel(): CUTLASS
---- load_weights() ---
-eng -> layer : weight_loader(q, k, v shards + scales)
---- after loading ---
-eng -> meth : process_weights_after_loading(layer)
-meth -> meth : requantize q, k, v to max scale
-</script>
-</doc-seq>
-<script type="text/plain">
-step `ModelConfig` reads the checkpoint's `quantization_config` dict from `config.json`.
-  msg 1
-step `_verify_quantization()` asks every registered config whether it claims this checkpoint. None overrides it, so the name stays "fp8".
-  msg 2
-step `VllmConfig` builds the config object once. It also checks the GPU's capability and the model dtype.
-  msg 3
-step While the model is built, each linear layer calls `resolve_quant_method()`, which calls the config's `get_quant_method()`.
-  msg 4 5
-step `create_weights()` registers an empty FP8 weight [6144, 4096] and three per-tensor scales, one each for q, k and v. It also picks the GEMM kernel now.
-  msg 6 7
-step The loader copies q, k and v from the checkpoint into their slices of the fused weight, and each scale into its slot.
-  msg 8
-step After all weights are in, one pass over every module calls `process_weights_after_loading()`.
-  msg 9
-step The fused kernel needs one weight scale, so q, k and v are requantized to the largest of the three, and the weight is transposed for CUTLASS.
-  msg 10
-</script>
-</doc-anim>
-<table class="qz-tab">
-  <tr><th>checkpoint says</th><th>or you pass</th><th>config class</th><th>linear method</th></tr>
-  <tr><td><code>quant_method: fp8</code></td><td>–</td><td><code>Fp8Config</code></td><td><code>Fp8LinearMethod</code></td></tr>
-  <tr><td><code>compressed-tensors</code> (llm-compressor)</td><td>–</td><td><code>CompressedTensorsConfig</code></td><td><code>CompressedTensorsLinearMethod</code> + a scheme per layer, e.g. <code>CompressedTensorsW8A8Fp8</code>, <code>CompressedTensorsWNA16</code></td></tr>
-  <tr><td><code>gptq</code> / <code>awq</code></td><td>–</td><td><code>AutoGPTQConfig</code> / <code>AutoAWQConfig</code> (claimed by override)</td><td><code>AutoGPTQLinearMethod</code> / <code>AutoAWQLinearMethod</code></td></tr>
-  <tr><td><code>modelopt</code> (<code>hf_quant_config.json</code>)</td><td>–</td><td><code>ModelOptFp8Config</code>, <code>ModelOptNvFp4Config</code>, …</td><td>FP8 / NVFP4 linear methods</td></tr>
-  <tr><td><code>mxfp4</code> (gpt-oss)</td><td>–</td><td><code>Mxfp4Config</code>, <code>GptOssMxfp4Config</code></td><td>MXFP4 methods (mostly MoE)</td></tr>
-  <tr><td>none (bf16 model)</td><td><code>--quantization fp8_per_tensor</code></td><td><code>OnlineQuantizationConfig</code></td><td><code>Fp8PerTensorOnlineLinearMethod</code></td></tr>
+<h2 id="shaping">Temperature, min-p, top-k and top-p</h2>
+<p class="lead">These four settings reshape the distribution before the draw. Temperature rescales every logit; min-p, top-k and top-p cut the tail to −∞. Each stage runs only if some row in the batch uses it.</p>
+<table class="sp-tab">
+  <tr><th>setting</th><th>what it keeps</th><th>A's row</th></tr>
+  <tr><td><code>temperature</code> T</td><td>all tokens, logits ÷ T. Below 1 sharpens; 0 means greedy.</td><td>T = 0.7: "," 0.70 → 0.87</td></tr>
+  <tr><td><code>min_p</code></td><td>tokens with p(x) ≥ min_p · p(top token)</td><td>off (0.05 would keep 2)</td></tr>
+  <tr><td><code>top_k</code></td><td>the k highest logits</td><td>off (0 = whole vocabulary)</td></tr>
+  <tr><td><code>top_p</code></td><td>the smallest top set with total probability ≥ p</td><td class="hi">0.9: keeps 2 tokens</td></tr>
 </table>
-<p>The registry is the <code>method_to_config</code> map in <code>get_quantization_config()</code> (<code>vllm/model_executor/layers/quantization/__init__.py:163</code>). Plug-ins add their own with <code>@register_quantization_config</code> (line 65). The linear layer's hook is three lines in <code>LinearBase.__init__()</code>:</p>
-<doc-code src="vllm/model_executor/layers/linear.py" lines="300-307" caption="LinearBase.__init__(): every linear layer gets a quantization method, unquantized or not." file="vllm/model_executor/layers/linear.py" start="300" sha="cffd47b14a"><script type="text/plain">        self.allow_fp8_block_shape_mismatch = False
-        self.quant_method: QuantizeMethodBase
-        if quant_config is None:
-            self.quant_method = UnquantizedLinearMethod()
-        elif quant_method := resolve_quant_method(quant_config, self, prefix=prefix):
-            self.quant_method = quant_method
-        else:
-            raise ValueError("All linear layers should support quant method.")</script>
-  <doc-pin line="304" tone="info" title="The only entry point">Checkpoint method, online method, or both: <code>resolve_quant_method()</code> decides (<code>base_config.py:311</code>).</doc-pin>
-</doc-code>
-<doc-note tone="warn"><b>Older docs, and this series before this page, show <code>--quantization fp8</code> for load-time quantization.</b> At <code>b2c69fecae</code>, <code>Fp8Config</code> refuses a non-FP8 checkpoint (<code>vllm/model_executor/layers/quantization/fp8.py:106</code>). <code>get_quant_config()</code> rewrites the old flag to <code>fp8_per_tensor</code> with a deprecation warning (<code>vllm/model_executor/model_loader/weight_utils.py:347</code>). The vLLM docs' hardware matrix (2026-11-23) still lists bitsandbytes and GGUF. Both moved out of tree, to <code>vllm-bnb-plugin</code> (#43529) and <code>vllm-gguf-plugin</code> (#39612).</doc-note>
-<div class="why"><ul>
-  <li><b>Why choose the kernel in <code>create_weights()</code>, not per step?</b> The kernel decides the weight layout: CUTLASS wants a transposed, 16-aligned matrix, Marlin and Machete want their own tile order. Choosing once lets <code>process_weights_after_loading()</code> repack to that layout, and the forward pass stays free of checks.</li>
-  <li><b>Online quantization</b> (<code>--quantization fp8_per_tensor</code>) creates the bf16 weight on the <code>meta</code> device and quantizes layer by layer as weights arrive (<code>uses_meta_device</code>, <code>base_config.py:32</code>). Peak memory then stays near the FP8 size, not the bf16 size.</li>
-</ul></div>
-<p><b>Code walks:</b> <a href="#qw-detect">Appendix Q1</a> detects the method, <a href="#qw-create">Q2</a> creates the weights, <a href="#qw-post">Q3</a> post-processes them. <a href="02-startup.html#weights">Deep dive 13, §2</a> shows where this sits in start-up.</p>
+<p>Top-p needs the probabilities in sorted order. A full sort of 128,256 values per row is slow. vLLM's <span class="tip">Triton<template><h5>Triton</h5><p>A Python-like language for writing GPU kernels. Many of vLLM's small kernels are written in it: input preparation, sampling, the <code>TRITON_ATTN</code> attention backend.</p></template></span> kernel instead searches for a pivot value that separates the kept tokens from the rest (the Qrita method, <code>vllm/v1/sample/ops/topk_topp_triton.py</code>). Values tied at the cut need care: a kernel bug once kept too many tied tokens (bug 2, §7).</p>
+<p>A fused path exists too. It needs some row to use top-k or top-p, and every row to sample, with no explicit seed and no processed logprobs. Then one fused <span class="tip">FlashInfer<template><h5>FlashInfer</h5><p>A library of attention and sampling kernels, and one of vLLM's attention backends (<code>--attention-backend FLASHINFER</code>).</p></template></span> kernel does top-k, top-p and the draw (<code>sampler.py:304</code>). In step 3, B is greedy, so the batch takes the Triton path.</p>
+<p><b>Code walks:</b> <a href="#pw-params">Appendix W2</a> runs the stages in order, <a href="#pw-minp">W9</a> shows min-p, and <a href="#pw-sample">W3</a> chooses the path.</p>
 
 <!-- ═════════════════════ 5 ═════════════════════ -->
-<h2 id="forward">The quantized forward pass</h2>
-<p class="lead">The model code is unchanged. <code>qkv_proj</code> calls <code>quant_method.apply()</code>. For FP8 W8A8 that is two <span class="tip">GPU kernels<template><h5>Kernel (GPU)</h5><p>A function that runs on the GPU across thousands of threads at once. One forward pass of Llama-3-8B launches several hundred of them.</p></template></span>: quantize the activation per token, then one scaled GEMM that reads FP8 operands, accumulates in FP32 and writes bf16.</p>
-<div class="example" data-label="Running example · step 3, qkv_proj of layer 0, FP8 W8A8 dynamic, H100">
-<table class="qz-tab">
-  <tr><th>tensor</th><th>shape</th><th>dtype</th><th>bytes</th></tr>
-  <tr><td>x, after RMSNorm (A, B and C's 6 tokens)</td><td>[8, 4096]</td><td>bf16</td><td class="num">64 KiB</td></tr>
-  <tr><td>x_q, x_s (per token)</td><td>[8, 4096], [8, 1]</td><td>fp8 e4m3, fp32</td><td class="num">32 KiB + 32 B</td></tr>
-  <tr><td>W, s_w (per tensor)</td><td>[4096, 6144] column-major, scalar</td><td>fp8 e4m3, fp32</td><td class="num">24 MiB (bf16: 48 MiB)</td></tr>
-  <tr><td>y = (x_q · W) × s_x × s_w</td><td>[8, 6144]</td><td>bf16</td><td class="num">96 KiB</td></tr>
-</table>
-<p>Reading W takes 7.5 µs at 3.35 TB/s instead of 15.0 µs; the 0.4 GFLOP of math is negligible at 8 tokens. In a 2,048-token prefill chunk the math dominates: 103 GFLOP takes 104 µs in bf16 and 52 µs in FP8.</p>
+<h2 id="gumbel">The draw: Gumbel-max sampling <span class="eli5-tag">ELI5</span></h2>
+<p class="lead">To sample from softmax(logits), add independent <span class="tip">Gumbel<template><h5>Gumbel sampling</h5><p>The Gumbel-max trick: add random Gumbel noise to the logits and take the argmax. This samples from softmax(logits) without sorting or a cumulative sum.</p><p class="tip-more"><a href="#gumbel">More ›</a></p></template></span> noise to each logit and take the argmax. Token x wins with probability exactly softmax(x). No sort, no cumulative sum, no random state: the noise is a hash of the seed, the position and the token id.</p>
+<details class="eli5"><summary>Like a race with random head winds</summary>
+  <p>Each token is a runner whose speed is its logit. Before the race every runner gets a random gust of wind. A fast runner usually still wins, but a slow one sometimes gets a big gust. With this particular kind of gust (Gumbel), each runner wins exactly as often as its softmax probability.</p>
+  <p>Where the picture stops being true: the gusts are not truly random. Each is computed from a hash, so the same seed and position give the same race again.</p>
+</details>
+<pre><code>u_x   = uniform(hash(seed, position, x))      one number per token, no RNG state
+g_x   = −log(−log u_x)                         Gumbel(0, 1) noise
+token = argmax_x ( logit_x / T + g_x )         = a sample from softmax(logit / T)</code></pre>
+<ul>
+  <li><b>Reproducible.</b> With a <code>seed</code>, the same request at the same position draws the same noise, even if the batch around it changes.</li>
+  <li><b>Shared with speculative decoding, with separate noise.</b> A sampling <span class="tip">speculator<template><h5>Speculator (drafter, proposer)</h5><p>The cheap component that guesses the next K tokens: an EAGLE head, MTP (multi-token prediction) layers, an n-gram matcher or a small model. Model Runner V2's classes are named after it: <code>EagleSpeculator</code>, <code>MTPSpeculator</code>.</p><p class="tip-more"><a href="07-speculative-decoding.html#proposing">More ›</a></p></template></span> and the resample step after a rejection use this kernel too. The speculator adds a salt to the position, so its noise never matches the target's: verification is a probability-ratio test, not a shared-noise match (<code>gumbel.py:15-19</code>, <a href="07-speculative-decoding.html">deep dive 7</a>).</li>
+  <li><b>Greedy is the same kernel.</b> At temperature 0 the noise is skipped and the result is the plain argmax.</li>
+  <li><b>Two passes.</b> One program per (row, block of the vocabulary) finds a local winner; a second kernel picks the best block. A NaN wins, as in <code>torch.argmax</code>, so bad logits are visible rather than hidden.</li>
+</ul>
+<div class="example" data-label="Example · Gumbel-max matches the softmax">
+  <p>A node script drew 100,000 times from A's six logits after temperature (4.43, 1.71, 1.19, 0.86, 0.29, −0.71), without top-p. Each draw added fresh Gumbel noise and took the argmax.</p>
+  <table class="sp-tab">
+    <tr><th>token</th><th>","</th><th>"."</th><th>" is"</th><th>" and"</th><th>" in"</th><th>"!"</th></tr>
+    <tr><td>softmax</td><td>86.6%</td><td>5.7%</td><td>3.4%</td><td>2.4%</td><td>1.4%</td><td>0.5%</td></tr>
+    <tr><td>argmax won</td><td>86.6%</td><td>5.8%</td><td>3.4%</td><td>2.4%</td><td>1.3%</td><td>0.5%</td></tr>
+  </table>
+  <p>The two rows agree to within sampling noise, with no sort and no cumulative sum.</p>
 </div>
-<doc-anim id="qz-fwd" caption="Press play: one FP8 linear layer, from apply() to the CUDA kernel.">
-<doc-seq>
-<script type="text/plain">
-participants: layer "qkv_proj" meth "Fp8Linear…" kern "Kernel obj" gpu "GPU"
-layer -> meth : apply(layer, x [8, 4096])
-meth -> kern : apply_weights(layer, x)
-kern -> gpu : quant_fp8(x): per-token amax
-gpu --> kern : x_q fp8, x_s [8, 1]
-kern -> gpu : cutlass_scaled_mm(x_q, W, x_s, s_w)
-gpu --> kern : y [8, 6144] bf16
-kern --> layer : y
-</script>
-</doc-seq>
-<script type="text/plain">
-step `ColumnParallelLinear.forward()` hands its input to the method chosen at load time.
-  msg 1
-step `Fp8LinearMethod.apply()` passes straight through to the kernel object it built in `create_weights()`.
-  msg 2
-step `QuantFP8` finds each token's largest |x| and divides by 448, so every row fills E4M3's range.
-  msg 3 4
-step One CUTLASS GEMM multiplies FP8 by FP8 on the tensor cores and applies both scales in its epilogue.
-  msg 5 6
-step The output is bf16 [8, 6144], exactly what the unquantized layer returns. The rest of the model does not know.
-  msg 7
-</script>
-</doc-anim>
-<h3 id="fwd-toy">The dequantize-in-GEMM idea, on a tiny matrix</h3>
-<p>Here x has 2 tokens and K = 4; W is [4, 3]. Each token gets its own scale, W gets one scale 1.0 / 448 = 0.002232. The integer-like codes are multiplied and summed first; the two scales touch each output once, at the end.</p>
-<doc-anim id="qz-gemm" caption="Press play: two tokens through a scaled FP8 GEMM. Codes are exact E4M3 values.">
-  <div data-step="Start: x in bf16 and W (already FP8 with scale s_w = 0.002232, so 1.0 is code 448).">
-    <div class="mx-eq"><span class="lbl"><table class="mx"><tr><td>0.02</td><td>−0.04</td><td>0.08</td><td>0.01</td></tr><tr><td>0.3</td><td>0.6</td><td>−0.15</td><td>1.2</td></tr></table><small>x [2, 4]</small></span><span class="op">·</span><span class="lbl"><table class="mx"><tr><td>224</td><td>−112</td><td>448</td></tr><tr><td>352</td><td>224</td><td>−224</td></tr><tr><td>−448</td><td>112</td><td>224</td></tr><tr><td>112</td><td>448</td><td>−352</td></tr></table><small>W_q [4, 3]</small></span></div>
-    <p class="frame-note">0.8 / s_w = 358.4 is not an E4M3 value; it rounds to 352 (0.786, a 1.8% error).</p>
-  </div>
-  <div data-step="Per-token scales: s_x = max|row| / 448. Token 0: 0.08 / 448; token 1: 1.2 / 448.">
-    <div class="tok-row"><span class="tok-label">token 0</span><span class="tok acc">s_x 0.0001786</span><span class="tok">codes 112 −224 448 56</span></div>
-    <div class="tok-row"><span class="tok-label">token 1</span><span class="tok acc">s_x 0.002679</span><span class="tok">codes 112 224 −56 448</span></div>
-  </div>
-  <div data-step="The GEMM sums code × code in FP32. No scale is involved yet.">
-    <div class="mx-eq"><span class="lbl"><table class="mx"><tr><td>−248,192</td><td>12,544</td><td>180,992</td></tr><tr><td>179,200</td><td>232,064</td><td>−170,240</td></tr></table><small>Σ q_x · q_w</small></span></div>
-  </div>
-  <div data-step="The epilogue multiplies row t by s_x[t] × s_w and writes bf16.">
-    <div class="mx-eq"><span class="lbl"><table class="mx"><tr><td class="hl">−0.0989</td><td>0.0050</td><td>0.0721</td></tr><tr><td class="hl">1.0714</td><td>1.3875</td><td>−1.0179</td></tr></table><small>y (FP8 path)</small></span><span class="op">vs</span><span class="lbl"><table class="mx"><tr><td>−0.0995</td><td>0.0050</td><td>0.0720</td></tr><tr><td>1.0800</td><td>1.3875</td><td>−1.0350</td></tr></table><small>exact</small></span></div>
-    <p class="frame-note">The errors come only from rounding 0.8 to 352; the scales themselves are exact.</p>
-  </div>
-</doc-anim>
-<h3 id="fwd-kernel">Which GEMM kernel runs, per GPU</h3>
-<p>At load time <code>init_fp8_linear_kernel()</code> walks <code>_POSSIBLE_FP8_KERNELS</code> for the platform (<code>vllm/model_executor/kernels/linear/__init__.py:483</code>). The first kernel whose <code>is_supported()</code> and <code>can_implement()</code> both say yes wins. <code>--linear-backend</code> filters the list, and <code>VLLM_DISABLED_KERNELS</code> removes entries.</p>
-<table class="qz-tab">
-  <tr><th>GPU</th><th><span class="tip">SM<template><h5>SM (streaming multiprocessor)</h5><p>One of the GPU's compute units: an H100 has 132. Each SM runs several thread blocks at once and has its own shared memory (on-chip static RAM, SRAM).</p><p class="tip-more"><a href="../attention-tutorial/03-flash-attention-in-vllm.html#the-gpu-words-you-need">More ›</a></p></template></span></th><th>activation key</th><th>kernel chosen (per-tensor weight)</th><th>why</th></tr>
-  <tr><td>A100</td><td>80</td><td>dynamic per-tensor</td><td><code>MarlinFP8ScaledMMLinearKernel</code>: W8A16</td><td>no FP8 tensor cores: <code>cutlass_fp8_supported()</code> is false and torch's FP8 GEMM is missing, so the FP8 weight is expanded inside Marlin</td></tr>
-  <tr><td>L40S</td><td>89</td><td>dynamic per-token</td><td>CUTLASS → <code>cutlass_scaled_mm_sm89</code></td><td>FlashInfer needs SM100; CUTLASS FP8 needs CUDA 12.4 on SM89</td></tr>
-  <tr><td class="hi">H100</td><td class="hi">90</td><td class="hi">dynamic per-token</td><td class="hi">CUTLASS → <code>cutlass_scaled_mm_sm90</code></td><td class="hi">the running example</td></tr>
-  <tr><td>B200</td><td>100</td><td>dynamic per-token</td><td>CUTLASS → <code>cutlass_scaled_mm_sm100</code></td><td>FlashInfer's FP8 GEMM takes only per-tensor activation scales</td></tr>
-  <tr><td>B200, static scales</td><td>100</td><td>static per-tensor</td><td><code>FlashInferFP8ScaledMMLinearKernel</code></td><td>first in the CUDA list once it can implement the config</td></tr>
-  <tr><td>RTX 50xx</td><td>120</td><td>dynamic per-token</td><td>CUTLASS → <code>cutlass_scaled_mm_sm120</code></td><td>the b12x kernels need static per-tensor scales</td></tr>
-</table>
-<p>The SM-specific CUTLASS kernels are chosen inside the C++ op, by compute capability (<code>csrc/quantization/w8a8/cutlass/scaled_mm_entry.cu:220</code>). The activation key itself depends on the GPU: <code>Fp8LinearMethod.__init__()</code> asks for per-token scales only when CUTLASS FP8 is available (<code>fp8.py:286</code>).</p>
-<p><b>Fusion.</b> When the norm + quant fusion pass is on (<a href="11-fusion-passes.html#patterns">deep dive 10</a> lists when), the <span class="tip">RMSNorm<template><h5>RMSNorm</h5><p>Root-mean-square normalisation: divide a vector by its root mean square, then multiply by learned weights. It keeps the hidden state's scale stable; Llama applies it before attention and before the MLP (multilayer perceptron).</p></template></span> before <code>qkv_proj</code> and the per-token quantization can become one kernel (<code>RMSNormDynamicQuantPattern</code>, <code>vllm/compilation/passes/fusion/rms_quant_fusion.py:557</code>). The fused kernel hands a <code>QuantizedActivation</code> (x_q and x_s) to <code>apply_weights()</code>, which then skips its own quantization. <a href="11-fusion-passes.html#fw-pat">Walk F2</a> registers the static-scale twin of that pattern.</p>
-<p><b>Code walks:</b> <a href="#qw-apply">Appendix Q4</a> runs <code>apply_weights()</code>, <a href="#qw-quant">Q5</a> the per-token scale, <a href="#qw-mm">Q6</a> the CUTLASS call, <a href="#qw-choose">Q7</a> the kernel choice.</p>
+<p><b>Code walk:</b> <a href="#pw-gumbel">Appendix W5</a> draws A's token.</p>
 
 <!-- ═════════════════════ 6 ═════════════════════ -->
-<h2 id="int4">Weight-only INT4: GPTQ and AWQ through Machete and Marlin</h2>
-<p class="lead">A W4A16 layer keeps 4-bit weights and 16-bit activations. The kernel loads 4-bit tiles, expands them to bf16 in registers with their group scales, and runs a normal bf16 GEMM. That cuts weight traffic by 3.9×, which is the whole cost of a decode step, but adds work to prefill, which is limited by math.</p>
-<div class="example" data-label="Example · qkv_proj of Llama-3-8B from a GPTQ checkpoint (4 bits, group 128, symmetric)">
-<table class="qz-tab">
-  <tr><th>parameter</th><th>shape</th><th>dtype</th><th>bytes</th></tr>
-  <tr><td><code>qweight</code>: 8 nibbles per int32, packed along K</td><td>[4096 / 8, 6144] = [512, 6144]</td><td>int32</td><td class="num">12 MiB</td></tr>
-  <tr><td><code>scales</code>: one per group of 128 inputs, per output column</td><td>[4096 / 128, 6144] = [32, 6144]</td><td>bf16</td><td class="num">384 KiB</td></tr>
-  <tr><td><code>qzeros</code></td><td>[32, 768]</td><td>int32</td><td>loaded, unused: symmetric GPTQ's zero point is the fixed bias 8</td></tr>
+<h2 id="logprobs">Logprobs, prompt logprobs and seeds</h2>
+<p class="lead">Logprobs report how likely tokens were. By default they come from the raw logits, before penalties, temperature or top-p. So they describe the model, not the shaped distribution the token was drawn from.</p>
+<table class="sp-tab">
+  <tr><th><code>logprobs_mode</code></th><th>what is returned</th><th>A's ","</th></tr>
+  <tr><td><code>raw_logprobs</code> (default)</td><td>log_softmax of the raw logits</td><td class="hi">−0.36</td></tr>
+  <tr><td><code>processed_logprobs</code></td><td>log_softmax after every stage, top-p included</td><td>−0.06 (ln 0.938)</td></tr>
+  <tr><td><code>raw_logits</code> / <code>processed_logits</code></td><td>the logit values themselves</td><td>3.1 / 4.43</td></tr>
 </table>
-<p>Reading 12.4 MiB takes 3.9 µs instead of 15.0 µs for bf16. A weight code 14 in group g of column n decodes to (14 − 8) × <code>scales[g, n]</code>.</p>
-</div>
-<h3 id="int4-kernels">Machete on Hopper, Marlin elsewhere</h3>
-<p><code>AutoGPTQLinearMethod.create_weights()</code> builds an <code>MPLinearLayerConfig</code> and calls <code>choose_mp_linear_kernel()</code>. It walks <code>_POSSIBLE_KERNELS</code> in order (<code>vllm/model_executor/kernels/linear/__init__.py:565</code>): CUTLASS W4A8, Machete, Marlin, Conch, Exllama, Triton, Humming.</p>
-<table class="qz-tab">
-  <tr><th>GPU</th><th>kernel</th><th>why</th></tr>
-  <tr><td>H100 (SM90)</td><td class="hi"><code>MacheteLinearKernel</code></td><td>CUTLASS W4A8 wants FP8 activations; Machete accepts <code>uint4b8</code> and <code>uint4</code>, groups −1, 64, 128, and K % 64 = N % 128 = 0 (4096 and 6144 pass)</td></tr>
-  <tr><td>A100, L40S, B200</td><td><code>MarlinLinearKernel</code></td><td>Machete requires exactly SM90; Marlin runs from SM75 with groups −1, 32, 64, 128</td></tr>
-</table>
-<p>Both repack in <code>process_weights_after_loading()</code>: Machete calls <code>machete_prepack_B</code>, Marlin calls <code>gptq_marlin_repack</code> and permutes the scales. The new layout puts the nibbles each thread needs side by side, so one wide load feeds several tensor-core instructions.</p>
-<doc-note tone="warn">The <code>AutoGPTQConfig</code> docstring says "using Marlin kernels", and the GPTQ docs describe Marlin. On an H100 the code picks Machete first, because it comes before Marlin in <code>_POSSIBLE_KERNELS</code>. Marlin runs only when Machete cannot implement the layer, for example when N is not a multiple of 128.</doc-note>
-<table class="qz-tab">
-  <tr><th>tokens in the step (M)</th><th>bf16 weights</th><th>W4A16</th></tr>
-  <tr><td>decode, M ≤ ~74</td><td>memory-bound</td><td class="hi">memory-bound, 3.9× fewer bytes: up to ~3.9× faster</td></tr>
-  <tr><td>74 &lt; M &lt; ~295</td><td>memory-bound</td><td>compute-bound already: the gain shrinks</td></tr>
-  <tr><td>prefill, M ≥ ~295</td><td>compute-bound</td><td>compute-bound, plus the expand work: no gain, can be slower</td></tr>
-</table>
-<p>The crossover comes from the H100's ratio of 989 TFLOPS to 3.35 TB/s, about 295 FLOP per byte. A bf16 GEMM does M FLOP per weight byte; a W4A16 GEMM does 4M, so it turns compute-bound four times sooner. Marlin's authors report near-ideal 4× speed-ups up to batch 16–32. The Machete post reports it matching FP16 from batch 128 up.</p>
-<div class="why"><ul>
-  <li><b>Why group scales and not per-channel?</b> 4 bits give only 15 levels. One scale per 4,096 inputs leaves too much error; the toy in §2 shows it at small scale. A scale per 128 inputs costs 2/128 bytes per weight, 3% of the INT4 size.</li>
-  <li><b>Why not quantize activations to 4 bits too?</b> Activation outliers make INT4 activations lose too much accuracy. FP4 with 16-value blocks (NVFP4) on Blackwell tensor cores is the format that does W4A4 today.</li>
-</ul></div>
-<p><b>Code walk:</b> <a href="#qw-gptq">Appendix Q8</a> creates the GPTQ parameters and picks the kernel.</p>
+<p>A asked for <code>logprobs</code> = 2: the sampled token plus the 2 most likely, from one <code>torch.topk</code> over the row. Asking for processed logprobs also rules out the fused sampler, since it needs the processed row kept.</p>
+<p><b>Prompt logprobs</b> need logits for every prompt token, not just the last. For a 10,000-token prompt that would be [10,000, 128,256] floats, about 5 GB. So vLLM computes them 1,024 rows at a time (<code>vllm/v1/worker/gpu/sample/prompt_logprob.py:20</code>). They are computed only on the chunks that contain the prompt, and never again after a <span class="tip">preemption<template><h5>Preemption</h5><p>When blocks run out, the scheduler takes the newest running request out, frees its blocks and puts it back in the waiting queue. It is recomputed later, not swapped out.</p><p class="tip-more"><a href="01-continuous-batching.html#preemption-when-the-blocks-run-out">More ›</a></p></template></span> (bug 4).</p>
+<p><b>Seeds.</b> Without a <code>seed</code>, each request gets a random one when it arrives. With <code>n</code> &gt; 1, the front end makes <i>n</i> child requests; with a seed, child <i>i</i> gets seed + <i>i</i>, so the answers differ but each is reproducible.</p>
+<p><b>Code walk:</b> <a href="#pw-lp">Appendix W8</a> computes A's logprobs.</p>
 
-<!-- ═════════════════════ 7 ═════════════════════ -->
-<h2 id="moe-kv">Quantized MoE and the FP8 KV cache</h2>
-<p class="lead">MoE experts and the KV cache use the same scales idea through their own methods. A routed-experts layer gets a <code>FusedMoEMethodBase</code> from the same config. An attention layer gets a <code>BaseKVCacheMethod</code> that holds its <code>k_scale</code> and <code>v_scale</code>.</p>
-<h3 id="moe">MoE experts</h3>
-<p><code>Fp8Config.get_quant_method()</code> returns <code>Fp8MoEMethod</code> for <code>RoutedExperts</code> (<code>vllm/model_executor/layers/quantization/fp8.py:470</code>). It stores every expert's weights in FP8 with their scales, and an oracle picks a <span class="tip">grouped GEMM<template><h5>Grouped GEMM</h5><p>Many small matrix multiplies, one per expert, launched as one kernel. Each block of rows carries the id of the expert whose weights it uses.</p><p class="tip-more"><a href="15-moe-vs-dense.html#mw-experts">More ›</a></p></template></span> backend at load time: FlashInfer, DeepGEMM, CUTLASS, Triton or Marlin. The activation quantization happens in the kernel's <b>prepare</b> step. <a href="15-moe-vs-dense.html#kernel-choice">Deep dive 4, §6</a> explains the oracle, and its <a href="15-moe-vs-dense.html#mw-select">walk M6</a> selects an FP8 backend. MoE models gain most from quantization: experts are most of the bytes, and each token reads only a few.</p>
-<h3 id="kv-fp8">The FP8 KV cache</h3>
-<p><code>--kv-cache-dtype fp8</code> stores K and V as E4M3 with one scale per layer (per KV head with llm-compressor's per-head scheme). The cache-write kernel divides by <code>_k_scale</code>; FlashAttention-3 gets <code>k_descale</code> and <code>v_descale</code> and multiplies them back. The conversion saturates, so values beyond ±448 × scale clamp (<code>csrc/quantization/w8a8/fp8/nvidia/quant_utils.cuh:238</code>). With <span class="tip">FA3<template><h5>FA3 (FlashAttention-3)</h5><p>The Hopper version of FlashAttention, the default on an H100. vLLM calls it through <code>flash_attn_varlen_func</code>.</p><p class="tip-more"><a href="../attention-tutorial/07-flashattention-3-explained.html#fa3-problem">More ›</a></p></template></span> the query is quantized to FP8 too.</p>
-<div class="example" data-label="Example · request A's block #2 in layer 0, FP8 KV cache">
-<p>Block #2 holds A's position 12 (block_size 4): 4 slots × 8 KV heads × 128 numbers for K and again for V. In bf16 one block costs 512 KiB across 32 layers; in FP8, 256 KiB. With no scales in the checkpoint, <code>k_scale</code> = <code>v_scale</code> = 1.0 and vLLM logs a warning. A key value 3.3 is then stored as E4M3 3.25. A value above 448 would clamp, which is why calibrated scales matter.</p>
-</div>
-<doc-code src="vllm/v1/attention/backends/flash_attn.py" lines="1390-1397" caption="FlashAttentionImpl.forward(): the per-layer scales become FA3's descale factors, one per (sequence, KV head)." file="vllm/v1/attention/backends/flash_attn.py" start="1390" sha="cffd47b14a"><script type="text/plain">        descale_shape = (cu_seqlens_q.shape[0] - 1, self.num_kv_heads)
-        q_descale = (
-            self._descale(layer._q_scale, layer._q_scale_float, descale_shape)
-            if self.supports_quant_query_input
-            else None
-        )
-        k_descale = self._descale(layer._k_scale, layer._k_scale_float, descale_shape)
-        v_descale = self._descale(layer._v_scale, layer._v_scale_float, descale_shape)</script>
-  <doc-pin line="1396" tone="info" title="Back to real units">k_descale multiplies every FP8 key the kernel reads; the cache itself never stores bf16.</doc-pin>
-</doc-code>
-<p>Where the scales come from is decided in <code>BaseKVCacheMethod.process_weights_after_loading()</code>: the checkpoint's <code>k_scale</code>/<code>v_scale</code>, a single legacy <code>kv_scale</code> copied to both, or 1.0. <a href="../attention-tutorial/03-flash-attention-in-vllm.html#fa-kv-write">The FlashAttention page</a> shows the cache write and read; <a href="04-kv-cache-manager.html">deep dive 2</a> counts the blocks, which become half as big. <code>--kv-cache-dtype-skip-layers</code> keeps chosen layers, such as sliding-window layers, in bf16.</p>
-<p><b>Code walk:</b> <a href="#qw-kv">Appendix Q9</a> resolves the KV scales.</p>
-
-<!-- ═════════════════════ 8 ═════════════════════ -->
-<h2 id="making">Making a quantized model, and serving it</h2>
-<p class="lead">vLLM serves quantized checkpoints; tools outside vLLM make them. llm-compressor writes the <span class="tip">compressed-tensors<template><h5>compressed-tensors</h5><p>The checkpoint format llm-compressor writes. Each layer group declares its weight and activation scheme; vLLM maps it to a scheme class such as <code>CompressedTensorsW8A8Fp8</code>.</p><p class="tip-more"><a href="#loading">More ›</a></p></template></span> format and NVIDIA's ModelOpt writes its own. Online quantization makes FP8 or FP4 weights at load time, with no quantized checkpoint at all.</p>
-<doc-code title="llm-compressor: FP8 W8A8, no calibration data · sketch from its docs" lang="py">
-<script type="text/plain">
-from llmcompressor import oneshot
-from llmcompressor.modifiers.quantization import QuantizationModifier
-
-recipe = QuantizationModifier(targets="Linear", scheme="FP8_DYNAMIC", ignore=["lm_head"])
-oneshot(model=model, recipe=recipe)        # per-channel FP8 weights; activations dynamic per token
-model.save_pretrained("Meta-Llama-3-8B-Instruct-FP8-Dynamic")
-# vllm serve ./Meta-Llama-3-8B-Instruct-FP8-Dynamic
-</script>
-</doc-code>
-<doc-code title="llm-compressor: W4A16 with GPTQ, needs calibration data · sketch from vLLM's docs" lang="py">
-<script type="text/plain">
-from llmcompressor.modifiers.quantization import GPTQModifier
-
-recipe = GPTQModifier(targets="Linear", scheme="W4A16", ignore=["lm_head"])
-oneshot(model=model, dataset=ds, recipe=recipe, num_calibration_samples=512)
-model.save_pretrained("Meta-Llama-3-8B-Instruct-W4A16-G128", save_compressed=True)
-# vllm serve ./Meta-Llama-3-8B-Instruct-W4A16-G128   (CompressedTensorsWNA16 → Machete or Marlin)
-</script>
-</doc-code>
-<doc-code title="ModelOpt FP8, and online quantization · sketch from vLLM's docs" lang="bash">
-<script type="text/plain">
-# ModelOpt: mtq.quantize(model, mtq.FP8_DEFAULT_CFG, forward_loop); export_hf_checkpoint(model, dir)
-vllm serve nvidia/Llama-3.1-8B-Instruct-FP8 --quantization modelopt
-
-# Online: a bf16 checkpoint, FP8 weights made at load time, FP8 KV cache
-vllm serve meta-llama/Meta-Llama-3-8B-Instruct --quantization fp8_per_tensor --kv-cache-dtype fp8
-
-# Pin a GEMM backend instead of the automatic choice
-vllm serve ./Meta-Llama-3-8B-Instruct-W4A16-G128 --linear-backend marlin
-</script>
-</doc-code>
-<p>All four flags exist at this commit: <code>--quantization</code> and <code>--quantization-config</code> (<code>vllm/engine/arg_utils.py:988</code>), <code>--kv-cache-dtype</code> (line 1406) and <code>--linear-backend</code> (line 1876). A checkpoint's own format needs no flag: vLLM detects it. Passing a different <code>--quantization</code> than the checkpoint declares is an error.</p>
-<table class="qz-tab">
-  <tr><th>online scheme</th><th>weights</th><th>activations</th></tr>
-  <tr><td><code>fp8_per_tensor</code></td><td>FP8, one scale per tensor</td><td>FP8, per-token where CUTLASS runs</td></tr>
-  <tr><td><code>fp8_per_channel</code></td><td>FP8, per output channel</td><td>FP8, dynamic per-token (llm-compressor's <code>FP8_DYNAMIC</code> shape)</td></tr>
-  <tr><td><code>fp8_per_block</code></td><td>FP8, 128 × 128 blocks</td><td>FP8, 1 × 128 groups</td></tr>
-  <tr><td><code>mxfp8</code>, <code>mxfp4</code>, <code>nvfp4_weight_only</code></td><td>MX or NV block formats</td><td>by scheme and GPU</td></tr>
-</table>
-
-<!-- ═════════════════════ 9 (bugs) ═════════════════════ -->
-<h2 id="bugs">When quantization goes wrong: real bugs and their fixes</h2>
-<p class="lead">Quantization bugs rarely crash cleanly. A scale off by a factor, a kernel chosen for the wrong GPU, or a scale lost on reload gives plausible but worse text. The fixes below each touch one idea from this page.</p>
-<table class="qz-tab">
+<!-- ═════════════════════ 7 (bugs) ═════════════════════ -->
+<h2 id="bugs">When sampling goes wrong: real bugs and their fixes</h2>
+<p class="lead">Sampling bugs are quiet: the text still looks plausible. Most below are a distribution that is slightly wrong, or a setting that did not reach the kernel.</p>
+<table class="sp-tab">
   <tr><th>#</th><th>bug</th><th>fix</th></tr>
-  <tr><td>1</td><td>CUTLASS FP8 picked on an A100, then failed</td><td><a href="https://github.com/vllm-project/vllm/pull/55884">#55884</a> · <a href="https://github.com/vllm-project/vllm/commit/2bdbbc80804b2199cbf39b75e78cf7269d0383a4">2bdbbc8080</a></td></tr>
-  <tr><td>2</td><td>A zero group got a scale that was not a power of two</td><td><a href="https://github.com/vllm-project/vllm/pull/58032">#58032</a> · <a href="https://github.com/vllm-project/vllm/commit/b4b7eca0ef35cfcbec85170f894bb4ef1537e3bc">b4b7eca0ef</a></td></tr>
-  <tr><td>3</td><td>FP8 KV scales were not doubled for MI300's FP8</td><td><a href="https://github.com/vllm-project/vllm/pull/66586">#66586</a> · <a href="https://github.com/vllm-project/vllm/commit/8f8aee61bd50c8b23ccf50d17b94413f3220782a">8f8aee61bd</a></td></tr>
-  <tr><td>4</td><td>Sleep mode zeroed compressed-tensors KV scales</td><td><a href="https://github.com/vllm-project/vllm/pull/57163">#57163</a> · <a href="https://github.com/vllm-project/vllm/commit/f4917dadc8b44b75e880d870588f9ddbd874f412">f4917dadc8</a></td></tr>
-  <tr><td>5</td><td>GPTQ output depended on the batch size</td><td><a href="https://github.com/vllm-project/vllm/pull/60479">#60479</a> · <a href="https://github.com/vllm-project/vllm/commit/57371c4e283c65b348303829b7f515ea74a94fb2">57371c4e28</a></td></tr>
+  <tr><td>1</td><td>Penalties and bad words ignored real tokens under async scheduling</td><td><a href="https://github.com/vllm-project/vllm/pull/26467">#26467</a> · <a href="https://github.com/vllm-project/vllm/commit/5bc26c438d096bac6148b49f5aec7ac7736d72d0">5bc26c438d</a></td></tr>
+  <tr><td>2</td><td>Top-p kept too many tied tokens</td><td><a href="https://github.com/vllm-project/vllm/pull/62046">#62046</a> · <a href="https://github.com/vllm-project/vllm/commit/ce49c47cbb241b59a32ef110079a5261dbd08e49">ce49c47cbb</a></td></tr>
+  <tr><td>3</td><td>Consecutive seeds gave related samples on CPU</td><td><a href="https://github.com/vllm-project/vllm/pull/60221">#60221</a> · <a href="https://github.com/vllm-project/vllm/commit/fd0216d3b598501e28041d84ed0b7dd16453aac6">fd0216d3b5</a></td></tr>
+  <tr><td>4</td><td>Prompt logprobs broke after a preemption in <span class="tip">prefill<template><h5>Prefill</h5><p>Computing the keys and values (K/V) for the prompt's tokens, many in one step. Decode then adds one token per step. vLLM runs both in one batch.</p><p class="tip-more"><a href="01-continuous-batching.html#prefill-decode">More ›</a></p></template></span></td><td><a href="https://github.com/vllm-project/vllm/pull/29071">#29071</a> · <a href="https://github.com/vllm-project/vllm/commit/7df331c66b242a3109a95fb434a1badd196966d7">7df331c66b</a></td></tr>
+  <tr><td>5</td><td>The memory profile missed the sampler's float32 copy</td><td><a href="https://github.com/vllm-project/vllm/pull/57926">#57926</a> · <a href="https://github.com/vllm-project/vllm/commit/7f56f453ede3fabd7311dcb6099ca6b6d8c49770">7f56f453ed</a></td></tr>
+  <tr><td>6</td><td><code>n</code> &gt; 1 ignored the model's default sampling settings</td><td><a href="https://github.com/vllm-project/vllm/pull/26005">#26005</a> · <a href="https://github.com/vllm-project/vllm/commit/3b7c20a6b52f8b9510669131c4ce4d8040099f41">3b7c20a6b5</a></td></tr>
 </table>
-<h3>1 · CUTLASS FP8 picked on an A100, then failed</h3>
-<p><b>Symptom.</b> An FP8 model on an A100 failed at the first GEMM. <b>Cause.</b> <code>CutlassFP8ScaledMMLinearKernel.is_supported()</code> only checked "is this CUDA?", so the chooser (§5) took CUTLASS on SM80, which has no FP8 kernel. <b>Fix</b> (<a href="https://github.com/vllm-project/vllm/pull/55884">#55884</a>, <a href="https://github.com/vllm-project/vllm/commit/2bdbbc80804b2199cbf39b75e78cf7269d0383a4">2bdbbc8080</a>): ask <code>cutlass_fp8_supported()</code>, which checks the capability and CUDA version. The A100 now falls through to Marlin's W8A16 path.</p>
-<h3>2 · A zero group got a scale that was not a power of two</h3>
-<p><b>Symptom.</b> With DeepGEMM's UE8M0 scales (powers of two only), an all-zero 128-group of activations got a scale with mantissa bits set. <b>Cause.</b> <code>QuantFP8</code> rounded the scale up to a power of two, then clamped it to the minimum 1 / (448 × 512), which is not a power of two. <b>Fix</b> (<a href="https://github.com/vllm-project/vllm/pull/58032">#58032</a>, <a href="https://github.com/vllm-project/vllm/commit/b4b7eca0ef35cfcbec85170f894bb4ef1537e3bc">b4b7eca0ef</a>): clamp first, round second, so every scale stays exactly representable.</p>
-<h3>3 · FP8 KV scales were not doubled for MI300's FP8</h3>
-<p><b>Symptom.</b> llm-compressor checkpoints with an FP8 KV cache lost accuracy on AMD MI300. <b>Cause.</b> MI300 uses <code>float8_e4m3fnuz</code>, whose exponent bias is one higher: the same bits mean half the value. <code>BaseKVCacheMethod</code> multiplied the scales by 2 for it, but the compressed-tensors KV method did not. <b>Fix</b> (<a href="https://github.com/vllm-project/vllm/pull/66586">#66586</a>, <a href="https://github.com/vllm-project/vllm/commit/8f8aee61bd50c8b23ccf50d17b94413f3220782a">8f8aee61bd</a>): apply the factor 2 there too, and mark a missing <code>q_scale</code> as −1 so it is not mistaken for a loaded 1.0.</p>
-<h3>4 · Sleep mode zeroed compressed-tensors KV scales</h3>
-<p><b>Symptom.</b> After <code>sleep(level=2)</code> and wake-up, an FP8-KV compressed-tensors model produced garbage. <b>Cause.</b> <code>_k_scale</code> was the same object as the loaded parameter <code>k_scale</code>. Level-2 sleep discards parameters (they get reloaded) but keeps buffers, so the live scale was lost. <b>Fix</b> (<a href="https://github.com/vllm-project/vllm/pull/57163">#57163</a>, <a href="https://github.com/vllm-project/vllm/commit/f4917dadc8b44b75e880d870588f9ddbd874f412">f4917dadc8</a>): register the runtime scales as buffers, copied from the parameters.</p>
-<h3>5 · GPTQ output depended on the batch size</h3>
-<p><b>Symptom.</b> With <code>VLLM_BATCH_INVARIANT=1</code>, a GPTQ model still gave different tokens for the same prompt in different batches. <b>Cause.</b> Marlin picks its tiling and K-split from the number of tokens, so the FP32 sums are added in a different order. <b>Fix</b> (<a href="https://github.com/vllm-project/vllm/pull/60479">#60479</a>, <a href="https://github.com/vllm-project/vllm/commit/57371c4e283c65b348303829b7f515ea74a94fb2">57371c4e28</a>): in that mode, skip Marlin, dequantize the weight and use the batch-invariant matmul (<code>auto_gptq.py:374</code>).</p>
 
-<!-- ═════════════════════ 10 (appendix) ═════════════════════ -->
+<h3>1 · Penalties and bad words ignored real tokens under async scheduling</h3>
+<p><b>Symptom.</b> With async scheduling, repetition penalties and bad words had little effect. <b>Cause.</b> The first V1 runner read each request's output ids from the CPU. Under async scheduling those lists held placeholders for the last step's token, so the newest token was never penalised. <b>Fix</b> (<a href="https://github.com/vllm-project/vllm/pull/26467">#26467</a>, <a href="https://github.com/vllm-project/vllm/commit/5bc26c438d096bac6148b49f5aec7ac7736d72d0">5bc26c438d</a>): copy the real sampled ids in when a request uses penalties or bad words. <span class="tip">Model Runner V2<template><h5>MRV2 (Model Runner V2)</h5><p>The rewritten GPU model runner in <code>vllm/v1/worker/gpu/</code>. It keeps per-request state on the GPU and builds each step's inputs with Triton kernels.</p><p class="tip-more"><a href="../arch-overview-tutorial/arch-overview-tutorial.html#model-runner-v2-compared-with-the-first-v1-runne">More ›</a></p></template></span> avoids the issue by counting on the GPU (§3).</p>
+
+<h3>2 · Top-p kept too many tied tokens</h3>
+<p><b>Symptom.</b> With many tokens tied at the top-p cut, more were kept than top-p allows. <b>Cause.</b> The split top-p mask kernel walks a row in blocks of 8,192 entries. It restarted its count of kept boundary copies in every block, so each block could keep its own quota. <b>Fix</b> (<a href="https://github.com/vllm-project/vllm/pull/62046">#62046</a>, <a href="https://github.com/vllm-project/vllm/commit/ce49c47cbb241b59a32ef110079a5261dbd08e49">ce49c47cbb</a>): one line carries the count across blocks.</p>
+
+<h3>3 · Consecutive seeds gave related samples on CPU</h3>
+<p><b>Symptom.</b> On the CPU backend, requests with seeds s and s + 1, as <code>n</code> &gt; 1 produces, sampled related tokens. <b>Cause.</b> The fused CPU Gumbel kernel read its noise from a table at an offset given by the seed. Seed s + 1 saw the same noise shifted by one token. <b>Fix</b> (<a href="https://github.com/vllm-project/vllm/pull/60221">#60221</a>, <a href="https://github.com/vllm-project/vllm/commit/fd0216d3b598501e28041d84ed0b7dd16453aac6">fd0216d3b5</a>): hash (seed, token) for every draw, as the GPU kernel does (§5).</p>
+
+<h3>4 · Prompt logprobs broke after a preemption in prefill</h3>
+<p><b>Symptom.</b> Errors or missing prompt logprobs for long prompts under memory pressure. <b>Cause.</b> Prompt logprobs are gathered chunk by chunk during <span class="tip">chunked prefill<template><h5>Chunked prefill</h5><p>Splitting a long prompt over several steps, one budget-sized chunk at a time, so decodes keep running in between. On by default. The pooling code calls such a step a partial prefill.</p><p class="tip-more"><a href="01-continuous-batching.html#the-budget-in-real-numbers">More ›</a></p></template></span>. A request preempted between chunks was still listed as owing prompt logprobs but had no rows that step. <b>Fix</b> (<a href="https://github.com/vllm-project/vllm/pull/29071">#29071</a>, <a href="https://github.com/vllm-project/vllm/commit/7df331c66b242a3109a95fb434a1badd196966d7">7df331c66b</a>): track prompt-logprob requests separately and skip those not scheduled. MRV2 also skips requests resumed after their prompt (<code>prompt_logprob.py:147</code>).</p>
+
+<h3>5 · The memory profile missed the sampler's float32 copy</h3>
+<p><b>Symptom.</b> Out-of-memory errors during warm-up, after the KV cache was already sized. <b>Cause.</b> Start-up measures peak memory with a dummy run, then gives the rest to the KV cache. The profiled sampler used default settings, so it skipped processing; warm-up then made the float32 logits copy of W2. <b>Fix</b> (<a href="https://github.com/vllm-project/vllm/pull/57926">#57926</a>, <a href="https://github.com/vllm-project/vllm/commit/7f56f453ede3fabd7311dcb6099ca6b6d8c49770">7f56f453ed</a>): profile once more with the warm-up's settings.</p>
+
+<h3>6 · <code>n</code> &gt; 1 ignored the model's default sampling settings</h3>
+<p><b>Symptom.</b> The same prompt sampled differently with <code>n</code> = 1 and <code>n</code> = 2. <b>Cause.</b> The front end fills unset settings from the model's generation config. For <code>n</code> &gt; 1, the parent request was built from the user's original parameters instead. <b>Fix</b> (<a href="https://github.com/vllm-project/vllm/pull/26005">#26005</a>, <a href="https://github.com/vllm-project/vllm/commit/3b7c20a6b52f8b9510669131c4ce4d8040099f41">3b7c20a6b5</a>): build the children from the completed parameters.</p>
+
+<!-- ═════════════════════ 8 (code walks) ═════════════════════ -->
 <h2 id="appendix">Appendix: code walks, line by line</h2>
-<p class="lead">The walks use the running example: Llama-3-8B with an FP8 checkpoint (<code>quant_method: fp8</code>, dynamic activations) on an H100, layer 0's <code>qkv_proj</code>, step 3's 8 tokens. Q8 uses a GPTQ 4-bit, group-128 checkpoint instead.</p>
-<doc-calls title="Quantization: detect, create, load, run" caption="Tap a row to see its code.">
+<p class="lead">These walks follow step 3's three logits rows through the real code. A uses temperature 0.7, top_p 0.9, repetition penalty 1.2 and 2 logprobs; B is greedy; C is still prefilling. Start with the call stack.</p>
+<doc-calls title="From logits to tokens" caption="Tap a row to see its code.">
 <script type="text/plain">
-  ModelConfig._verify_quantization()             @ vllm/config/model.py:1468  -- Q1
-  VllmConfig._get_quantization_config()          @ vllm/config/vllm.py:989
-    get_quant_config()                           @ vllm/model_executor/model_loader/weight_utils.py:171
-  LinearBase.__init__(): resolve_quant_method()  @ vllm/model_executor/layers/linear.py:304
-    Fp8LinearMethod.create_weights()             @ vllm/model_executor/layers/quantization/fp8.py:291  -- Q2
-      init_fp8_linear_kernel()                   @ vllm/model_executor/kernels/linear/__init__.py:851  -- Q7
-  process_weights_after_loading()                @ vllm/model_executor/model_loader/utils.py:148
-    Fp8LinearMethod.process_weights_after_loading() @ vllm/model_executor/layers/quantization/fp8.py:370  -- Q3
-  Fp8LinearMethod.apply()                        @ vllm/model_executor/layers/quantization/fp8.py:424
-    FP8ScaledMMLinearKernel.apply_weights()      @ vllm/model_executor/kernels/linear/scaled_mm/ScaledMMLinearKernel.py:103  -- Q4
-      QuantFP8.forward_native()                  @ vllm/model_executor/layers/quantization/input_quant_fp8.py:184  -- Q5
-      CutlassFP8ScaledMMLinearKernel.apply_scaled_mm() @ vllm/model_executor/kernels/linear/scaled_mm/cutlass.py:234  -- Q6
+  GPUModelRunner.sample_tokens()                 @ vllm/v1/worker/gpu/model_runner.py:2279
+    GPUModelRunner.sample()                      @ vllm/v1/worker/gpu/model_runner.py:1739   -- logits rows only
+      Sampler.__call__()                         @ vllm/v1/worker/gpu/sample/sampler.py:131  -- W1
+        Sampler.sample()                         @ vllm/v1/worker/gpu/sample/sampler.py:275  -- W3
+          Sampler.apply_sampling_params()        @ vllm/v1/worker/gpu/sample/sampler.py:223  -- W2
+            PenaltiesState.apply()               @ vllm/v1/worker/gpu/sample/penalties.py:88 -- W4
+          apply_top_k_top_p()                    @ vllm/v1/sample/ops/topk_topp_sampler.py:198
+          gumbel_sample()                        @ vllm/v1/worker/gpu/sample/gumbel.py:393   -- W5
+        compute_topk_scores()                    @ vllm/v1/worker/gpu/sample/logprob.py:112  -- W8
+    GPUModelRunner.postprocess_sampled()         @ vllm/v1/worker/gpu/model_runner.py:1821   -- W7
 </script>
 
-<script type="text/plain" data-excerpt="vllm/config/model.py:1468" data-start="1462" data-sha="cffd47b14a">
-                "Pass the value explicitly to silence this message.",
-                convert_type,
-            )
+<script type="text/plain" data-excerpt="vllm/v1/worker/gpu/model_runner.py:2279" data-start="2273" data-sha="cffd47b14a">
+                output_intermediate_tensors, model_inputs["positions"]
+            )[: input_batch.num_tokens]
+        return None
 
-        return convert_type
+    @torch.inference_mode()
+    @step_eplb_after()
+    def sample_tokens(
+        self, grammar_output: GrammarOutput | None
+    ) -> AsyncOutput | ModelRunnerOutput | None:
+        if self.execute_model_state is None:
+            # The prior execute_model call must have failed.
+            return None
 
-    def _verify_quantization(self) -> None:
-        from vllm.config.quantization import (
-            _DEFERRED_ONLINE_SHORTHANDS,
-            _ONLINE_SHORTHANDS,
-            merge_quantization_config,
-            resolve_quantization_config,
+</script>
+<script type="text/plain" data-excerpt="vllm/v1/worker/gpu/model_runner.py:1739" data-start="1733" data-sha="cffd47b14a">
+                block_table[:, 0].copy_(state_slots)
+        slot_mappings = block_table_provider.get_dummy_slot_mappings(
+            input_batch.num_tokens
         )
-</script>
-<script type="text/plain" data-excerpt="vllm/config/vllm.py:989" data-start="983" data-sha="cffd47b14a">
-                filename,
-            )
-            os.makedirs(os.path.dirname(log_path), exist_ok=True)
-            enable_trace_function_call(log_path)
+        return block_tables, slot_mappings
 
-    @staticmethod
-    def _get_quantization_config(
-        model_config: ModelConfig, load_config: LoadConfig
-    ) -> QuantizationConfig | None:
-        """Get the quantization config."""
-        if model_config.quantization is not None:
-            from vllm.model_executor.model_loader.weight_utils import get_quant_config
-
-</script>
-<script type="text/plain" data-excerpt="vllm/model_executor/model_loader/weight_utils.py:171" data-start="165" data-sha="cffd47b14a">
-                model_path = model
-        return model_path
-    return None
-
-
-# TODO(woosuk): Move this to other place.
-def get_quant_config(
-    model_config: ModelConfig, load_config: LoadConfig
-) -> QuantizationConfig:
-    if model_config.quantization is None:
-        raise ValueError("Model quantization method is not specified in the config.")
-    quant_cls = get_quantization_config(model_config.quantization)
-    from vllm.config.quantization import (
-</script>
-<script type="text/plain" data-excerpt="vllm/model_executor/layers/linear.py:304" data-start="298" data-sha="cffd47b14a">
-        self.quant_config = quant_config
-        self.prefix = prefix
-        self.allow_fp8_block_shape_mismatch = False
-        self.quant_method: QuantizeMethodBase
-        if quant_config is None:
-            self.quant_method = UnquantizedLinearMethod()
-        elif quant_method := resolve_quant_method(quant_config, self, prefix=prefix):
-            self.quant_method = quant_method
-        else:
-            raise ValueError("All linear layers should support quant method.")
-        self.return_bias = return_bias
-        self.disable_tp = disable_tp
-        if disable_tp:
-</script>
-<script type="text/plain" data-excerpt="vllm/model_executor/layers/quantization/fp8.py:291" data-start="285" data-sha="cffd47b14a">
-                self.activation_quant_key = kFp8StaticTensorSym
-            elif cutlass_fp8_supported() or current_platform.is_xpu():
-                self.activation_quant_key = kFp8DynamicTokenSym
-            else:
-                self.activation_quant_key = kFp8DynamicTensorSym
-
-    def create_weights(
+    def sample(
         self,
-        layer: torch.nn.Module,
-        input_size_per_partition: int,
-        output_partition_sizes: list[int],
-        input_size: int,
-        output_size: int,
+        hidden_states: torch.Tensor,
+        input_batch: InputBatch,
+        grammar_output: GrammarOutput | None,
+    ) -> tuple[SamplerOutput, torch.Tensor, torch.Tensor]:
+        shard_metadata = None
 </script>
-<script type="text/plain" data-excerpt="vllm/model_executor/kernels/linear/__init__.py:851" data-start="845" data-sha="cffd47b14a">
-    raise ValueError(
-        "Failed to find a kernel that can implement the "
-        "ScaledMM linear layer. Reasons: \n" + "\n".join(failure_reason_list)
+<script type="text/plain" data-excerpt="vllm/v1/worker/gpu/sample/sampler.py:131" data-start="125" data-sha="cffd47b14a">
+        max_token_ids = self.logprob_token_ids_state.max_num_token_ids(idx_mapping_np)
+        if max_num_logprobs == NO_LOGPROBS and max_token_ids == 0:
+            return None
+        num_logprobs = max_num_logprobs if max_num_logprobs != NO_LOGPROBS else 0
+        return num_logprobs, max_token_ids
+
+    def __call__(
+        self,
+        logits: torch.Tensor,
+        input_batch: InputBatch,
+    ) -> SamplerOutput:
+        expanded_idx_mapping = input_batch.expanded_idx_mapping
+        idx_mapping = input_batch.idx_mapping
+</script>
+<script type="text/plain" data-excerpt="vllm/v1/worker/gpu/sample/sampler.py:275" data-start="269" data-sha="cffd47b14a">
+
+        # Apply top_k and/or top_p. This might or might not return a new tensor.
+        return self.sampling_states.apply_top_k_top_p(
+            logits, expanded_idx_mapping, idx_mapping_np
+        )
+
+    def sample(
+        self,
+        logits: torch.Tensor,
+        expanded_idx_mapping: torch.Tensor,
+        idx_mapping: torch.Tensor,
+        idx_mapping_np: np.ndarray,
+        pos: torch.Tensor,
+</script>
+<script type="text/plain" data-excerpt="vllm/v1/worker/gpu/sample/sampler.py:223" data-start="217" data-sha="cffd47b14a">
+            num_sampled=num_sampled,
+            num_rejected=num_rejected,
+            sampling_mask_tensors=sampling_mask_tensors,
+        )
+        return sampler_output
+
+    def apply_sampling_params(
+        self,
+        logits: torch.Tensor,
+        expanded_idx_mapping: torch.Tensor,
+        idx_mapping: torch.Tensor,
+        idx_mapping_np: np.ndarray,
+        pos: torch.Tensor,
+</script>
+<script type="text/plain" data-excerpt="vllm/v1/worker/gpu/sample/penalties.py:88" data-start="82" data-sha="cffd47b14a">
+            self._new_penalties_reqs.clear()
+
+        self.repetition_penalty.copy_to_uva()
+        self.frequency_penalty.copy_to_uva()
+        self.presence_penalty.copy_to_uva()
+
+    def apply(self, logits: torch.Tensor, ctx: LogitsContext) -> torch.Tensor:
+        if not np.any(self.use_penalty[ctx.idx_mapping_np]):
+            # No request uses penalties. Skip the kernel launch.
+            return logits
+
+        apply_penalties(
+            logits,
+</script>
+<script type="text/plain" data-excerpt="vllm/v1/sample/ops/topk_topp_sampler.py:198" data-start="192" data-sha="cffd47b14a">
+    offset = (offset + logits.numel() + 3) // 4 * 4
+    state.view(torch.int64)[1] = offset
+    generator.set_state(state)
+    return sampled, logits_to_return
+
+
+def apply_top_k_top_p(
+    logits: torch.Tensor,
+    k: torch.Tensor | None,
+    p: torch.Tensor | None,
+    has_topp_only_rows: bool = True,
+) -> torch.Tensor:
+    """Apply top-k and/or top-p masking to logits.
+</script>
+<script type="text/plain" data-excerpt="vllm/v1/worker/gpu/sample/gumbel.py:393" data-start="387" data-sha="cffd47b14a">
+            tl.where(mask & (values == maximum), block, PADDED_NUM_BLOCKS), axis=0
+        )
+    sampled = tl.load(local_argmax_ptr + row * local_argmax_stride + winner)
+    tl.store(sampled_ptr + row, sampled)
+
+
+def gumbel_sample(
+    logits: torch.Tensor,  # [num_tokens, vocab_size]
+    expanded_idx_mapping: torch.Tensor,  # [num_tokens]
+    temperature: torch.Tensor,  # [max_num_reqs]
+    seed: torch.Tensor,  # [max_num_reqs]
+    pos: torch.Tensor,  # [num_tokens]
+    apply_temperature: bool,
+</script>
+<script type="text/plain" data-excerpt="vllm/v1/worker/gpu/sample/logprob.py:112" data-start="106" data-sha="cffd47b14a">
+        BLOCK_SIZE=1024,  # type: ignore
+        TOPK_BLOCK_SIZE=topk_block_size,
     )
+    return logprobs
 
 
-def init_fp8_linear_kernel(
-    activation_quant_key: QuantKey,
-    weight_quant_key: QuantKey,
-    input_dtype: torch.dtype,
-    out_dtype: torch.dtype,
-    weight_shape: tuple[int, int],
-    force_kernel: type[FP8ScaledMMLinearKernel] | None = None,
+def compute_topk_scores(
+    logits: torch.Tensor,
+    num_logprobs: int,
+    sampled_token_ids: torch.Tensor,
+    cu_num_logits: list[int] | torch.Tensor | None = None,
+    logprob_token_ids_state: "LogprobTokenIdsState | None" = None,
+    expanded_idx_mapping: torch.Tensor | None = None,
 </script>
-<script type="text/plain" data-excerpt="vllm/model_executor/model_loader/utils.py:148" data-start="142" data-sha="cffd47b14a">
-        model = model_class(**kwargs)
-        record_metadata_for_reloading(model)
-
-    return model
-
-
-def process_weights_after_loading(
-    model: nn.Module, model_config: ModelConfig, target_device: torch.device
-) -> None:
-    """Post-process loaded weights into runtime format.
-
-    Under `weights_already_processed` (weight cache IPC loader), quant
-    methods skip tensor transforms and must declare
-</script>
-<script type="text/plain" data-excerpt="vllm/model_executor/layers/quantization/fp8.py:370" data-start="364" data-sha="cffd47b14a">
-
-        self.use_marlin = isinstance(self.fp8_linear, MarlinFP8ScaledMMLinearKernel)
-        if self.block_quant:
-            # Here, not after loading, so pre-processed weights also fuse.
-            expose_input_quant_key(layer, self.fp8_linear)
-
-    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        if is_weights_pre_processed():
-            # Weights are already in runtime format; the only state tensor
-            # export cannot carry is the `input_scale = None` stamp that dynamic
-            # activation quantization relies on, since create_weights never
-            # registered that parameter.
-            if not self.act_q_static and not hasattr(layer, "input_scale"):
-</script>
-<script type="text/plain" data-excerpt="vllm/model_executor/layers/quantization/fp8.py:424" data-start="418" data-sha="cffd47b14a">
-            replace_parameter(layer, "input_scale", input_scale)
-        else:
-            layer.input_scale = None
-
-        self.fp8_linear.process_weights_after_loading(layer)
-
-    def apply(
-        self,
-        layer: torch.nn.Module,
-        x: torch.Tensor,
-        bias: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        # if batch invariant mode is enabled, prefer direct FP8 path
-</script>
-<script type="text/plain" data-excerpt="vllm/model_executor/kernels/linear/scaled_mm/ScaledMMLinearKernel.py:103" data-start="97" data-sha="cffd47b14a">
-            getattr(layer, w),
-            getattr(layer, w_s),
-            getattr(layer, x_s, None),
-            getattr(layer, x_s_ub, None),
-        )
-
-    def apply_weights(
-        self,
-        layer: torch.nn.Module,
-        x: torch.Tensor | QuantizedActivation,
-        bias: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        fp8_dtype = self.fp8_dtype
-</script>
-<script type="text/plain" data-excerpt="vllm/model_executor/layers/quantization/input_quant_fp8.py:184" data-start="178" data-sha="cffd47b14a">
-                dtype=_FP8_DTYPE,
-                use_ue8m0=self.use_ue8m0,
+<script type="text/plain" data-excerpt="vllm/v1/worker/gpu/model_runner.py:1821" data-start="1815" data-sha="cffd47b14a">
+                ),
             )
-        # Dispatch on the class, for the same reason as in forward_hip.
-        return QuantFP8.forward_cuda(self, x, scale, scale_ub, use_triton)
 
-    def forward_native(
-        self,
-        x: torch.Tensor,
-        scale: torch.Tensor | None = None,
-        scale_ub: torch.Tensor | None = None,
-        use_triton: bool = False,
-    ):
-</script>
-<script type="text/plain" data-excerpt="vllm/model_executor/kernels/linear/scaled_mm/cutlass.py:234" data-start="228" data-sha="cffd47b14a">
-            padded_scale = self._pad_to_alignment(
-                flat_scale, dim=0, alignment=16, value=1.0
-            ).view(-1, *weight_scale.shape[1:])
-            replace_parameter(layer, weight_scale_name, padded_scale.data)
-            getattr(layer, weight_name).weight_loader = self.padded_weight_loader
+        assert sampler_output is not None
+        return sampler_output, sampler_output.num_sampled, sampler_output.num_rejected
 
-    def apply_scaled_mm(
+    def postprocess_sampled(
         self,
-        *,
-        A: torch.Tensor,
-        B: torch.Tensor,
-        out_dtype: torch.dtype,
-        As: torch.Tensor,
+        idx_mapping: torch.Tensor,  # May include -1 for masked entries
+        sampled_tokens: torch.Tensor,
+        num_sampled: torch.Tensor,
+        num_rejected: torch.Tensor,
+        query_start_loc: torch.Tensor | None = None,
 </script></doc-calls>
+<h3 id="pw-state">W6 · Storing A's settings at admission</h3>
+<doc-anim id="pw-state-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): SamplingStates.add_request(): A's settings go into GPU-visible rows once, at admission.">
+<doc-code src="vllm/v1/worker/gpu/sample/states.py" lines="41-72" file="vllm/v1/worker/gpu/sample/states.py" start="41" sha="cffd47b14a"><script type="text/plain">    def add_request(self, req_idx: int, sampling_params: SamplingParams) -> bool:
+        temperature = sampling_params.temperature
+        top_k = sampling_params.top_k
+        top_p = sampling_params.top_p
+        min_p = sampling_params.min_p
 
-<h3 id="qw-detect">Q1 · Which method claims the checkpoint</h3>
-<doc-anim id="qw-detect-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): ModelConfig._verify_quantization() asks every config class.">
-<doc-code src="vllm/config/model.py" lines="1526-1556" file="vllm/config/model.py" start="1526" sha="cffd47b14a"><script type="text/plain">            # Detect which checkpoint is it
-            for name in quantization_methods:
-                method = me_quant.get_quantization_config(name)
-                quantization_override = method.override_quantization_method(
-                    quant_cfg, self.quantization, hf_config=self.hf_config
-                )
-                if quantization_override is not None:
-                    # Raise error if the override is not custom (custom would
-                    # be in QUANTIZATION_METHODS but not QuantizationMethods)
-                    # and hasn't been added to the overrides list.
-                    if (
-                        name in get_args(me_quant.QuantizationMethods)
-                        and name not in overrides
-                    ):
-                        raise ValueError(
-                            f"Quantization method {name} is an override but "
-                            "is has not been added to the `overrides` list "
-                            "above. This is necessary to ensure that the "
-                            "overrides are checked in order of preference."
-                        )
-                    quant_method = quantization_override
-                    self.quantization = quantization_override
-                    break
+        self.temperature.np[req_idx] = temperature
+        self.top_p.np[req_idx] = top_p
+        if top_k <= 0 or top_k > self.vocab_size:
+            top_k = self.vocab_size
+        self.top_k.np[req_idx] = top_k
+        self.min_p.np[req_idx] = min_p
 
-            quant_method = quant_method if quant_method != "" else None
-            # Verify quantization configurations.
-            if self.quantization is None:
-                self.quantization = quant_method
-            elif self.quantization != quant_method:
-                raise ValueError(
-                    "Quantization method specified in the model config "</script></doc-code>
-  <div data-line="1526-1528" data-step="Try every registered method; the override-capable ones (GPTQ, AWQ, ModelOpt, MXFP4 …) come last, in a fixed order."><div class="walk-vars"><span class="tok acc">quant_cfg {quant_method: fp8}</span></div></div>
-  <div data-line="1529-1531" data-step="Each class may claim a checkpoint it can serve better. A gptq checkpoint is claimed by AutoGPTQConfig here."><div class="walk-vars"><span class="tok">fp8: nobody overrides</span></div></div>
-  <div data-line="1546-1548" data-step="A claim replaces the name (for example gptq → auto_gptq) and stops the search."></div>
-  <div data-line="1550-1553" data-step="No --quantization was given, so the checkpoint's own name is used."><div class="walk-vars"><span class="tok acc">self.quantization = "fp8"</span></div></div>
-  <div data-line="1554-1556" data-step="A --quantization flag that disagrees with the checkpoint is an error, not a silent conversion."></div>
-</doc-anim>
+        seed = sampling_params.seed
+        self.seeds_set[req_idx] = seed is not None
+        if seed is None:
+            seed = np.random.randint(_NP_INT64_MIN, _NP_INT64_MAX)
+        self.seeds.np[req_idx] = seed
 
-<h3 id="qw-create">Q2 · Creating the FP8 parameters</h3>
-<doc-anim id="qw-create-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): Fp8LinearMethod.create_weights() for qkv_proj.">
-<doc-code src="vllm/model_executor/layers/quantization/fp8.py" lines="301-368" file="vllm/model_executor/layers/quantization/fp8.py" start="301" sha="cffd47b14a"><script type="text/plain">        output_size_per_partition = sum(output_partition_sizes)
-        weight_loader = extra_weight_attrs.get("weight_loader")
-        layer.logical_widths = output_partition_sizes
-        layer.input_size_per_partition = input_size_per_partition
-        layer.output_size_per_partition = output_size_per_partition
-        layer.orig_dtype = params_dtype
-        layer.weight_block_size = None
+        num_logprobs = sampling_params.logprobs
+        if num_logprobs is None:
+            num_logprobs = NO_LOGPROBS
+        elif num_logprobs == -1:
+            num_logprobs = self.vocab_size
+        self.num_logprobs[req_idx] = num_logprobs
 
-        if self.block_quant:
-            assert self.weight_block_size is not None
-            layer.weight_block_size = self.weight_block_size
-            validate_fp8_block_shape(
-                layer,
-                input_size,
-                output_size,
-                input_size_per_partition,
-                output_partition_sizes,
-                self.weight_block_size,
-            )
-
-        weight = create_fp8_weight_parameter(
-            output_size_per_partition, input_size_per_partition, weight_loader
-        )
-        layer.register_parameter("weight", weight)
-
-        # WEIGHT SCALE
-        if not self.block_quant:
-            scale = create_fp8_scale_parameter(
-                PerTensorScaleParameter,
-                output_partition_sizes,
-                input_size_per_partition,
-                None,
-                weight_loader,
-            )
-            layer.register_parameter("weight_scale", scale)
-        else:
-            assert not self.act_q_static
-            assert self.weight_block_size is not None
-            scale = create_fp8_scale_parameter(
-                BlockQuantScaleParameter,
-                output_partition_sizes,
-                input_size_per_partition,
-                self.weight_block_size,
-                weight_loader,
-                scale_dtype=(torch.float8_e8m0fnu if self.is_scale_e8m0 else None),
-            )
-            # The weight_scale_inv name is intentional for deepseekv3
-            layer.register_parameter("weight_scale_inv", scale)
-
-        # INPUT ACTIVATION SCALE
-        if self.act_q_static:
-            scale = create_fp8_input_scale(output_partition_sizes, weight_loader)
-            set_weight_attrs(scale, {"scale_type": "input_scale"})
-            layer.register_parameter("input_scale", scale)
-
-        self.fp8_linear = init_fp8_linear_kernel(
-            activation_quant_key=self.activation_quant_key,
-            weight_quant_key=self.weight_quant_key,
-            weight_shape=layer.weight.shape,
-            input_dtype=self.input_dtype,
-            out_dtype=self.out_dtype,
-            module_name=self.__class__.__name__,
-        )
-
-        self.use_marlin = isinstance(self.fp8_linear, MarlinFP8ScaledMMLinearKernel)
-        if self.block_quant:
-            # Here, not after loading, so pre-processed weights also fuse.
-            expose_input_quant_key(layer, self.fp8_linear)</script></doc-code>
-  <div data-line="301-305" data-step="qkv_proj is three logical matrices in one: q, k and v."><div class="walk-vars"><span class="tok acc">logical_widths [4096, 1024, 1024]</span><span class="tok">out 6144</span></div></div>
-  <div data-line="309" data-step="No weight_block_size in the config: this is per-tensor FP8, not block FP8."><div class="walk-vars"><span class="tok">block_quant False</span></div></div>
-  <div data-line="321-324" data-step="An empty FP8 weight in the checkpoint's [out, in] layout, for the loader to fill."><div class="walk-vars"><span class="tok acc">weight [6144, 4096] float8_e4m3fn</span></div></div>
-  <div data-line="327-335" data-step="One scale per logical matrix, because the checkpoint quantized q, k and v separately."><div class="walk-vars"><span class="tok acc">weight_scale [3] fp32</span></div></div>
-  <div data-line="351" data-step="activation_scheme is dynamic, so there is no input_scale to load."></div>
-  <div data-line="356-363" data-step="Choose the GEMM kernel now (Q7): per-tensor weight, per-token activation, on an H100."><div class="walk-vars"><span class="tok acc">fp8_linear = CutlassFP8ScaledMMLinearKernel</span></div></div>
-  <div data-line="365" data-step="Not Marlin, so the weight will run as real W8A8."><div class="walk-vars"><span class="tok">use_marlin False</span></div></div>
-</doc-anim>
-
-<h3 id="qw-post">Q3 · Post-processing after loading</h3>
-<doc-anim id="qw-post-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): Fp8LinearMethod.process_weights_after_loading().">
-<doc-code src="vllm/model_executor/layers/quantization/fp8.py" lines="387-422" file="vllm/model_executor/layers/quantization/fp8.py" start="387" sha="cffd47b14a"><script type="text/plain">        input_scale = None
-        # TODO(rob): refactor block quant into separate class.
-        if self.block_quant:
-            assert not self.act_q_static
-
-        # If checkpoint not serialized fp8, quantize the weights.
-        else:
-            # If checkpoint is fp8 per-tensor, handle that there are N scales for N
-            # shards in a fused module
-            weight = layer.weight
-            weight_scale = layer.weight_scale
-
-            # If using w8a8, torch._scaled_mm needs per tensor, so
-            # requantize the logical shards as a single weight.
-            weight, weight_scale, input_scale = process_fp8_weight_tensor_strategy(
-                weight,
-                weight_scale,
-                layer.logical_widths,
-                getattr(layer, "input_scale", None),
-            )
-            if self.act_q_static:
-                assert input_scale is not None
-                input_scale = input_scale.max()
-
-            # Update layer with new values.
-            replace_parameter(layer, "weight", weight.data)
-            # The helper returns (K, N); the param keeps its checkpoint dims.
-            layer.processed_weight_dims = (0, 1)
-            replace_parameter(layer, "weight_scale", weight_scale.data)
-
-        if input_scale is not None:
-            replace_parameter(layer, "input_scale", input_scale)
-        else:
-            layer.input_scale = None
-
-        self.fp8_linear.process_weights_after_loading(layer)</script></doc-code>
-  <div data-line="389-393" data-step="Not block-quantized, so take the per-tensor branch."></div>
-  <div data-line="396-397" data-step="The loader filled the fused weight and the three scales, for example q 0.0021, k 0.0034, v 0.0012."><div class="walk-vars"><span class="tok">weight_scale [0.0021, 0.0034, 0.0012]</span></div></div>
-  <div data-line="401-406" data-step="The kernel takes one weight scale, so q and v are dequantized and requantized with the largest, 0.0034. The weight comes back transposed."><div class="walk-vars"><span class="tok acc">weight_scale 0.0034</span><span class="tok">weight [4096, 6144]</span></div></div>
-  <div data-line="412-415" data-step="Swap in the new tensors; the parameter remembers its checkpoint dims for reloads."></div>
-  <div data-line="417-420" data-step="Dynamic activations: input_scale is None, which tells the kernel to measure scales per token."><div class="walk-vars"><span class="tok acc">input_scale None</span></div></div>
-  <div data-line="422" data-step="Let the kernel finish its layout: CUTLASS pads K and N to multiples of 16. 4096 and 6144 need no padding."></div>
-</doc-anim>
-
-<h3 id="qw-apply">Q4 · apply_weights(): quantize, then GEMM</h3>
-<doc-anim id="qw-apply-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): FP8ScaledMMLinearKernel.apply_weights() for step 3.">
-<doc-code src="vllm/model_executor/kernels/linear/scaled_mm/ScaledMMLinearKernel.py" lines="103-138" file="vllm/model_executor/kernels/linear/scaled_mm/ScaledMMLinearKernel.py" start="103" sha="cffd47b14a"><script type="text/plain">    def apply_weights(
-        self,
-        layer: torch.nn.Module,
-        x: torch.Tensor | QuantizedActivation,
-        bias: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        fp8_dtype = self.fp8_dtype
-        maybe_out_dtype = self.config.out_dtype
-        w, w_s, x_s, x_s_ub = self._get_layer_params(layer)
-
-        qa = as_quantized_activation(x, self.input_quant_key())
-        if qa is not None:
-            x_data, x_s = qa.data, qa.scale
-            orig_shape, orig_dtype = qa.orig_shape, qa.orig_dtype
-            assert x_data.dtype == fp8_dtype
-        else:
-            assert isinstance(x, torch.Tensor)
-            x_data = x
-            orig_shape, orig_dtype = x.shape, x.dtype
-
-        x_2d = x_data.view(-1, x_data.shape[-1])
-        output_shape = [*orig_shape[:-1], w.shape[1]]
-        out_dtype = orig_dtype if maybe_out_dtype is None else maybe_out_dtype
-
-        x_2d_q = x_2d
-        if qa is None:
-            x_2d_q, x_s = self.quant_fp8(x_2d, x_s, x_s_ub)
-        return self.apply_scaled_mm(
-            A=x_2d_q,
-            B=w,
-            out_dtype=out_dtype,
-            As=x_s,
-            Bs=w_s,
-            bias=bias,
-            output_shape=output_shape,
+        return temperature != 0.0 and (
+            temperature != 1.0
+            or min_p != 0.0
+            or top_k != self.vocab_size
+            or top_p != 1.0
         )</script></doc-code>
-  <div data-line="111" data-step="The weight, its scale, and no input scale (dynamic)."><div class="walk-vars"><span class="tok">w [4096, 6144] fp8</span><span class="tok">w_s scalar</span><span class="tok acc">x_s None</span></div></div>
-  <div data-line="113-117" data-step="If the norm before this layer was fused with quantization, x arrives already quantized with its scales."><div class="walk-vars"><span class="tok">qa: fused path</span></div></div>
-  <div data-line="118-121" data-step="Here x is a plain bf16 tensor: the unfused path."><div class="walk-vars"><span class="tok acc">x [8, 4096] bf16</span></div></div>
-  <div data-line="123-125" data-step="Flatten to 2-D and remember the output shape and dtype."><div class="walk-vars"><span class="tok">output_shape [8, 6144]</span><span class="tok">out bf16</span></div></div>
-  <div data-line="128-129" data-step="Quantize x per token (Q5): 8 scales, one per row."><div class="walk-vars"><span class="tok acc">x_2d_q [8, 4096] fp8</span><span class="tok acc">x_s [8, 1]</span></div></div>
-  <div data-line="130-138" data-step="Hand both operands and both scales to the CUTLASS call (Q6)."></div>
+  <div data-line="42-52" data-step="Write A's settings into its slot's row. top_k 0 means &quot;off&quot;, stored as the vocabulary size."><div class="walk-vars"><span class="tok acc">temp 0.7</span><span class="tok">top_p 0.9</span><span class="tok">top_k 128256</span></div></div>
+  <div data-line="54-58" data-step="No seed given: draw one now. With a seed, the same request gives the same text."><div class="walk-vars"><span class="tok">seed random</span></div></div>
+  <div data-line="60-65" data-step="Logprobs per token: 2 for A; −1 would mean the whole vocabulary."><div class="walk-vars"><span class="tok">num_logprobs 2</span></div></div>
+  <div data-line="67-72" data-step="Return whether A's logits need processing at all: yes, since temperature ≠ 1."><div class="walk-vars"><span class="tok acc">needs processing True</span></div></div>
 </doc-anim>
+<h3 id="pw-call">W1 · <code>Sampler.__call__()</code></h3>
+<doc-anim id="pw-call-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): Sampler.__call__() for step 3's three logits rows (A, B, C).">
+<doc-code src="vllm/v1/worker/gpu/sample/sampler.py" lines="136-221" file="vllm/v1/worker/gpu/sample/sampler.py" start="136" sha="cffd47b14a"><script type="text/plain">        expanded_idx_mapping = input_batch.expanded_idx_mapping
+        idx_mapping = input_batch.idx_mapping
+        idx_mapping_np = input_batch.idx_mapping_np
+        cu_num_logits_np = input_batch.cu_num_logits_np
+        expanded_local_pos = input_batch.expanded_local_pos
+        pos = input_batch.positions[input_batch.logits_indices]
+        input_ids = input_batch.input_ids[input_batch.logits_indices]
+        seq_lens_upper_bound_np = input_batch.seq_lens_cpu_upper_bound.numpy()
 
-<h3 id="qw-quant">Q5 · The per-token scale</h3>
-<doc-anim id="qw-quant-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): QuantFP8.forward_native(), the PyTorch reference of the CUDA kernel dynamic_per_token_scaled_fp8_quant.">
-<doc-code src="vllm/model_executor/layers/quantization/input_quant_fp8.py" lines="202-221" file="vllm/model_executor/layers/quantization/input_quant_fp8.py" start="202" sha="cffd47b14a"><script type="text/plain">        if scale is None:
-            if self.group_shape == GroupShape.PER_TOKEN:
-                x_max = x.abs().amax(dim=-1)
-                x_max = x_max.unsqueeze(-1).to(torch.float32)
-                if scale_ub is not None:
-                    x_max = x_max.clamp(max=scale_ub)
-            else:
-                x_max = x.abs().max().unsqueeze(-1).to(torch.float32)
+        # NOTE(woosuk): We intentionally compute num_nans before sampling to make clear
+        # that num_nans is computed before applying penalties and temperature.
+        num_nans = get_num_nans(logits) if self.compute_nans else None
 
-            scale = (x_max / _FP8_MAX).clamp(min=_FP8_MIN_SCALING_FACTOR)
+        logprobs_dims = self.get_logprobs_dims(idx_mapping_np)
+
+        sampled, processed_logits = self.sample(
+            logits,
+            expanded_idx_mapping,
+            idx_mapping,
+            idx_mapping_np,
+            pos,
+            input_ids,
+            expanded_local_pos,
+            seq_lens_upper_bound_np,
+            return_logprobs=logprobs_dims is not None,
+        )
+
+        if self.trace_replay_state is not None:
+            # Overwrite sampled tokens with the replay trace up-front so that
+            # computed logprobs reflect the real distribution of the forced token.
+            self.trace_replay_state.apply_trace(sampled, idx_mapping)
+
+        if logprobs_dims is not None:
+            num_logprobs, max_per_req_token_ids = logprobs_dims
+            if self.logprobs_mode in PROCESSED_LOGPROBS_MODES:
+                logits = processed_logits
+            expanded_logits = logits.shape[0] != idx_mapping_np.shape[0]
+            cu_num_logits = cu_num_logits_np.tolist() if expanded_logits else None
+            logprobs_tensors = compute_topk_scores(
+                logits,
+                num_logprobs,
+                sampled,
+                cu_num_logits,
+                logprob_token_ids_state=self.logprob_token_ids_state,
+                expanded_idx_mapping=input_batch.expanded_idx_mapping,
+                max_per_req_token_ids=max_per_req_token_ids,
+                logits_mode=self.logprobs_mode in ("raw_logits", "processed_logits"),
+            )
         else:
-            scale = prep_scale_for_group_broadcast(scale, x, self.group_shape)
+            logprobs_tensors = None
 
-        # Even for dynamic per-token scales,
-        # reciprocal performs slightly better than division
-        out = (
-            x.to(torch.float32)
-            * group_broadcast(scale.to(torch.float32), x.shape[-2:]).reciprocal()
-        )
-        out = out.clamp(_FP8_MIN, _FP8_MAX).to(_FP8_DTYPE)</script></doc-code>
-  <div data-line="202-205" data-step="No scale given, per-token group shape: take each row's largest |x|. The toy's token 1: 1.2."><div class="walk-vars"><span class="tok acc">x_max [8, 1]</span><span class="tok">toy: 0.08, 1.2</span></div></div>
-  <div data-line="211" data-step="Scale so the row's maximum maps to 448. The clamp keeps all-zero rows from dividing by 0."><div class="walk-vars"><span class="tok acc">scale = 1.2 / 448 = 0.002679</span></div></div>
-  <div data-line="217-220" data-step="Multiply by the reciprocal in FP32."><div class="walk-vars"><span class="tok">0.6 → 224.0</span></div></div>
-  <div data-line="221" data-step="Clamp to ±448 and cast to E4M3, rounding to the nearest code."><div class="walk-vars"><span class="tok acc">codes 112 224 −56 448</span></div></div>
-</doc-anim>
-<p>On CUDA, <code>forward_cuda()</code> calls <code>ops.scaled_fp8_quant()</code>, which runs <code>dynamic_per_token_scaled_fp8_quant</code> (<code>csrc/quantization/w8a8/fp8/common.cu:481</code>): one <span class="tip">thread block<template><h5>Thread block</h5><p>A group of up to 1,024 threads that runs on one streaming multiprocessor (SM) and shares a slice of its shared memory. A kernel launches a grid of them; the cache-write kernel launches one per new token. CUTLASS and the FlashAttention-3/4 papers call it a CTA (cooperative thread array); CUDA code often says just "block". Not a block of the key/value (KV) cache.</p></template></span> per token computes the same thing in one pass.</p>
-
-<h3 id="qw-mm">Q6 · The CUTLASS call</h3>
-<doc-anim id="qw-mm-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): CutlassFP8ScaledMMLinearKernel.apply_scaled_mm().">
-<doc-code src="vllm/model_executor/kernels/linear/scaled_mm/cutlass.py" lines="245-263" file="vllm/model_executor/kernels/linear/scaled_mm/cutlass.py" start="245" sha="cffd47b14a"><script type="text/plain">        padded_k, padded_n = B.shape
-        output_size = self.logical_output_size
-        assert output_size is not None
-        pad_k = padded_k - A.shape[1]
-        pad_n = padded_n - output_size
-
-        if pad_k > 0:
-            A = self._pad_to_alignment(A, dim=1, alignment=16)
-        if pad_n > 0 and bias is not None:
-            bias = self._pad_to_alignment(bias, dim=0, alignment=16)
-
-        output = ops.cutlass_scaled_mm(
-            A, B, out_dtype=out_dtype, scale_a=As, scale_b=Bs, bias=bias
+        # 1 sampled token per request, except chunked-prefill requests
+        # (seq_len < prefill_len) which aren't done prefilling and produce no
+        # output token. num_rejected is always 0 here (one logit per request).
+        num_sampled, num_rejected = get_num_sampled_and_rejected(
+            input_batch.seq_lens.new_ones(input_batch.num_reqs),
+            input_batch.seq_lens,
+            input_batch.cu_num_logits,
+            input_batch.idx_mapping,
+            self.req_states.prefill_len.gpu,
         )
 
-        if pad_n > 0:
-            output = output[..., :output_size].contiguous()
+        sampling_mask_tensors = None
+        if self.return_sampling_mask:
+            # Size by the validated top_k batch max; wider supports use the bitmask.
+            max_num_kept = int(np.max(self.sampling_states.top_k.np[idx_mapping_np]))
+            sampling_mask_tensors = SamplingMaskTensors.from_logits(
+                processed_logits,
+                input_batch.cu_num_logits,
+                num_sampled,
+                max_num_kept,
+            )
 
-        return output.view(*output_shape[:-1], output_size)</script></doc-code>
-  <div data-line="245-249" data-step="Was the weight padded to multiples of 16 at load? Not for 4096 × 6144."><div class="walk-vars"><span class="tok acc">pad_k 0</span><span class="tok acc">pad_n 0</span></div></div>
-  <div data-line="251-254" data-step="Padding is skipped."></div>
-  <div data-line="256-258" data-step="One C++ op: FP8 × FP8 on the tensor cores, FP32 accumulate; the epilogue multiplies row t by x_s[t] × w_s."><div class="walk-vars"><span class="tok acc">cutlass_scaled_mm_sm90</span></div></div>
-  <div data-line="260-263" data-step="Drop any padded columns and restore the caller's shape."><div class="walk-vars"><span class="tok acc">y [8, 6144] bf16</span></div></div>
+        # These are GPU tensors.
+        sampler_output = SamplerOutput(
+            # The sampled tokens are expanded to 2D tensor with shape
+            # [num_requests, 1], where each row represents one generated
+            # token per request.
+            sampled_token_ids=sampled.view(-1, 1),
+            logprobs_tensors=logprobs_tensors,
+            num_nans=num_nans,
+            num_sampled=num_sampled,
+            num_rejected=num_rejected,
+            sampling_mask_tensors=sampling_mask_tensors,
+        )
+        return sampler_output</script></doc-code>
+  <div data-line="136-143" data-step="Per-row lookups: which request owns each logits row, and that row's position and token."><div class="walk-vars"><span class="tok acc">rows A, B, C</span><span class="tok">pos [12, 3, 5]</span></div></div>
+  <div data-line="147" data-step="Count NaN logits first, before anything changes them (off by default)."></div>
+  <div data-line="149" data-step="Does any row want logprobs? A asks for 2."><div class="walk-vars"><span class="tok acc">logprobs_dims (2, 0)</span></div></div>
+  <div data-line="151-161" data-step="Process the logits and draw one token per row (W2, W3)."><div class="walk-vars"><span class="tok acc">sampled [",", B's argmax, C's]</span></div></div>
+  <div data-line="168-183" data-step="Logprobs come from the raw logits by default, not the processed ones (§6)."><div class="walk-vars"><span class="tok">mode raw_logprobs</span></div></div>
+  <div data-line="190-196" data-step="C is still prefilling, so its row produces no token: num_sampled is 0 for C."><div class="walk-vars"><span class="tok acc">num_sampled [1, 1, 0]</span></div></div>
+  <div data-line="210-221" data-step="Everything stays on the GPU. The copy to the CPU starts later, without waiting."><div class="walk-vars"><span class="tok">SamplerOutput</span></div></div>
 </doc-anim>
+<h3 id="pw-params">W2 · <code>apply_sampling_params()</code></h3>
+<doc-anim id="pw-params-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): apply_sampling_params(): the processing pipeline, in order.">
+<doc-code src="vllm/v1/worker/gpu/sample/sampler.py" lines="235-273" file="vllm/v1/worker/gpu/sample/sampler.py" start="235" sha="cffd47b14a"><script type="text/plain">        if not np.any(self.needs_logits_processing[idx_mapping_np]):
+            return logits
 
-<h3 id="qw-choose">Q7 · The kernel choice</h3>
-<doc-anim id="qw-choose-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): choose_scaled_mm_linear_kernel() on an H100.">
-<doc-code src="vllm/model_executor/kernels/linear/__init__.py" lines="824-848" file="vllm/model_executor/kernels/linear/__init__.py" start="824" sha="cffd47b14a"><script type="text/plain">    platform_kernels = possible_kernels.get(current_platform._enum, [])
+        # Copy logits to a new FP32 tensor.
+        logits = torch.empty_like(logits, dtype=torch.float32).copy_(logits)
 
-    # Apply --linear-backend filtering when set.
-    platform_kernels = _resolve_backend_kernels(
-        platform_kernels,
-        "scaled-mm",
-        quantization=quantization,
-        compute_capability=compute_capability,
+        ctx = LogitsContext(
+            expanded_idx_mapping=expanded_idx_mapping,
+            idx_mapping=idx_mapping,
+            idx_mapping_np=idx_mapping_np,
+            expanded_local_pos=expanded_local_pos,
+            input_ids=input_ids,
+            pos=pos,
+            seq_lens_upper_bound_np=seq_lens_upper_bound_np,
+        )
+
+        # Apply logits processors (native + any custom).
+        for processor in self.logits_processors:
+            logits = processor.apply(logits, ctx)
+
+        # Forcing runs last so no stage can overwrite the forced end marker
+        # or weaken it by scaling.
+        self.thinking_budget_state.apply(logits, ctx)
+
+        # Apply temperature in place.
+        self.sampling_states.apply_temperature(
+            logits, expanded_idx_mapping, idx_mapping_np
+        )
+
+        # Apply min_p in place.
+        self.sampling_states.apply_min_p(logits, expanded_idx_mapping, idx_mapping_np)
+
+        if skip_top_k_top_p:
+            return logits
+
+        # Apply top_k and/or top_p. This might or might not return a new tensor.
+        return self.sampling_states.apply_top_k_top_p(
+            logits, expanded_idx_mapping, idx_mapping_np
+        )</script></doc-code>
+  <div data-line="235-236" data-step="Skip everything if no row needs processing, for example an all-greedy batch. A needs it, so continue."><div class="walk-vars"><span class="tok">needs [A yes, B no, C no]</span></div></div>
+  <div data-line="239" data-step="Copy the logits to float32: processing changes them in place."><div class="walk-vars"><span class="tok acc">[3, 128256] fp32</span></div></div>
+  <div data-line="241-249" data-step="Bundle the row layout for the processors."></div>
+  <div data-line="252-253" data-step="Logit bias, then penalties, then bad words, then any custom processors. The order matters: bias adds, penalties scale."><div class="walk-vars"><span class="tok acc">" is" 1.0 → 0.833</span></div></div>
+  <div data-line="257" data-step="A thinking budget may force the end-of-thinking token. It runs last so nothing can undo it."></div>
+  <div data-line="260-262" data-step="Divide by temperature. B (0) and rows at 1.0 are skipped inside the kernel."><div class="walk-vars"><span class="tok acc">"," 3.1 → 4.43</span></div></div>
+  <div data-line="265" data-step="min-p: drop tokens far below the top one. A does not use it."><div class="walk-vars"><span class="tok">min_p 0</span></div></div>
+  <div data-line="267-268" data-step="From sample(), top-k and top-p are left for the next stage, so a fused sampler can do them."></div>
+</doc-anim>
+<h3 id="pw-pen">W4 · The penalty kernel</h3>
+<doc-anim id="pw-pen-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): _penalties_kernel(): one program per (row, vocabulary block).">
+<doc-code src="vllm/v1/worker/gpu/sample/penalties.py" lines="124-185" file="vllm/v1/worker/gpu/sample/penalties.py" start="124" sha="cffd47b14a"><script type="text/plain">    token_idx = tl.program_id(0).to(tl.int64)
+    req_state_idx = tl.load(expanded_idx_mapping_ptr + token_idx)
+    rep_penalty = tl.load(repetition_penalty_ptr + req_state_idx)
+    freq_penalty = tl.load(frequency_penalty_ptr + req_state_idx)
+    pres_penalty = tl.load(presence_penalty_ptr + req_state_idx)
+
+    use_rep_penalty = rep_penalty != 1.0
+    use_freq_penalty = freq_penalty != 0.0
+    use_pres_penalty = pres_penalty != 0.0
+    # Parenthesize for Triton backends that reject chained `A or B or C`.
+    use_penalty = (use_rep_penalty or use_freq_penalty) or use_pres_penalty
+    if not use_penalty:
+        # Early return to avoid loading logits.
+        return
+
+    block_idx = tl.program_id(1)
+    block = block_idx * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = block < vocab_size
+    logits = tl.load(logits_ptr + token_idx * logits_stride + block, mask=mask)
+    logits = logits.to(tl.float32)
+
+    base_output_counts = tl.load(
+        output_bin_counts_ptr + req_state_idx * output_bin_counts_stride + block,
+        mask=mask,
+        other=0,
     )
 
-    for kernel in platform_kernels:
-        is_supported_and_can_implement, failure_reason = (
-            is_supported_and_can_implement_kernel(kernel, config, compute_capability)
+    # Accumulate draft token counts from previous positions directly into
+    # output_bin_counts (preserves its native tensor layout, avoiding an
+    # expensive shared-memory layout conversion after the loop).
+    pos = tl.load(expanded_local_pos_ptr + token_idx)
+    start_idx = token_idx - pos
+    output_bin_counts = base_output_counts
+    for prev_pos in tl.range(pos):
+        prev_token = tl.load(token_ids_ptr + start_idx + prev_pos + 1)
+        token_match = block == prev_token
+        output_bin_counts = output_bin_counts + token_match.to(tl.int32)
+    output_bin_mask = output_bin_counts > 0
+
+    # Apply repetition penalties.
+    if use_rep_penalty:
+        packed_block = block_idx * BLOCK_SIZE // 32 + tl.arange(0, BLOCK_SIZE // 32)
+        packed_mask = tl.load(
+            prompt_bin_mask_ptr + req_state_idx * prompt_bin_mask_stride + packed_block,
+            mask=packed_block < tl.cdiv(vocab_size, 32),
+            other=0,
         )
-        if is_supported_and_can_implement:
-            fallback_reason = _check_activation_fallback(kernel, activation_quant_key)
-            if fallback_reason is None:
-                return kernel
-            failure_reason = fallback_reason
-        failure_reason_list.append(failure_reason)
+        prompt_bin_mask = (packed_mask[:, None] >> (tl.arange(0, 32)[None, :])) & 1
+        prompt_bin_mask = prompt_bin_mask.to(tl.int1)
+        prompt_bin_mask = prompt_bin_mask.reshape(BLOCK_SIZE)
 
-    raise ValueError(
-        "Failed to find a kernel that can implement the "
-        "ScaledMM linear layer. Reasons: \n" + "\n".join(failure_reason_list)
-    )</script></doc-code>
-  <div data-line="824" data-step="The CUDA list, in priority order."><div class="walk-vars"><span class="tok">FlashInfer, CUTLASS, b12x, torch …, Marlin</span></div></div>
-  <div data-line="827-832" data-step="--linear-backend would filter the list here; by default it is 'auto'."></div>
-  <div data-line="834-837" data-step="FlashInfer: is_supported() wants SM100 or newer. No."><div class="walk-vars"><span class="tok gone">FlashInfer: SM90 &lt; 100</span></div></div>
-  <div data-line="838-841" data-step="CUTLASS: FP8 kernels exist for SM90, and it takes per-token scales. Chosen."><div class="walk-vars"><span class="tok acc">CutlassFP8ScaledMMLinearKernel</span></div></div>
-  <div data-line="845-848" data-step="If nothing fits, start-up fails with every kernel's reason, not a slow fallback."></div>
+        # If token appears in prompt or output, apply, otherwise use 1.0 for no-op.
+        scale = tl.where(prompt_bin_mask | output_bin_mask, rep_penalty, 1.0)
+        # If logits are positive, divide by penalty, otherwise multiply by penalty.
+        logits *= tl.where(logits > 0, 1.0 / scale, scale)
+
+    # Apply frequency penalties.
+    logits -= freq_penalty * output_bin_counts
+    # Apply presence penalties.
+    logits -= pres_penalty * output_bin_mask
+    # Store back to logits.
+    tl.store(logits_ptr + token_idx * logits_stride + block, logits, mask=mask)</script></doc-code>
+  <div data-line="124-128" data-step="Load A's three penalty settings."><div class="walk-vars"><span class="tok acc">rep 1.2</span><span class="tok">freq 0</span><span class="tok">pres 0</span></div></div>
+  <div data-line="130-137" data-step="A row without penalties returns before touching the logits."></div>
+  <div data-line="139-143" data-step="Load one block of 8,192 logits."><div class="walk-vars"><span class="tok">block 0</span></div></div>
+  <div data-line="145-149" data-step="How often each token already appears in A's output, kept on the GPU."><div class="walk-vars"><span class="tok">output counts</span></div></div>
+  <div data-line="151-161" data-step="With speculative decoding, also count the drafts before this row."></div>
+  <div data-line="164-173" data-step="Unpack the prompt bitmask: one bit per vocabulary token, set if it appears in the prompt."><div class="walk-vars"><span class="tok acc">" is" in prompt</span></div></div>
+  <div data-line="176-178" data-step="Repetition penalty: divide a positive logit by 1.2, multiply a negative one."><div class="walk-vars"><span class="tok acc">" is" 1.0 → 0.833</span></div></div>
+  <div data-line="181-183" data-step="Frequency penalty subtracts per occurrence, presence penalty once per token."></div>
+  <div data-line="185" data-step="Store the block back."></div>
 </doc-anim>
+<h3 id="pw-minp">W9 · The min-p kernel</h3>
+<doc-anim id="pw-minp-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): _min_p_kernel(): keep tokens within a factor of the best one.">
+<doc-code src="vllm/v1/worker/gpu/sample/min_p.py" lines="17-45" file="vllm/v1/worker/gpu/sample/min_p.py" start="17" sha="cffd47b14a"><script type="text/plain">    token_idx = tl.program_id(0).to(tl.int64)
+    req_state_idx = tl.load(expanded_idx_mapping_ptr + token_idx)
+    min_p = tl.load(min_p_ptr + req_state_idx).to(tl.float32)
+    if min_p == 0.0:
+        return
 
-<h3 id="qw-gptq">Q8 · GPTQ parameters and the mixed-precision kernel</h3>
-<doc-anim id="qw-gptq-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): AutoGPTQLinearMethod.create_weights() for qkv_proj, 4 bits, group 128.">
-<doc-code src="vllm/model_executor/layers/quantization/auto_gptq.py" lines="358-417" file="vllm/model_executor/layers/quantization/auto_gptq.py" start="358" sha="cffd47b14a"><script type="text/plain">        output_size_per_partition = sum(output_partition_sizes)
-        is_row_parallel = input_size != input_size_per_partition
-        weight_loader = extra_weight_attrs.get("weight_loader")
+    max_val = float("-inf")
+    for i in range(0, vocab_size, BLOCK_SIZE):
+        block = i + tl.arange(0, BLOCK_SIZE)
+        mask = block < vocab_size
+        logits = tl.load(
+            logits_ptr + token_idx * logits_stride + block,
+            mask=mask,
+            other=float("-inf"),
+        )
+        max_val = tl.max(tl.maximum(logits, max_val))
+    max_val = max_val.to(tl.float32)  # type: ignore
 
-        mp_linear_kernel_config = MPLinearLayerConfig(
-            full_weight_shape=(input_size, output_size),
-            partition_weight_shape=(
-                input_size_per_partition,
-                output_size_per_partition,
-            ),
-            weight_type=self.quant_config.quant_type,
-            act_type=params_dtype,
-            group_size=self.quant_config.group_size,
-            zero_points=False,
+    threshold = max_val + tl.log(min_p)
+    for i in range(0, vocab_size, BLOCK_SIZE):
+        block = i + tl.arange(0, BLOCK_SIZE)
+        mask = block < vocab_size
+        logits = tl.load(
+            logits_ptr + token_idx * logits_stride + block,
+            mask=mask,
+            other=float("-inf"),
+        )
+        logits = tl.where(logits < threshold, float("-inf"), logits)
+        tl.store(logits_ptr + token_idx * logits_stride + block, logits, mask=mask)</script></doc-code>
+  <div data-line="17-21" data-step="Rows without min-p return at once. Say A had min_p = 0.05."><div class="walk-vars"><span class="tok acc">min_p 0.05</span></div></div>
+  <div data-line="23-33" data-step="First pass: the largest logit in the row."><div class="walk-vars"><span class="tok">max 4.43</span></div></div>
+  <div data-line="35" data-step="p(x) ≥ 0.05 · p(max) is the same as logit ≥ max + ln 0.05."><div class="walk-vars"><span class="tok acc">threshold 1.43</span></div></div>
+  <div data-line="36-45" data-step="Second pass: set everything below it to −∞. &quot;,&quot; (4.43) and &quot;.&quot; (1.71) survive."><div class="walk-vars"><span class="tok acc">keep 2</span></div></div>
+</doc-anim>
+<h3 id="pw-sample">W3 · <code>sample()</code>: fused or Triton path</h3>
+<doc-anim id="pw-sample-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): sample() and _sample_random(): choose the path, then draw.">
+<doc-code src="vllm/v1/worker/gpu/sample/sampler.py" lines="287-357" file="vllm/v1/worker/gpu/sample/sampler.py" start="287" sha="cffd47b14a"><script type="text/plain">        processed_logits = self.apply_sampling_params(
+            logits,
+            expanded_idx_mapping,
+            idx_mapping,
+            idx_mapping_np,
+            pos,
+            input_ids,
+            expanded_local_pos,
+            seq_lens_upper_bound_np,
+            skip_top_k_top_p=True,
+        )
+        top_k, top_p, has_topp_only_rows = self.sampling_states.get_top_k_top_p(
+            expanded_idx_mapping, idx_mapping_np, logits.shape[-1]
+        )
+        # Don't use a fused sampler if no requests use top_k/top_p, if there are
+        # any greedy requests or per-request seeds, or if post-processed
+        # logprobs need to be returned for any requests.
+        fused_sampler_eligible = not (
+            (top_k is None and top_p is None)
+            or (return_logprobs and self.logprobs_mode in PROCESSED_LOGPROBS_MODES)
+            or self.sampling_states.any_greedy(idx_mapping_np)
+            or self.sampling_states.any_explicit_seed(idx_mapping_np)
+        )
+        use_fused_sampler = (
+            self.use_flashinfer or self.use_xpu_sampler
+        ) and fused_sampler_eligible
+
+        return self._sample_random(
+            processed_logits,
+            expanded_idx_mapping,
+            idx_mapping_np,
+            pos,
+            top_k,
+            top_p,
+            has_topp_only_rows,
+            use_fused_sampler,
         )
 
-        if self.use_batch_invariant:
-            kernel_type = None
-            backend_name = "dequantize + batch-invariant matmul"
+    def _sample_random(
+        self,
+        processed_logits: torch.Tensor,
+        expanded_idx_mapping: torch.Tensor,
+        idx_mapping_np: np.ndarray,
+        pos: torch.Tensor,
+        top_k: torch.Tensor | None,
+        top_p: torch.Tensor | None,
+        has_topp_only_rows: bool,
+        use_fused_sampler: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if use_fused_sampler:
+            if self.use_flashinfer:
+                sampled = flashinfer_sample(processed_logits, top_k, top_p).to(
+                    torch.int64
+                )
+            else:  # Use XPU sampler
+                sampled, _ = xpu_sample(processed_logits, top_k, top_p)
         else:
-            kernel_type = choose_mp_linear_kernel(mp_linear_kernel_config)
-            backend_name = kernel_type.__name__
-
-        if backend_name not in self._kernel_backends_being_used:
-            logger.debug("Using %s for AutoGPTQLinearMethod", backend_name)
-            self._kernel_backends_being_used.add(backend_name)
-
-        # Normalize group_size
-        if self.quant_config.group_size != -1:
-            group_size = self.quant_config.group_size
-        else:
-            group_size = input_size
-
-        # Determine sharding
-        if marlin_repeat_scales_on_all_ranks(
-            self.quant_config.group_size, is_row_parallel
-        ):
-            # By setting scale_dim == None, weight_loader will
-            # repeat the scales on each GPU in TP>1 case.
-            scales_and_zp_input_dim = None
-            scales_and_zp_size = input_size // group_size
-        else:
-            # By setting scale_dim == 0, weight_loader will
-            # shard the scales in TP>1 case.
-            scales_and_zp_input_dim = 0
-            scales_and_zp_size = input_size_per_partition // group_size
-
-        # Quantized weights
-        qweight = PackedvLLMParameter(
-            data=torch.empty(
-                input_size_per_partition // self.quant_config.pack_factor,
-                output_size_per_partition,
-                dtype=torch.int32,
-            ),
-            input_dim=0,
-            output_dim=1,
-            packed_dim=0,
-            packed_factor=self.quant_config.pack_factor,
-            weight_loader=weight_loader,
-        )</script></doc-code>
-  <div data-line="362-372" data-step="Describe the layer for the kernel chooser: shapes, 4-bit uint4b8 weights, bf16 activations, group 128, no zero points."><div class="walk-vars"><span class="tok acc">weight_type uint4b8</span><span class="tok">group_size 128</span></div></div>
-  <div data-line="378-379" data-step="Walk _POSSIBLE_KERNELS: CUTLASS W4A8 wants FP8 activations; Machete fits on SM90."><div class="walk-vars"><span class="tok acc">MacheteLinearKernel</span></div></div>
-  <div data-line="386-389" data-step="Group size 128; −1 would mean one group for the whole input."></div>
-  <div data-line="392-403" data-step="TP = 1, column-parallel: scales are sharded like the weight, one row per group."><div class="walk-vars"><span class="tok">scales_and_zp_size 32</span></div></div>
-  <div data-line="406-417" data-step="Eight 4-bit codes per int32, packed along the input dimension."><div class="walk-vars"><span class="tok acc">qweight [512, 6144] int32</span></div></div>
+            processed_logits = apply_top_k_top_p(
+                processed_logits, top_k, top_p, has_topp_only_rows=has_topp_only_rows
+            )
+            sampled = gumbel_sample(
+                processed_logits,
+                expanded_idx_mapping,
+                self.sampling_states.temperature.gpu,
+                self.sampling_states.seeds.gpu,
+                pos,
+                apply_temperature=False,
+                is_drafting=False,
+                use_fp64=self.use_fp64_gumbel,
+            )
+        return sampled, processed_logits</script></doc-code>
+  <div data-line="287-297" data-step="Run the pipeline above, stopping before top-k and top-p."><div class="walk-vars"><span class="tok">processed_logits</span></div></div>
+  <div data-line="298-300" data-step="Per-row top-k and top-p, or None when no row uses them."><div class="walk-vars"><span class="tok acc">top_p [0.9, 1, 1]</span><span class="tok">top_k None</span></div></div>
+  <div data-line="304-309" data-step="A fused sampler is allowed only if some row uses top-k or top-p, and every row samples, with no explicit seed and no processed logprobs. B is greedy, so not this time."><div class="walk-vars"><span class="tok acc">fused False</span></div></div>
+  <div data-line="310-312" data-step="The fused path uses FlashInfer (or the XPU kernel) when available."></div>
+  <div data-line="336-342" data-step="(Fused path: one kernel applies top-k/top-p and samples.)"></div>
+  <div data-line="344-346" data-step="Apply top-k and top-p with the Triton pivot kernel: A keeps &quot;,&quot; and &quot;.&quot;."><div class="walk-vars"><span class="tok acc">A keeps 2 of 128,256</span></div></div>
+  <div data-line="347-356" data-step="Draw with Gumbel-max (W5). Temperature was already applied, so the kernel does not divide again."><div class="walk-vars"><span class="tok acc">A → ","</span><span class="tok">B → argmax</span></div></div>
 </doc-anim>
+<h3 id="pw-gumbel">W5 · The Gumbel-max draw</h3>
+<doc-anim id="pw-gumbel-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): gumbel_noised_argmax(): one vocabulary block of A's row.">
+<doc-code src="vllm/v1/worker/gpu/sample/gumbel.py" lines="183-212" file="vllm/v1/worker/gpu/sample/gumbel.py" start="183" sha="cffd47b14a"><script type="text/plain">    """Argmax of logits under Gumbel-max sampling, or plain argmax at temp 0.
 
-<h3 id="qw-kv">Q9 · Resolving the KV-cache scales</h3>
-<doc-anim id="qw-kv-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): BaseKVCacheMethod.process_weights_after_loading() with --kv-cache-dtype fp8.">
-<doc-code src="vllm/model_executor/layers/quantization/kv_cache.py" lines="110-156" file="vllm/model_executor/layers/quantization/kv_cache.py" start="110" sha="cffd47b14a"><script type="text/plain">        if is_quantized_kv_cache(layer.kv_cache_dtype):
-            if layer.k_scale > 0.0 and layer.v_scale > 0.0:
-                # We prefer to use separate k_scale and v_scale if present
-                k_scale = layer.k_scale.to("cpu").tolist()
-                v_scale = layer.v_scale.to("cpu").tolist()
-                if current_platform.is_fp8_fnuz():
-                    k_scale *= 2
-                    v_scale *= 2
-            elif layer.k_scale < 0.0 and layer.v_scale < 0.0:
-                # If no scales were loaded (both scales are invalid negative
-                # values), use the default value of 1.0
-                k_scale = 1.0
-                v_scale = 1.0
-            else:
-                # If we find a single kv_scale in the checkpoint, we remap
-                # kv_scale to k_scale during weight loading, and duplicate
-                # k_scale to v_scale here
-                assert layer.k_scale > 0.0
-                scale_to_duplicate = max(layer.k_scale, layer.v_scale)
-                k_scale = scale_to_duplicate.to("cpu").tolist()
-                v_scale = scale_to_duplicate.to("cpu").tolist()
-                if current_platform.is_fp8_fnuz():
-                    k_scale *= 2
-                    v_scale *= 2
+    `keys` indexes the noise, so the same token draws the same noise wherever it
+    appears; `pos` and `seed` place the draw in the request's stream, which is
+    what lets a draft and its verification agree.
+    """
+    if temp != 0.0 and APPLY_TEMPERATURE:
+        # Match the behavior of _temperature_kernel: if that kernel uses
+        # tl.div_rn, this must too.
+        logits = logits / temp
 
-            if not isinstance(k_scale, float) or not isinstance(v_scale, float):
-                raise ValueError(
-                    "Only support per-tensor scaling factor for fp8 KV cache"
-                )
+    # fp32 is the default reduction dtype; fp64 is ~1/32-1/64x the throughput
+    # on H100/Ada/Blackwell and empirically indistinguishable for Gumbel-max.
+    if USE_FP64:
+        logits = logits.to(tl.float64)
+    if temp != 0.0:
+        if IS_DRAFTING:
+            pos = pos + _DRAFT_NOISE_SALT
+        if USE_FP64:
+            u = murmur3_uniform64(seed, pos, keys)
+            gumbel_noise = -tl.log(-tl.log(u))
+        else:
+            u = murmur3_uniform32(seed, pos, keys)
+            # Draw the large-noise tail (which decides the argmax winner) from
+            # u -> 0, where fp32 has fine resolution. Avoid backend-specific
+            # log1p while preserving precision in the winning tail.
+            gumbel_noise = -tl.log(-_log1p_neg_stable(u))
+        logits = tl.where(mask, logits + gumbel_noise, float("-inf"))
 
-            if layer.q_scale < 0.0:
-                logger.warning_once(
-                    "Checkpoint does not provide a q scaling factor. "
-                    "Setting it to k_scale. This only matters for "
-                    "FP8 Attention backends (flash-attn or flashinfer)."
-                )
-                layer._q_scale.copy_(k_scale)
-                layer._q_scale_float = k_scale
+    return tl.max(logits, axis=0, return_indices=True)</script></doc-code>
+  <div data-line="189-192" data-step="Divide by temperature here only if no earlier stage did. In A's case it already happened."><div class="walk-vars"><span class="tok">APPLY_TEMPERATURE False</span></div></div>
+  <div data-line="196-197" data-step="Optional float64, for exactness tests; float32 is the default."></div>
+  <div data-line="198-200" data-step="Temperature 0 skips the noise: plain argmax, which is greedy decoding. Drafts get a different salt."><div class="walk-vars"><span class="tok">B: no noise</span></div></div>
+  <div data-line="205-209" data-step="A uniform number from a hash of (seed, position, token id). No random state is kept, so the same seed replays exactly."><div class="walk-vars"><span class="tok acc">u(",") 0.30</span><span class="tok">u(".") 0.60</span></div></div>
+  <div data-line="209" data-step="Turn it into Gumbel noise, −log(−log u)."><div class="walk-vars"><span class="tok">g 0.30 → −0.19</span><span class="tok">g 0.60 → 0.67</span></div></div>
+  <div data-line="210" data-step="Add the noise. Tokens cut by top-p stay at −∞."><div class="walk-vars"><span class="tok acc">"," 4.24</span><span class="tok">"." 2.39</span></div></div>
+  <div data-line="212" data-step="Return this block's best token. A second kernel picks the best block: &quot;,&quot;."><div class="walk-vars"><span class="tok acc">","</span></div></div>
+</doc-anim>
+<h3 id="pw-lp">W8 · Logprobs</h3>
+<doc-anim id="pw-lp-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): compute_topk_scores(): A's logprobs, fast path.">
+<doc-code src="vllm/v1/worker/gpu/sample/logprob.py" lines="122-134" file="vllm/v1/worker/gpu/sample/logprob.py" start="122" sha="cffd47b14a"><script type="text/plain">    assert num_logprobs >= 0
+    batch_size, vocab_size = logits.shape
 
-            # These are used in the final Attention.forward()
-            layer._k_scale.copy_(k_scale)
-            layer._v_scale.copy_(v_scale)
-            layer._k_scale_float = k_scale
-            layer._v_scale_float = v_scale
-            # Sync host (cpu) scale copies read by AITER fused kernels.
-            layer._k_scale_cpu.fill_(k_scale)
-            layer._v_scale_cpu.fill_(v_scale)</script></doc-code>
-  <div data-line="110-117" data-step="Separate k_scale and v_scale in the checkpoint: use them (doubled on MI300's FNUZ FP8, bug 3)."></div>
-  <div data-line="118-122" data-step="Our checkpoint has none: both are still the −1 sentinel, so use 1.0."><div class="walk-vars"><span class="tok acc">k_scale 1.0</span><span class="tok acc">v_scale 1.0</span></div></div>
-  <div data-line="123-133" data-step="Older checkpoints have one kv_scale; it was loaded into k_scale and is copied to both."></div>
-  <div data-line="140-147" data-step="No q_scale either: FA3 quantizes queries with k_scale's value."></div>
-  <div data-line="150-153" data-step="These buffers and floats are what the cache write and FA3's descale read."><div class="walk-vars"><span class="tok acc">_k_scale, _v_scale</span></div></div>
+    if max_per_req_token_ids == 0:
+        # Fast path: no request asked for custom logprob_token_ids.
+        logprob_token_ids = sampled_token_ids.unsqueeze(-1)
+        if num_logprobs > 0:
+            topk_indices = torch.topk(logits, num_logprobs, dim=-1).indices
+            logprob_token_ids = torch.cat((logprob_token_ids, topk_indices), dim=1)
+        if logits_mode:
+            scores = logits.gather(-1, logprob_token_ids).to(torch.float32)
+        else:
+            scores = compute_token_logprobs(logits, logprob_token_ids)</script></doc-code>
+  <div data-line="122-123" data-step="Three rows, vocabulary 128,256."></div>
+  <div data-line="125-127" data-step="Column 0 is always the sampled token."><div class="walk-vars"><span class="tok acc">[","]</span></div></div>
+  <div data-line="128-130" data-step="Add the top-2 tokens by raw logit."><div class="walk-vars"><span class="tok">[",", ",", "."]</span></div></div>
+  <div data-line="131-134" data-step="log_softmax at those ids, from the raw logits."><div class="walk-vars"><span class="tok acc">−0.36, −0.36, −2.26</span></div></div>
+</doc-anim>
+<h3 id="pw-post">W7 · After sampling: GPU state and counts</h3>
+<doc-anim id="pw-post-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): _post_update_kernel(): after sampling, update A's state on the GPU.">
+<doc-code src="vllm/v1/worker/gpu/input_batch.py" lines="584-633" file="vllm/v1/worker/gpu/input_batch.py" start="584" sha="cffd47b14a"><script type="text/plain">    req_id = tl.program_id(0)
+    req_state_idx = tl.load(idx_mapping_ptr + req_id)
+    if req_state_idx < 0:
+        # Filter rows with negative index entries.
+        return
+
+    if draft_tokens_ptr is not None:
+        for i in range(num_draft_tokens):
+            token_id = tl.load(draft_tokens_ptr + req_id * num_draft_tokens + i)
+            tl.store(
+                draft_tokens_out_ptr + req_state_idx * num_draft_tokens + i, token_id
+            )
+
+    total_len = tl.load(total_len_ptr + req_state_idx)
+    num_sampled = tl.load(num_sampled_ptr + req_id)
+    if num_sampled > 0:
+        token_id = tl.load(
+            sampled_tokens_ptr + req_id * sampled_tokens_stride + num_sampled - 1
+        )
+        tl.store(last_sampled_tokens_ptr + req_state_idx, token_id)
+        tl.store(total_len_ptr + req_state_idx, total_len + num_sampled)
+
+    for i in range(num_sampled):
+        token_id = tl.load(sampled_tokens_ptr + req_id * sampled_tokens_stride + i)
+        tl.store(
+            all_token_ids_ptr + req_state_idx * all_token_ids_stride + total_len + i,
+            token_id,
+        )
+
+        if output_bin_counts_ptr is not None:
+            token_ptr = (
+                output_bin_counts_ptr
+                + req_state_idx * output_bin_counts_stride
+                + token_id
+            )
+            count = tl.load(token_ptr)
+            tl.store(token_ptr, count + 1)
+
+    if query_start_loc_ptr is None:
+        query_len = 0
+    else:
+        query_start = tl.load(query_start_loc_ptr + req_id)
+        query_end = tl.load(query_start_loc_ptr + req_id + 1)
+        query_len = query_end - query_start
+    num_rejected = tl.load(num_rejected_ptr + req_id)
+
+    computed_delta = query_len - num_rejected
+    if computed_delta != 0:
+        num_computed = tl.load(num_computed_tokens_ptr + req_state_idx)
+        tl.store(num_computed_tokens_ptr + req_state_idx, num_computed + computed_delta)</script></doc-code>
+  <div data-line="584-588" data-step="One program per request; padding rows are skipped."></div>
+  <div data-line="597-604" data-step="The sampled token becomes A's last token, the input of the next step."><div class="walk-vars"><span class="tok acc">last_sampled ","</span><span class="tok">total_len 14</span></div></div>
+  <div data-line="606-611" data-step="Append it to A's token history on the GPU."></div>
+  <div data-line="613-620" data-step="Count it for penalties: &quot;,&quot; now has output count 1. The CPU never has to send this."><div class="walk-vars"><span class="tok acc">count(",") 1</span></div></div>
+  <div data-line="622-633" data-step="Advance num_computed_tokens by the rows computed, minus rejected drafts."><div class="walk-vars"><span class="tok">computed 12 → 13</span></div></div>
 </doc-anim>
 
 <!-- ═════════════════════ refs ═════════════════════ -->
 <h2>References</h2>
-<p class="lead">vLLM's docs and blogs for how it is used, the papers for the formats and algorithms. Dates are publication or last-update dates; where a source and the code disagree, the code at <code>b2c69fecae</code> wins (§4, §6).</p>
+<p class="lead">Each setting comes from a paper or a public API; the vLLM behaviour comes from the code.</p>
 <ul>
-  <li>vLLM docs, <a href="https://docs.vllm.ai/en/latest/features/quantization/">Quantization</a> (latest, 2026-11-23): methods and the hardware matrix; <a href="https://docs.vllm.ai/en/latest/features/quantization/online/">Online quantization</a>; <a href="https://docs.vllm.ai/en/latest/features/quantization/quantized_kvcache/">Quantized KV cache</a>. In this repo: <code>docs/features/quantization/</code>.</li>
-  <li>llm-compressor docs, <a href="https://docs.vllm.ai/projects/llm-compressor/en/latest/examples/quantization_w8a8_fp8/">FP8 W8A8 example</a> (latest, undated): the <code>FP8_DYNAMIC</code> recipe.</li>
-  <li>L. Wilkinson, <a href="https://developers.redhat.com/articles/2024/10/14/introducing-machete-mixed-input-gemm-kernel">Introducing Machete, a mixed-input GEMM kernel optimized for NVIDIA Hopper GPUs</a>, Red Hat Developer (2024-10-14, updated 2025-03-26).</li>
-  <li><a href="https://developers.redhat.com/articles/2024/04/17/how-marlin-pushes-boundaries-mixed-precision-llm-inference">How Marlin pushes the boundaries of mixed-precision LLM inference</a>, Red Hat Developer (2024-04-17); Frantar et al., <a href="https://arxiv.org/abs/2408.11743">MARLIN: Mixed-Precision Auto-Regressive Parallel Inference on LLMs</a> (2024).</li>
-  <li>NVIDIA, <a href="https://developer.nvidia.com/blog/introducing-nvfp4-for-efficient-and-accurate-low-precision-inference/">Introducing NVFP4 for efficient and accurate low-precision inference</a> (2025-06-24); <a href="https://developers.redhat.com/articles/2026/02/04/accelerating-large-language-models-nvfp4-quantization">Accelerating LLMs with NVFP4 quantization</a>, Red Hat Developer (2026-02-04).</li>
-  <li>NVIDIA, <a href="https://www.nvidia.com/en-us/data-center/h100/">H100 specifications</a>: 3.35 TB/s, 1,979 / 3,958 TFLOPS bf16 / FP8 with sparsity (half without).</li>
-  <li>NVIDIA <a href="https://github.com/NVIDIA/Model-Optimizer">Model Optimizer</a> (ModelOpt); vLLM's <code>docs/features/quantization/modelopt.md</code>.</li>
-  <li>Frantar et al., <a href="https://arxiv.org/abs/2210.17323">GPTQ</a> (2022); Lin et al., <a href="https://arxiv.org/abs/2306.00978">AWQ</a> (2023); Xiao et al., <a href="https://arxiv.org/abs/2211.10438">SmoothQuant</a> (2022).</li>
-  <li>Micikevicius et al., <a href="https://arxiv.org/abs/2209.05433">FP8 Formats for Deep Learning</a> (2022): E4M3 and E5M2. Rouhani et al., <a href="https://arxiv.org/abs/2310.10537">Microscaling Data Formats for Deep Learning</a> (2023) and the <a href="https://www.opencompute.org/documents/ocp-microscaling-formats-mx-v1-0-spec-final-pdf">OCP MX v1.0 spec</a> (2023).</li>
-  <li>The fixes in §9: <a href="https://github.com/vllm-project/vllm/pull/55884">#55884</a>, <a href="https://github.com/vllm-project/vllm/pull/58032">#58032</a>, <a href="https://github.com/vllm-project/vllm/pull/66586">#66586</a>, <a href="https://github.com/vllm-project/vllm/pull/57163">#57163</a>, <a href="https://github.com/vllm-project/vllm/pull/60479">#60479</a>.</li>
+  <li>Holtzman et al., <a href="https://arxiv.org/abs/1904.09751">The Curious Case of Neural Text Degeneration</a> (2019): nucleus (top-p) sampling.</li>
+  <li>Nguyen et al., <a href="https://arxiv.org/abs/2407.01082">Turning Up the Heat: Min-p Sampling</a> (2024).</li>
+  <li>Keskar et al., <a href="https://arxiv.org/abs/1909.05858">CTRL</a> (2019): the repetition penalty used here.</li>
+  <li>Park et al., <a href="https://arxiv.org/abs/2602.01518">Qrita</a>: pivot-based top-k and top-p on GPUs, cited by <code>topk_topp_triton.py</code>.</li>
+  <li>The Gumbel-max trick: Gumbel (1954); Maddison, Tarlow and Minka, <a href="https://arxiv.org/abs/1411.0030">A* Sampling</a> (2014) give a clear modern account.</li>
+  <li>In this repo: <code>vllm/sampling_params.py</code> (every setting and its default), <code>vllm/config/model.py:313</code> (<code>logprobs_mode</code>).</li>
+  <li>The fixes in §7: <a href="https://github.com/vllm-project/vllm/pull/26467">#26467</a>, <a href="https://github.com/vllm-project/vllm/pull/62046">#62046</a>, <a href="https://github.com/vllm-project/vllm/pull/60221">#60221</a>, <a href="https://github.com/vllm-project/vllm/pull/29071">#29071</a>, <a href="https://github.com/vllm-project/vllm/pull/57926">#57926</a>, <a href="https://github.com/vllm-project/vllm/pull/26005">#26005</a>.</li>
 </ul>
 
 <!-- ═════════════════════ glossary ═════════════════════ -->
 <h2>Glossary</h2>
 <dl class="glossary">
-  <dt>scale</dt><dd>The factor that turns a code back into a value: value = code × scale. Shared by a tensor, row, token, group or block.</dd>
-  <dt>zero point</dt><dd>In asymmetric integer formats, the code that means 0: value = (code − zero point) × scale.</dd>
-  <dt>E4M3 / E5M2</dt><dd>The two FP8 layouts: 4 exponent and 3 mantissa bits (max 448), or 5 and 2 (max 57,344). vLLM uses E4M3 for weights, activations and the KV cache.</dd>
-  <dt>per-tensor / per-channel / per-token</dt><dd>One scale for the whole tensor; one per output channel (column of W); one per token (row of x).</dd>
-  <dt>group size</dt><dd>How many consecutive input elements share one weight scale: 128 in most INT4 checkpoints, 16 in NVFP4, 32 in MXFP4.</dd>
-  <dt>block-wise FP8</dt><dd>FP8 weights with one scale per 128 × 128 tile and activations with one per 1 × 128 slice, as in DeepSeek-V3.</dd>
-  <dt>static / dynamic quantization</dt><dd>Activation scales calibrated once and stored (static), or measured from each step's values (dynamic).</dd>
-  <dt>W8A8, W4A16, W8A16</dt><dd>Bits for weights and activations. A16 means the activations stay bf16 or fp16.</dd>
-  <dt>NVFP4 / MXFP4</dt><dd>4-bit floats (E2M1) with block scales: 16-value blocks with E4M3 scales plus an FP32 tensor scale (NVFP4), or 32-value blocks with power-of-two scales (MXFP4).</dd>
-  <dt>uint4b8</dt><dd>vLLM's name for GPTQ's symmetric 4-bit code: stored 0–15, meaning code − 8.</dd>
-  <dt>quantization method</dt><dd>The per-layer object (<code>QuantizeMethodBase</code>) that creates, post-processes and applies a layer's quantized weights.</dd>
-  <dt>Marlin / Machete</dt><dd>Mixed-input GEMM kernels: 4- or 8-bit weights, 16-bit activations. Marlin targets Ampere and runs from SM75; Machete is built on CUTLASS for Hopper (SM90).</dd>
-  <dt>compressed-tensors / llm-compressor</dt><dd>llm-compressor is the vLLM project's library that quantizes models; compressed-tensors is the checkpoint format it writes.</dd>
-  <dt>online quantization</dt><dd>Quantizing a bf16 checkpoint while loading it (<code>--quantization fp8_per_tensor</code> and friends), with no calibration.</dd>
+  <dt>logits row</dt><dd>One vector of 128,256 scores for one request's next token.</dd>
+  <dt>logits processor</dt><dd>A stage that changes scores before sampling: logit bias, penalties, bad words, custom plug-ins.</dd>
+  <dt>temperature</dt><dd>Divides every logit; 0 means greedy.</dd>
+  <dt>top-k / top-p / min-p</dt><dd>Keep the k best / the smallest set with total probability p / tokens within a factor of the best.</dd>
+  <dt>Gumbel-max</dt><dd>Sampling by adding Gumbel noise to logits and taking the argmax.</dd>
+  <dt>greedy</dt><dd>Always take the highest logit (temperature 0).</dd>
+  <dt>prompt bitmask / output counts</dt><dd>The GPU-side records of which tokens a request has used, for penalties.</dd>
+  <dt>logprobs / prompt logprobs</dt><dd>Log-probabilities of sampled and top tokens / of every prompt token.</dd>
+  <dt>request slot</dt><dd>The fixed row index a request keeps on the GPU while it runs.</dd>
 </dl>
 
 <!-- ═════════════════════ read the code ═════════════════════ -->
 <h2>Read the code</h2>
 <ol class="read-path">
-  <li><code>vllm/model_executor/layers/quantization/__init__.py:116</code> — <code>get_quantization_config()</code>: the registry.</li>
-  <li><code>vllm/model_executor/layers/quantization/base_config.py:26</code> — <code>QuantizeMethodBase</code> and <code>QuantizationConfig</code>; then <code>resolve_quant_method()</code> at line 311.</li>
-  <li><code>vllm/config/model.py:1468</code> — <code>_verify_quantization()</code>; then <code>vllm/model_executor/model_loader/weight_utils.py:171</code>, <code>get_quant_config()</code>.</li>
-  <li><code>vllm/model_executor/layers/quantization/fp8.py:235</code> — <code>Fp8LinearMethod</code>: create, post-process, apply.</li>
-  <li><code>vllm/model_executor/kernels/linear/__init__.py:483</code> — the per-platform kernel lists and the choosers.</li>
-  <li><code>vllm/model_executor/kernels/linear/scaled_mm/ScaledMMLinearKernel.py:103</code> — <code>apply_weights()</code>; then <code>cutlass.py:234</code> and <code>csrc/quantization/w8a8/cutlass/scaled_mm_entry.cu:220</code>.</li>
-  <li><code>vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors.py:923</code> — how llm-compressor checkpoints map to schemes.</li>
-  <li><code>vllm/model_executor/layers/quantization/auto_gptq.py:316</code> and <code>vllm/model_executor/kernels/linear/mixed_precision/machete.py:22</code>, <code>marlin.py:29</code> — W4A16.</li>
-  <li><code>vllm/model_executor/layers/quantization/kv_cache.py:45</code> — KV-cache scales; then <code>vllm/config/quantization.py:276</code> for the online shorthands.</li>
+  <li><code>vllm/sampling_params.py:271</code> — the settings and their defaults.</li>
+  <li><code>vllm/v1/worker/gpu/sample/sampler.py:42</code> — <code>Sampler</code>: the pipeline order.</li>
+  <li><code>vllm/v1/worker/gpu/sample/states.py:17</code> — <code>SamplingStates</code>: per-slot settings.</li>
+  <li><code>vllm/v1/worker/gpu/sample/penalties.py:107</code> — the penalty kernel.</li>
+  <li><code>vllm/v1/worker/gpu/sample/gumbel.py:172</code> — Gumbel-max.</li>
+  <li><code>vllm/v1/sample/ops/topk_topp_triton.py:1618</code> — top-k and top-p.</li>
+  <li><code>vllm/v1/worker/gpu/sample/logprob.py:112</code> and <code>prompt_logprob.py:33</code> — logprobs.</li>
+  <li><code>vllm/v1/worker/gpu/sample/logits_processor/interface.py</code> — the plug-in interface for custom processors.</li>
 </ol>
-<p class="page-nav">← Previous: <a href="16-lora.html">14 · LoRA serving</a> · Back to <a href="01-vllm-inference.html">the overview</a></p>
+<p class="page-nav">← Previous: <a href="07-speculative-decoding.html">7 · Speculative decoding</a> · Next: <a href="09-cpu-gpu-overlap.html">9 · CPU–GPU overlap</a> →</p>
 
 </main>
 </body>
