@@ -132,6 +132,7 @@ table.shapes td code { font-size: 12.5px; }
     <li><b><code>LlamaDecoderLayer</code></b> with <code>LlamaRMSNorm</code>, <code>LlamaAttention</code> and <code>LlamaMLP</code> — the textbook layer, one PyTorch op per math step (§4).</li>
     <li><b><code>DynamicCache</code></b> — per layer, K and V tensors <code>[3, 8, L, 128]</code> that grow by <code>torch.cat</code> (§4).</li>
   </ol>
+  <p><b>Two ways to count.</b> Hugging Face's loop is counted in <b>forwards</b>: forward 1 is the prefill of all three prompts, forward 2 the first decode. vLLM is counted in <b>engine steps</b>, one turn of its engine loop each, numbered as in <a href="00-vllm-inference.html#example-steps">the hub's running example</a>; "step 3" on this page means engine step 3. The numbered rows of the table in §1 are <a href="#wrapper-steps">wrapper rows</a>.</p>
   <doc-flow id="hf-flow" stack="gen causal model layer rope mask attn cache mlp sample" dashed="the decode loop" caption="One generate() call for the three requests. Hover or tap a box for what it does here; click it, or its § chip, for its section.">
 <script type="text/plain">
 legend: muted = generation code around the model; accent = the model's forward pass; blue = once per forward, shared by all layers; db green = KV cache kept between forwards; purple = per-layer math; green = choosing the next token; --> = the decode loop
@@ -405,11 +406,11 @@ LlamaAttention ..> DynamicCache : update
 <span class="fl-item" role="listitem"><span class="ax-sw"></span>Hugging Face's code, as written</span>
 <span class="fl-item" role="listitem"><span class="ax-sw gone"></span>not created or not called</span>
 </div>
-<figcaption>The module tree vLLM builds for Llama-3-8B on its default path, with step 3's shapes. Left: Hugging Face's module, linked to the section of this page that reads it. Right: what runs in its place. Hover a box for the code line.</figcaption>
+<figcaption>The module tree vLLM builds for Llama-3-8B on its default path, with engine step 3's shapes. Left: Hugging Face's module, linked to the section of this page that reads it. Right: what runs in its place. Hover a box for the code line.</figcaption>
 </figure>
-<p><b>Step 3 through this code.</b> The model runner calls the wrapper as it calls any vLLM model, with <code>input_ids</code> and <code>positions</code> of 8 rows. Hugging Face's code expects a batch dimension, so the wrapper adds one of size 1.</p>
+<p id="wrapper-steps"><b>Engine step 3 through this code.</b> The model runner calls the wrapper as it calls any vLLM model, with <code>input_ids</code> and <code>positions</code> of 8 rows. Hugging Face's code expects a batch dimension, so the wrapper adds one of size 1.</p>
 <table class="shapes">
-  <tr><th>#</th><th>Step</th><th>Code</th><th>Step 3</th></tr>
+  <tr><th>Row</th><th>What runs</th><th>Code</th><th>Engine step 3</th></tr>
   <tr><td>1</td><td>add the batch dimension</td><td><a href="https://github.com/vllm-project/vllm/blob/6d779a4ff1f8d1e5dd4c7990bb8c314f40b9cba5/vllm/model_executor/models/transformers/base.py#L1003-L1011"><code>base.py:1003-1011</code></a></td><td><code>input_ids</code> <code>[8] → [1, 8]</code>; <code>position_ids</code> <code>[[12, 3, 0, 1, 2, 3, 4, 5]]</code></td></tr>
   <tr><td>2</td><td>call Hugging Face's <code>LlamaModel</code> with <code>use_cache=False</code></td><td><a href="https://github.com/vllm-project/vllm/blob/6d779a4ff1f8d1e5dd4c7990bb8c314f40b9cba5/vllm/model_executor/models/transformers/base.py#L1022-L1029"><code>base.py:1022-1029</code></a></td><td>no <code>DynamicCache</code> is created (<a href="https://github.com/huggingface/transformers/blob/v5.27.1/src/transformers/models/llama/modeling_llama.py#L374-L375"><code>modeling_llama.py:374-375</code></a>)</td></tr>
   <tr><td>3</td><td><code>embed_tokens</code>, now <code>VocabParallelEmbedding</code></td><td><a href="https://github.com/huggingface/transformers/blob/v5.27.1/src/transformers/models/llama/modeling_llama.py#L372"><code>modeling_llama.py:372</code></a></td><td><code>[1, 8, 4096]</code></td></tr>
@@ -423,7 +424,7 @@ LlamaAttention ..> DynamicCache : update
   <tr><td>11</td><td>final norm; the wrapper drops the batch dimension</td><td><a href="https://github.com/huggingface/transformers/blob/v5.27.1/src/transformers/models/llama/modeling_llama.py#L404"><code>modeling_llama.py:404</code></a>, <a href="https://github.com/vllm-project/vllm/blob/6d779a4ff1f8d1e5dd4c7990bb8c314f40b9cba5/vllm/model_executor/models/transformers/base.py#L1034"><code>base.py:1034</code></a></td><td><code>[1, 8, 4096] → [8, 4096]</code></td></tr>
   <tr><td>12</td><td><code>lm_head</code> on each request's last row</td><td><a href="https://github.com/vllm-project/vllm/blob/6d779a4ff1f8d1e5dd4c7990bb8c314f40b9cba5/vllm/model_executor/models/transformers/causal.py#L96-L98"><code>causal.py:96-98</code></a></td><td>rows <code>[0, 1, 7]</code> → logits <code>[3, 128256]</code></td></tr>
 </table>
-<p>Step 8 is the bridge. Hugging Face's attention function works on <code>[batch, heads, seq, head_dim]</code>; vLLM's <code>Attention</code> works on flat rows, <code>[num_tokens, heads × head_dim]</code>. The function vLLM registers under "vllm" (<a href="https://github.com/vllm-project/vllm/blob/6d779a4ff1f8d1e5dd4c7990bb8c314f40b9cba5/vllm/model_executor/models/transformers/__init__.py#L71-L98"><code>__init__.py:71-98</code></a>, registered at <a href="https://github.com/vllm-project/vllm/blob/6d779a4ff1f8d1e5dd4c7990bb8c314f40b9cba5/vllm/model_executor/models/transformers/__init__.py#L128"><code>__init__.py:128</code></a>) converts one into the other.</p>
+<p>Row 8 is the bridge. Hugging Face's attention function works on <code>[batch, heads, seq, head_dim]</code>; vLLM's <code>Attention</code> works on flat rows, <code>[num_tokens, heads × head_dim]</code>. The function vLLM registers under "vllm" (<a href="https://github.com/vllm-project/vllm/blob/6d779a4ff1f8d1e5dd4c7990bb8c314f40b9cba5/vllm/model_executor/models/transformers/__init__.py#L71-L98"><code>__init__.py:71-98</code></a>, registered at <a href="https://github.com/vllm-project/vllm/blob/6d779a4ff1f8d1e5dd4c7990bb8c314f40b9cba5/vllm/model_executor/models/transformers/__init__.py#L128"><code>__init__.py:128</code></a>) converts one into the other.</p>
 <doc-code title="vllm/model_executor/models/transformers/__init__.py · vllm_attention_forward" lang="py" start="71">
 <script type="text/plain">
 def vllm_attention_forward(
@@ -482,7 +483,7 @@ def vllm_attention_forward(
 <p><code>generate()</code> is a tour bus. Everyone boards at the start, every seat row is as long as the longest group, and the bus returns only when the last passenger is done. Empty seats (padding) travel the whole route. vLLM is a city bus: at every stop people get on and off, and nobody saves a seat for anyone.</p>
 <p>Where the picture stops being true: an empty seat costs a bus nothing, but a pad token costs the GPU the same work as a real token in every layer.</p>
 </details>
-<p>The running example is the one from <a href="01-continuous-batching.html">deep dive 1</a>: request <b>A</b> has a 12-token prompt ending "… France is". It samples with temperature 0.7, top-p 0.9 and repetition penalty 1.2, 5 tokens at most. <b>B</b> has a 3-token prompt and is greedy (temperature 0). <b>C</b> has a 9-token prompt and arrives two steps later.</p>
+<p>The running example is the one from <a href="01-continuous-batching.html">deep dive 1</a>: request <b>A</b> has a 12-token prompt ending "… France is". It samples with temperature 0.7, top-p 0.9 and repetition penalty 1.2, 5 tokens at most. <b>B</b> has a 3-token prompt and is greedy (temperature 0). <b>C</b> has a 9-token prompt and arrives two engine steps later, at step 3.</p>
 <p>Counts are tokenizer output, so they include the start token <code>&lt;|begin_of_text|&gt;</code> (id 128000). Here we give all three prompts to one <code>generate()</code> call, as if they had arrived together.</p>
 
 <h3 id="e2e-call">The call</h3>
@@ -568,7 +569,7 @@ step After 1 prefill and 4 decodes, `_sample()` returns 3 rows of 17 tokens to `
 </doc-anim>
 
 <h3 id="e2e-steps">Every shape in forward 1 and forward 2</h3>
-<p>Forward 1 is the prefill. Forward 2 is the first decode. It is the moment of step 3 on <a href="03-model-execution.html#the-batch-the-model-sees">deep dive 3</a>: A runs " Paris" at position 12, and B runs its first output token at position 3. C differs: here it was prefilled whole in forward 1, so it decodes at position 9; in vLLM it arrives at step 3 and prefills.</p>
+<p>Forward 1 is the prefill. Forward 2 is the first decode. It is the moment of engine step 3 on <a href="03-model-execution.html#the-batch-the-model-sees">deep dive 3</a>: A runs " Paris" at position 12, and B runs its first output token at position 3. C differs: here it was prefilled whole in forward 1, so it decodes at position 9; in vLLM it arrives at step 3 and prefills.</p>
 <table class="shapes">
   <tr><th>Value (code)</th><th>Forward 1 · prefill</th><th>Forward 2 · decode</th><th>Where</th></tr>
   <tr><td><code>input_ids</code></td><td><code>Tensor[int64, (3, 12)]</code></td><td><code>Tensor[int64, (3, 1)]</code>: A " Paris", B's and C's first output tokens</td><td><a href="#g-prefill">prepare_inputs</a></td></tr>
@@ -604,7 +605,7 @@ step After 1 prefill and 4 decodes, `_sample()` returns 3 rows of 17 tokens to `
 <p>With three short prompts the waste is small in bytes. It grows with the spread of prompt lengths: one 4,000-token prompt in a batch of 32 short ones pads every row to 4,000. And every forward rewrites the whole cache, so the copies grow with the square of the output length.</p>
 
 <div class="vi">
-  <p><b>Flat batch instead of a padded rectangle.</b> vLLM concatenates every request's new tokens into one list, <code>input_ids</code> <code>[8]</code> in step 3, and gives each token its own position, <code>[12, 3, 0, 1, 2, 3, 4, 5]</code> (<a href="03-model-execution.html#the-batch-the-model-sees">deep dive 3, §1</a>). Why: requests arrive and finish at different times, so the batch is re-formed every step. A rectangle would need re-padding every step, and its pads would cost full compute.</p>
+  <p><b>Flat batch instead of a padded rectangle.</b> vLLM concatenates every request's new tokens into one list, <code>input_ids</code> <code>[8]</code> in engine step 3, and gives each token its own position, <code>[12, 3, 0, 1, 2, 3, 4, 5]</code> (<a href="03-model-execution.html#the-batch-the-model-sees">deep dive 3, §1</a>). Why: requests arrive and finish at different times, so the batch is re-formed every step. A rectangle would need re-padding every step, and its pads would cost full compute.</p>
   <p><b>One preallocated cache instead of torch.cat.</b> At startup vLLM sizes one KV tensor per layer to fill the free GPU memory and hands it out in blocks of <code>block_size</code> slots. A forward writes only its new K/V, at <code>slot_mapping</code> (<a href="03-model-execution.html#hidden-states-and-the-kv-cache-across-the-layers">§4</a>). Why: memory, not compute, limits how many requests run at once; nothing may be copied, fragmented or reserved for a length that never comes.</p>
   <p><b>Per-request settings and arrival.</b> The scheduler admits C at step 3 and lets A finish while others continue; the sampler applies each request's own temperature (<a href="01-continuous-batching.html">deep dive 1</a>, <a href="03-model-execution.html#the-sampler">§5</a>). Why: a server cannot make a new request wait for an unrelated batch to end.</p>
 </div>
@@ -748,7 +749,7 @@ step After 1 prefill and 4 decodes, `_sample()` returns 3 rows of 17 tokens to `
 <doc-note tone="info"><p><b>Count the waste:</b> B's grid has 144 cells and 6 are True; C's has 45; A's 78. With a mask, SDPA still computes the masked scores and then discards them, and the pad rows (B's 0–8, C's 0–2) are computed and thrown away.</p></doc-note>
 
 <h3 id="pic-head">(b) One head of one request: prefill against decode</h3>
-<p>Zoom into B and query head 5 (which reads KV head 5 // 4 = 1). In the prefill its weights are a 12 × 12 slice of the <code>[3, 32, 12, 12]</code> tensor; in the first decode a 1 × 13 slice of <code>[3, 32, 1, 13]</code>. vLLM's step 3 computes the same row of B, but over B's 4 keys only.</p>
+<p>Zoom into B and query head 5 (which reads KV head 5 // 4 = 1). In the prefill its weights are a 12 × 12 slice of the <code>[3, 32, 12, 12]</code> tensor; in the first decode a 1 × 13 slice of <code>[3, 32, 1, 13]</code>. vLLM's engine step 3 computes the same row of B, but over B's 4 keys only.</p>
 <figure class="ax-fig" id="hf-head-fig">
 <!-- gen:hf-head:start -->
 <svg viewBox="0 0 1200 300" class="ax-svg" role="img" aria-label="Request B's attention in query head 5: in the prefill a 12 by 12 weight grid of which 6 cells are used, in the first decode one row of 13 key columns of which 4 are used, and in vLLM one query over 4 keys read from block 6."><text x="20" y="26" class="t-band" text-anchor="start">Prefill · forward 1 · B, head 5</text>
@@ -1118,7 +1119,7 @@ step After 1 prefill and 4 decodes, `_sample()` returns 3 rows of 17 tokens to `
 <text x="650" y="158" class="t-s" text-anchor="start">row 7: C is mid-prompt, its token is dropped</text>
 <g class="bx" data-tip="logits_indices = query_start_loc[1:] − 1 = [0, 1, 7]&#10;model_runner.py:1765: hidden_states[logits_indices]&#10;no columns to line up, so no padding is needed&#10;C's row is computed and its token dropped: C has 6 of 9 prompt tokens" tabindex="0"><rect class="hm-frame" x="642" y="40" width="556" height="128" rx="6" fill="none"/></g></svg>
 <!-- gen:hf-logits:end -->
-<figcaption>Forward 1 in Hugging Face (left) and step 3 in vLLM (right). Hover a side for the cost.</figcaption>
+<figcaption>Forward 1 in Hugging Face (left) and engine step 3 in vLLM (right). Hover a side for the cost.</figcaption>
 </figure>
 <doc-note tone="warn"><p><b>Easy to get wrong:</b> with right padding, column 11 is a pad for B and C, so <code>logits_to_keep=1</code> would score the token after a pad. <code>generate()</code> only warns about it (<a href="#g-setup">§5</a>).</p></doc-note>
 
@@ -1247,7 +1248,7 @@ step After 1 prefill and 4 decodes, `_sample()` returns 3 rows of 17 tokens to `
 <span class="fl-item" role="listitem"><span class="ax-sw same"></span>vLLM keeps Hugging Face's code</span>
 <span class="fl-item" role="listitem"><span class="ax-sw vtag"></span>why vLLM differs (links to deep dive 3)</span>
 </div>
-<figcaption>Llama-3-8B, one row per step of the network. Left: Hugging Face, forward 1 of the padded batch. Right: vLLM's default path, step 3 of the flat batch. Hover a dashed tag for the reason and for what native <code>llama.py</code> does there; click it for deep dive 3.</figcaption>
+<figcaption>Llama-3-8B, one row per step of the network. Left: Hugging Face, forward 1 of the padded batch. Right: vLLM's default path, engine step 3 of the flat batch. Hover a dashed tag for the reason and for what native <code>llama.py</code> does there; click it for deep dive 3.</figcaption>
 </figure>
 <p>Read down the right-hand tags and three reasons repeat. The batch changes every step, so there is no padding and no mask. KV cache memory limits how many requests fit, so the cache is preallocated in blocks and never copied. And decode steps are short and wait on memory, so ops are fused and replayed as CUDA graphs. Where the right column keeps Hugging Face's code, serving forced no change.</p>
 
@@ -1322,7 +1323,7 @@ step After 1 prefill and 4 decodes, `_sample()` returns 3 rows of 17 tokens to `
   <doc-pin line="5199" tone="info" title="The slice">One column of every row, the same column for all rows, which is why the rows must be left-padded.</doc-pin>
 </doc-code>
 <div class="vi">
-  <p>vLLM computes logits only for <code>logits_indices</code>, each request's last row in the flat batch: <code>[0, 1, 7]</code> in step 3, <code>query_start_loc[1:] − 1</code> (<a href="https://github.com/vllm-project/vllm/blob/6d779a4ff1f8d1e5dd4c7990bb8c314f40b9cba5/vllm/v1/worker/gpu/model_runner.py#L1765"><code>model_runner.py:1765</code></a>, <a href="03-model-execution.html#logits-and-sampling">deep dive 3, §5</a>).</p>
+  <p>vLLM computes logits only for <code>logits_indices</code>, each request's last row in the flat batch: <code>[0, 1, 7]</code> in engine step 3, <code>query_start_loc[1:] − 1</code> (<a href="https://github.com/vllm-project/vllm/blob/6d779a4ff1f8d1e5dd4c7990bb8c314f40b9cba5/vllm/v1/worker/gpu/model_runner.py#L1765"><code>model_runner.py:1765</code></a>, <a href="03-model-execution.html#logits-and-sampling">deep dive 3, §5</a>).</p>
   <p><b>Why it cannot use "the last column":</b> its batch has no columns. Rows of different requests follow each other, and a prefill chunk's last row sits anywhere in the list. Knowing where each request ends is enough, and it needs no padding to line the ends up.</p>
 </div>
 
@@ -1558,7 +1559,7 @@ step After 1 prefill and 4 decodes, `_sample()` returns 3 rows of 17 tokens to `
 </doc-code>
 <div class="vi">
   <p><b>Default path:</b> vLLM calls the model with <code>use_cache=False</code>, so no <code>DynamicCache</code> exists and <code>cache.update</code> is skipped (<a href="https://github.com/vllm-project/vllm/blob/6d779a4ff1f8d1e5dd4c7990bb8c314f40b9cba5/vllm/model_executor/models/transformers/base.py#L1025"><code>base.py:1025</code></a>). K and V reach vLLM's cache inside the attention call.</p>
-  <p>vLLM allocates every layer's KV tensor once, at startup, to fill the GPU memory left after the weights, and cuts it into blocks of <code>block_size</code> token slots (4 in the running example). A forward writes only its new k and v, at the slots in <code>slot_mapping</code>. In step 3 that is <code>[8, 27, 20, 21, 22, 23, 28, 29]</code> (<a href="https://github.com/vllm-project/vllm/blob/6d779a4ff1f8d1e5dd4c7990bb8c314f40b9cba5/vllm/v1/attention/backends/flash_attn.py#L1524"><code>flash_attn.py:1524</code></a>, <a href="03-model-execution.html#hidden-states-and-the-kv-cache-across-the-layers">deep dive 3, §4</a>, <a href="03-model-execution.html#bp-layout">§8</a>). Attention finds earlier tokens through each request's block table.</p>
+  <p>vLLM allocates every layer's KV tensor once, at startup, to fill the GPU memory left after the weights, and cuts it into blocks of <code>block_size</code> token slots (4 in the running example). A forward writes only its new k and v, at the slots in <code>slot_mapping</code>. In engine step 3 that is <code>[8, 27, 20, 21, 22, 23, 28, 29]</code> (<a href="https://github.com/vllm-project/vllm/blob/6d779a4ff1f8d1e5dd4c7990bb8c314f40b9cba5/vllm/v1/attention/backends/flash_attn.py#L1524"><code>flash_attn.py:1524</code></a>, <a href="03-model-execution.html#hidden-states-and-the-kv-cache-across-the-layers">deep dive 3, §4</a>, <a href="03-model-execution.html#bp-layout">§8</a>). Attention finds earlier tokens through each request's block table.</p>
   <ul>
     <li><b>Why preallocate:</b> the KV cache, not the weights, decides how many requests fit. Growing tensors by copying would spend memory bandwidth on copies and fragment memory; sizing a <code>StaticCache</code> for the longest possible length would reserve memory most requests never use.</li>
     <li><b>Why blocks:</b> a request grows one block at a time, anywhere in memory. A finished request frees its blocks at once, and requests with the same prefix can share full blocks (<a href="02-kv-cache-manager.html">deep dive 2</a>). A padded <code>[3, 8, L, 128]</code> rectangle can do none of this.</li>
@@ -1752,7 +1753,7 @@ step After 1 prefill and 4 decodes, `_sample()` returns 3 rows of 17 tokens to `
 <div class="vi">
   <p>vLLM has no <code>generate()</code> loop around the model. Its scheduler decides each step which requests run and how many tokens each gets (<a href="01-continuous-batching.html">deep dive 1</a>). The model runner turns that into <code>input_ids</code>, <code>positions</code>, <code>query_start_loc</code>, <code>seq_lens</code> and <code>slot_mapping</code> on the GPU (<a href="https://github.com/vllm-project/vllm/blob/6d779a4ff1f8d1e5dd4c7990bb8c314f40b9cba5/vllm/v1/worker/gpu/model_runner.py#L1494"><code>model_runner.py:1494</code></a>, <a href="03-model-execution.html#the-batch-the-model-sees">deep dive 3, §1</a>).</p>
   <ul>
-    <li><b>Prefill and decode in one forward:</b> step 3 holds A's and B's decode rows and C's 6 prefill rows. <code>_sample()</code> cannot. Its prefill is a separate forward, and every later forward has exactly one column per row.</li>
+    <li><b>Prefill and decode in one forward:</b> engine step 3 holds A's and B's decode rows and C's 6 prefill rows. <code>_sample()</code> cannot. Its prefill is a separate forward, and every later forward has exactly one column per row.</li>
     <li><b>Chunked prefill that mixes:</b> Hugging Face's <code>prefill_chunk_size</code> splits a prompt into several forwards of the same batch; vLLM's chunks share forwards with other requests' decodes, under a token budget.</li>
     <li><b>Why:</b> a long prompt arriving must not stop every running request from producing tokens, and a decode-only batch leaves the GPU's math units idle (<a href="03a-model-architecture.html#prefill-decode">3A §4</a>).</li>
   </ul>
@@ -1829,7 +1830,7 @@ step After 1 prefill and 4 decodes, `_sample()` returns 3 rows of 17 tokens to `
   <doc-pin line="397" tone="info" title="All done?">Max of the flags is 0. <code>bool(…)</code> copies one number to the CPU and waits for it.</doc-pin>
 </doc-code>
 <div class="vi">
-  <p>vLLM's <code>Sampler</code> (<a href="https://github.com/vllm-project/vllm/blob/6d779a4ff1f8d1e5dd4c7990bb8c314f40b9cba5/vllm/v1/worker/gpu/sample/sampler.py#L42"><code>sampler.py:42</code></a>) keeps each request's settings in GPU arrays and applies them per row: penalties, temperature (<a href="https://github.com/vllm-project/vllm/blob/6d779a4ff1f8d1e5dd4c7990bb8c314f40b9cba5/vllm/v1/worker/gpu/sample/sampler.py#L259-L265"><code>sampler.py:259-265</code></a>), top-k and top-p, then a Gumbel-max draw (<a href="https://github.com/vllm-project/vllm/blob/6d779a4ff1f8d1e5dd4c7990bb8c314f40b9cba5/vllm/v1/worker/gpu/sample/sampler.py#L347"><code>sampler.py:347</code></a>). In step 3 A samples at 0.7 and B takes the argmax in the same call (<a href="03-model-execution.html#the-sampler">deep dive 3, §5</a>, <a href="08-sampling.html">deep dive 8</a>).</p>
+  <p>vLLM's <code>Sampler</code> (<a href="https://github.com/vllm-project/vllm/blob/6d779a4ff1f8d1e5dd4c7990bb8c314f40b9cba5/vllm/v1/worker/gpu/sample/sampler.py#L42"><code>sampler.py:42</code></a>) keeps each request's settings in GPU arrays and applies them per row: penalties, temperature (<a href="https://github.com/vllm-project/vllm/blob/6d779a4ff1f8d1e5dd4c7990bb8c314f40b9cba5/vllm/v1/worker/gpu/sample/sampler.py#L259-L265"><code>sampler.py:259-265</code></a>), top-k and top-p, then a Gumbel-max draw (<a href="https://github.com/vllm-project/vllm/blob/6d779a4ff1f8d1e5dd4c7990bb8c314f40b9cba5/vllm/v1/worker/gpu/sample/sampler.py#L347"><code>sampler.py:347</code></a>). In engine step 3 A samples at 0.7 and B takes the argmax in the same call (<a href="03-model-execution.html#the-sampler">deep dive 3, §5</a>, <a href="08-sampling.html">deep dive 8</a>).</p>
   <ul>
     <li><b>Why per row:</b> a server's requests come from different users with different settings; one setting per batch would force one batch per setting.</li>
     <li><b>Stopping is per request:</b> the scheduler checks EOS, stop strings and <code>max_tokens</code> for each request after every step and frees a finished request's blocks at once; nothing keeps running as pad tokens.</li>
@@ -1901,7 +1902,7 @@ step After 1 prefill and 4 decodes, `_sample()` returns 3 rows of 17 tokens to `
 <span class="fl-item" role="listitem"><span class="ax-sw cc"></span>C's tokens</span>
 <span class="fl-item" role="listitem"><span class="ax-sw cpad"></span>pad</span>
 </div>
-<figcaption>Top: one <code>generate()</code> call, a prefill and four decodes; each cell is one row through all 32 layers. Bottom: vLLM's steps 1–4 of the running example (<a href="01-continuous-batching.html">deep dive 1</a>), block size 4, budget 8 tokens. Hover a column for its shapes.</figcaption>
+<figcaption>Top: one <code>generate()</code> call, a prefill and four decodes; each cell is one row through all 32 layers. Bottom: vLLM's engine steps 1–4 of the running example (<a href="01-continuous-batching.html">deep dive 1</a>), block size 4, budget 8 tokens. Hover a column for its shapes.</figcaption>
 </figure>
 <table>
   <tr><th>Stage</th><th>Hugging Face <code>generate()</code></th><th>vLLM</th><th>Why vLLM must</th></tr>

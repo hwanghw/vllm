@@ -174,7 +174,7 @@ SingleTypeKVCacheManager o-- KVCacheBlock : req_to_blocks
 <span class="fl-item" role="listitem"><span class="bp-sw ar ret"></span>a return: the blocks handed back</span>
 <span class="fl-item" role="listitem"><span class="bp-sw n">1</span>the order of the calls inside one step</span>
 </div>
-<figcaption>The path of one request, and where this page sits on it. Each box shows request A's two passes: <span class="bp-pill p">P</span> prefill, step 1 (its first 8 prompt tokens) and <span class="bp-pill d">D</span> decode, step 3 (one token at position 12). Numbers give the order inside a step. Hover a box for its values; click it to open the section that explains it. The boxes in the highlighted zone are explained on this page, the others on <a href="03-model-execution.html#big-picture">deep dive 3</a> and <a href="01-continuous-batching.html">deep dive 1</a>. The full walk-through is <a href="#big-picture">§8, The big picture</a>.</figcaption>
+<figcaption>The path of one request, and where this page sits on it. Each box shows request A's two passes: <span class="bp-pill p">P</span> prefill, engine step 1 (its first 8 prompt tokens) and <span class="bp-pill d">D</span> decode, engine step 3 (one token at position 12). Numbers give the order inside a step. Hover a box for its values; click it to open the section that explains it. The boxes in the highlighted zone are explained on this page, the others on <a href="03-model-execution.html#big-picture">deep dive 3</a> and <a href="01-continuous-batching.html">deep dive 1</a>. The full walk-through is <a href="#big-picture">§8, The big picture</a>.</figcaption>
 </figure>
 <!-- bp-map:end -->
 
@@ -210,8 +210,9 @@ SingleTypeKVCacheManager o-- KVCacheBlock : req_to_blocks
 <h2>Follow one request</h2>
 <p class="lead">The scheduler asks for blocks in two calls: "what is already cached?" and then "give me room for N new tokens". When the request ends, one <code>free()</code> call gives everything back.</p>
 
-<p>The map below follows the series' request A from <a href="01-continuous-batching.html">deep dive 1</a>. Its 12-token prompt is prefilled in chunks of 8 and 4 tokens, then A decodes one token per step until <code>max_tokens = 5</code>. Each bar is one call, nested calls inside it; the dashed arrows carry the <code>SchedulerOutput</code> to the worker. Click a call to open it in the stepper of <a href="#bp-order">§8</a>.</p>
-<doc-trace-map id="kvm-a-map" for="kvm-a" caption="Where and when the KV cache manager works for request A: steps 1 to 4 in EngineCore and the worker, then step 6's output, which caches #2 and frees all four blocks. #n names a block; h1–h4 are A's block hashes (§4)."></doc-trace-map>
+<p>An <b>engine step</b> is one turn of the engine loop. This page numbers them as <a href="00-vllm-inference.html#example-steps">the hub's table</a> does, and "step N" means engine step N.</p>
+<p>The map below follows the series' request A from <a href="01-continuous-batching.html">deep dive 1</a>. Its 12-token prompt is prefilled in chunks of 8 and 4 tokens, then A decodes one token per engine step until <code>max_tokens = 5</code>. Each bar is one call, nested calls inside it; the dashed arrows carry the <code>SchedulerOutput</code> to the worker. Click a call to open it in the stepper of <a href="#bp-order">§8</a>.</p>
+<doc-trace-map id="kvm-a-map" for="kvm-a" caption="Where and when the KV cache manager works for request A: engine steps 1–4 in EngineCore and the worker, then step 6's output, which caches #2 and frees all four blocks. #n names a block; h1–h4 are A's block hashes (§4)."></doc-trace-map>
 
 <p>Two numbers drive every allocation. <span class="tip"><code>num_computed_tokens</code><template><h5>num_computed_tokens</h5><p>How many of a request's tokens already have their keys and values (K/V) in the cache. Each step the scheduler closes the gap to the tokens the request has: A at 12 of 13 gets 1.</p><p class="tip-more"><a href="01-continuous-batching.html#schedule-step-by-step">More ›</a></p></template></span> counts tokens that already have K and V. <code>num_new_tokens</code> counts tokens this step will compute. The manager makes sure the request owns enough blocks for both, plus any speculative <b>lookahead</b> tokens.</p>
 
@@ -349,7 +350,7 @@ SingleTypeKVCacheManager o-- KVCacheBlock : req_to_blocks
     <p class="frame-note">D's block table <code>[1, 2, 4]</code> · its 2 new tokens go to slots <code>4 × 4 + 0 = 16</code> and <code>17</code></p>
   </div>
   <div data-step="The workers compute only D's 2 new tokens. Their attention reads the K and V that A wrote in #1 and #2, so D's prefill costs 2 tokens instead of 10.">
-    <div class="tok-row"><span class="tok-label">D step 1</span><span class="tok free">You</span><span class="tok free">…</span><span class="tok free">:</span><span class="tok new">Spain</span><span class="tok new">?</span><span class="tok-label">8 reused · 2 computed</span></div>
+    <div class="tok-row"><span class="tok-label">D's first step</span><span class="tok free">You</span><span class="tok free">…</span><span class="tok free">:</span><span class="tok new">Spain</span><span class="tok new">?</span><span class="tok-label">8 reused · 2 computed</span></div>
   </div>
   <div data-step="A and D finish. #1 and #2 drop to ref 0 and go to the back of the free queue, still in the cache map. A request with the same prefix can still hit them.">
     <div class="blocks"><div class="blk cached"><b>#1 · ref 0</b>cached h1</div><div class="blk cached"><b>#2 · ref 0</b>cached h2</div><div class="blk free"><b>#3</b>free</div><div class="blk free"><b>#4</b>free</div><div class="blk free"><b>#5</b>free</div></div>
@@ -363,7 +364,7 @@ SingleTypeKVCacheManager o-- KVCacheBlock : req_to_blocks
   </div>
 </doc-anim>
 
-<doc-note tone="info"><strong>Partial hits (hybrid models).</strong> Hashes are normally computed per full block (<code>hash_block_size == block_size</code>). For hybrid models such as attention + <span class="tip">Mamba<template><h5>Mamba</h5><p>A state-space layer: instead of a key/value (KV) cache that grows, it keeps one fixed-size state per request. Hybrid models mix it with attention layers.</p></template></span>, the hybrid coordinator can enable <b>fine-grained</b> hits that end inside a block. The request then shares that tail block until it writes, and <span class="tip"><code>allocate_new_blocks()</code><template><h5>allocate_new_blocks()</h5><p>Gives a request ⌈tokens / block_size⌉ blocks in all and takes only the missing ones from the pool. A at step 3: ⌈13 / 4⌉ = 4, it owns 3, so it takes #2.</p><p class="tip-more"><a href="#kw-newblocks">More ›</a></p></template></span> gives it a private copy first — copy-on-write (<code>vllm/v1/core/single_type_kv_cache_manager.py:510</code>).</doc-note>
+<doc-note tone="info"><strong>Partial hits (hybrid models).</strong> Hashes are normally computed per full block (<code>hash_block_size == block_size</code>). For hybrid models such as attention + <span class="tip">Mamba<template><h5>Mamba</h5><p>A state-space layer: instead of a key/value (KV) cache that grows, it keeps one fixed-size state per request. Hybrid models mix it with attention layers.</p></template></span>, the hybrid coordinator can enable <b>fine-grained</b> hits that end inside a block. The request then shares that tail block until it writes, and <span class="tip"><code>allocate_new_blocks()</code><template><h5>allocate_new_blocks()</h5><p>Gives a request ⌈tokens / block_size⌉ blocks in all and takes only the missing ones from the pool. A at engine step 3: ⌈13 / 4⌉ = 4, it owns 3, so it takes #2.</p><p class="tip-more"><a href="#kw-newblocks">More ›</a></p></template></span> gives it a private copy first — copy-on-write (<code>vllm/v1/core/single_type_kv_cache_manager.py:510</code>).</doc-note>
 
 <details class="quiz"><summary>A request shares A's first 6 tokens only. How many blocks does it hit?</summary><p>One. Block 0 (tokens 0–3) matches. Block 1 holds tokens 4–7, and tokens 6–7 differ, so its hash differs.</p></details>
 
@@ -424,7 +425,7 @@ SingleTypeKVCacheManager o-- KVCacheBlock : req_to_blocks
   <doc-pin line="198" tone="warn" title="Miss">One missing group means no hit for this block.</doc-pin>
 </doc-code>
 
-<p><b>Four requests against A's blocks.</b> A finishes at step 6's output, and its four blocks wait in the free queue with their hashes (§8). D arrives at step 8 and takes one new block, #12; F and G come later. H and H′ are a separate case: two copies of a new prompt that arrive together, in a run whose free queue starts at #20.</p>
+<p><b>Four requests against A's blocks.</b> A finishes at engine step 6's output, and its four blocks wait in the free queue with their hashes (§8). D arrives at step 8 and takes one new block, #12; F and G come later. H and H′ are a separate case: two copies of a new prompt that arrive together, in a run whose free queue starts at #20.</p>
 <div class="example" data-label="Running example · A's blocks #1 #3 #4 (h1 h2 h3), block_size 4">
 <table>
   <tr><th>request</th><th>prompt</th><th>its hashes</th><th>lookup</th><th>blocks reused</th><th>tokens to prefill</th></tr>
@@ -1022,7 +1023,7 @@ SingleTypeKVCacheManager <|-- ChunkedLocalAttentionManager
 <p class="lead">Every step, the scheduler asks the KV cache manager for room, gets block ids back, and sends them to the workers inside <code>SchedulerOutput</code>. A prefill chunk usually needs several new blocks. A decode step needs one only when its token starts a new block.</p>
 
 <div class="example" data-label="This section uses the series' running example from deep dive 1, not the 10-token A of §1–§7">
-  <p>Request A has a 12-token prompt and <code>max_tokens = 5</code>, B has 3, and C (9 tokens) arrives at step 3. The <span class="tip">token budget<template><h5>Token budget (max_num_batched_tokens)</h5><p>The most tokens one step may process across all requests: 8,192 by default for <code>vllm serve</code> on an H100. Decodes take 1 each; prefill chunks take the rest.</p><p class="tip-more"><a href="01-continuous-batching.html#the-budget-in-real-numbers">More ›</a></p></template></span> is 8 per step and <code>block_size</code> is 4. Say earlier requests left the free queue in this order: <code>#1 #3 #4 #6 #2 #5 #7 #8 #9 …</code></p>
+  <p>Request A has a 12-token prompt and <code>max_tokens = 5</code>, B has 3, and C (9 tokens) arrives at engine step 3. The <span class="tip">token budget<template><h5>Token budget (max_num_batched_tokens)</h5><p>The most tokens one step may process across all requests: 8,192 by default for <code>vllm serve</code> on an H100. Decodes take 1 each; prefill chunks take the rest.</p><p class="tip-more"><a href="01-continuous-batching.html#the-budget-in-real-numbers">More ›</a></p></template></span> is 8 per step and <code>block_size</code> is 4. Say earlier requests left the free queue in this order: <code>#1 #3 #4 #6 #2 #5 #7 #8 #9 …</code></p>
   <p><span class="tip">Async scheduling<template><h5>Async scheduling</h5><p>The CPU plans step N+1 while the GPU still runs step N, so the GPU never waits for the scheduler. On by default.</p><p class="tip-more"><a href="01-continuous-batching.html#two-steps-in-flight-async-scheduling">More ›</a></p></template></span>, the default, plans step k + 1 before step k's sampled token reaches the CPU. Until it arrives, the scheduler counts that token as a <i>placeholder</i> (<code>num_output_placeholders</code>; <a href="01-continuous-batching.html#cw-async">deep dive 1, §7</a>).</p>
   <table>
     <tr><th>step</th><th>A</th><th>B</th><th>C</th><th>blocks taken</th></tr>
@@ -1036,7 +1037,7 @@ SingleTypeKVCacheManager <|-- ChunkedLocalAttentionManager
 <p>The <a href="#bp-map">map at the top of the page</a> shows where each part runs. This section follows the CPU side: the boxes numbered 2 to 5. <a href="03-model-execution.html#big-picture">Deep dive 3, §8</a> follows the same steps on the GPU.</p>
 
 <h3 id="bp-order">The order of calls, step by step</h3>
-<p>The stepper below is one run of the code for request A, from step 1 to the free. <b>Next call ›</b> walks the calls in order; <b>↓ Into</b> goes line by line. Its map is in <a href="#kvm-a-map">§2</a>; the step-3 call that <a href="01-continuous-batching.html#cw-blocks">deep dive 1</a> shows from the scheduler's side is stepped into here, down to the block pool.</p>
+<p>The stepper below is one run of the code for request A, from engine step 1 to the free. <b>Next call ›</b> walks the calls in order; <b>↓ Into</b> goes line by line. Its map is in <a href="#kvm-a-map">§2</a>; the step-3 call that <a href="01-continuous-batching.html#cw-blocks">deep dive 1</a> shows from the scheduler's side is stepped into here, down to the block pool.</p>
 <doc-trace id="kvm-a" caption="Request A through the KV cache manager, as one run: two prefill chunks, the decode step that crosses a block boundary, a decode step that needs nothing, and the free. Next call ›, or ↓ Into for line by line.">
 <script type="text/plain">
 state: Scheduler, manager and block pool
@@ -1530,7 +1531,7 @@ example: Request "0-9f1c2a7b" ‹A› has a 12-token prompt (block hashes h1, h2
 
 <h3 id="bp-blocks">Request A's blocks across prefill and decode</h3>
 <p>The same steps from the blocks' point of view. Green blocks were taken this step; a hash means the block is full and in the cache map.</p>
-<doc-anim id="bp-life" caption="Press play: request A's block table, the free queue and what the scheduler sends, from step 1 to the finish. block_size = 4.">
+<doc-anim id="bp-life" caption="Press play: request A's block table, the free queue and what the scheduler sends, from engine step 1 to the finish. block_size = 4.">
   <div data-step="Before step 1: A waits with 12 prompt tokens and owns no blocks.">
     <div class="tok-row"><span class="tok-label">A's table</span><span class="tok free">empty</span></div>
     <div class="tok-row"><span class="tok-label">free queue</span><span class="tok">#1</span><span class="tok">#3</span><span class="tok">#4</span><span class="tok">#6</span><span class="tok">#2</span><span class="tok">#5</span><span class="tok">#7</span><span class="tok">#8</span><span class="tok">#9</span><span class="tok">…</span></div>
@@ -1573,7 +1574,7 @@ example: Request "0-9f1c2a7b" ‹A› has a 12-token prompt (block hashes h1, h2
 <h3 id="bp-alloc">Two call paths: a waiting request and a running one</h3>
 <p>The scheduler calls the manager from both loops of <code>schedule()</code> (<a href="01-continuous-batching.html#schedule-step-by-step">deep dive 1, §3</a>). A waiting request first looks up the prefix cache; a running request only asks for room.</p>
 <table>
-  <tr><th></th><th>Waiting request (A at step 1, C at step 3)</th><th>Running request (A from step 2 on)</th></tr>
+  <tr><th></th><th>Waiting request (A at engine step 1, C at step 3)</th><th>Running request (A from step 2 on)</th></tr>
   <tr><td>prefix lookup</td><td><code>get_computed_blocks()</code> through <code>_get_local_prefix_cache_hit()</code> (<code>vllm/v1/core/sched/scheduler.py:1178</code>)</td><td>none: its blocks are already known</td></tr>
   <tr><td>allocation</td><td><code>allocate_slots()</code> with the hit tokens and blocks (line 1518)</td><td><code>allocate_slots(request, num_new_tokens)</code> (line 917)</td></tr>
   <tr><td>on <code>None</code></td><td>stop admitting for this step</td><td>preempt the last running request, then retry (<a href="01-continuous-batching.html#cw-blocks">A3</a>)</td></tr>
@@ -1612,7 +1613,7 @@ example: Request "0-9f1c2a7b" ‹A› has a 12-token prompt (block hashes h1, h2
 <p>On the worker, <span class="tip"><code>add_requests()</code><template><h5>add_requests() / update_requests()</h5><p>Model Runner V2 applying a SchedulerOutput: new requests get fresh rows; running ones get their new num_computed_tokens and block ids appended.</p><p class="tip-more"><a href="03-model-execution.html#ew-blocktable">More ›</a></p></template></span> writes <code>block_ids</code> into a fresh block-table row, and <code>update_requests()</code> appends <code>new_block_ids</code> to the existing row. From those rows it computes <code>slot_mapping</code> and the <span class="tip">attention metadata<template><h5>Attention metadata</h5><p>Per-step tensors that tell the attention kernel where each request's rows and keys are: query_start_loc, seq_lens, block table, slot_mapping and the longest lengths. Built once per step, shared by all layers.</p><p class="tip-more"><a href="03-model-execution.html#ew-meta">More ›</a></p></template></span>: see <a href="03-model-execution.html#bp-tables">deep dive 3, §8</a> and its <a href="03-model-execution.html#ew-blocktable">walk E8</a>. The full message is shown in <a href="00-vllm-inference.html#the-output-contract-scheduleroutput">the tour</a>.</p>
 
 <h3 id="bp-free">Caching during decode, freeing at the end</h3>
-<p><code>allocate_slots()</code> ends by caching every block that is now full (<code>vllm/v1/core/kv_cache_manager.py:685</code>). During prefill that is most blocks of the chunk. During decode a block must fill, and its last token must have reached the scheduler. For A that is position 15, computed in step 6.</p>
+<p><code>allocate_slots()</code> ends by caching every block that is now full (<code>vllm/v1/core/kv_cache_manager.py:685</code>). During prefill that is most blocks of the chunk. During decode a block must fill, and its last token must have reached the scheduler. For A that is position 15, computed in engine step 6.</p>
 <p>With async scheduling, the default, the token at position 15 (sampled in step 5) is still a placeholder when step 6 is planned, so step 6's <code>allocate_slots()</code> caches nothing. <code>update_from_output()</code> caches #2 when step 6's output arrives, just before A is freed (<code>vllm/v1/core/sched/scheduler.py:2578</code>). Without async scheduling, step 6's <code>allocate_slots()</code> caches it.</p>
 <div class="example" data-label="Running example · C's chunked prefill: what gets cached at steps 3 and 4">
 <p>C's 9 prompt tokens have 2 block hashes when C is created: tokens 0–3 and 4–7. Token 8 is a partial block and has none yet.</p>
@@ -1631,7 +1632,7 @@ example: Request "0-9f1c2a7b" ‹A› has a 12-token prompt (block hashes h1, h2
 <p>Freed blocks with a hash stay in the cache map until another request needs the memory (§3). A later request with A's prefix can then skip its prefill, which is the whole point of §4.</p>
 
 <h3 id="bp-worker">What the worker does with the ids</h3>
-<p>The ids decide where attention writes and reads. In step 3, A's new K/V goes to slot <code>2 × 4 + 0 = 8</code>. Its one query then reads the K/V of positions 0–12 from blocks <code>[#1, #3, #4, #2]</code>, through slots 4–7, 12–15, 16–19 and 8. The manager never sees those numbers: it hands out ids, and the GPU side does the rest.</p>
+<p>The ids decide where attention writes and reads. In engine step 3, A's new K/V goes to slot <code>2 × 4 + 0 = 8</code>. Its one query then reads the K/V of positions 0–12 from blocks <code>[#1, #3, #4, #2]</code>, through slots 4–7, 12–15, 16–19 and 8. The manager never sees those numbers: it hands out ids, and the GPU side does the rest.</p>
 <ul>
   <li>Building the block table, <code>slot_mapping</code> and metadata: <a href="03-model-execution.html#bp-tables">deep dive 3, §8</a>.</li>
   <li>The write (a scatter by slot): <a href="00-vllm-inference.html#scatter">the tour's scatter walk</a>. The read through the block table: <a href="00-vllm-inference.html#block-table-read">the tour's read walk</a>.</li>
@@ -1709,7 +1710,7 @@ cached -reset-> free : reset
 
 <h3 id="lc-example">The running example: what happens to A's blocks after A</h3>
 <doc-anim id="lc-anim" caption="Press play: request A's four blocks after it finishes (§8), while other requests come and go. Front of the free queue on the left.">
-  <div data-step="A finishes after step 6. free(A) appends #2, #4, #3, #1 to the back of the free queue, each with its hash.">
+  <div data-step="A finishes after engine step 6. free(A) appends #2, #4, #3, #1 to the back of the free queue, each with its hash.">
     <div class="blocks"><div class="blk cached"><b>#1 · ref 0</b>h1</div><div class="blk cached"><b>#3 · ref 0</b>h2</div><div class="blk cached"><b>#4 · ref 0</b>h3</div><div class="blk cached"><b>#2 · ref 0</b>h4</div></div>
     <div class="tok-row"><span class="tok-label">free queue</span><span class="tok">#10</span><span class="tok">#11</span><span class="tok">#12</span><span class="tok">…</span><span class="tok acc">#2</span><span class="tok acc">#4</span><span class="tok acc">#3</span><span class="tok acc">#1</span></div>
   </div>
@@ -1894,7 +1895,7 @@ example: After step 8, D ("3-5e8a1f04") holds #1 and #3 (h1, h2) and #12. A's la
   <tr><td>K2</td><td>Looking up the prefix cache: D hits h1 and h2</td><td><a href="#kw-lookup"><code>get_computed_blocks()</code></a> and <a href="#kw-longest-w"><code>find_longest_cache_hit()</code></a>, §4</td></tr>
   <tr><td>K3</td><td>Admitting D: <code>allocate_slots()</code> with a hit</td><td><a href="#kw-alloc"><code>allocate_slots()</code></a>, §4</td></tr>
   <tr><td>K4</td><td>The block pool: take, share, give back</td><td>take: <a href="#kw-pool"><code>get_new_blocks()</code></a> with <a href="#kw-evict">eviction</a>, §9 · share: <a href="#kw-touch-w"><code>touch()</code></a>, §4 · give back: <a href="#kw-free-w"><code>free_blocks()</code></a>, §9, and <a href="#kvm-a" data-call="free_blocks">for A</a>, §8</td></tr>
-  <tr><td>K5</td><td>The scheduler's calls for a waiting request: A at step 1</td><td><a href="#kw-sched"><code>schedule()</code></a>: <a href="#kw-sched-lookup-w">the lookup</a> and <a href="#kw-sched-alloc-w"><code>allocate_slots()</code></a>, §8</td></tr>
+  <tr><td>K5</td><td>The scheduler's calls for a waiting request: A at engine step 1</td><td><a href="#kw-sched"><code>schedule()</code></a>: <a href="#kw-sched-lookup-w">the lookup</a> and <a href="#kw-sched-alloc-w"><code>allocate_slots()</code></a>, §8</td></tr>
   <tr><td>K6</td><td>How many new blocks: steps 1, 3 and 4</td><td><a href="#kw-newblocks"><code>allocate_new_blocks()</code></a> at step 1, <a href="#kvm-a" data-call="SingleTypeKVCacheManager.allocate_new_blocks:2">at step 3</a>, and <a href="#kvm-a" data-call="allocate_slots:4">step 4's empty result</a>, §8</td></tr>
   <tr><td>K7</td><td>Caching full blocks: h1 and h2 at step 1, h4 at step 6's output</td><td><a href="#kw-cache"><code>cache_blocks()</code></a> at step 1, <a href="#kvm-a" data-call="SingleTypeKVCacheManager.cache_blocks:2">at step 6's output</a>, §8</td></tr>
   <tr><td>K8</td><td>Block ids into <code>SchedulerOutput</code></td><td><a href="#kw-output"><code>NewRequestData</code></a> at step 1, <a href="#kw-cached-w"><code>CachedRequestData</code></a> at step 2 and <a href="#kvm-a" data-call="_make_cached_request_data:2">step 3</a>, §8</td></tr>

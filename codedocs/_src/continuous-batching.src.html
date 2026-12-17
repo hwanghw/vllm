@@ -46,7 +46,7 @@
   <p class="kicker">vLLM inference · deep dive 1 of 15</p>
   <h1>Continuous Batching in vLLM: the Engine Loop, Step by Step</h1>
   <p class="dek">How the scheduler re-forms the batch every step from one token budget, how a request gets its first chunk, how preemption frees memory, and exactly where in the code a sampled token is appended and fed back — with the running example of the inference tour.</p>
-  <p class="meta">Code as of <code>b2c69fecae</code> · part of <a href="00-vllm-inference.html">How vLLM Does Inference</a> · running example: requests <span class="tip">A<template><h5>Request A, B, C</h5><p>Letters are tags for the three requests of the running example. Inside the engine their ids are "0-9f1c2a7b", "1-4d2e8b30" and "2-c07a51e6": the caller's id plus 8 random hex characters. The traces show the real <code>Request</code> objects, with the letter as a tag: <code>Request(request_id="0-9f1c2a7b" ‹A›, …)</code>.</p></template></span> (12-token prompt), B (3) and C (9, arrives at step 3), budget 8 tokens, <code>block_size = 4</code></p>
+  <p class="meta">Code as of <code>b2c69fecae</code> · part of <a href="00-vllm-inference.html">How vLLM Does Inference</a> · running example: requests <span class="tip">A<template><h5>Request A, B, C</h5><p>Letters are tags for the three requests of the running example. Inside the engine their ids are "0-9f1c2a7b", "1-4d2e8b30" and "2-c07a51e6": the caller's id plus 8 random hex characters. The traces show the real <code>Request</code> objects, with the letter as a tag: <code>Request(request_id="0-9f1c2a7b" ‹A›, …)</code>.</p></template></span> (12-token prompt), B (3) and C (9, arrives at <a href="00-vllm-inference.html#example-steps">engine step 3</a>), budget 8 tokens, <code>block_size = 4</code> · "step N" means engine step N</p>
 </header>
 
 <main>
@@ -304,7 +304,7 @@ example: Request A: the prompt "… France is", 12 tokens, sent to `vllm serve` 
 <p>That version makes the same three calls, but plans step N+1 before it applies step N's output.
  After the model output comes back, <code>update_from_output()</code> (<code>vllm/v1/core/sched/scheduler.py:2392</code>) appends the tokens, checks stop conditions and frees finished requests. Its result is a dict of <code>EngineCoreOutputs</code> that the busy loop puts on <code>output_queue</code>.</p>
 
-<p>The map below follows step 3 of the running example through these calls: <code>schedule()</code> in EngineCore, the forward pass and sampling in the GPU worker, then <code>update_from_output()</code> back in EngineCore. With async scheduling that last call runs one step later, after step 4 is planned. Click a call to open it in the stepper of §3. The loop that drives the calls is in <a href="#cw-async">§7</a>.</p>
+<p>The map below follows engine step 3 of the running example through these calls: <code>schedule()</code> in EngineCore, the forward pass and sampling in the GPU worker, then <code>update_from_output()</code> back in EngineCore. With async scheduling that last call runs one step later, after step 4 is planned. Click a call to open it in the stepper of §3. The loop that drives the calls is in <a href="#cw-async">§7</a>.</p>
 <doc-trace-map id="cb-step-map" for="cb-step" caption="Where and when step 3 runs. The dashed arrows are hand-offs: the SchedulerOutput to the worker, and the sampled tokens back."></doc-trace-map>
 
 <!-- ═════════════════════ 3 ═════════════════════ -->
@@ -343,7 +343,7 @@ example: Request A: the prompt "… France is", 12 tokens, sent to `vllm serve` 
   <doc-pin line="1933" tone="info" title="Counted now">the GPU computes them during this step</doc-pin>
   <doc-pin line="1938" tone="info" title="Still prefilling?">true until the whole prompt is computed</doc-pin>
 </doc-code>
-<p><b>In the stepper below:</b> <a href="#cw-after">A5</a> runs this for step 3, then adds the <span class="tip">placeholders<template><h5>Placeholder</h5><p>Under async scheduling, a token counted for a step whose token has not reached the CPU yet. It is resolved when the token arrives.</p><p class="tip-more"><a href="#two-steps-in-flight-async-scheduling">More ›</a></p></template></span>. The stepper follows step 3 from <code>schedule()</code> to the GPU and back; the map of §2 shows where each call runs.</p>
+<p><b>In the stepper below:</b> <a href="#cw-after">A5</a> runs this for engine step 3, then adds the <span class="tip">placeholders<template><h5>Placeholder</h5><p>Under async scheduling, a token counted for a step whose token has not reached the CPU yet. It is resolved when the token arrives.</p><p class="tip-more"><a href="#two-steps-in-flight-async-scheduling">More ›</a></p></template></span>. The stepper follows step 3 from <code>schedule()</code> to the GPU and back; the map of §2 shows where each call runs.</p>
 
 <doc-trace id="cb-step" caption="Step 3 as one run: schedule() hands out 8 tokens, the GPU runs them, step 3's output is applied a step later, and step 6's output stops A. Next call ›, or ↓ Into for line by line.">
 <script type="text/plain">
@@ -648,7 +648,7 @@ example: Step 3: A (12-token prompt) and B (3) decode one token each; C (9 token
 <p class="lead">To vLLM, prefill and decode are the same operation. Compute q, k and v for the new tokens, write the new K/V into the cache, then attend to all of the request's K/V. A prefill has many new tokens and a short history; a decode has one new token and a long history. Only the shapes differ, and one kernel call takes both.</p>
 <details class="eli5"><summary>ELI5: a print shop with heavy plates</summary><p>A print shop has one heavy plate per page (the weights). Mounting a plate is slow; pressing one more sheet under it is quick. A decode job needs 1 sheet, a prefill job needs 6. So the shop mounts each plate once per step and presses all 8 sheets together.</p><p>Each sheet is then filed in its customer's own folder (the KV cache), and each customer reads only their own folder (attention). <i>Where it stops being true:</i> a customer with a very long folder takes real time to read it, so long-context decodes are not free.</p></details>
 
-<p>Take step 3 from §3. A and B each decode one token; C prefills 6 of its 9 prompt tokens. The worker lays the 8 tokens side by side as one <b>ragged batch</b>: one row per token, with no padding between requests.</p>
+<p>Take engine step 3 from §3. A and B each decode one token; C prefills 6 of its 9 prompt tokens. The worker lays the 8 tokens side by side as one <b>ragged batch</b>: one row per token, with no padding between requests.</p>
 <figure class="pd-fig"><svg viewBox="0 0 1000 500" class="pd-svg" role="img" aria-label="Step 3's batch is 8 token rows: A at position 12, B at position 3, and C at positions 0 to 5. All 8 rows go through the linear layers as one matrix. In attention each request is a block of query rows against its own keys: A is 1 row by 13 keys, B is 1 by 4, C is a 6 by 6 triangle, and C's next chunk is 3 rows by 9 keys.">
 <text x="40" y="26" class="t-t">Step 3: one ragged batch of 8 token rows</text><rect x="40" y="40" width="96" height="38" rx="6" class="ra"/><text x="88" y="65" class="t-m" text-anchor="middle">A·12</text><rect x="144" y="40" width="96" height="38" rx="6" class="rb"/><text x="192" y="65" class="t-m" text-anchor="middle">B·3</text><rect x="248" y="40" width="96" height="38" rx="6" class="rc"/><text x="296" y="65" class="t-m" text-anchor="middle">C·0</text><rect x="352" y="40" width="96" height="38" rx="6" class="rc"/><text x="400" y="65" class="t-m" text-anchor="middle">C·1</text><rect x="456" y="40" width="96" height="38" rx="6" class="rc"/><text x="504" y="65" class="t-m" text-anchor="middle">C·2</text><rect x="560" y="40" width="96" height="38" rx="6" class="rc"/><text x="608" y="65" class="t-m" text-anchor="middle">C·3</text><rect x="664" y="40" width="96" height="38" rx="6" class="rc"/><text x="712" y="65" class="t-m" text-anchor="middle">C·4</text><rect x="768" y="40" width="96" height="38" rx="6" class="rc"/><text x="816" y="65" class="t-m" text-anchor="middle">C·5</text><text x="88" y="100" class="t-n" text-anchor="middle">decode</text><text x="192" y="100" class="t-n" text-anchor="middle">decode</text><text x="568" y="100" class="t-n" text-anchor="middle">prefill chunk: 6 of C's 9 prompt tokens</text>
 <line x1="468" y1="108" x2="468" y2="126" class="ar"/><path d="M462 122 L468 132 L474 122 Z" class="ah"/>
@@ -674,7 +674,7 @@ example: Step 3: A (12-token prompt) and B (3) decode one token each; C (9 token
 <h3>"Prefill computes, decode loads" — both do both</h3>
 <p>The intuition "prefill computes K/V, decode loads K/V from the cache" is half right. In every step, for every request, each layer does three things in order:</p>
 <ol><li>Compute q, k and v for the new tokens.</li><li><b>Write</b> the new k and v into the cache.</li><li><b>Read</b> all of the request's K/V from the cache for attention.</li></ol>
-<p>For C, the 6 keys it reads are the ones it wrote a moment ago. For A, 12 of its 13 keys were written in earlier steps. <a href="03-model-execution.html#bp-layer">Deep dive 3, §8</a> follows A's writes and reads from step 1 to step 4. Inside the two kernels, for prefill and decode: <a href="../attention-tutorial/03-flash-attention-in-vllm.html#fa-kv">FlashAttention in vLLM, §10</a>.</p>
+<p>For C, the 6 keys it reads are the ones it wrote a moment ago. For A, 12 of its 13 keys were written in earlier steps. <a href="03-model-execution.html#bp-layer">Deep dive 3, §8</a> follows A's writes and reads from engine step 1 to step 4. Inside the two kernels, for prefill and decode: <a href="../attention-tutorial/03-flash-attention-in-vllm.html#fa-kv">FlashAttention in vLLM, §10</a>.</p>
 <doc-anim id="pd-seq" caption="Press play: one attention layer in step 3. Prefill and decode rows go through the same three calls.">
 <doc-seq>
 <script type="text/plain">
@@ -705,7 +705,7 @@ step One output row per token goes on to o_proj and the MLP.
 <table>
   <tr><th>Per step</th><th>Weight reads</th><th>Math</th><th>Bound by</th></tr>
   <tr><td>A and B only: 2 decode tokens</td><td>16 GB → 4.8 ms</td><td>2 × 16 GFLOP → 0.03 ms</td><td>memory; math units ~1 % busy</td></tr>
-  <tr><td>Step 3: 2 decodes + 6 prefill tokens</td><td>16 GB → 4.8 ms</td><td>8 × 16 GFLOP → 0.13 ms</td><td>memory; C's 6 tokens are nearly free</td></tr>
+  <tr><td>Engine step 3: 2 decodes + 6 prefill tokens</td><td>16 GB → 4.8 ms</td><td>8 × 16 GFLOP → 0.13 ms</td><td>memory; C's 6 tokens are nearly free</td></tr>
   <tr><td>2 decodes + a 2,000-token chunk</td><td>16 GB → 4.8 ms</td><td>2,002 × 16 GFLOP → 32 ms</td><td>math; the 2 decodes add 0.1 %</td></tr>
 </table>
 <p>The crossover is near 300 tokens per step: 4.8 ms of weight reads equals the math for about 300 tokens. Below it, extra tokens cost almost nothing; above it, each token costs math time.</p>
@@ -715,7 +715,7 @@ step One output row per token goes on to o_proj and the MLP.
 <h3>The code, line by line</h3>
 <p>The scheduler has no phases either. A comment at the top of <code>schedule()</code> says so:</p>
 <doc-code src="vllm/v1/core/sched/scheduler.py" lines="734-744"></doc-code>
-<p>Each request just has a gap, <code>num_tokens_with_spec − num_computed_tokens</code>, and gets up to that many tokens (<a href="#cw-running">§3, the running loop</a>). The trace below follows step 3 on the GPU: one small kernel turns the gaps into positions and key counts, then one attention layer writes the new K/V and reads it back.</p>
+<p>Each request just has a gap, <code>num_tokens_with_spec − num_computed_tokens</code>, and gets up to that many tokens (<a href="#cw-running">§3, the running loop</a>). The trace follows engine step 3 on the GPU: one small kernel turns the gaps into positions and key counts, then one attention layer writes the new K/V and reads it back.</p>
 <doc-trace id="cb-attn" caption="Step 3 on the GPU: one kernel turns the gaps into positions, then one attention layer writes the 8 new K/V rows and reads them back in a single call. Next call ›, or ↓ Into for line by line.">
 <script type="text/plain">
 state: Step 3's batch on the GPU
@@ -854,12 +854,12 @@ example: Step 3's 8 token rows: A at position 12, B at 3, C at 0–5. A, B and C
 <!-- ═════════════════════ 5 ═════════════════════ -->
 <h2 id="preemption-when-the-blocks-run-out">Preemption: when the blocks run out</h2>
 <p class="lead">Admission needs both budget and KV blocks. When a running request needs a block and none is free, the scheduler preempts the most recently admitted running request. It frees all that request's blocks, resets it to zero computed tokens and puts it at the <b>front</b> of the waiting queue. It is recomputed later.</p>
-<p>Take the running example with a pool of only 7 usable blocks: the <span class="tip">free queue<template><h5>Free queue</h5><p>Blocks with ref_cnt 0, in reuse order. New allocations take from the front; cached blocks wait at the back so later requests can still hit them.</p><p class="tip-more"><a href="02-kv-cache-manager.html#the-block-pool-a-free-queue-and-reference-counts">More ›</a></p></template></span> <code>#1 #3 #4 #6 #2 #5 #7</code> and nothing after it. Steps 1 to 3 run as before and take all seven. In step 4, B's position 4 needs a second block, and there is none.</p>
+<p>Take the running example with a pool of only 7 usable blocks, the <b>preemption variant</b>: the <span class="tip">free queue<template><h5>Free queue</h5><p>Blocks with ref_cnt 0, in reuse order. New allocations take from the front; cached blocks wait at the back so later requests can still hit them.</p><p class="tip-more"><a href="02-kv-cache-manager.html#the-block-pool-a-free-queue-and-reference-counts">More ›</a></p></template></span> <code>#1 #3 #4 #6 #2 #5 #7</code> and nothing after it. Engine steps 1 to 3 run as in the hub's table and take all seven. From step 4 on, this section's steps differ from the table: in step 4, B's position 4 needs a second block, and there is none.</p>
 <doc-trace-map id="cb-preempt-map" for="cb-preempt" caption="Where and when C is preempted and comes back. The dashed arrow carries step 4's plan, with C marked as preempted, to the worker."></doc-trace-map>
-<doc-trace id="cb-preempt" caption="Preemption as one run: in step 4 B needs a block, C is preempted, step 3's output for C arrives stale, and C comes back in step 8 with nothing cached. Next call ›, or ↓ Into.">
+<doc-trace id="cb-preempt" caption="The preemption variant as one run: in engine step 4 B needs a block, C is preempted, step 3's output for C arrives stale, and C comes back in step 8 with nothing cached. Next call ›, or ↓ Into.">
 <script type="text/plain">
 state: A 7-block pool and the queues
-example: The running example with only 7 usable blocks (#1 #3 #4 #6 #2 #5 #7). After step 3: A #1 #3 #4 #2, B #6, C #5 #7. Async scheduling is on. Ids as in §3: "0-9f1c2a7b" ‹A›, "1-4d2e8b30" ‹B›, "2-c07a51e6" ‹C›. `#n` is `KVCacheBlock(block_id=n)`; hc1 is the hash of C's tokens 0–3, h1–h4 are A's block hashes.
+example: The preemption variant: the running example with only 7 usable blocks (#1 #3 #4 #6 #2 #5 #7). Engine steps 1–3 as in the hub's table; from step 4 on they differ. After step 3: A #1 #3 #4 #2, B #6, C #5 #7. Async scheduling is on. Ids as in §3: "0-9f1c2a7b" ‹A›, "1-4d2e8b30" ‹B›, "2-c07a51e6" ‹C›. `#n` is `KVCacheBlock(block_id=n)`; hc1 is the hash of C's tokens 0–3, h1–h4 are A's block hashes.
 
 == EngineCore · plan step 4 -- B's position 4 needs a block, the pool is empty: C, the last running request, is preempted
 > Scheduler.schedule() @ vllm/v1/core/sched/scheduler.py by="`EngineCore.step_with_batch_queue()` while step 3 runs on the GPU" see="[§3, step 3 call by call](#cb-step)"
@@ -1101,7 +1101,7 @@ GPUModelRunner *-- RequestState : req_states
 </ol>
 
 <doc-trace-map id="cb-async-map" for="cb-async" caption="Where and when A's first two tokens travel. Each loop turn plans a step first, then applies the step before it."></doc-trace-map>
-<doc-trace id="cb-async" caption="A's tokens as one run, steps 2 to 4, with async scheduling: the GPU copy gets each token at once, the CPU copy one loop turn later. Turn 7 shows the one decision the CPU makes ahead: A needs no step 7.">
+<doc-trace id="cb-async" caption="A's tokens as one run, engine steps 2 to 4, with async scheduling: the GPU copy gets each token at once, the CPU copy one loop turn later. Turn 7 shows the one decision the CPU makes ahead: A needs no step 7.">
 <script type="text/plain">
 state: A's two copies and the batch queue
 example: Request A, "0-9f1c2a7b" ‹A›, prompt "… France is" (12 tokens): it samples " Paris" in step 2 and "," in step 3. The batch queue holds 2 steps (max_concurrent_batches); "step k" in it stands for the tuple (sampling future, step k's SchedulerOutput, execute future). A's CPU copy is the scheduler's `Request`; its GPU copy is row 1023 of the model runner's `RequestState`. `id(" Paris")` is a token id. One H100: `UniProcExecutor` runs the worker in the EngineCore process.
@@ -1302,7 +1302,7 @@ example: Request A, "0-9f1c2a7b" ‹A›, prompt "… France is" (12 tokens): it
   <li><b>What it costs:</b> a stop discovered late wastes one step for that request. Also, structured output must wait for the real token before it can compute the next bitmask (<code>pending_structured_output_tokens</code>, <code>vllm/v1/engine/core.py:813</code>).</li>
 </ul></div>
 
-<p><b>In the code:</b> the trace of §7 steps through <code>step_with_batch_queue()</code> one loop turn at a time (<a href="#cw-async">A7</a>). Turn 3 plans step 3 at line 799 before it applies step 2's output at line 867.</p>
+<p><b>In the code:</b> the trace of §7 steps through <code>step_with_batch_queue()</code> one loop turn at a time (<a href="#cw-async">A7</a>). Turn 3 plans engine step 3 at line 799 before it applies step 2's output at line 867.</p>
 <p><b>Go deeper:</b> <a href="09-cpu-gpu-overlap.html">deep dive 9</a> puts async scheduling next to the other CPU–GPU overlap techniques, with timelines.</p>
 
 <!-- ═════════════════════ 8 ═════════════════════ -->
@@ -1319,7 +1319,7 @@ example: Request A, "0-9f1c2a7b" ‹A›, prompt "… France is" (12 tokens): it
   <tr><td>client disconnects</td><td>API server</td><td>abort → removed from the scheduler on the next loop turn</td></tr>
 </table>
 <h3>check_stop() with A's values</h3>
-<p>Say A was sent with <code>max_tokens=5</code>. Its outputs are " Paris" (step 2), "," (step 3), then one token in each of steps 4, 5 and 6. The trace of §3 runs <code>check_stop()</code> twice. <a href="#cb-step" data-call="check_stop">After step 3</a> A has 2 outputs and does not stop. <a href="#stop-walk">After step 6</a> it has 5, so it is <code>FINISHED_LENGTH_CAPPED</code>, and <code>update_from_output()</code> frees its blocks #2, #4, #3, #1.</p>
+<p>Say A was sent with <code>max_tokens=5</code>. Its outputs are " Paris" (engine step 2), "," (step 3), then one token in each of steps 4, 5 and 6. The trace of §3 runs <code>check_stop()</code> twice. <a href="#cb-step" data-call="check_stop">After step 3</a> A has 2 outputs and does not stop. <a href="#stop-walk">After step 6</a> it has 5, so it is <code>FINISHED_LENGTH_CAPPED</code>, and <code>update_from_output()</code> frees its blocks #2, #4, #3, #1.</p>
 <p>With async scheduling the CPU learns of step 6's token only after it has planned step 7. It still wastes no step: <code>_needs_no_more_steps()</code> saw in advance that the steps in flight reach <code>max_tokens</code>, so step 7 leaves A out (<a href="#cb-async" data-call="_needs_no_more_steps">§7, turn 7</a>).</p>
 <p>A stop string such as "." is different: the scheduler never sees it. The API server finds it in the detokenized text and aborts the request.</p>
 
@@ -1410,7 +1410,7 @@ example: Request A, "0-9f1c2a7b" ‹A›, prompt "… France is" (12 tokens): it
 <p class="lead">The line-by-line walks of this page now live inside the five traces above, each next to the section it explains. This table maps the old walk labels A1–A7 to the calls that replaced them; each link opens that call in its stepper.</p>
 <table>
   <tr><th>Walk</th><th>What it shows</th><th>Now in</th></tr>
-  <tr><td>A1</td><td>One engine step: the plan for step 3</td><td><a href="#cw-step"><code>schedule()</code></a>, §3</td></tr>
+  <tr><td>A1</td><td>One engine step: the plan for engine step 3</td><td><a href="#cw-step"><code>schedule()</code></a>, §3</td></tr>
   <tr><td>A2</td><td>Running requests: A's gap of 12 + 1 − 12 = 1</td><td><a href="#cw-running"><code>schedule()</code>, lines 811-851</a>, §3</td></tr>
   <tr><td>A3</td><td>Room in the KV cache: A gets #2</td><td><a href="#cw-blocks"><code>allocate_slots()</code></a>, §3</td></tr>
   <tr><td>A4</td><td>Waiting requests: C gets a 6-token chunk</td><td><a href="#cw-waiting"><code>_get_local_prefix_cache_hit()</code> and the lines after it</a>, §3</td></tr>

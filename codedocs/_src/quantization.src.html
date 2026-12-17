@@ -84,7 +84,7 @@ gemm -> y : bf16
   <tr><td>FP8</td><td>FP8</td><td class="num">51.54 GiB</td><td class="num">844,471</td><td class="num">206</td></tr>
   <tr><td>INT4 g128</td><td>FP8</td><td class="num">54.69 GiB</td><td class="num">896,055</td><td class="num">218</td></tr>
 </table>
-<p>Requests A, B and C need 13, 4 and 6 slots in step 3; at these sizes they would never notice. At 4,096 tokens each, the FP8 cache doubles how many requests can run at once. That is often the real limit on throughput (<a href="03-model-execution.html#quantization-smaller-numbers-same-path">deep dive 3, §7</a>).</p>
+<p>Requests A, B and C need 13, 4 and 6 slots in <a href="00-vllm-inference.html#example-steps">engine step 3</a>; at these sizes they would never notice. At 4,096 tokens each, the FP8 cache doubles how many requests can run at once. That is often the real limit on throughput (<a href="03-model-execution.html#quantization-smaller-numbers-same-path">deep dive 3, §7</a>).</p>
 </div>
 <div class="why"><ul>
   <li><b>Why not quantize everything to 4 bits?</b> <span class="tip">Prefill<template><h5>Prefill</h5><p>Computing the keys and values (K/V) for the prompt's tokens, many in one step. Decode then adds one token per step. vLLM runs both in one batch.</p><p class="tip-more"><a href="01-continuous-batching.html#prefill-decode">More ›</a></p></template></span> is <span class="tip">compute-bound<template><h5>Compute-bound</h5><p>The math units are the limit, not memory. A 2,000-token prefill chunk is compute-bound on an H100.</p><p class="tip-more"><a href="01-continuous-batching.html#prefill-decode">More ›</a></p></template></span>. 4-bit weights with bf16 activations still do bf16 math, so they save nothing there (§6). FP8 W8A8 also halves the math time, because FP8 <span class="tip">tensor cores<template><h5>Tensor cores</h5><p>Matrix-multiply units inside each streaming multiprocessor (SM). They do most of the math in linear layers and attention; Triton's <code>tl.dot</code> runs on them. Their instructions are MMAs (matrix multiply-accumulate).</p></template></span> run at twice the bf16 rate (1,979 vs 989 dense <span class="tip">TFLOPS<template><h5>TFLOPS</h5><p>Trillion floating-point operations per second. An H100 does about 990 TFLOPS of dense bf16 matrix math.</p></template></span> on an H100). Each format trades accuracy, memory and speed differently.</li>
@@ -290,7 +290,7 @@ step The fused kernel needs one weight scale, so q, k and v are requantized to t
 <!-- ═════════════════════ 5 ═════════════════════ -->
 <h2 id="forward">The quantized forward pass</h2>
 <p class="lead">The model code is unchanged. <code>qkv_proj</code> calls <code>quant_method.apply()</code>. For FP8 W8A8 that is two <span class="tip">GPU kernels<template><h5>Kernel (GPU)</h5><p>A function that runs on the GPU across thousands of threads at once. One forward pass of Llama-3-8B launches several hundred of them.</p></template></span>: quantize the activation per token, then one scaled GEMM that reads FP8 operands, accumulates in FP32 and writes bf16.</p>
-<div class="example" data-label="Running example · step 3, qkv_proj of layer 0, FP8 W8A8 dynamic, H100">
+<div class="example" data-label="Running example · engine step 3, qkv_proj of layer 0, FP8 W8A8 dynamic, H100">
 <table class="qz-tab">
   <tr><th>tensor</th><th>shape</th><th>dtype</th><th>bytes</th></tr>
   <tr><td>x, after RMSNorm (A, B and C's 6 tokens)</td><td>[8, 4096]</td><td>bf16</td><td class="num">64 KiB</td></tr>
@@ -479,7 +479,7 @@ vllm serve ./Meta-Llama-3-8B-Instruct-W4A16-G128 --linear-backend marlin
 
 <!-- ═════════════════════ 10 (appendix) ═════════════════════ -->
 <h2 id="appendix">Appendix: code walks, line by line</h2>
-<p class="lead">The walks use the running example: Llama-3-8B with an FP8 checkpoint (<code>quant_method: fp8</code>, dynamic activations) on an H100, layer 0's <code>qkv_proj</code>, step 3's 8 tokens. Q8 uses a GPTQ 4-bit, group-128 checkpoint instead.</p>
+<p class="lead">The walks use the running example: Llama-3-8B with an FP8 checkpoint (<code>quant_method: fp8</code>, dynamic activations) on an H100, layer 0's <code>qkv_proj</code>, engine step 3's 8 tokens. Q8 uses a GPTQ 4-bit, group-128 checkpoint instead.</p>
 <doc-calls title="Quantization: detect, create, load, run" caption="Tap a row to see its code.">
 <script type="text/plain">
   ModelConfig._verify_quantization()             @ vllm/config/model.py:1468  -- Q1
@@ -531,7 +531,7 @@ vllm serve ./Meta-Llama-3-8B-Instruct-W4A16-G128 --linear-backend marlin
 </doc-anim>
 
 <h3 id="qw-apply">Q4 · apply_weights(): quantize, then GEMM</h3>
-<doc-anim id="qw-apply-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): FP8ScaledMMLinearKernel.apply_weights() for step 3.">
+<doc-anim id="qw-apply-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): FP8ScaledMMLinearKernel.apply_weights() for engine step 3.">
 <doc-code src="vllm/model_executor/kernels/linear/scaled_mm/ScaledMMLinearKernel.py" lines="103-138"></doc-code>
   <div data-line="111" data-step="The weight, its scale, and no input scale (dynamic)."><div class="walk-vars"><span class="tok">w [4096, 6144] fp8</span><span class="tok">w_s scalar</span><span class="tok acc">x_s None</span></div></div>
   <div data-line="113-117" data-step="If the norm before this layer was fused with quantization, x arrives already quantized with its scales."><div class="walk-vars"><span class="tok">qa: fused path</span></div></div>

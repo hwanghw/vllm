@@ -1167,7 +1167,7 @@ self.tmem_alloc_cols = cute.arch.get_max_tmem_alloc_cols("sm_100")
 <p class="lead">In every layer and every step, one kernel first writes this step's new K and V into the paged cache at their <code>slot_mapping</code> slots. Then the FlashAttention kernel reads <i>all</i> keys and values of each request from the cache through <code>block_table</code>, the new ones included. It never reads this step's k and v tensors. Prefill and decode differ only in how many query rows share each key it loads.</p>
 
 <div class="example" data-label="Running example · Llama-3-8B (32 query heads, 8 KV heads, head_size 128, bf16) on an H100 · block_size 4">
-  <p>Request A has a 12-token prompt and B has 3. C has 9 and arrives in step 3. The steps, blocks and slots are the ones of <a href="../vllm-inference/03-model-execution.html#bp-tables">One Forward Pass, §8</a>; four of them matter here:</p>
+  <p>Request A has a 12-token prompt and B has 3. C has 9 and arrives in <a href="../vllm-inference/00-vllm-inference.html#example-steps">engine step 3</a>; an <b>engine step</b> is one turn of vLLM's engine loop, one forward pass over the whole batch, and in this section "step N" means engine step N. The steps, blocks and slots are the ones of <a href="../vllm-inference/03-model-execution.html#bp-tables">One Forward Pass, §8</a>; four of them matter here:</p>
   <table>
     <tr><th>step</th><th>batch</th><th><code>slot_mapping</code> (written)</th><th><code>seqused_k</code> (keys read)</th><th>block-table rows</th></tr>
     <tr><td>1</td><td>A prefills tokens 0–7</td><td><code>[4, 5, 6, 7, 12, 13, 14, 15]</code></td><td><code>[8]</code></td><td>A <code>[1, 3]</code></td></tr>
@@ -1210,7 +1210,7 @@ fa -> o
 </doc-flow>
 <p><b>RoPE</b> in the first box is <span class="tip">rotary position embedding<template><h5>RoPE · rotary position embedding</h5><p>Before attention, each q and k vector is rotated by an angle proportional to its token position. The dot product of two rotated vectors then depends only on how far apart the tokens are. <b>Example:</b> q = [1, 0] at position 3 and k = [1, 0] at position 1, with 0.5 rad per position: q·k = cos(1.5 − 0.5) = 0.540, the same as at positions 12 and 10.</p></template></span>. It tells attention where each token sits by turning q and k. Each 128-wide head is split into 64 pairs, and every pair is rotated by position × its own frequency θ_i = base^(−2i/128), from 1 rad per position down to about 2.5 millionths. Llama-3 uses base 500,000 (<code>rope_theta</code>). vLLM applies it in the model, before the attention op: <code>q, k = self.rotary_emb(positions, q, k)</code> at <code>vllm/model_executor/models/llama.py:231</code>.</p>
 <p>That order matters for the cache: the k written to a slot is <b>already rotated</b> for its position. At decode, A's new query at position 12 is rotated once and meets keys 0–11 exactly as they were stored, so no cached key is touched again. How RoPE works, with this example, the 64 frequencies and a walk through vLLM's rotation code, is in <a href="01-attention-tutorial.html#rope">Attention, from zero: RoPE</a>.</p>
-<doc-anim id="fakv-seq" caption="Press play: step 3 in layer 1, from the new rows to the output. The write finishes before the read starts.">
+<doc-anim id="fakv-seq" caption="Press play: engine step 3 in layer 1, from the new rows to the output. The write finishes before the read starts.">
 <doc-seq>
 <script type="text/plain">
 participants: attn "Layer" w "Write op" kv "KV cache" fa "FA3"
@@ -1261,7 +1261,7 @@ step Eight output rows go back. Layer 2 repeats both ops on its own cache tensor
 <h3 id="fa-kv-phases">Prefill and decode inside the kernel</h3>
 <p>Inside the kernel a <b>work tile</b> is one Q tile of one request and one KV head. vLLM's FA3 build always uses <span class="tip">PackGQA<template><h5>PackGQA</h5><p>FlashAttention-3 packs the query heads that share a key/value (KV) head into the rows of one Q tile. A Llama-3-8B decode tile then has 4 rows instead of 1. vLLM's build always turns it on.</p><p class="tip-more"><a href="#fa-kv-phases">More ›</a></p></template></span>, so a tile's rows are (position, query head) pairs. Each row sits at position <code>seq_len − query_len + i</code> and sees keys up to there: the causal mask is <span class="tip">aligned to the bottom right<template><h5>bottom-right causal</h5><p>With 2 queries and 5 keys the mask is <code>1 1 1 1 0</code> / <code>1 1 1 1 1</code>: the last query sees every key. That is what lets one call mix decodes and prefill chunks. The rule is written in the docstring of <code>flash_attn_varlen_func</code> (<code>vllm/vllm_flash_attn/flash_attn_interface.py:226</code>).</p></template></span>.</p>
 <doc-anim id="fakv-tiles" caption="Press play: what one work tile reads, for a decode, a first prefill chunk, a later chunk, a pure decode step and a long decode. Colours: blue = key written in an earlier step, green = written this step.">
-  <div data-step="Decode, A in step 3. One tile per KV head holds 4 rows: query heads 4h to 4h+3, all at position 12. It reads 13 keys from 4 pages.">
+  <div data-step="Decode, A in engine step 3. One tile per KV head holds 4 rows: query heads 4h to 4h+3, all at position 12. It reads 13 keys from 4 pages.">
     <div class="tok-row"><span class="tok-label">rows (KV head 0)</span><span class="tok acc">pos 12 · head 0</span><span class="tok acc">· head 1</span><span class="tok acc">· head 2</span><span class="tok acc">· head 3</span></div>
     <div class="blocks"><div class="blk used"><b>#1</b>keys 0–3</div><div class="blk used"><b>#3</b>keys 4–7</div><div class="blk used"><b>#4</b>keys 8–11</div><div class="blk new"><b>#2</b>key 12</div></div>
     <p class="frame-note">one K/V tile of 128 rows: rows 0–12 loaded, 13–127 skipped · no key is masked</p>
@@ -1291,7 +1291,7 @@ step Eight output rows go back. Layer 2 repeats both ops on its own cache tensor
 
 <h3 id="fa-kv-write">The write: who calls it, and what the CUDA kernel does</h3>
 <p>The FlashAttention backend does not write the cache inside <code>forward()</code>: it sets <code>forward_includes_kv_cache_update = False</code> (<code>vllm/v1/attention/backends/flash_attn.py:464</code>). So <code>Attention.forward()</code> calls two <span class="tip">custom ops<template><h5>Custom op</h5><p>A function registered with PyTorch as one opaque operation. torch.compile does not look inside, so vLLM wraps attention, the key/value (KV) cache write and the mixture-of-experts (MoE) layers as custom ops and cuts graphs there.</p><p class="tip-more"><a href="../vllm-inference/03-model-execution.html#ew-ops">More ›</a></p></template></span> in order: the write, then the attention. The write op finds the layer's cache and this step's <code>slot_mapping</code> in the forward context.</p>
-<doc-calls title="Write, then read: the call chain in one layer" caption="Tap a row to see its code. The last row runs on the GPU as 8 thread blocks of 512 threads in step 3.">
+<doc-calls title="Write, then read: the call chain in one layer" caption="Tap a row to see its code. The last row runs on the GPU as 8 thread blocks of 512 threads in engine step 3.">
 <script type="text/plain">
   Attention.forward()                               @ vllm/model_executor/layers/attention/attention.py:537
     unified_kv_cache_update(key, value)             @ vllm/model_executor/layers/attention/attention.py:797 -- the WRITE op
@@ -1348,7 +1348,7 @@ step Eight output rows go back. Layer 2 repeats both ops on its own cache tensor
 </ul></div>
 
 <h3 id="fa-kv-call">The call: what FlashAttention is told</h3>
-<p><code>FlashAttentionImpl.forward()</code> views the cache, reads the metadata and calls the kernel; <a href="../vllm-inference/03-model-execution.html#ew-fa">E12</a> walks those Python lines for steps 1 and 3. On an H100 the wrapper picks FA3 (<code>vllm/v1/attention/backends/fa_utils.py:92</code>, line 94). Here is the FA3 branch of <span class="tip"><code>flash_attn_varlen_func</code><template><h5>flash_attn_varlen_func</h5><p>FlashAttention's entry point for a ragged batch. <code>cu_seqlens_q</code>, <code>seqused_k</code> and <code>block_table</code> describe each request.</p></template></span> with step 3's values.</p>
+<p><code>FlashAttentionImpl.forward()</code> views the cache, reads the metadata and calls the kernel; <a href="../vllm-inference/03-model-execution.html#ew-fa">E12</a> walks those Python lines for engine steps 1 and 3. On an H100 the wrapper picks FA3 (<code>vllm/v1/attention/backends/fa_utils.py:92</code>, line 94). Here is the FA3 branch of <span class="tip"><code>flash_attn_varlen_func</code><template><h5>flash_attn_varlen_func</h5><p>FlashAttention's entry point for a ragged batch. <code>cu_seqlens_q</code>, <code>seqused_k</code> and <code>block_table</code> describe each request.</p></template></span> with step 3's values.</p>
 <doc-anim id="fakv-call-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): the FA3 branch of flash_attn_varlen_func, step 3 (A, B decode; C prefills 6).">
 <doc-code src="vllm/vllm_flash_attn/flash_attn_interface.py" lines="409-441"></doc-code>
   <div data-line="409" data-step="The C++ entry is mha_fwd in the fork's hopper/flash_api.cpp."></div>
@@ -1441,7 +1441,7 @@ inline bool get_pagedkv_tma(Flash_fwd_params const& params) {
   <doc-pin line="967" tone="info" title="V one tile behind">IntraWGOverlap</doc-pin>
 </doc-code>
 <p>The helper is <code>PagedKVManager</code> in <code>hopper/paged_kv.h</code>. Its constructor binds the request's row of the page table and the K and V views for this KV head (lines 116–119). With head size 128 and bf16, 8 threads share one key row and each copies 16 bytes at a time. So the 128 threads cover 16 rows at a time, and each thread copies 8 rows of a 128-row tile.</p>
-<doc-anim id="fakv-pt-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): load_page_table() for A's decode tile in step 3, KV head 0. Each thread finds the page of one key row.">
+<doc-anim id="fakv-pt-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): load_page_table() for A's decode tile in engine step 3, KV head 0. Each thread finds the page of one key row.">
 <doc-code title="vllm-project/flash-attention@1b32c5c: hopper/paged_kv.h:133–153" lang="cpp" start="133" wrap>
 <script type="text/plain">
     template <bool Seqlenk_mask=false, bool First_iter=false>
@@ -1649,7 +1649,7 @@ inline bool get_pagedkv_tma(Flash_fwd_params const& params) {
 <div class="example" data-label="Example · split counts on an H100 (132 SMs), kBlockN 128, 8 KV heads">
   <table>
     <tr><th>batch</th><th>K/V tiles per request</th><th><code>blocks_per_sm</code></th><th>splits per request</th></tr>
-    <tr><td>step 3: A 13, B 4, C 6 keys</td><td>1, 1, 1</td><td>⌈3 × 1.1 × 8 / 132⌉ = 1</td><td>1, 1, 1: nothing to split</td></tr>
+    <tr><td>engine step 3: A 13, B 4, C 6 keys</td><td>1, 1, 1</td><td>⌈3 × 1.1 × 8 / 132⌉ = 1</td><td>1, 1, 1: nothing to split</td></tr>
     <tr><td>step 5: A 15, B 6, C 10</td><td>1, 1, 1</td><td>1</td><td>1, 1, 1</td></tr>
     <tr><td>A at 32,000 keys, B and C short</td><td>250, 1, 1</td><td>⌈252 × 1.1 × 8 / 132⌉ = 17</td><td>A: ⌈250 / 17⌉ = <b>15</b> · B, C: 1</td></tr>
   </table>
@@ -1667,7 +1667,7 @@ inline bool get_pagedkv_tma(Flash_fwd_params const& params) {
 <p>So, at this commit: on an H100, vLLM's decode <b>may</b> split, only when one request has many K/V tiles compared with the work of the whole batch. Short contexts like the running example never split, even though the split variant of the kernel runs. On an A100, FA2 splits only in a batch of pure decodes.</p>
 
 <h3 id="fa-kv-worked">Worked example: A's decode query at position 12</h3>
-<p>Put the pieces together for A's single query in step 3, in one layer.</p>
+<p>Put the pieces together for A's single query in engine step 3, in one layer.</p>
 <table>
   <tr><th>key rows in the tile</th><th>page-table entry</th><th>physical block</th><th>slots</th><th>bytes read (K + V, 8 heads)</th><th>written</th></tr>
   <tr><td>0–3</td><td>A[0]</td><td>#1</td><td>4–7</td><td>4 × 4 KiB = 16 KiB</td><td>step 1</td></tr>

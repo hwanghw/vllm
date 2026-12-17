@@ -70,7 +70,7 @@
   <p class="kicker">vLLM inference · deep dive 3C of 15 · read after deep dives 3A and 3B, before deep dive 3</p>
   <h1>The Qwen Family in vLLM: from Qwen3 to Qwen3.8-Flash-Next</h1>
   <p class="dek">What each Qwen architecture changes against Llama-3-8B — QK-norm, mixture of experts, Gated DeltaNet linear attention, gated attention, Qwen Sparse Attention, Gated Residual streams, n-gram embeddings and MTP heads — why each piece exists, and how vLLM implements it, line by line, with real sizes from each model's <code>config.json</code>.</p>
-  <p class="meta">Code as of vLLM <code>b2c69fecae</code> (every code link goes to the identical upstream commit <code>6d779a4ff1</code>) · part of <a href="00-vllm-inference.html">How vLLM Does Inference</a> · before this: <a href="03a-model-architecture.html">deep dive 3A, Llama-3-8B as a network</a> and <a href="03b-hf-transformers-llama.html">3B, the same Llama in Hugging Face transformers</a> · after it: <a href="03-model-execution.html">deep dive 3, one forward pass</a> · running example: step 3 of <a href="01-continuous-batching.html">deep dive 1</a> — A and B decode 1 token each, C prefills 6 · models: <a href="https://huggingface.co/Qwen/Qwen3-8B/blob/main/config.json">Qwen3-8B</a>, <a href="https://huggingface.co/Qwen/Qwen3-30B-A3B/blob/main/config.json">Qwen3-30B-A3B</a>, <a href="https://huggingface.co/Qwen/Qwen3-Next-80B-A3B-Instruct/blob/main/config.json">Qwen3-Next-80B-A3B-Instruct</a>, <a href="https://huggingface.co/Qwen/Qwen3.8-Flash-Next/blob/main/config.json">Qwen3.8-Flash-Next</a>, all bf16</p>
+  <p class="meta">Code as of vLLM <code>b2c69fecae</code> (every code link goes to the identical upstream commit <code>6d779a4ff1</code>) · part of <a href="00-vllm-inference.html">How vLLM Does Inference</a> · before this: <a href="03a-model-architecture.html">deep dive 3A, Llama-3-8B as a network</a> and <a href="03b-hf-transformers-llama.html">3B, the same Llama in Hugging Face transformers</a> · after it: <a href="03-model-execution.html">deep dive 3, one forward pass</a> · running example: <a href="00-vllm-inference.html#example-steps">engine step 3</a>, walked call by call in <a href="01-continuous-batching.html#one-engine-step">deep dive 1</a> — A and B decode 1 token each, C prefills 6 · models: <a href="https://huggingface.co/Qwen/Qwen3-8B/blob/main/config.json">Qwen3-8B</a>, <a href="https://huggingface.co/Qwen/Qwen3-30B-A3B/blob/main/config.json">Qwen3-30B-A3B</a>, <a href="https://huggingface.co/Qwen/Qwen3-Next-80B-A3B-Instruct/blob/main/config.json">Qwen3-Next-80B-A3B-Instruct</a>, <a href="https://huggingface.co/Qwen/Qwen3.8-Flash-Next/blob/main/config.json">Qwen3.8-Flash-Next</a>, all bf16</p>
 </header>
 
 <main>
@@ -507,11 +507,12 @@ flash -> engine : 5 cache kinds
   <tr><td><code>max_position_embeddings</code></td><td>8192</td><td>40960</td><td>40960</td><td>262144</td><td>262144</td></tr>
   <tr><td>extras</td><td>—</td><td>—</td><td>—</td><td>MTP (in the checkpoint)</td><td><code>hc_count</code> 4, <code>hc_lowrank</code> 320; <code>ple_layer_ids</code> [2]; indexer: 4 heads × 128, budget 2048, ratio 4; <code>mtp_num_hidden_layers</code> 1; <code>mamba_ssm_dtype</code> float32</td></tr>
 </table>
-<p>The model cards state the total sizes, used here as given. Qwen3-Next-80B-A3B has 80B parameters, 3B active per token; Qwen3.8-Flash-Next has "125B with 6B activated, plus 51B n-gram embedding and 4B MTP" (its <a href="https://huggingface.co/Qwen/Qwen3.8-Flash-Next">model card</a>). Qwen3-8B and Qwen3-30B-A3B are compared key by key in <a href="04-moe-vs-dense.html#qwen3-8b-vs-30b-a3b">deep dive 4, §9</a>.</p>
+<p>The model cards state the total sizes, used here as given. Qwen3-Next-80B-A3B has 80B parameters, 3B active per token; Qwen3.8-Flash-Next has "125B with 6B activated, plus 51B n-gram embedding and 4B MTP" (its <a href="https://huggingface.co/Qwen/Qwen3.8-Flash-Next">model card</a>). Qwen3-8B and Qwen3-30B-A3B are compared key by key in <a href="../qwen3-from-zero/03-qwen3-dense-vs-moe.html">Qwen3 from zero, page 03</a>.</p>
 
 <!-- ═════════════════════ 3 ═════════════════════ -->
 <h2 id="qwen3">Qwen3: one RMSNorm per query and key head</h2>
 <p class="lead">Qwen3's dense layer is Llama's layer with one extra step. After q and k are split into heads, each 128-wide head is normalized by an RMSNorm with a learned weight, before RoPE. It keeps attention logits in a stable range. In vLLM it is four lines of <code>Qwen3Attention.forward()</code>.</p>
+<p><b>New to transformers?</b> <a href="../qwen3-from-zero/01-qwen3-dense.html">Qwen3 from zero</a> builds this whole model up from nothing, QK-norm included (<a href="../qwen3-from-zero/01-qwen3-dense.html#qk-norm">its §7</a>), with a tiny Qwen3 running live in the browser.</p>
 <figure class="ax-fig" id="qx-qknorm-fig" data-backlinks>
 <!-- gen:qx-qknorm:start -->
 <svg viewBox="0 0 1200 176" class="ax-svg" role="img" aria-label="Llama-3-8B and Qwen3-8B attention side by side: Qwen3 adds an RMSNorm on every query head and every key head between the split and RoPE."><defs><marker id="qx3-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ahf"/></marker></defs>
@@ -536,7 +537,7 @@ flash -> engine : 5 cache kinds
 <path d="M934,127 L950,127" class="ar" marker-end="url(#qx3-ah)"/>
 <g class="bx att" data-tip="self.attn(q, k, v) · qwen3.py:230; o_proj · qwen3.py:231" tabindex="0"><rect class="b" x="952" y="100" width="150" height="54" rx="8"/><text x="1027" y="124.5" class="t-t" text-anchor="middle">attention</text><text x="1027" y="139.5" class="t-s" text-anchor="middle">→ o_proj</text></g></svg>
 <!-- gen:qx-qknorm:end -->
-<figcaption>Attention input preparation in Llama-3-8B and Qwen3-8B, step 3 shapes. The only new box is the per-head norm. Hover a box for its code line; click the outlined box for the line-by-line walk.</figcaption>
+<figcaption>Attention input preparation in Llama-3-8B and Qwen3-8B, engine step 3 shapes. The only new box is the per-head norm. Hover a box for its code line; click the outlined box for the line-by-line walk.</figcaption>
 </figure>
 <h3 id="qk-why">Why normalize q and k</h3>
 <p>An attention logit is <code>q · k / √128</code>. Nothing in Llama's layer bounds the length of q or k, so during training a few heads can grow logits of hundreds. The softmax then puts all weight on one token and its gradient vanishes: a known source of loss spikes.</p>
@@ -547,7 +548,7 @@ flash -> engine : 5 cache kinds
 </ul></div>
 
 <h3 id="qk-walk">Qwen3Attention.forward(), line by line</h3>
-<p>The running example on Qwen3-8B: step 3 has 8 tokens, A at position 12, B at 3, C at 0–5, so <code>hidden_states</code> is <code>Tensor[bfloat16, (8, 4096)]</code> (one GPU, no tensor parallelism). <span class="tip"><code>qk_norm</code><template><h5>qk_norm</h5><p>A constructor flag of <code>Qwen3Attention</code>. <code>Qwen3DecoderLayer</code> passes <code>getattr(config, "qk_norm", True)</code> (<code>vllm/model_executor/models/qwen3.py:265</code>): Qwen3 configs do not set it, so it is True. <code>use_qwen2_attention()</code> sets it False for Qwen2 models (§9).</p></template></span> is True.</p>
+<p>The running example on Qwen3-8B: engine step 3 has 8 tokens, A at position 12, B at 3, C at 0–5, so <code>hidden_states</code> is <code>Tensor[bfloat16, (8, 4096)]</code> (one GPU, no tensor parallelism). <span class="tip"><code>qk_norm</code><template><h5>qk_norm</h5><p>A constructor flag of <code>Qwen3Attention</code>. <code>Qwen3DecoderLayer</code> passes <code>getattr(config, "qk_norm", True)</code> (<code>vllm/model_executor/models/qwen3.py:265</code>): Qwen3 configs do not set it, so it is True. <code>use_qwen2_attention()</code> sets it False for Qwen2 models (§9).</p></template></span> is True.</p>
 <doc-anim id="qk-walk-anim" bubble caption="Click the code or the bubble to step (Shift+click goes back): Qwen3Attention.forward() on step 3's 8 tokens, Qwen3-8B, one GPU.">
 <doc-code src="vllm/model_executor/models/qwen3.py" lines="217-232"></doc-code>
   <div data-line="222" data-step="One matmul makes q, k and v for all 8 tokens.">
@@ -600,6 +601,7 @@ flash -> engine : 5 cache kinds
 <!-- ═════════════════════ 4 ═════════════════════ -->
 <h2 id="qwen3-moe">Qwen3-MoE: the MLP becomes 128 routed experts</h2>
 <p class="lead">Qwen3-30B-A3B keeps Qwen3's attention, QK-norm included, and replaces every MLP with 128 small expert MLPs plus a router that picks 8 per token. The model holds 30.5B parameters but each token computes with about 3.3B. Deep dive 4 explains MoE in vLLM in full; this section shows only what is Qwen-specific.</p>
+<p><b>New to MoE?</b> <a href="../qwen3-from-zero/02-qwen3-moe.html">Qwen3-MoE from zero</a> explains the router, top-k and renormalisation with a live toy MoE you can re-route.</p>
 <p><b>Why:</b> the MLP holds most of a layer's weights. Splitting it into experts lets the model store far more knowledge while each token pays for only a few experts. One layer's experts hold <code>128 × 3 × 2048 × 768 = 603,979,776</code> weights; a token uses <code>8 × 3 × 2048 × 768 = 37,748,736</code> of them, 6.25%. The price is memory for all experts and the work of routing (<a href="04-moe-vs-dense.html#dense-and-moe-in-one-layer">deep dive 4, §1</a>).</p>
 <p>Which layers get experts comes from two config fields, checked when each layer is built:</p>
 <doc-code src="vllm/model_executor/models/qwen3_moe.py" lines="378-397" caption="Qwen3MoeDecoderLayer.__init__(): a layer is MoE unless it is listed in mlp_only_layers or skipped by decoder_sparse_step.">
@@ -609,7 +611,7 @@ flash -> engine : 5 cache kinds
 </doc-code>
 <p>Inside <code>Qwen3MoeSparseMoeBlock</code> (<code>vllm/model_executor/models/qwen3_moe.py:140</code>) the router is a <code>GateLinear</code> of <code>[2048 → 128]</code>. <code>FusedMoEFactory</code> receives it with <code>top_k=8</code>, <code>renormalize=True</code> (from <code>norm_topk_prob</code>) and builds one runner. The runner applies the gate, picks the top 8 experts per token and runs the grouped expert GEMMs. Qwen3-MoE has no shared expert: <code>shared_expert_intermediate_size</code> is absent, so <code>self.shared_expert</code> is None (line 208).</p>
 <p><b>Line by line:</b> deep dive 4 walks this block with the same 8 tokens: <a href="04-moe-vs-dense.html#mw-block">M1, the block's forward</a>, <a href="04-moe-vs-dense.html#mw-runner">M2, the runner</a>, <a href="04-moe-vs-dense.html#mw-topk">M3, softmax and top-k</a>, <a href="04-moe-vs-dense.html#mw-experts">M5, the grouped GEMMs</a>.</p>
-<p><b>Against Qwen3-8B, every difference:</b> <a href="04-moe-vs-dense.html#qwen3-8b-vs-30b-a3b">deep dive 4, §9</a> diffs every <code>config.json</code> key of the two checkpoints and counts their parameters. It compares cost per token and per batch size, and follows token A and all of step 3 through both MLPs.</p>
+<p><b>Against Qwen3-8B, every difference:</b> <a href="../qwen3-from-zero/03-qwen3-dense-vs-moe.html">Qwen3 from zero, page 03</a> diffs every <code>config.json</code> key of the two checkpoints and counts their parameters. It compares cost per token and per batch size, and follows token A and all of engine step 3 through both MLPs.</p>
 <p><b>KV cache:</b> Qwen3-30B-A3B has 48 layers but only 4 KV heads. A token costs <code>2 × 48 × 4 × 128 × 2 B = 98,304 B = 96 KiB</code>, less than Llama-3-8B's 128 KiB.</p>
 
 <!-- ═════════════════════ 5 ═════════════════════ -->
@@ -669,7 +671,7 @@ flash -> engine : 5 cache kinds
 <path d="M600,214 L600,200" class="ar" marker-end="url(#qx5-ah)"/>
 <path d="M982,214 L982,200" class="ar" marker-end="url(#qx5-ah)"/></svg>
 <!-- gen:qx-attn:end -->
-<figcaption>Top: one gated attention layer of Qwen3-Next with step 3's 8 tokens. Bottom: the QSA layer that replaces it in Qwen3.8-Flash-Next (§6). Outlined boxes differ from Qwen3's attention. Hover for shapes and code lines.</figcaption>
+<figcaption>Top: one gated attention layer of Qwen3-Next with engine step 3's 8 tokens. Bottom: the QSA layer that replaces it in Qwen3.8-Flash-Next (§6). Outlined boxes differ from Qwen3's attention. Hover for shapes and code lines.</figcaption>
 </figure>
 <div class="why"><ul>
   <li><b>Why an output gate?</b> Without one, softmax must put all of a head's weight somewhere, so heads learn to dump it on the first token (an "attention sink") when they have nothing to say. A sigmoid gate lets a head output close to zero instead. The Qwen team's paper on gated attention (<a href="https://arxiv.org/abs/2505.06708">arXiv 2505.06708</a>) reports better stability and no attention sink with this gate.</li>
@@ -726,7 +728,7 @@ flash -> engine : 5 cache kinds
 <text x="688" y="300" class="t-hl" text-anchor="start">z</text>
 <path d="M600,312 L600,328" class="ar" marker-end="url(#qx4-ah)"/></svg>
 <!-- gen:qx-gdn:end -->
-<figcaption>One Gated DeltaNet layer of Qwen3-Next, step 3 shapes on one GPU. Green boxes are the two per-request states vLLM caches. Hover a box for its code line and why it is there; click it for the section that explains it.</figcaption>
+<figcaption>One Gated DeltaNet layer of Qwen3-Next, engine step 3 shapes on one GPU. Green boxes are the two per-request states vLLM caches. Hover a box for its code line and why it is there; click it for the section that explains it.</figcaption>
 </figure>
 <p>Each step, in the order the code runs it, and why it is needed:</p>
 <ol>
@@ -803,7 +805,7 @@ flash -> engine : 5 cache kinds
   <tr><td>decode, one token per request</td><td><code>causal_conv1d_update</code> (or, in a mixed step, the prefill conv over all rows)</td><td><code>fused_sigmoid_gating_delta_rule_update</code>, or the packed decode kernel above when the step is decode-only</td><td>one token: the token-by-token rule is cheapest</td></tr>
   <tr><td>prefill chunk</td><td><code>causal_conv1d_fn</code></td><td><code>chunk_gated_delta_rule</code>: FLA's Triton kernel, or FlashInfer's on SM90 and SM100/SM120 with CUDA 13 (<code>_resolve_gdn_prefill_backend()</code>, <code>vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py:206</code>)</td><td>many tokens: the chunked form turns the recurrence into matmuls over blocks of 64 tokens</td></tr>
 </table>
-<p>The stepper follows step 3 through the Triton path. On an H100 the prefill chunk would go to FlashInfer instead; the decode rows and the state handling are the same.</p>
+<p>The stepper follows engine step 3 through the Triton path. On an H100 the prefill chunk would go to FlashInfer instead; the decode rows and the state handling are the same.</p>
 <doc-trace id="gdn-trace" view="both" caption="One Qwen3-Next GDN layer in step 3 (A and B decode, C prefills 6), one GPU, Triton prefill path. Next call ›, or ↓ Into for line by line.">
 <script type="text/plain">
 state: GDN state cache of this layer
@@ -976,7 +978,7 @@ vllm/models/qwen4_exp/
 <path d="M940,94 L940,120" class="ar" marker-end="url(#qx6-ah)"/>
 <g class="bx emb" data-tip="torch.cat([hidden_states] * hc_count, dim=-1)&#10;nvidia/model.py:587" tabindex="0"><rect class="b" x="1040" y="122" width="140" height="86" rx="8"/><text x="1110" y="147" class="t-t" text-anchor="middle">before layer 1</text><text x="1110" y="162" class="t-s" text-anchor="middle">embed [8, 2560]</text><text x="1110" y="177" class="t-s" text-anchor="middle">copied 4 times</text><text x="1110" y="193" class="t-m" text-anchor="middle">→ [8, 10240]</text></g></svg>
 <!-- gen:qx-hc:end -->
-<figcaption>One Qwen3.8-Flash-Next decoder layer with its 4 residual streams (step 3: 8 tokens). Each block reads a gated mix of the streams and writes back through a per-stream weight. Hover a box for the code line; click it for its section.</figcaption>
+<figcaption>One Qwen3.8-Flash-Next decoder layer with its 4 residual streams (engine step 3: 8 tokens). Each block reads a gated mix of the streams and writes back through a per-stream weight. Hover a box for the code line; click it for its section.</figcaption>
 </figure>
 <doc-code walk src="vllm/models/qwen4_exp/nvidia/model.py" lines="298-371" caption="Qwen4ExpDecoderLayer.forward() (NVIDIA). Click a line, or the space beside the code, to step through the notes.">
   <doc-pin line="300" tone="info" title="hidden_states [8, 10240]">the 4 streams of 2560, stream-major per token; layer 1 gets the embedding copied 4 times (model.py:587)</doc-pin>
@@ -1114,7 +1116,7 @@ vllm/models/qwen4_exp/
   <li>Expand the chosen groups to token ids plus the open tail (line 457).</li>
 </ol>
 <p>Then <code>Qwen4ExpQSAImpl.forward()</code> runs attention over the selected rows of the main cache and applies the output gate inside the kernel (<code>output_gate=output_gate</code>, <code>vllm/models/qwen4_exp/nvidia/qsa.py:1054</code>). With an FP8 KV cache, q is cast to FP8 so both operands are FP8 (<a href="https://github.com/vllm-project/vllm/pull/70349">#70349</a>); on Blackwell, prefill steps use FlashInfer's QSA kernel (<a href="https://github.com/vllm-project/vllm/pull/69735">#69735</a>).</p>
-<p>In step 3, A and B (positions 12 and 3) see 3 and 1 complete groups, fewer than 512, so they read all their tokens. QSA only starts to skip tokens once a request passes 2,048 tokens.</p>
+<p>In engine step 3, A and B (positions 12 and 3) see 3 and 1 complete groups, fewer than 512, so they read all their tokens. QSA only starts to skip tokens once a request passes 2,048 tokens.</p>
 
 <h3 id="ple">PLE: n-gram embeddings at layer 2, kept in host memory</h3>
 <p>Layer 2 (index 1) adds a second embedding that depends on the token and its 1 or 2 predecessors. <code>Qwen4ExpNGramEmbedding</code> hashes each bigram and trigram into 8 tables each (<code>heads_per_ngram</code>), 16 tables in all, each with a prime number of rows just above 20,000,000. Each table gives a 160-number row (<code>ple_embed_dim 2560 / 16</code>); the 16 rows concatenate to a 2,560-wide n-gram embedding per token.</p>
@@ -1290,7 +1292,7 @@ vllm/models/qwen4_exp/
   <tr><td>state per request</td><td>—</td><td>—</td><td>—</td><td>37.7 MiB</td><td>110.3 MiB</td></tr>
   <tr><td>residual</td><td>1 × 4096</td><td>1 × 4096</td><td>1 × 2048</td><td>1 × 2048</td><td>4 gated streams × 2560</td></tr>
   <tr><td>norm</td><td>RMSNorm</td><td>RMSNorm</td><td>RMSNorm</td><td>GemmaRMSNorm</td><td>GemmaRMSNorm, per stream</td></tr>
-  <tr><td>MLP</td><td>SwiGLU 14336</td><td>SwiGLU 12288</td><td>128 experts × 768, top 8 (vs Qwen3-8B: <a href="04-moe-vs-dense.html#qwen3-8b-vs-30b-a3b">deep dive 4, §9</a>)</td><td>512 × 512, top 10, + shared</td><td>512 × 640, top 10, + shared; MegaMoE option</td></tr>
+  <tr><td>MLP</td><td>SwiGLU 14336</td><td>SwiGLU 12288</td><td>128 experts × 768, top 8 (vs Qwen3-8B: <a href="../qwen3-from-zero/03-qwen3-dense-vs-moe.html">Qwen3 from zero, page 03</a>)</td><td>512 × 512, top 10, + shared</td><td>512 × 640, top 10, + shared; MegaMoE option</td></tr>
   <tr><td>embeddings</td><td>128,256 × 4096</td><td>151,936 × 4096</td><td>151,936 × 2048</td><td>151,936 × 2048</td><td>248,320 × 2560 + PLE n-gram table at layer 2 (51.2B)</td></tr>
   <tr><td>extra heads</td><td>—</td><td>—</td><td>—</td><td>1 MTP layer</td><td>1 MTP layer (4-stream)</td></tr>
   <tr><td>vLLM code</td><td><code>registry.py:811</code> → Transformers backend</td><td><code>qwen3.py</code></td><td><code>qwen3_moe.py</code></td><td><code>qwen3_next.py</code>, <code>layers/mamba/gdn/qwen_gdn_linear_attn.py</code></td><td><code>vllm/models/qwen4_exp/</code> nvidia · amd</td></tr>

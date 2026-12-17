@@ -27,7 +27,7 @@
   <p class="kicker">vLLM inference · deep dive 11B of 15</p>
   <h1>KV Cache Offloading, Part B: OffloadingConnector</h1>
   <p class="dek"><code>OffloadingConnector</code> is vLLM's default KV cache offloading connector and a framework: a spec builds a scheduler-side manager and a worker-side transfer engine, and the CPU tier can cascade to file systems, object stores and peers. This part explains it with the same requests as <a href="11a-kv-offloading-simple.html">Part A</a>, so the two connectors can be compared number by number.</p>
-  <p class="meta">Code as of <code>b2c69fecae</code> · <code>vllm/distributed/kv_transfer/kv_connector/v1/offloading/</code>, <code>vllm/v1/kv_offload/</code> · part of <a href="00-vllm-inference.html">How vLLM Does Inference</a> · Part A: <a href="11a-kv-offloading-simple.html">SimpleCPUOffloadConnector</a></p>
+  <p class="meta">Code as of <code>b2c69fecae</code> · <code>vllm/distributed/kv_transfer/kv_connector/v1/offloading/</code>, <code>vllm/v1/kv_offload/</code> · part of <a href="00-vllm-inference.html">How vLLM Does Inference</a> · Part A: <a href="11a-kv-offloading-simple.html">SimpleCPUOffloadConnector</a> · running example: request A of <a href="00-vllm-inference.html#example-steps">the hub's table</a>; "step N" means its engine step N</p>
 </header>
 
 <main>
@@ -215,7 +215,7 @@ CPUOffloadingManager *-- CachePolicy : _policy
   <tr><td><code>update_from_output()</code></td><td><code>update_connector_output()</code></td><td>count reports per job; <code>complete_store()</code> or <code>complete_load()</code></td><td>count store reports; register blocks</td></tr>
 </table>
 <h3 id="store-seq">A store: from computed chunk to evictable chunk</h3>
-<doc-seq caption="A's first 8 tokens are computed in step 1 into GPU #1 and #3. They become CPU chunks 0 and 1.">
+<doc-seq caption="A's first 8 tokens are computed in engine step 1 into GPU #1 and #3. They become CPU chunks 0 and 1.">
 <script type="text/plain">
 participants: s "Scheduler" m "Manager" w "Worker" h "Store stream"
 --- step 1: schedule() ---
@@ -290,7 +290,7 @@ t --> s : HIT: load as usual
   </table>
 </div>
 <doc-anim id="kob-store-anim" caption="Press play: A's prompt chunks go to the CPU tier (default trigger: on compute).">
-  <div data-step="Step 1's build_connector_meta(): A will have 8 tokens after this step. Keys h1, h2 are offered; prepare_store() takes fresh chunks 0 and 1, not yet readable.">
+  <div data-step="Engine step 1's build_connector_meta(): A will have 8 tokens after this step. Keys h1, h2 are offered; prepare_store() takes fresh chunks 0 and 1, not yet readable.">
     <div class="ko-mem"><div class="row"><span class="lab">GPU</span><span class="c g">#1 h1</span><span class="c g">#3 h2</span><span class="c n">#4</span></div>
     <div class="row"><span class="lab">CPU chunks (ref)</span><span class="c a">0 h1 · −1</span><span class="c a">1 h2 · −1</span><span class="c">2 free</span></div></div>
     <p class="frame-note">store job 0: GPULoadStoreSpec [1, 3] → CPULoadStoreSpec [0, 1] · GPU refs unchanged</p>
@@ -407,7 +407,7 @@ t --> s : HIT: load as usual
   <div data-line="1220-1221" data-step="An async load is in flight: mark its chunks as being loaded."></div>
 </doc-anim>
 <h3 id="kow-meta">O7 · End of <code>schedule()</code>: fences and store jobs</h3>
-<doc-anim id="kow-meta-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): _build_connector_meta() in step 1 (A's store) and in D's step.">
+<doc-anim id="kow-meta-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): _build_connector_meta() in engine step 1 (A's store) and in D's step.">
 <doc-code src="vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py" lines="1376-1451"></doc-code>
   <div data-line="1376" data-step="Append each request's new block ids from the scheduler output. Step 1: A gets [1, 3]."><div class="walk-vars"><span class="tok">A [1, 3]</span></div></div>
   <div data-line="1383-1397" data-step="A preempted request gives its blocks back: its pending stores must finish first."></div>
@@ -449,7 +449,7 @@ t --> s : HIT: load as usual
   <div data-line="260-267" data-step="After the copy, drop the count. At 0 the chunk is evictable again, but stays cached."><div class="walk-vars"><span class="tok">ref 0 → evictable</span></div></div>
 </doc-anim>
 <h3 id="kow-store">O9 · Making room for a store</h3>
-<doc-anim id="kow-store-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): _prepare_store() for A's [h1, h2] in step 1, then for a big request on a full tier.">
+<doc-anim id="kow-store-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): _prepare_store() for A's [h1, h2] in engine step 1, then for a big request on a full tier.">
 <doc-code src="vllm/v1/kv_offload/cpu/manager.py" lines="286-437"></doc-code>
   <div data-line="288-289" data-step="With store_threshold ≥ 2, count how often each key has been offered."></div>
   <div data-line="296-304" data-step="Split the offer: new keys to store, and chunks already here."><div class="walk-vars"><span class="tok acc">to store [h1, h2]</span></div></div>
@@ -494,7 +494,7 @@ t --> s : HIT: load as usual
 <h2 id="worker-side">The worker side: one stream per job</h2>
 <p class="lead">On each worker, store jobs wait one step and are submitted before the next forward; loads are submitted after the forward launch. Each job becomes one batched copy on a pooled CUDA stream that first waits for the compute stream and for the previous job of its direction.</p>
 <h3 id="kow-worker">O8 · Submitting jobs</h3>
-<doc-anim id="kow-worker-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): OffloadingConnectorWorker in step 1 (queue job 0), step 2 (submit it) and D's step (job 2).">
+<doc-anim id="kow-worker-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): OffloadingConnectorWorker in engine step 1 (queue job 0), step 2 (submit it) and D's step (job 2).">
 <doc-code src="vllm/distributed/kv_transfer/kv_connector/v1/offloading/worker.py" lines="234-303"></doc-code>
   <div data-line="291-303" data-step="End of step 1 (wait_for_save): keep store job 0 for the next step. Replicated ranks that do not write only acknowledge."><div class="walk-vars"><span class="tok acc">unsubmitted [job 0]</span></div></div>
   <div data-line="237-249" data-step="Step 2, before the forward: jobs to flush move into the submission list too."></div>

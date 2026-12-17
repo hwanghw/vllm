@@ -26,7 +26,7 @@
   <h4>In one screen</h4>
   <p>A <span class="tip">pooling<template><h5>Pooling</h5><p>Reducing a request's hidden states to its output (the last token, the first, or the mean) instead of sampling a token.</p><p class="tip-more"><a href="#methods">More ›</a></p></template></span> request is a <span class="tip">prefill<template><h5>Prefill</h5><p>Computing the keys and values (K/V) for the prompt's tokens, many in one step. Decode then adds one token per step. vLLM runs both in one batch.</p><p class="tip-more"><a href="01-continuous-batching.html#prefill-decode">More ›</a></p></template></span> with a different ending:</p>
   <ol>
-    <li><b>Same batch</b> — prompts are packed into a <span class="tip">ragged batch<template><h5>Ragged batch</h5><p>All scheduled tokens laid end to end with no padding between requests. Step 3's batch is 8 rows: A 1, B 1, C 6. Offsets mark where each request starts.</p><p class="tip-more"><a href="01-continuous-batching.html#prefill-decode">More ›</a></p></template></span> and run through the model as usual (§2).</li>
+    <li><b>Same batch</b> — prompts are packed into a <span class="tip">ragged batch<template><h5>Ragged batch</h5><p>All scheduled tokens laid end to end with no padding between requests. Engine step 3's batch is 8 rows: A 1, B 1, C 6. Offsets mark where each request starts.</p><p class="tip-more"><a href="01-continuous-batching.html#prefill-decode">More ›</a></p></template></span> and run through the model as usual (§2).</li>
     <li><b>Pool</b> — a pooling method picks rows of the final <span class="tip">hidden states<template><h5>Hidden state</h5><p>The vector that carries one token through the layers: 4,096 numbers for Llama-3-8B. Each layer reads it and adds its result back.</p><p class="tip-more"><a href="03-model-execution.html#hidden-states-and-the-kv-cache-across-the-layers">More ›</a></p></template></span>: the last token, the first (CLS), or the mean (§3).</li>
     <li><b>Head</b> — an embedding head normalizes (and may project); a classifier head scores classes (§4).</li>
     <li><b>Done</b> — the request finishes when its prompt is computed. No <span class="tip">decode<template><h5>Decode</h5><p>Generating one new token per request per step, attending to all the request's cached keys and values (K/V).</p><p class="tip-more"><a href="01-continuous-batching.html#prefill-decode">More ›</a></p></template></span> steps, no sampling, and its KV blocks are freed (§5).</li>
@@ -111,21 +111,21 @@ head -> out
 <p>Bidirectional encoders (BERT, RoBERTa) cannot chunk at all: every token attends to every other, including later ones. A causal model with CLS or MEAN pooling could compute chunks, but the pooler would see only one chunk's rows. <code>ModelConfig.is_chunked_prefill_supported</code> encodes these rules (<code>vllm/config/model.py:2427</code>).</p>
 <h3 id="chunked-last">A long prompt with LAST pooling</h3>
 <p>Take one 20,000-token document for Qwen3-Embedding with the <span class="tip">H100<template><h5>H100</h5><p>NVIDIA Hopper data-center GPU: 80 GB of high-bandwidth memory (HBM) at 3.35 TB/s and about 990 TFLOPS of dense bf16.</p></template></span> <span class="tip">token budget<template><h5>Token budget (max_num_batched_tokens)</h5><p>The most tokens one step may process across all requests: 8,192 by default for <code>vllm serve</code> on an H100. Decodes take 1 each; prefill chunks take the rest.</p><p class="tip-more"><a href="01-continuous-batching.html#the-budget-in-real-numbers">More ›</a></p></template></span> of 8,192. It runs in three chunks. The pooler runs every step, but the cursor's finished mask keeps only the vector from the last one (<code>vllm/v1/pool/metadata.py:174-175</code>).</p>
-<doc-anim id="po-chunk" caption="Press play: one 20,000-token document, three steps.">
-  <div data-step="Step 1: tokens 0–8,191. partial_prefill is True and seq_len 8,192 ≠ prompt 20,000, so finished is False; the pooled row is dropped.">
-    <div class="tok-row"><span class="tok-label">step 1</span><span class="tok hit">0–8,191</span><span class="tok free">8,192–19,999</span></div>
+<doc-anim id="po-chunk" caption="Press play: one 20,000-token document over three engine steps of its own (its steps 1–3, not the running example's).">
+  <div data-step="Document step 1: tokens 0–8,191. partial_prefill is True and seq_len 8,192 ≠ prompt 20,000, so finished is False; the pooled row is dropped.">
+    <div class="tok-row"><span class="tok-label">doc step 1</span><span class="tok hit">0–8,191</span><span class="tok free">8,192–19,999</span></div>
     <div class="tok-row"><span class="tok-label">finished</span><span class="tok gone">False</span></div>
   </div>
-  <div data-step="Step 2: tokens 8,192–16,383. The KV cache now holds 16,384 tokens; still not finished.">
-    <div class="tok-row"><span class="tok-label">step 2</span><span class="tok">0–8,191</span><span class="tok hit">8,192–16,383</span><span class="tok free">rest</span></div>
+  <div data-step="Document step 2: tokens 8,192–16,383. The KV cache now holds 16,384 tokens; still not finished.">
+    <div class="tok-row"><span class="tok-label">doc step 2</span><span class="tok">0–8,191</span><span class="tok hit">8,192–16,383</span><span class="tok free">rest</span></div>
     <div class="tok-row"><span class="tok-label">finished</span><span class="tok gone">False</span></div>
   </div>
-  <div data-step="Step 3: the last 3,616 tokens. Their last row, token 19,999, has attended to all 20,000 tokens through the cache. finished is True: this row becomes the vector.">
-    <div class="tok-row"><span class="tok-label">step 3</span><span class="tok">0–16,383</span><span class="tok hit">16,384–19,999</span></div>
+  <div data-step="Document step 3: the last 3,616 tokens. Their last row, token 19,999, has attended to all 20,000 tokens through the cache. finished is True: this row becomes the vector.">
+    <div class="tok-row"><span class="tok-label">doc step 3</span><span class="tok">0–16,383</span><span class="tok hit">16,384–19,999</span></div>
     <div class="tok-row"><span class="tok-label">finished</span><span class="tok new">True → vector [1024]</span></div>
   </div>
 </doc-anim>
-<p>MEAN pooling cannot do this: step 3 alone has only 3,616 of the 20,000 rows, so <code>MeanPool</code> refuses a partial prefill (walk P4).</p>
+<p>MEAN pooling cannot do this: the document's step 3 alone has only 3,616 of the 20,000 rows, so <code>MeanPool</code> refuses a partial prefill (walk P4).</p>
 <p><b>Code walks:</b> <a href="#pow-cursor">Appendix P3</a> finds the rows, <a href="#pow-mean">P4</a> averages them, <a href="#pow-chunk">P5</a> decides about chunking.</p>
 
 <!-- ═════════════════════ 4 ═════════════════════ -->

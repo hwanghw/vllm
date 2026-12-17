@@ -55,7 +55,7 @@ logits --> lp : raw
 <!-- ═════════════════════ 1 ═════════════════════ -->
 <h2 id="where">Where sampling happens</h2>
 <p class="lead">Sampling is the second half of a step. <code>sample_tokens()</code> computes logits for one row per request, applies the <span class="tip">structured-output<template><h5>Structured output</h5><p>Forcing the output to match a grammar, such as a JSON schema or a regex, by masking disallowed tokens at every step.</p><p class="tip-more"><a href="09-cpu-gpu-overlap.html#structured-output">More ›</a></p></template></span> mask, and hands the rows to the <code>Sampler</code>, or to the <span class="tip">rejection sampler<template><h5>Rejection sampling</h5><p>Accept each draft with probability min(1, p/q), where p is the target's distribution and q the speculator's. At the first rejection, draw a replacement from what p has left over. The output follows p exactly.</p><p class="tip-more"><a href="07-speculative-decoding.html#rejection-sampling">More ›</a></p></template></span> when drafts must be verified.</p>
-<p>Take step 3 of the running example: 8 token rows, A and B decoding and C prefilling. Only the last row of each request needs a token, so <span class="tip"><code>logits_indices</code><template><h5>logits_indices</h5><p>The rows that need logits: the last row of each request, [0, 1, 7] in step 3. Only these rows go through <code>lm_head</code>.</p></template></span> = [0, 1, 7]. <code>lm_head</code> runs on those 3 rows: logits [3, 128,256] instead of [8, 128,256]. C's row is computed but its token is dropped, because C's prompt is not finished.</p>
+<p>Take <a href="00-vllm-inference.html#example-steps">engine step 3</a> of the running example: 8 token rows, A and B decoding and C prefilling. Only the last row of each request needs a token, so <span class="tip"><code>logits_indices</code><template><h5>logits_indices</h5><p>The rows that need logits: the last row of each request, [0, 1, 7] in engine step 3. Only these rows go through <code>lm_head</code>.</p></template></span> = [0, 1, 7]. <code>lm_head</code> runs on those 3 rows: logits [3, 128,256] instead of [8, 128,256]. C's row is computed but its token is dropped, because C's prompt is not finished.</p>
 <div class="example" data-label="Example · step 3's three rows and their settings">
   <table class="sp-tab">
     <tr><th>row</th><th>request</th><th>settings</th><th>what happens</th></tr>
@@ -67,7 +67,7 @@ logits --> lp : raw
 <p>The settings are not sent every step. When a request is admitted, <code>Sampler.add_request()</code> writes them into one row per request slot, in tensors the GPU can read directly (<code>UvaBackedTensor</code>). Each step only passes the request-slot numbers. Kernels then look up "row 0 belongs to request slot 5, temperature 0.7".</p>
 <div class="why"><p><b>Why per-slot tables on the GPU?</b> The batch changes every step, and the CPU is often a step ahead under <span class="tip">async scheduling<template><h5>Async scheduling</h5><p>The CPU plans step N+1 while the GPU still runs step N, so the GPU never waits for the scheduler. On by default.</p><p class="tip-more"><a href="01-continuous-batching.html#two-steps-in-flight-async-scheduling">More ›</a></p></template></span>. Copying every request's settings each step would cost CPU time and a transfer. A small table that changes only on admission costs neither.</p></div>
 <h3 id="where-order">One sampling step, in order</h3>
-<p>In step 3, <code>sample_tokens()</code> calls these parts in this order. Everything stays on the GPU until the copy at the end, and that copy does not block the next step.</p>
+<p>In engine step 3, <code>sample_tokens()</code> calls these parts in this order. Everything stays on the GPU until the copy at the end, and that copy does not block the next step.</p>
 <doc-seq caption="Step 3: from hidden states to tokens. Only the async copy crosses to the CPU.">
 <script type="text/plain">
 participants: mr "Model runner" lm "lm_head" sp "Sampler"
@@ -85,7 +85,7 @@ mr -> mr : post_update on the GPU: last token, counts
 
 <!-- ═════════════════════ 2 ═════════════════════ -->
 <h2 id="one-row">Follow one row: A picks ","</h2>
-<p class="lead">Request A's text ends "… The capital of France is Paris": step 2 sampled " Paris", and step 3 picks the token after it. The example shrinks the vocabulary to 6 tokens so every number fits on screen. The real row has 128,256 entries, and every stage below runs over all of them.</p>
+<p class="lead">Request A's text ends "… The capital of France is Paris": engine step 2 sampled " Paris", and step 3 picks the token after it. The example shrinks the vocabulary to 6 tokens so every number fits on screen. The real row has 128,256 entries, and every stage below runs over all of them.</p>
 <doc-anim id="sp-row" caption="Press play: A's logits row through the pipeline (6 of 128,256 tokens shown).">
   <div data-step="Raw logits from lm_head. ',' leads, but every token has some chance.">
     <div class="tok-row"><span class="tok-label">raw logits</span><span class="tok ">"," 3.1</span><span class="tok ">"." 1.2</span><span class="tok ">" is" 1.0</span><span class="tok ">" and" 0.6</span><span class="tok ">" in" 0.2</span><span class="tok ">"!" −0.5</span></div>
@@ -142,7 +142,7 @@ mr -> mr : post_update on the GPU: last token, counts
   <tr><td><code>top_p</code></td><td>the smallest top set with total probability ≥ p</td><td class="hi">0.9: keeps 2 tokens</td></tr>
 </table>
 <p>Top-p needs the probabilities in sorted order. A full sort of 128,256 values per row is slow. vLLM's <span class="tip">Triton<template><h5>Triton</h5><p>A Python-like language for writing GPU kernels. Many of vLLM's small kernels are written in it: input preparation, sampling, the <code>TRITON_ATTN</code> attention backend.</p></template></span> kernel instead searches for a pivot value that separates the kept tokens from the rest (the Qrita method, <code>vllm/v1/sample/ops/topk_topp_triton.py</code>). Values tied at the cut need care: a kernel bug once kept too many tied tokens (bug 2, §7).</p>
-<p>A fused path exists too. It needs some row to use top-k or top-p, and every row to sample, with no explicit seed and no processed logprobs. Then one fused <span class="tip">FlashInfer<template><h5>FlashInfer</h5><p>A library of attention and sampling kernels, and one of vLLM's attention backends (<code>--attention-backend FLASHINFER</code>).</p></template></span> kernel does top-k, top-p and the draw (<code>sampler.py:304</code>). In step 3, B is greedy, so the batch takes the Triton path.</p>
+<p>A fused path exists too. It needs some row to use top-k or top-p, and every row to sample, with no explicit seed and no processed logprobs. Then one fused <span class="tip">FlashInfer<template><h5>FlashInfer</h5><p>A library of attention and sampling kernels, and one of vLLM's attention backends (<code>--attention-backend FLASHINFER</code>).</p></template></span> kernel does top-k, top-p and the draw (<code>sampler.py:304</code>). In engine step 3, B is greedy, so the batch takes the Triton path.</p>
 <p><b>Code walks:</b> <a href="#pw-params">Appendix W2</a> runs the stages in order, <a href="#pw-minp">W9</a> shows min-p, and <a href="#pw-sample">W3</a> chooses the path.</p>
 
 <!-- ═════════════════════ 5 ═════════════════════ -->
@@ -219,7 +219,7 @@ token = argmax_x ( logit_x / T + g_x )         = a sample from softmax(logit / T
 
 <!-- ═════════════════════ 8 (code walks) ═════════════════════ -->
 <h2 id="appendix">Appendix: code walks, line by line</h2>
-<p class="lead">These walks follow step 3's three logits rows through the real code. A uses temperature 0.7, top_p 0.9, repetition penalty 1.2 and 2 logprobs; B is greedy; C is still prefilling. Start with the call stack.</p>
+<p class="lead">These walks follow engine step 3's three logits rows through the real code. A uses temperature 0.7, top_p 0.9, repetition penalty 1.2 and 2 logprobs; B is greedy; C is still prefilling. Start with the call stack.</p>
 <doc-calls title="From logits to tokens" caption="Tap a row to see its code.">
 <script type="text/plain">
   GPUModelRunner.sample_tokens()                 @ vllm/v1/worker/gpu/model_runner.py:2279
@@ -243,7 +243,7 @@ token = argmax_x ( logit_x / T + g_x )         = a sample from softmax(logit / T
   <div data-line="67-72" data-step="Return whether A's logits need processing at all: yes, since temperature ≠ 1."><div class="walk-vars"><span class="tok acc">needs processing True</span></div></div>
 </doc-anim>
 <h3 id="pw-call">W1 · <code>Sampler.__call__()</code></h3>
-<doc-anim id="pw-call-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): Sampler.__call__() for step 3's three logits rows (A, B, C).">
+<doc-anim id="pw-call-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): Sampler.__call__() for engine step 3's three logits rows (A, B, C).">
 <doc-code src="vllm/v1/worker/gpu/sample/sampler.py" lines="136-221"></doc-code>
   <div data-line="136-143" data-step="Per-row lookups: which request owns each logits row, and that row's position and token."><div class="walk-vars"><span class="tok acc">rows A, B, C</span><span class="tok">pos [12, 3, 5]</span></div></div>
   <div data-line="147" data-step="Count NaN logits first, before anything changes them (off by default)."></div>

@@ -27,7 +27,7 @@
   <p class="kicker">vLLM inference · deep dive 11A of 15</p>
   <h1>KV Cache Offloading, Part A: SimpleCPUOffloadConnector</h1>
   <p class="dek">vLLM has two KV cache offloading connectors. This part takes the small one apart. It reuses vLLM's own block pool as a second prefix cache in CPU memory, and it copies whole KV blocks with one batched driver call per step. <a href="11b-kv-offloading.html">Part B</a> covers <code>OffloadingConnector</code>, the larger framework, and compares the two row by row.</p>
-  <p class="meta">Code as of <code>b2c69fecae</code> · <code>vllm/v1/simple_kv_offload/</code>, <code>vllm/distributed/kv_transfer/kv_connector/v1/simple_cpu_offload_connector.py</code> · part of <a href="00-vllm-inference.html">How vLLM Does Inference</a> · Part B: <a href="11b-kv-offloading.html">OffloadingConnector</a></p>
+  <p class="meta">Code as of <code>b2c69fecae</code> · <code>vllm/v1/simple_kv_offload/</code>, <code>vllm/distributed/kv_transfer/kv_connector/v1/simple_cpu_offload_connector.py</code> · part of <a href="00-vllm-inference.html">How vLLM Does Inference</a> · Part B: <a href="11b-kv-offloading.html">OffloadingConnector</a> · running example: request A of <a href="00-vllm-inference.html#example-steps">the hub's table</a>; "step N" means its engine step N</p>
 </header>
 
 <main>
@@ -198,7 +198,7 @@ DmaCopyBackend -- DiskBackend : or, in disk mode
 </table>
 <p>The worker hooks are called from <code>KVConnector.pre_forward()</code> and <code>post_forward()</code> in <span class="tip">Model Runner<template><h5>Model runner</h5><p>The object inside each worker that turns a <code>SchedulerOutput</code> into GPU tensors, runs the model and samples. The current one is <code>GPUModelRunner</code> from Model Runner V2.</p><p class="tip-more"><a href="../arch-overview-tutorial/arch-overview-tutorial.html#the-model-runner-prepare-run-sample">More ›</a></p></template></span> V2 (<code>vllm/v1/worker/gpu/kv_connector.py:86-174</code>). An asynchronous load starts after the forward launch because submitting it costs CPU time. A comment in the worker puts the copy op's CPU overhead at about 5 ms, which then hides behind GPU work (<code>vllm/v1/simple_kv_offload/worker.py:327-330</code>).</p>
 <h3 id="seq-store">A store: from computed block to CPU cache entry</h3>
-<doc-seq caption="Eager mode. A's blocks #1 and #3 were computed in step 1. Step 2 stores them; step 3 reports and registers them.">
+<doc-seq caption="Eager mode. A's blocks #1 and #3 were computed in engine step 1. Step 2 stores them; step 3 reports and registers them.">
 <script type="text/plain">
 participants: s "Scheduler" c "CPU pool" w "Worker" t "Copy thread"
 --- step 2: schedule() ---
@@ -254,7 +254,7 @@ s -> s : cache_blocks(D, 8); schedule D
     <tr><td>CPU blocks</td><td class="num">16,384</td><td>8 GiB / 512 KiB; block 0 is the null block, so 16,383 usable</td></tr>
     <tr><td>host buffer per layer</td><td class="num">256 MiB</td><td>16,384 × 16 KiB, a view of one 8 GiB mapping</td></tr>
   </table>
-  <p>A's blocks come from the hub's step table (<a href="00-vllm-inference.html#example-blocks-by-step">hub, §3</a>): step 1 computes tokens 0–7 into #1 and #3, step 2 computes tokens 8–11 into #4. The CPU block pool's <span class="tip">free queue<template><h5>Free queue</h5><p>Blocks with ref_cnt 0, in reuse order. New allocations take from the front; cached blocks wait at the back so later requests can still hit them.</p><p class="tip-more"><a href="02-kv-cache-manager.html#the-block-pool-a-free-queue-and-reference-counts">More ›</a></p></template></span> starts as 1, 2, 3, …, so A's stores take CPU blocks 1, 2 and 3. B and C go through the same path; we follow A only.</p>
+  <p>A's blocks come from the hub's step table (<a href="00-vllm-inference.html#example-blocks-by-step">hub, §3</a>): engine step 1 computes tokens 0–7 into #1 and #3, step 2 computes tokens 8–11 into #4. The CPU block pool's <span class="tip">free queue<template><h5>Free queue</h5><p>Blocks with ref_cnt 0, in reuse order. New allocations take from the front; cached blocks wait at the back so later requests can still hit them.</p><p class="tip-more"><a href="02-kv-cache-manager.html#the-block-pool-a-free-queue-and-reference-counts">More ›</a></p></template></span> starts as 1, 2, 3, …, so A's stores take CPU blocks 1, 2 and 3. B and C go through the same path; we follow A only.</p>
 </div>
 <doc-anim id="koa-store-anim" caption="Press play: A's prompt blocks go to the host buffer (eager mode).">
   <div data-step="Step 1: A computes tokens 0–7 into GPU #1 and #3. build_connector_meta() sees 0 confirmed tokens, so nothing is stored yet.">
@@ -329,7 +329,7 @@ s -> s : cache_blocks(D, 8); schedule D
 
 <!-- ═════════════════════ 5 ═════════════════════ -->
 <h2 id="store-flow">A's store, call by call</h2>
-<p class="lead">One run of the code follows A's blocks from <code>schedule()</code> to the CPU block pool: #1 and #3 in step 2, #4 in step 4, and #2 when A finishes. It crosses four places: the EngineCore, the GPU worker, the copy thread and the GPU's copy engines.</p>
+<p class="lead">One run of the code follows A's blocks from <code>schedule()</code> to the CPU block pool: #1 and #3 in engine step 2, #4 in step 4, and #2 when A finishes. It crosses four places: the EngineCore, the GPU worker, the copy thread and the GPU's copy engines.</p>
 <p><b>How to read §5 and §6.</b> The map on top shows where and when each call runs. Time goes down, and each column is a process or thread. A dashed box is a call that is still running while its callees, the boxes inside it, run. A numbered arrow is a hand-off with no direct caller, such as the metadata that rides in <code>scheduler_output</code>. Click a call on the map to open it in the stepper below it.</p>
 <p>In the stepper, <b>Next call</b> walks the calls in order. <b>Into</b> goes line by line through the code, <b>Over</b> skips the inside of a call, and <b>Out</b> runs to its return.</p>
 <p>The card says who calls, with which values, and what comes back. The panes show the call stack, the call's locals and the blocks. Hover or tap an underlined name in the code to see its value. The tags A1–A12 mark the calls that the rest of the page refers to.</p>
