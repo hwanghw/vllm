@@ -4165,12 +4165,12 @@ out --> tok : next input
   <li><b>Where the tie happens in code:</b> Hugging Face ties only when the config asks (<code>_tied_weights_keys</code>, <a href="https://github.com/huggingface/transformers/blob/v5.27.1/src/transformers/models/llama/modeling_llama.py#L413"><code>modeling_llama.py:413</code></a>). vLLM's wrapper does the same (<code>vllm/model_executor/models/transformers/causal.py:56-59</code>; native <code>vllm/model_executor/models/llama.py:506</code>).</li>
 </ul></div>
 <p><b>How vLLM runs it.</b> Hugging Face's <code>LlamaForCausalLM</code> has <code>lm_head = nn.Linear(4096, 128256)</code> and calls it after slicing the last column (<a href="https://github.com/huggingface/transformers/blob/v5.27.1/src/transformers/models/llama/modeling_llama.py#L422">line 422</a>, <a href="https://github.com/huggingface/transformers/blob/v5.27.1/src/transformers/models/llama/modeling_llama.py#L470-L471">lines 470–471</a>). On the default path that code never runs: vLLM builds only Hugging Face's <code>LlamaModel</code> (<code>vllm/model_executor/models/transformers/base.py:335</code>) and keeps the head on its own wrapper. The wrapper builds a <code>ParallelLMHead</code> and a <code>LogitsProcessor</code> (<code>causal.py:50</code>, line 62). After the runner has picked the 3 rows, it calls <code>compute_logits()</code>:</p>
-<doc-code src="vllm/model_executor/models/transformers/causal.py" lines="96-98" caption="The wrapper's compute_logits(): the head and the gather are inside LogitsProcessor." file="vllm/model_executor/models/transformers/causal.py" start="96" sha="aa42b7ec41"><script type="text/plain">    def compute_logits(self, hidden_states: "torch.Tensor") -> "torch.Tensor | None":
+<doc-code src="vllm/model_executor/models/transformers/causal.py" lines="96-98" caption="The wrapper's compute_logits(): the head and the gather are inside LogitsProcessor." file="vllm/model_executor/models/transformers/causal.py" start="96" sha="6d779a4ff1"><script type="text/plain">    def compute_logits(self, hidden_states: "torch.Tensor") -> "torch.Tensor | None":
         logits = self.logits_processor(self.lm_head, hidden_states, self.lm_head.bias)
         return logits</script>
   <doc-pin line="97" tone="info" title="[3, 4096] → [3, 128256]">LogitsProcessor.forward() (logits_processor.py:98) → _get_logits().</doc-pin>
 </doc-code>
-<doc-code src="vllm/model_executor/layers/logits_processor.py" lines="184-203" caption="_get_logits(): one matmul, then the tensor-parallel gather, then the vocabulary padding cut off." file="vllm/model_executor/layers/logits_processor.py" start="184" sha="aa42b7ec41"><script type="text/plain">    def _get_logits(
+<doc-code src="vllm/model_executor/layers/logits_processor.py" lines="184-203" caption="_get_logits(): one matmul, then the tensor-parallel gather, then the vocabulary padding cut off." file="vllm/model_executor/layers/logits_processor.py" start="184" sha="6d779a4ff1"><script type="text/plain">    def _get_logits(
         self,
         hidden_states: torch.Tensor,
         lm_head: VocabParallelEmbedding,
@@ -4286,7 +4286,7 @@ out --> tok : next input
   <tr><td>11</td><td><code>down_proj</code></td><td><code>[8, 4096]</code></td><td>Back to the stream's width, so the result can be added.</td></tr>
   <tr><td>12</td><td>+ residual</td><td><code>[8, 4096]</code></td><td>Native <code>llama.py</code>: row 1 of the next layer does this add (after layer 32: the final norm). Default path: a plain add here.</td></tr>
 </table>
-<doc-code src="vllm/model_executor/models/llama.py" lines="313-330" caption="Native llama.py, LlamaDecoderLayer.forward(): the residual travels as its own tensor and every add happens inside an RMSNorm." file="vllm/model_executor/models/llama.py" start="313" sha="aa42b7ec41"><script type="text/plain">    def forward(
+<doc-code src="vllm/model_executor/models/llama.py" lines="313-330" caption="Native llama.py, LlamaDecoderLayer.forward(): the residual travels as its own tensor and every add happens inside an RMSNorm." file="vllm/model_executor/models/llama.py" start="313" sha="6d779a4ff1"><script type="text/plain">    def forward(
         self,
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
@@ -4428,7 +4428,7 @@ variance = hidden_states.pow(2).mean(-1, keepdim=True)    # mean(x²), one per r
 hidden_states = hidden_states * torch.rsqrt(variance + self.variance_epsilon)
 return self.weight * hidden_states.to(input_dtype)        # back to bf16, then × w</code></pre>
 <p>On the default path vLLM never runs it. At load, the backend recognises this math in each of the 65 instances and swaps in vLLM's <code>RMSNorm</code> (a <code>TPAwareRMSNorm</code>, <code>vllm/model_executor/models/transformers/fusers/rms_norm.py:303</code>, subclass at line 139). That module calls vLLM's IR op with the same five steps:</p>
-<doc-code src="vllm/ir/ops/layernorm.py" lines="9-21" caption="vLLM's rms_norm IR op: the reference definition every RMSNorm kernel must match." file="vllm/ir/ops/layernorm.py" start="9" sha="aa42b7ec41"><script type="text/plain">@register_op
+<doc-code src="vllm/ir/ops/layernorm.py" lines="9-21" caption="vLLM's rms_norm IR op: the reference definition every RMSNorm kernel must match." file="vllm/ir/ops/layernorm.py" start="9" sha="6d779a4ff1"><script type="text/plain">@register_op
 def rms_norm(
     x: Tensor, weight: Tensor | None, epsilon: float, variance_size: int | None = None
 ) -> Tensor:
@@ -4602,7 +4602,7 @@ self.act_fn = ACT2FN[config.hidden_act]                    # "silu"
 ...
 down_proj = self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))   # line 164</code></pre>
 <p>At load, vLLM's GLU fuser rewrites line 164's source to <code>self.down_proj(self.act_fn(self.gate_up_proj(x), self.down_proj))</code> (<code>vllm/model_executor/models/transformers/fusers/glu.py:151-181</code>). <code>gate_proj</code> and <code>up_proj</code> become one <code>MergedColumnParallelLinear</code> with output sizes <code>[14336, 14336]</code> (<code>vllm/model_executor/models/transformers/fusers/merged_column.py:129</code>); the checkpoint's two matrices are loaded into its two halves. <code>act_fn</code> becomes <code>SiluAndMul</code>, and <code>down_proj</code> a <code>RowParallelLinear</code> (<code>glu.py:198-213</code>). The extra <code>down_proj</code> argument lets the activation also quantize its output when <code>down_proj</code> has FP8 weights; in bf16 it calls <code>SiluAndMul</code> (<code>vllm/model_executor/layers/fusion/fused_act_quant.py:269-286</code>).</p>
-<doc-code src="vllm/model_executor/layers/activation.py" lines="114-151" caption="SiluAndMul: split the [8, 28672] row in half, silu of the first half times the second." file="vllm/model_executor/layers/activation.py" start="114" sha="aa42b7ec41"><script type="text/plain"># --8<-- [start:silu_and_mul]
+<doc-code src="vllm/model_executor/layers/activation.py" lines="114-151" caption="SiluAndMul: split the [8, 28672] row in half, silu of the first half times the second." file="vllm/model_executor/layers/activation.py" start="114" sha="6d779a4ff1"><script type="text/plain"># --8<-- [start:silu_and_mul]
 @CustomOp.register("silu_and_mul")
 class SiluAndMul(CustomOp):
     """An activation function for SwiGLU.
@@ -4936,7 +4936,7 @@ class SiluAndMul(CustomOp):
 
 <h3 id="mh-step">The heads in engine step 3, end to end</h3>
 <p>vLLM never stores the heads as separate tensors. It cuts columns and <i>views</i> them as heads; the attention kernel then computes all 32 heads of all 8 rows in one call. Native <code>llama.py</code> sets the sizes once, in <code>LlamaAttention.__init__()</code>. On the default path Hugging Face's <code>LlamaAttention.__init__()</code> sets the same <code>head_dim</code> and <code>scaling</code>, and vLLM reads the head counts from the config when it builds each layer's <code>Attention</code> (<code>vllm/model_executor/models/transformers/base.py:847</code>):</p>
-<doc-code src="vllm/model_executor/models/llama.py" lines="143-162" caption="LlamaAttention.__init__(): the head counts per GPU, and the q and kv widths that split qkv." file="vllm/model_executor/models/llama.py" start="143" sha="aa42b7ec41"><script type="text/plain">        tp_size = get_tensor_model_parallel_world_size()
+<doc-code src="vllm/model_executor/models/llama.py" lines="143-162" caption="LlamaAttention.__init__(): the head counts per GPU, and the q and kv widths that split qkv." file="vllm/model_executor/models/llama.py" start="143" sha="6d779a4ff1"><script type="text/plain">        tp_size = get_tensor_model_parallel_world_size()
         self.total_num_heads = num_heads
         assert self.total_num_heads % tp_size == 0
         self.num_heads = self.total_num_heads // tp_size
