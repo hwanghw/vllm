@@ -1,0 +1,431 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="code-base" content="https://github.com/sgl-project/sglang/blob/bd2e0edd7747395cd614e9f96d967e03fd2a42e9/">
+<meta name="code-base-vllm" content="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/">
+<title>SGLang: The Router and the Frontend Language</title>
+<link rel="stylesheet" href="runtime/htmlplan.css">
+<link rel="stylesheet" href="runtime/htmldesign.css">
+<script src="runtime/htmlplan.js" defer></script>
+<script src="runtime/htmldesign.js" defer></script>
+<style>
+.nw td:first-child { white-space: nowrap; }
+.num td:not(:first-child), .num th:not(:first-child) { text-align: right; }
+.req td:nth-child(3) { white-space: nowrap; }
+.srv { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin: 10px 0; }
+.srv > div { border: 1px solid var(--line, #ccc); border-radius: 8px; padding: 10px 12px; }
+.srv b.h { display: block; margin-bottom: 4px; }
+@media (max-width: 700px) { /* phone: wide drawings and tables scroll in their own frame */
+main figure:has(> svg), .an-show { overflow-x: auto; }
+main figure > svg, .an-show svg:not(.nw) { min-width: 620px; }
+.fig-frame > svg.nw:is([width^="5"], [width^="6"], [width^="7"]) { min-width: 480px; }
+.fig-frame > svg.nw[width^="4"] { min-width: 400px; }
+figcaption, .an-show > p { position: sticky; left: 0; }
+main table:is(:has(th:nth-child(4)), :has(td:nth-child(3) code), .nw:has(th:nth-child(3))):not(.grid, .num) { display: block; overflow-x: auto; }
+main table:is(:has(th:nth-child(4)), :has(td:nth-child(3) code), .nw:has(th:nth-child(3))):not(.grid, .num) > tbody { display: table; width: 560px; }
+main table:has(th:nth-child(4)):not(.grid, .num) > tbody { width: 700px; }
+}
+</style>
+<body class="design">
+<header>
+  <p class="kicker">SGLang · page 12</p>
+  <h1>The Router and the Frontend Language</h1>
+  <p class="dek">Two parts outside the engine that both help the prefix cache: one sends a request to the server that already has its beginning, the other writes programs whose requests share a beginning.</p>
+  <p class="meta">SGLang <code>bd2e0edd77</code> (2026-12-25) · vLLM <code>2cff16864d</code> (2026-12-22) · <a href="README.html">all pages</a> · previous: <a href="11-hicache.html">11, HiCache</a> · next: <a href="14-lora-and-quantization.html">14, LoRA and quantization</a></p>
+</header>
+<main>
+
+<div class="overview">
+  <h4>In one screen</h4>
+  <p>With one server, the <span class="tip">prefix cache<template><h5>Prefix cache</h5><p>Keeps the KV of earlier prompts, so that a new prompt with the same start does not compute it again.</p><p class="tip-more"><a href="02-prefix-cache.html#match">More ›</a></p></template></span> is that server's own affair. With several, somebody must choose a server for each request. If the choice ignores the caches, a prompt often lands where its beginning is not stored, and is computed again. SGLang's <b>router</b> knows what each server has cached. Its <b>frontend language</b> works on the other side: a Python program that makes several model calls sends them so that they share their beginning.</p>
+  <ol>
+    <li><b>Three policies:</b> by load, by cached prefix, by session. The default looks only at load (<a href="#policies">§4</a>).</li>
+    <li><b>Cache-aware</b> sends a request to the server that has at least 1,024 of its tokens (<a href="#cache-aware">§5</a>).</li>
+    <li><b>Balanced mode</b> leaves that server only if it is much busier: 4 times and 1,024 tokens (<a href="#balance">§6</a>).</li>
+    <li><b>A dead server</b> is noticed when requests to it fail, not by asking it (<a href="#health">§9</a>).</li>
+    <li><b>The language</b> has <code>gen</code>, <code>select</code>, <code>fork</code> and <code>join</code>. Each becomes a normal HTTP request, or none (<a href="#language">§10</a>).</li>
+  </ol>
+  <doc-flow id="map" stack caption="Where the two parts sit. A box opens its section.">
+<script type="text/plain">
+legend: blue = decides where a request goes; green = computes and caches; muted = sends requests
+prog = your program / gen, select, fork [muted href=#language]
+  note: Several calls with one beginning.
+app = any other client / OpenAI API [muted href=#path]
+rt = sgl-router / one process [blue href=#path]
+  note: Turns text into ids, picks a server.
+idx = tree of hashes / in the router [blue href=#two-trees]
+  note: Which server has which prefix.
+s1 = server S1 / its own radix tree [green href=#cache-aware]
+s2 = server S2 / its own radix tree [green href=#cache-aware]
+| prog | app |
+| rt | idx |
+| s1 | s2 |
+prog -> rt : HTTP
+app -> rt : HTTP
+rt -> idx : who has it?
+rt -> s1 : request
+rt -> s2 : request
+s2 -> idx : stored, removed
+</script>
+  </doc-flow>
+</div>
+
+<div class="example" data-label="Before you read">
+  <p>You should know what the <a href="02-prefix-cache.html#match">prefix cache</a> of one server does. <a href="06-distributed.html#dp">Page 06</a> has the simple load balancing inside one server with <code>--dp-size</code>. The paper's version of both ideas is in <a href="../attention-tutorial/11-radixattention-explained.html#ra-why-programs">page 11 of the attention tutorial</a>.</p>
+</div>
+
+<h2 id="setup">What this page is based on</h2>
+<p class="lead">The language part was run. The router part was read, and its example worked out by a small script.</p>
+<ul>
+  <li><b>Router:</b> we did not install or start it. We wrote its cache-aware rule in Python, following the Rust code, and used that for the numbers of <a href="#cache-aware">§5</a> and <a href="#balance">§6</a>.</li>
+  <li><b>Requests A, B, C, D</b> are those of <a href="00-sglang-inference.html#example-steps">page 00</a>, but <b>1,000 times longer</b>: 12,000, 3,000, 9,000 and 10,000 tokens, and D shares its first 8,000 with A. At their normal size the router would ignore the shared 8 tokens.</li>
+  <li><b>Language:</b> one program against a real server with Qwen3-0.6B on an RTX 5070 Ti Laptop GPU. We recorded every HTTP request.</li>
+  <li><b>No speed numbers</b> of our own.</li>
+</ul>
+
+<h2 id="why">Why several servers need a router <span class="eli5-tag">ELI5</span></h2>
+<p class="lead">Each server has its own cache. A shared beginning helps only if the second request comes to the same server as the first.</p>
+<p>Take two servers and a system prompt of 8,000 tokens. The first request computes it on S1. If the second goes to S1, it starts from the cached 8,000. If it goes to S2, it computes them again, and both servers now spend memory on the same text. With 8 servers and random choice, the first follow-up misses the right one 7 times out of 8.</p>
+<p>But always following the cache is wrong too. If everybody has the same system prompt, everybody goes to S1, and S2 stands idle. So a router weighs two things: <b>work saved</b> and <b>time in the queue</b>.</p>
+<details class="eli5"><summary>Like choosing a hairdresser</summary>
+  <p>Your usual hairdresser knows your hair, so you explain nothing and it goes faster. But if ten people wait there and the shop next door is empty, you may be done sooner next door, although you must explain everything. The router makes this decision for each customer. "Four times as busy" is its rule for when to go next door.</p>
+  <p><b>Where the picture stops being true:</b> the hairdresser next door remembers you forever. A server forgets your prefix when it needs the memory.</p>
+</details>
+<p>SGLang's own documentation recommends the router over <code>--dp-size</code>, which it calls "not recommended for production use" (<code>docs/docs/advanced_features/dp_dpa_router_guide.mdx:167</code>).</p>
+
+<h2 id="path">One request through the router</h2>
+<p class="lead">The router speaks the OpenAI API and SGLang's own. It tokenizes the prompt itself, because it needs the token ids to look for cached prefixes.</p>
+<doc-anim id="router-seq" caption="Request D of our example, with the policy cache_aware.">
+<doc-seq>
+<script type="text/plain">
+participants: c "Client" r "sgl-router" s1 "Server S1" s2 "Server S2"
+s1 -> r : stored: A's pages
+s2 -> r : load report
+s1 -> r : load report
+c -> r : request D
+r -> r : text to token ids
+r -> r : look up the prefix
+r -> r : pick S1
+r -> s1 : request D
+s1 --> r : tokens
+r --> c : tokens
+</script>
+</doc-seq>
+<script type="text/plain">
+step Earlier, S1 computed A and put it into its cache. It publishes this: one event per cache page.
+  msg 1
+step Every server also reports its load: running and waiting requests, and tokens that still wait for prefill.
+  msg 2 3
+step D arrives with 10,000 tokens.
+  msg 4
+step The router applies the chat template and tokenizes.
+  msg 5
+step It hashes the ids page by page, like the servers do, and walks its tree. S1 has the first 8,000.
+  msg 6
+step The policy decides. S1 has enough of the prompt, so S1 gets it.
+  msg 7
+step S1 receives an ordinary request. It finds the 8,000 tokens in its own tree and computes 2,000.
+  msg 8
+step The answer streams back through the router.
+  msg 9 10
+</script>
+</doc-anim>
+<h3 id="start">Starting it</h3>
+<p>The servers must be told to publish. Without the first flag there is no cache information, without the second no load reports. Both are off by default (<code>srt/arg_groups/fields/observability.py:145</code>).</p>
+<pre><code># each server
+sglang serve --model-path meta-llama/Meta-Llama-3.1-8B-Instruct --port 8000 \
+  --kv-events-config '{"publisher":"zmq","endpoint":"tcp://*:5557","topic":"kv"}' \
+  --load-publish-endpoint auto
+# the router
+sgl-router --model-id meta-llama/Meta-Llama-3.1-8B-Instruct --port 30000 \
+  --worker-urls http://node1:8000 http://node2:8000 --policy cache_aware</code></pre>
+<p>The commands are from SGLang's <a href="https://docs.sglang.io/docs/advanced_features/dp_dpa_router_guide">router guide</a>. In Kubernetes the router can find the servers by label instead of by URL.</p>
+
+<h2 id="policies">The policies</h2>
+<p class="lead">Three on the default path. Older ones still exist behind a flag that will be removed.</p>
+<table class="nw">
+  <tr><th><code>--policy</code></th><th>Rule</th><th>Needs</th></tr>
+  <tr><td><code>power_of_two</code>, the default</td><td>Draw two servers at random, take the less loaded one (<code>sgl-router/src/policies_reorg/power_of_two.rs:37</code>).</td><td>load reports; without them, the router's own count of open requests</td></tr>
+  <tr><td><code>cache_aware</code></td><td>The server with the longest cached beginning, if that is long enough. Otherwise as above.</td><td>cache events and a tokenizer</td></tr>
+  <tr><td><code>session_aware</code></td><td>Requests with the same header <code>x-session-id</code> stay on one server, for as long as pauses are shorter than 10 minutes.</td><td>a client that sends the header</td></tr>
+</table>
+<p>"Less loaded" is a comparison in a fixed order. The first difference decides: the estimated time in the prefill queue, waiting tokens that are not cached, waiting requests, running requests, and last the router's own open requests (<code>sgl-router/src/state/load_monitor/engine_ranking.rs:15</code>).</p>
+<p>Why only two servers, and not the best of all? If several routers all read the same report, all of them would send their next request to the same "best" server. The comment in the older version of this policy gives this reason (<code>sgl-router/src/policies/power_of_two.rs:4</code>).</p>
+<div class="example" data-label="Two code paths, one default">
+  <p>The router has two implementations: <code>src/policies/</code>, the old one, and <code>src/policies_reorg/</code>. Since 5 December 2026 the second is the default (<a href="https://github.com/sgl-project/sglang/pull/55467">#55467</a>). <code>round_robin</code>, <code>random</code>, <code>sticky</code> and three more work only with <code>--chat-routing legacy</code>, and so do the "pressure guard" flags (<code>sgl-router/src/config/cli.rs:311</code>). This page is about the default path. Many texts on the web describe a third thing, <code>sgl-model-gateway</code>. It was deleted in November 2026 (<a href="https://github.com/sgl-project/sglang/pull/50732">#50732</a>).</p>
+</div>
+<h3 id="admission">Limits per server</h3>
+<p>You can set caps, such as <code>--max-waiting-requests 16</code> or <code>--max-kv-usage 0.9</code>. A server at its cap is skipped, whatever it has in its cache. If all are at their caps, the client gets the error 503. No cap is set by default, and a value the router does not know never blocks a server (<code>sgl-router/src/policies_reorg/admission.rs:85</code>).</p>
+
+<h2 id="cache-aware">Cache-aware, step by step</h2>
+<p class="lead">Two servers and four requests. Nothing is waiting anywhere, and all numbers are the defaults.</p>
+<doc-anim id="route" caption="Worked out by our script, which follows the router's code. When two servers are equal the router decides by chance; we chose S1 both times.">
+  <div data-step="A arrives, 12,000 tokens. Nobody has any of it. Both servers are idle, so chance decides: S1.">
+    <div class="srv"><div><b class="h">S1 · 1 running</b>A 12,000 to compute</div><div><b class="h">S2 · 0 running</b>empty</div></div>
+    <p class="frame-note">Longest match: S1 0, S2 0. The policy falls back to load.</p>
+  </div>
+  <div data-step="B arrives, 3,000 tokens. No match. S1 runs one request and S2 none, so B goes to S2.">
+    <div class="srv"><div><b class="h">S1 · 1 running</b>A</div><div><b class="h">S2 · 1 running</b>B 3,000 to compute</div></div>
+    <p class="frame-note">Longest match: S1 0, S2 0. By load: 1 against 0.</p>
+  </div>
+  <div data-step="C arrives, 9,000 tokens. No match, and one request runs on each. Chance again: S1.">
+    <div class="srv"><div><b class="h">S1 · 2 running</b>A, C 9,000 to compute</div><div><b class="h">S2 · 1 running</b>B</div></div>
+    <p class="frame-note">Longest match: S1 0, S2 0. By load: 1 against 1.</p>
+  </div>
+  <div data-step="D arrives, 10,000 tokens. S1 has reported A's pages, so the router finds 8,000 of D's tokens there. 8,000 is more than 1,024: S1 is chosen, although it is the busier one.">
+    <div class="srv"><div><b class="h">S1 · 3 running</b>A, C, <b>D 2,000 to compute</b></div><div><b class="h">S2 · 1 running</b>B</div></div>
+    <p class="frame-note">Longest match: S1 8,000, S2 0. By load alone D would go to S2 and compute 10,000 tokens.</p>
+  </div>
+</doc-anim>
+<p>So the default mode, <code>prefer</code>, never asks how busy the owner of the prefix is. Only a cap can turn a request away from it. The code is short:</p>
+<doc-code src="sgl-router/src/policies_reorg/cache_aware.rs" lines="325-336" hl="325,327,332" caption="CacheAwarePolicy::pick(), with D's values.">
+  <doc-pin line="325" tone="info" title="Who has enough of it">For D: [S1, 2,000 tokens not cached]. Sorted by the fewest tokens left to compute, then by load.</doc-pin>
+  <doc-pin line="327" tone="info" title="Who is under its caps">No caps are set, so S1 stays.</doc-pin>
+  <doc-pin line="332" tone="info" title="Prefer mode">The first of the list is the answer. Only balanced mode reads on.</doc-pin>
+</doc-code>
+<p>"Enough" is at least 1,024 matched tokens, <code>--cache-affinity-min-matched-tokens</code>. A minimum share of the prompt can be added and is not set (<code>sgl-router/src/config/types.rs:829</code>).</p>
+<details class="quiz"><summary>What happens to the original small D, with 10 tokens of which 8 are cached on S1?</summary><p>8 is less than 1,024, so this is not a hit. D goes to the less loaded server. The rule makes sense: computing 8 tokens again costs nearly nothing.</p></details>
+
+<h3 id="burst">A burst with a new prefix</h3>
+<p>The router learns of a prefix only after a server has computed and reported it. If 20 requests with the same new beginning arrive at once, it sees no owner for any of them, and spreads them by load. Each server then computes the same beginning. For this case there is <code>--cache-pending-prefix-ttl-ms</code>: the router remembers for a short time where it has sent a prefix, before any report comes. It is off by default (<code>sgl-router/REFERENCE.md:110</code>).</p>
+
+<h2 id="balance">Load against cache hits</h2>
+<p class="lead">With <code>--affinity-mode balanced</code> the router compares the owner of the prefix with one other server. It changes only for a clear reason.</p>
+<doc-code src="sgl-router/src/policies_reorg/affinity.rs" lines="54-68" hl="60,64,67" caption="prefer_alternative(): true means: leave the server that has the prefix.">
+  <doc-pin line="60" tone="info" title="Load, if it took this request">Tokens that wait there, plus the tokens of this request that it would have to compute. For D: S1 waiting + 2,000, S2 waiting + 10,000.</doc-pin>
+  <doc-pin line="64" tone="info" title="No report, no change">If either load is unknown, the request stays with the prefix.</doc-pin>
+  <doc-pin line="67" tone="info" title="Two conditions">The gap must be over 1,024 tokens, <b>and</b> the owner must have over 4 times the load.</doc-pin>
+</doc-code>
+<p>D again, with S2 free and more and more tokens waiting on S1:</p>
+<table class="num">
+  <tr><th>Waiting on S1</th><th>S1 with D</th><th>S2 with D</th><th>4 × S2</th><th>D goes to</th></tr>
+  <tr><td>0</td><td>2,000</td><td>10,000</td><td>40,000</td><td>S1</td></tr>
+  <tr><td>18,001</td><td>20,001</td><td>10,000</td><td>40,000</td><td>S1</td></tr>
+  <tr><td>38,000</td><td>40,000</td><td>10,000</td><td>40,000</td><td>S1</td></tr>
+  <tr><td>38,001</td><td>40,001</td><td>10,000</td><td>40,000</td><td>S2</td></tr>
+</table>
+<div class="why"><ul>
+  <li><b>Why 4.</b> The factor was 2 until <a href="https://github.com/sgl-project/sglang/pull/59195">#59195</a> (18 December 2026). The PR explains that the other server's load always includes the whole prompt, and that the other server is already the lighter of two. With a factor of 2, ordinary ups and downs were enough to move a request. Each move means one full prefill more, which makes the queues longer, which causes more moves.</li>
+  <li><b>The old value is still in one document.</b> <code>sgl-router/ARCHITECTURE.md:96</code> says "factor 2". The code says 4 (<code>sgl-router/src/config/types.rs:795</code>), and so does the README. With 2, D would move at 18,001 waiting tokens.</li>
+  <li><b>Other measure.</b> <code>--affinity-balanced-by running-requests</code> counts running requests instead. The gap is then 4 requests.</li>
+</ul></div>
+<details class="quiz"><summary>Is the threshold the same for a prompt of 1,000 tokens?</summary><p>No, it grows with the prompt. The other server must compute the whole prompt, so its side is at least 1,000, and 4 times that is 4,000. A short request moves early, and a long one late. That fits the cost of a wrong move.</p></details>
+
+<h2 id="two-trees">Two trees: the router's and the server's</h2>
+<p class="lead">Both are radix trees over the same prompts. The server's tree owns memory. The router's tree is only a map of who has what.</p>
+<table>
+  <tr><th></th><th><a href="02-prefix-cache.html#core">The server's tree</a></th><th>The router's tree</th></tr>
+  <tr><td>A node is</td><td>a run of tokens of any length</td><td>one cache page, as a hash of 64 bits (<code>sgl-router/src/state/kv_events/tree.rs:3</code>)</td></tr>
+  <tr><td>It holds</td><td><span class="tip">slots<template><h5>Slot</h5><p>The place in the KV pool for one token's key and value, in every layer.</p><p class="tip-more"><a href="00-sglang-inference.html#step-2-tensors">More ›</a></p></template></span> with KV, and <span class="tip">locks<template><h5>Lock</h5><p>A claim on cached KV: while a request uses it, it cannot be evicted.</p><p class="tip-more"><a href="02-prefix-cache.html#locks">More ›</a></p></template></span></td><td>the names of the servers that have this page, and at which level: GPU or host</td></tr>
+  <tr><td>It changes when</td><td>a request is inserted, or memory is needed</td><td>a server reports "stored", "removed" or "all cleared"</td></tr>
+  <tr><td>Step size</td><td><a href="02-prefix-cache.html#page-size">page size</a>, 1 token on most GPUs</td><td>the same; the router asks the servers for it</td></tr>
+  <tr><td>If it is wrong</td><td>it must not be</td><td>a request goes to a worse server and is still answered correctly</td></tr>
+</table>
+<p>The hash of a page includes the hash of the page before it, as in vLLM's cache. So equal hashes mean an equal beginning, and the router never needs the token ids of old prompts. Server and router must hash in exactly the same way (<code>sgl-router/src/state/kv_events/hash.rs:1</code>).</p>
+<ul>
+  <li><b>A page that moved to <a href="11-hicache.html">host memory</a></b> still counts as owned: loading it back is cheaper than computing it. The tree notes the level, but at this commit no policy uses the difference (<code>sgl-router/src/state/kv_events/tree.rs:101</code>).</li>
+  <li><b>Several routers</b> each build their own tree from the same events. There is also a separate program, the KV indexer, that keeps one tree for all. Its first PR calls it experimental (<a href="https://github.com/sgl-project/sglang/pull/33370">#33370</a>).</li>
+  <li><b>It used to work without events.</b> The first cache-aware router, of December 2024, guessed from the requests it had sent. That is the design in <a href="../attention-tutorial/11-radixattention-explained.html#ra-dist">most descriptions</a>, and vLLM's router still has it (<a href="#vs-differs">§12</a>).</li>
+</ul>
+
+<h2 id="pd">Prefill and decode on separate servers</h2>
+<p class="lead">The router then makes two choices per request, one in each group.</p>
+<p>The prefill group uses <code>--policy</code>. That is where a cached prefix saves work. The decode group uses <code>power_of_two</code>, ranked by waiting and running requests and then by the fill level of the cache. <code>cache_aware</code> is refused there (<code>sgl-router/src/policies_reorg/cache_aware.rs:302</code>). The request then goes to both servers with a shared number, the room. <a href="06a-pd-disaggregation.html#request">Page 06a</a> follows it from there.</p>
+
+<h2 id="health">Failures</h2>
+<p class="lead">Two mechanisms: try another server, and stop using one that keeps failing.</p>
+<table>
+  <tr><th></th><th>Retry</th><th>Circuit breaker</th></tr>
+  <tr><td>Protects</td><td>one request</td><td>all later requests</td></tr>
+  <tr><td>Starts at</td><td>a connection error, a timeout, status 429 or 5xx, <b>before</b> anything was sent to the client</td><td>3 failures in a row of one server; statuses 429, 500 and 503 do not count</td></tr>
+  <tr><td>Does</td><td>waits 25 to 50 ms, then sends the request to another server</td><td>takes the server out; after 30 s lets one request try</td></tr>
+  <tr><td>Default</td><td>2 attempts in all (<code>sgl-router/src/config/types.rs:103</code>)</td><td>on (<code>sgl-router/src/health/circuit_breaker.rs:32</code>)</td></tr>
+</table>
+<ul>
+  <li><b>No health check runs in the background</b> for servers given by URL. The reference says that the breaker "is the only thing that takes a dead or hung worker out of routing" (<code>sgl-router/REFERENCE.md:325</code>). So the first few requests to a dead server pay for the discovery.</li>
+  <li><b>Once the answer has begun</b> there is no retry. The client sees a broken stream.</li>
+  <li><b>If all breakers are open,</b> the router closes them all and tries anyway: a request that may fail is better than one that surely fails (<code>sgl-router/src/workers/registry.rs:179</code>).</li>
+  <li><b>Time to the first token counts.</b> A server sends its headers with the first token, so <code>--request-timeout-secs</code>, 300 by default, also limits the wait in the queue.</li>
+</ul>
+
+<h2 id="language">The frontend language</h2>
+<p class="lead">A set of Python functions for programs that call the model several times. It runs in your process, not in the server, and knows nothing about tokens.</p>
+<p>A program gets a state <code>s</code>, which is a growing text. <code>s += "..."</code> adds to it, and a call such as <code>gen</code> sends the whole text to the server and adds the answer.</p>
+<pre><code>@sgl.function
+def travel_note(s, city):
+    s += "You write short travel notes. Use a few plain words and no lists.\n"
+    s += "City: " + city + "\nContinent:"
+    s += sgl.select("continent", [" Europe", " Asia"])
+    s += "\n"
+    f = s.fork(2)
+    f[0] += "Food to try:" + sgl.gen("tip", max_tokens=8, stop="\n")
+    f[1] += "Place to see:" + sgl.gen("tip", max_tokens=8, stop="\n")
+    f.join()
+    s += "Eat" + s["tip"][0] + ", then see" + s["tip"][1] + ".\nBest month:"
+    s += sgl.gen("month", max_tokens=4, stop="\n")
+
+travel_note.run(city="Paris", temperature=0)</code></pre>
+<table class="nw">
+  <tr><th>Call</th><th>What it does</th></tr>
+  <tr><td><code>gen</code></td><td>Lets the model write. The answer is stored under the name you give.</td></tr>
+  <tr><td><code>select</code></td><td>Lets the model choose one of your texts. Nothing is generated: the server returns how likely each text is.</td></tr>
+  <tr><td><code>fork(n)</code></td><td>Makes n copies of the text so far. Each goes on in its own thread, so their requests run at the same time.</td></tr>
+  <tr><td><code>join</code></td><td>Waits for the copies and collects their variables. <code>s["tip"]</code> is then a list of two.</td></tr>
+</table>
+<h3 id="requests">What the server sees</h3>
+<p>The program above sent five HTTP requests to <code>/generate</code>. Recorded, with an empty cache at the start:</p>
+<table class="req">
+  <tr><th>#</th><th>From</th><th>Text ends with</th><th>Prompt</th><th>Cached</th><th>Result</th></tr>
+  <tr><td>1</td><td><code>select</code>, first part</td><td><code>Continent:</code></td><td>22</td><td>0</td><td>nothing; at most 0 new tokens</td></tr>
+  <tr><td>2</td><td><code>select</code>, second part: two texts in one request</td><td><code>Continent: Europe</code><br><code>Continent: Asia</code></td><td>23<br>23</td><td>20<br>20</td><td>−0.058<br>−5.183<br>(log-probabilities)</td></tr>
+  <tr><td>3</td><td><code>gen</code> in copy 0</td><td><code>Food to try:</code></td><td>28</td><td>23</td><td><code> French cuisine</code></td></tr>
+  <tr><td>4</td><td><code>gen</code> in copy 1, same moment</td><td><code>Place to see:</code></td><td>28</td><td>23</td><td><code> Eiffel Tower</code></td></tr>
+  <tr><td>5</td><td>the last <code>gen</code></td><td><code>Best month:</code></td><td>38</td><td>24</td><td><code> April to May</code></td></tr>
+</table>
+<p>Each request carries the <b>whole</b> text again. That would be 162 prompt tokens. 110 of them came from the cache and 52 were computed. The language needs no memory of its own on the server: the prefix cache does the work.</p>
+<p><code>join</code> sent nothing. Why did request 5 find 24 and not 28? It goes on from the text before the fork, plus a line that the program itself wrote. The copies' own text is not part of it.</p>
+<h3 id="select">Inside <code>select</code></h3>
+<doc-code src="python/sglang/lang/backend/runtime_endpoint.py" lines="258-275" hl="259,262,266" caption="RuntimeEndpoint.select(): requests 1 and 2 of the table.">
+  <doc-pin line="259" tone="info" title="Request 1: only fill the cache">Zero new tokens. The 22 tokens are computed once, before both choices need them.</doc-pin>
+  <doc-pin line="262" tone="info" title="Start two tokens early">22 − 2 = 20. Text and tokens may not end at the same place. This is also why only 20 tokens were cached: for tokens whose probability is wanted, the model must run.</doc-pin>
+  <doc-pin line="266" tone="info" title="Request 2: all choices at once">[" … Europe", " … Asia"]: the full text, once per choice.</doc-pin>
+</doc-code>
+<p>By default the choice with the highest average log-probability per token wins (<code>python/sglang/lang/choices.py:42</code>). Other methods can be set with <code>choices_method</code>. The answer is always one of your texts, without any <a href="08-sampling-and-constrained-decoding.html#mask">grammar</a>.</p>
+<h3 id="fork">Inside <code>fork</code>: a request that is usually missing</h3>
+<p>The idea is the same as in <code>select</code>: before the copies start, one extra request puts the common text into the cache. The paper calls this a <a href="../attention-tutorial/11-radixattention-explained.html#ra-e2e-seq">hint</a>. In our run the request did not come.</p>
+<doc-code src="python/sglang/lang/interpreter.py" lines="372-375" hl="372,373,375" caption="StreamExecutor.fork(): the order of these lines matters.">
+  <doc-pin line="372" tone="warn" title="Is there any text yet?">A background thread adds the text. Usually it has not run yet, so the text is still empty here, and the test says no.</doc-pin>
+  <doc-pin line="373" tone="info" title="The extra request">Skipped.</doc-pin>
+  <doc-pin line="375" tone="info" title="Now it waits for the thread">After the test.</doc-pin>
+</doc-code>
+<p>We counted with a stand-in for the server: a program that adds text and forks at once sent the extra request in 0 of 200 runs. With <code>s.sync()</code> before the fork, in 200 of 200. On the server, for a program with only the fork, three times each with the same result:</p>
+<table class="num">
+  <tr><th></th><th>Extra request</th><th>Copy 0: prompt / cached</th><th>Copy 1: prompt / cached</th><th>Tokens computed</th></tr>
+  <tr><td>As written</td><td>none</td><td>23 / 0</td><td>23 / 0</td><td>46</td></tr>
+  <tr><td>With <code>s.sync()</code> before</td><td>19 tokens</td><td>23 / 19</td><td>23 / 19</td><td>27</td></tr>
+</table>
+<p>Two requests that start together cannot use each other's work, because SGLang shares a prefix only <a href="02-prefix-cache.html#vs-differs">after it was computed</a>. With 19 tokens this does not matter. With a common text of 10,000 tokens, write <code>s.sync()</code> before the fork. In the big program above it made no difference, because <code>select</code> had already filled the cache. The test on line 372 came with <a href="https://github.com/sgl-project/sglang/pull/2835">#2835</a>, which fixed a crash for forks without text. We found no text that mentions this side effect.</p>
+<h3 id="batch">Many inputs at once</h3>
+<p><code>run_batch</code> runs the program for a list of inputs, in threads. Before it starts, it finds the text that comes before the first argument and sends it once, if it is longer than 64 characters (<code>python/sglang/lang/interpreter.py:243</code>). With Paris and Tokyo and the fork-only program:</p>
+<table class="num">
+  <tr><th></th><th>Requests</th><th>Prompt tokens of the 4 copies</th><th>Cached</th></tr>
+  <tr><td>Default</td><td>1 + 4</td><td>4 × 23</td><td>4 × 17</td></tr>
+  <tr><td>First step switched off</td><td>4</td><td>4 × 23</td><td>0</td></tr>
+</table>
+<h3 id="with-router">Together with the router</h3>
+<p>All requests of one program share a beginning, so with several servers they should go to the same one. The language sends no session header, so <code>session_aware</code> cannot help. <code>cache_aware</code> can, once the common text has 1,024 tokens and the server has reported it.</p>
+
+<h2 id="today">How much is the language used today?</h2>
+<p class="lead">It works, is documented and tested a little. The repository shows that work goes elsewhere.</p>
+<table>
+  <tr><th>What we counted at this commit</th><th>Result</th></tr>
+  <tr><td>Commits that touched <code>python/sglang/lang</code> in the last 12 months</td><td>25; most are renames and clean-ups across the repository. The additions are a backend for a hosted service (<a href="https://github.com/sgl-project/sglang/pull/20475">#20475</a>) and chat templates for new Gemma models.</td></tr>
+  <tr><td>The same for the server, <code>python/sglang/srt</code></td><td>9,900</td></tr>
+  <tr><td>Size</td><td>4,665 lines of Python</td></tr>
+  <tr><td>README</td><td>does not mention it</td></tr>
+  <tr><td>Documentation</td><td>two pages under "References": <a href="https://docs.sglang.io/docs/references/frontend/frontend_tutorial">a tutorial</a> and the methods for choices</td></tr>
+  <tr><td>Automatic tests</td><td>one file, <code>test/registered/unit/lang/test_frontend.py</code>, with a stub in place of a server. Six more are in <code>test/manual</code>.</td></tr>
+</table>
+<p>No text in the repository says that it is deprecated, and none says that it has a future. For plain offline work the code itself points to another class: "You should use the Engine class if you want to do normal offline processing without the frontend language" (<code>python/sglang/lang/backend/runtime_endpoint.py:364</code>). It also works with other services: there are backends for OpenAI, Anthropic, Vertex AI and LiteLLM.</p>
+
+<h2 id="sglang-vs-vllm">SGLang vs vLLM</h2>
+<p class="lead">vLLM's own repository has neither part. A router exists as a separate project of the vLLM organization, and it began as a copy of SGLang's. For the language we found no counterpart.</p>
+<h3 id="vs-example">The same example, side by side</h3>
+<p>Requests A to D on two servers. The right column is <a href="https://github.com/vllm-project/router">vLLM Router</a> with its default policy, read on GitHub at commit <code>e74ed540f1</code> of 25 December 2026; not run.</p>
+<table>
+  <tr><th></th><th>sgl-router, <code>cache_aware</code></th><th>vLLM Router, <code>cache_aware</code></th></tr>
+  <tr><td>How it knows that S1 has A</td><td>S1 reported it</td><td>it remembers that it sent A there</td></tr>
+  <tr><td>D's match</td><td>8,000 tokens; at least 1,024 needed</td><td>80% of the prompt; more than 30% needed</td></tr>
+  <tr><td>D goes to</td><td>S1</td><td>S1, unless the load is unbalanced: over 64 requests more <i>and</i> over 1.5 times as many</td></tr>
+  <tr><td>S1 has since thrown A away</td><td>S1 reported that too; D goes by load</td><td>D goes to S1 and computes everything</td></tr>
+</table>
+<h3 id="vs-same">What is the same</h3>
+<ul>
+  <li>One process in Rust in front of ordinary servers, with the OpenAI API on both sides.</li>
+  <li>Policies by load, by prefix and by session; retries and circuit breakers; prefill and decode groups; Kubernetes discovery.</li>
+  <li>Both engines can publish cache events; both have the flag <code>--kv-events-config</code>, and it is off in both (<code>vllm/config/kv_events.py:65</code>).</li>
+  <li>Both engines have a simple load balancer inside, for several copies in one server, and neither of these looks at the caches: <a href="06-distributed.html#dp">page 06</a> and <code>vllm/v1/engine/core_client.py:1912</code>.</li>
+</ul>
+<h3 id="vs-differs">What differs, and why</h3>
+<table>
+  <tr><th></th><th>SGLang</th><th>vLLM</th><th>What it means</th></tr>
+  <tr><td>Where the router is</td><td>In the same repository, <code>sgl-router/</code></td><td>In other repositories: <a href="https://github.com/vllm-project/router">vllm-project/router</a> and, for Kubernetes, <a href="https://github.com/vllm-project/production-stack">production-stack</a>. vLLM's own tree has example proxies (<a href="https://github.com/vllm-project/vllm/tree/2cff16864dabd1e839f7a363e492ac28a5feebb7/examples/disaggregated/disaggregated_serving">examples/disaggregated</a>).</td><td>SGLang's router and engine change together. For vLLM, check which versions fit.</td></tr>
+  <tr><td>Origin</td><td>Written anew in 2026; the older gateway was deleted</td><td>"A fork of SGLang Model Gateway", says its README, announced on <a href="https://vllm.ai/blog/2025-12-13-vllm-router-release">13 December 2025</a></td><td>vLLM's <code>cache_aware</code> keeps the older idea: a tree of what was sent.</td></tr>
+  <tr><td>Cached prefixes from events</td><td><code>cache_aware</code></td><td>a policy of its own, <code>kv_aware</code></td><td>Compare <code>cache_aware</code> here with <code>kv_aware</code> there.</td></tr>
+  <tr><td>Default policy</td><td><code>power_of_two</code>: load only</td><td><code>cache_aware</code></td><td>With SGLang you must ask for cache awareness, and switch on the events.</td></tr>
+  <tr><td>When load wins</td><td>In default mode only by a cap; in balanced mode by waiting tokens</td><td>By number of requests (<code>cache_aware</code>)</td><td>Tokens describe long and short prompts better. A count needs no reports.</td></tr>
+  <tr><td>Programs of many calls</td><td>the frontend language</td><td>we found nothing like it in the tree; you use the API or <code>LLM.generate()</code> (<code>vllm/entrypoints/llm.py:465</code>)</td><td>The gain comes from sending the whole text again and from the prefix cache. Ordinary Python code gets it with either engine.</td></tr>
+</table>
+<h3 id="vs-flags">Flags and defaults</h3>
+<table>
+  <tr><th>Purpose</th><th>sgl-router</th><th>vLLM Router (25 December 2026)</th></tr>
+  <tr><td>Policy</td><td><code>--policy power_of_two</code> (<code>sgl-router/src/config/cli.rs:321</code>)</td><td><code>--policy cache_aware</code></td></tr>
+  <tr><td>What counts as a hit</td><td><code>--cache-affinity-min-matched-tokens 1024</code></td><td><code>--cache-threshold 0.3</code>, a share</td></tr>
+  <tr><td>When to leave the cache</td><td><code>--affinity-mode prefer</code>: never. In <code>balanced</code>: <code>--affinity-load-factor 4</code>, <code>--affinity-load-gap 1024</code></td><td><code>--balance-rel-threshold 1.5</code>, <code>--balance-abs-threshold 64</code></td></tr>
+  <tr><td>Circuit breaker</td><td><code>--cb-threshold 3</code>, <code>--cb-cool-down-secs 30</code></td><td><code>--cb-failure-threshold</code> and <code>--cb-timeout-duration-secs</code></td></tr>
+  <tr><td>Server: publish cache events</td><td><code>--kv-events-config</code>: none</td><td><code>--kv-events-config</code>: <code>enable_kv_cache_events</code> is false</td></tr>
+  <tr><td>Server: publish load</td><td><code>--load-publish-endpoint</code>: off</td><td>not compared</td></tr>
+</table>
+<p>In the documentation of vLLM Router the example for <code>cache_aware</code> uses 0.5, 32 and 1.1. The defaults above are from its <code>main.rs</code>.</p>
+<h3 id="vs-when">When it matters</h3>
+<ul>
+  <li><b>One server.</b> You need no router with either engine.</li>
+  <li><b>Several servers, long shared prompts or chats.</b> Use a cache-aware policy with either engine. With SGLang set three things: the policy and the two server flags.</li>
+  <li><b>Several servers, unrelated prompts.</b> The default by load is enough.</li>
+  <li><b>One prompt that everybody shares.</b> Watch the queues. In SGLang use <code>balanced</code> mode or a cap, or the owner of the prefix gets everything.</li>
+  <li><b>Agent programs.</b> You do not need the language. Keep the common part of the prompt first and unchanged, and send it once before you start calls in parallel.</li>
+</ul>
+
+<h2 id="pitfalls">Easy to get wrong</h2>
+<p class="lead">Most of these fail silently: everything works, only slower.</p>
+<ul>
+  <li><b><code>cache_aware</code> without <code>--kv-events-config</code>.</b> The router's tree stays empty, and every request goes by load.</li>
+  <li><b><code>balanced</code> without <code>--load-publish-endpoint</code>.</b> The loads are unknown, so the router never leaves the owner of the prefix.</li>
+  <li><b>Testing with short prompts.</b> Below 1,024 shared tokens there is no hit. Lower <code>--cache-affinity-min-matched-tokens</code> for a test.</li>
+  <li><b>Servers with different page sizes.</b> The first one to report sets the size for all; the others do not match (<code>sgl-router/src/state/kv_events/block_size_oracle.rs:12</code>).</li>
+  <li><b>Reading the wrong folder.</b> <code>src/policies/</code> is the old path.</li>
+  <li><b><code>fork</code> right after adding text</b> does not fill the cache first. Call <code>s.sync()</code>.</li>
+  <li><b><code>gen</code> with <code>choices=</code></b> is a <code>select</code>. It writes nothing, and a temperature above 0 is refused.</li>
+  <li><b>Old numbers.</b> The router guide still prints "+92%" throughput. It is from the <a href="https://lmsys.org/blog/2024-12-04-sglang-v0-4/">SGLang v0.4 post</a> of December 2024 (SGLang's own team; 8 A100 80GB, Llama-3.1-8B), and was measured with a router that no longer exists.</li>
+</ul>
+
+<h2 id="glossary">Glossary</h2>
+<p class="lead">The words of this page, in the sense used here.</p>
+<dl class="glossary">
+  <dt>admission limit, cap</dt><dd>A value at which the router stops sending requests to a server.</dd>
+  <dt>affinity</dt><dd>A reason to prefer one server: it has the prefix, or the session.</dd>
+  <dt>circuit breaker</dt><dd>A switch per server that opens after several failures and keeps requests away for a while.</dd>
+  <dt>fork, join</dt><dd>To copy a program's text into several branches, and to collect their results.</dd>
+  <dt>KV event</dt><dd>A message from a server: this cache page was stored, or removed.</dd>
+  <dt>KV indexer</dt><dd>An optional separate program that keeps the map of prefixes for several routers.</dd>
+  <dt>owner</dt><dd>A server that has the beginning of a prompt in its cache.</dd>
+  <dt>power of two choices</dt><dd>Draw two at random, take the better one.</dd>
+  <dt>select</dt><dd>To let the model choose among given texts by their probability.</dd>
+  <dt>uncached tokens</dt><dd>The part of a prompt that a server would still have to compute.</dd>
+</dl>
+
+<h2 id="read-path">Read the code</h2>
+<p class="lead">Router first, then the language.</p>
+<ol class="read-path">
+  <li><code>sgl-router/ARCHITECTURE.md:33</code>: the life of a request, in words. Mind the old factor.</li>
+  <li><code>sgl-router/src/policies_reorg/cache_aware.rs:293</code>: <code>pick()</code>.</li>
+  <li><code>sgl-router/src/policies_reorg/affinity.rs:44</code>: when to leave the owner.</li>
+  <li><code>sgl-router/src/config/types.rs:786</code>: all defaults in one place; some are for the old path.</li>
+  <li><code>sgl-router/src/state/kv_events/tree.rs:1</code>: the map of prefixes, with a long and good comment.</li>
+  <li><code>srt/mem_cache/events.py:489</code>: where a server makes a "stored" event.</li>
+  <li><code>python/sglang/lang/interpreter.py:271</code>: <code>StreamExecutor</code>, the thread behind a state.</li>
+  <li><code>python/sglang/lang/backend/runtime_endpoint.py:160</code>: how calls become HTTP requests.</li>
+</ol>
+
+<h2 id="references">References</h2>
+<p class="lead">The code at the two commits above wins where a text disagrees. The vLLM router projects were read on 25 December 2026.</p>
+<ul>
+  <li>SGLang: <a href="https://github.com/sgl-project/sglang/blob/bd2e0edd7747395cd614e9f96d967e03fd2a42e9/sgl-router/README.md">router README</a>, <a href="https://docs.sglang.io/docs/advanced_features/dp_dpa_router_guide">router guide</a>, <a href="https://docs.sglang.io/docs/references/frontend/frontend_tutorial">frontend tutorial</a>.</li>
+  <li>vLLM Router: <a href="https://github.com/vllm-project/router">repository</a> (release v0.1.18.1 of 15 December 2026), <a href="https://github.com/vllm-project/router/blob/e74ed540f1/docs/load_balancing/README.md">its policies</a>, <a href="https://vllm.ai/blog/2025-12-13-vllm-router-release">announcement</a>.</li>
+  <li><a href="https://github.com/vllm-project/production-stack">vLLM production-stack</a> (chart 0.1.14 of 7 November 2026): Helm charts for Kubernetes with a router in Python. vLLM's documentation <a href="https://docs.vllm.ai/en/latest/deployment/integrations/production-stack.html">introduces it</a>.</li>
+  <li>codedocs: <a href="../attention-tutorial/11-radixattention-explained.html">the paper behind the cache and the language</a>.</li>
+  <li>Pull requests in <code>sgl-project/sglang</code>: <a href="https://github.com/sgl-project/sglang/pull/33370">#33370</a> (KV indexer), <a href="https://github.com/sgl-project/sglang/pull/45414">#45414</a> (router leaves "experimental"), <a href="https://github.com/sgl-project/sglang/pull/50732">#50732</a> (gateway deleted), <a href="https://github.com/sgl-project/sglang/pull/55467">#55467</a> (new default path), <a href="https://github.com/sgl-project/sglang/pull/59195">#59195</a> (factor 4), <a href="https://github.com/sgl-project/sglang/pull/2835">#2835</a> (fork).</li>
+</ul>
+</main>
+</body>
+</html>

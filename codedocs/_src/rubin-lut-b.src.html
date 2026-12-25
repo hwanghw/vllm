@@ -1,0 +1,461 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="code-base" content="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/">
+<title>The LUT-B MoE GEMM on Rubin</title>
+<link rel="stylesheet" href="/home/wangh/.claude/skills/html-design/runtime/htmlplan.css">
+<link rel="stylesheet" href="/home/wangh/.claude/skills/html-design/runtime/htmldesign.css">
+<script src="/home/wangh/.claude/skills/html-design/runtime/htmlplan.js" defer></script>
+<script src="/home/wangh/.claude/skills/html-design/runtime/htmldesign.js" defer></script>
+<style>
+/* page-local styles, prefix rb- (Rubin series) */
+.pt-series { font: 13px/1.5 var(--mono); margin: 10px 0 0; padding: 6px 10px; border-left: 3px solid var(--accent); }
+.pt-series b { color: var(--accent); }
+.rb-first { border: 2px solid var(--accent); background: var(--accent-soft); border-radius: var(--r-sm); padding: 10px 14px; margin: 14px 0 18px; font-size: 15px; }
+.rb-fig { margin: 12px 0 18px; overflow-x: auto; }
+.rb-svg { width: 100%; min-width: 600px; height: auto; display: block; }
+.rb-svg text { font: 13px var(--sans); fill: var(--ink-2); }
+.rb-svg .h { font-weight: 600; fill: var(--ink); }
+.rb-svg .m { font: 12px var(--mono); fill: var(--ink); }
+.rb-svg .xs { font: 11px var(--mono); fill: var(--ink-3); }
+.rb-svg .c { text-anchor: middle; }
+.rb-svg .ln { stroke: var(--ink-3); fill: none; }
+.rb-svg .box { fill: var(--sunk); stroke: var(--line); }
+.rb-svg .pa { fill: var(--blue-soft); stroke: var(--blue); }
+.rb-svg .pb { fill: var(--amber-soft); stroke: var(--amber); }
+.rb-svg .pc { fill: var(--green-soft); stroke: var(--green); }
+.rb-svg .pd { fill: var(--purple-soft); stroke: var(--purple); }
+.rb-svg .px { fill: var(--sunk); stroke: var(--ink-3); stroke-dasharray: 4 3; }
+.rb-svg .cut { stroke: var(--red); stroke-width: 2; stroke-dasharray: 6 4; fill: none; }
+table.rb-t { font-size: 14px; }
+table.rb-t td.n { font-family: var(--mono); text-align: right; white-space: nowrap; }
+table.rb-t td.c { white-space: nowrap; }
+.rb-gw { overflow-x: auto; }
+.rb-wr { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 6px 0 14px; }
+.rb-wr > div { border-radius: var(--r-sm); padding: 6px 10px; font-size: 14px; }
+.rb-wr > .w { background: var(--red-soft); border: 1px solid var(--red); }
+.rb-wr > .r { background: var(--green-soft); border: 1px solid var(--green); }
+.rb-wr b.k { display: block; font-size: 12px; text-transform: uppercase; letter-spacing: .04em; }
+@media (max-width: 640px) { .rb-wr { grid-template-columns: 1fr; } }
+.rb-calc { font: 13px/1.6 var(--mono); color: var(--ink-2); background: var(--sunk); border-radius: 6px; padding: 8px 12px; margin: 8px 0; white-space: pre-wrap; }
+.rb-src { font-size: .92em; white-space: nowrap; }
+</style>
+
+<body class="design">
+<header>
+  <p class="kicker">Rubin (SM107) series · page 3 of 3</p>
+  <h1>The LUT-B MoE GEMM, Line by Line</h1>
+  <p class="dek">vLLM's own Rubin kernel multiplies tokens by expert weights that are stored as 3-bit table indices. This page decodes a few weights by hand with real bytes, then walks through the 438-line CUDA file that does it on the GPU.</p>
+  <p class="meta">vLLM at <code>2cff1686</code> · <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/csrc/moe/lut_b_moe_sm107.cu"><code>csrc/moe/lut_b_moe_sm107.cu</code></a> · format values on this page come from running vLLM's own helper on a CPU · speed and accuracy numbers come from pull requests</p>
+  <nav class="pt-series" aria-label="Rubin SM107 series">Rubin (SM107) series: <a href="01-whats-new-in-sm107.html">1 What is new in SM107</a> · <a href="02-attention-on-sm107.html">2 Attention on SM107</a> · <b>3 The LUT-B MoE GEMM</b></nav>
+</header>
+<main>
+
+<div class="rb-first"><b>What you should know first.</b> <a href="../vllm-inference/04-moe-vs-dense.html">MoE page 04</a> explains experts, top-k routing and why a kernel handles all experts in one launch. <a href="../attention-tutorial/08a-fa4-cute-dsl.html#fa4a-tmem">Page 8A</a> explains tensor memory. <a href="01-whats-new-in-sm107.html#rw-k64">Page 1</a> explains K = 64 instructions and <span class="tip">UE8M0<template><h5>UE8M0</h5><p>One unsigned byte that stores a power of two: byte e means 2^(e − 127).</p><p class="tip-more"><a href="../cuda-tutorial/10-tensor-cores.html#tc-mxfp8">More ›</a></p></template></span> scales.</div>
+
+<div class="overview">
+  <h4>In one screen</h4>
+  <p><b>The problem:</b> in a <span class="tip">mixture-of-experts<template><h5>MoE (mixture of experts)</h5><p>The MLP (multilayer perceptron) is replaced by many small MLPs (experts), and a router picks a few per token. Qwen3-30B-A3B has 128 experts per layer and uses 8 per token.</p><p class="tip-more"><a href="../vllm-inference/04-moe-vs-dense.html#dense-and-moe-in-one-layer">More ›</a></p></template></span> (MoE) model almost all memory is expert weights, and each token uses only a few of them. Smaller weights mean a smaller GPU bill, if the kernel can still multiply them fast.</p>
+  <ol>
+    <li><b>The format</b> (<a href="#rl-format">§2</a>, <a href="#rl-hand">§3</a>): each weight is a 3-bit index into a table of 8 values. A table serves 8 × 64 weights, and every 32 weights share a power-of-two scale.</li>
+    <li><b>The hardware</b> (<a href="#rl-mma">§7</a>): Rubin's matrix instruction reads the indices and the table and decodes them itself. No thread ever unpacks a weight.</li>
+    <li><b>The kernel</b> (<a href="#rl-kernel">§5–§8</a>): one block computes one 128 × 128 output tile of one expert, with three rotating load buffers.</li>
+    <li><b>The result</b> (<a href="#rl-numbers">§12</a>): GLM-4.7-Flash shrinks from 56.3 to 15.9 GiB on one Rubin GPU, for a small loss on <span class="tip">GSM8K<template><h5>GSM8K</h5><p>About 8,500 grade-school maths word problems; a common check that a kernel change did not break a model.</p></template></span>.</li>
+  </ol>
+</div>
+
+<h2 id="rl-why">Why a lookup table <span class="eli5-tag">ELI5</span></h2>
+<p class="lead">With 3 bits you can name 8 values. A lookup table lets each small group of weights choose which 8 values those are.</p>
+<details class="eli5"><summary>Paint by numbers</summary><p>A paint-by-numbers picture stores only a digit per area, plus a small box of paints. With 8 paints a digit from 0 to 7 is enough. If every corner of the picture may bring its own box of 8 paints, the result looks much better, and the digits still take no more space.</p></details>
+<p>An ordinary 3-bit number format has fixed values, for example evenly spaced ones. Trained weights are not evenly spread: many lie near zero and a few are large. <span class="tip">LUT<template><h5>LUT (lookup table)</h5><p>Store a small index instead of the number, and look the number up in a table. LUT-B does it for the weights of a matrix multiply.</p><p class="tip-more"><a href="#rl-format">More ›</a></p></template></span>-B (<b>l</b>ook<b>u</b>p <b>t</b>able for operand <b>B</b>) stores eight <span class="tip">FP8<template><h5>FP8</h5><p>8-bit floating point, 1 byte per number. Weights, activations or the key/value (KV) cache can be stored in it, with a scale factor that keeps values in range.</p><p class="tip-more"><a href="../vllm-inference/15-quantization.html#fmt-fp8">More ›</a></p></template></span> values, the <b>codebook</b>, for each group of 512 weights and fits them to that group.</p>
+<div class="rb-gw"><table class="rb-t"><thead><tr><th>Weights of one Qwen3-30B-A3B expert: 3 matrices of 768 × 2,048 = 4,718,592 values</th><th>Bits per weight</th><th>Bytes</th></tr></thead><tbody>
+<tr><td><span class="tip">BF16<template><h5>BF16</h5><p>16-bit floating point with FP32's exponent range: 2 bytes per number. Most models are served in it.</p></template></span></td><td class="n">16</td><td class="n">9,437,184</td></tr>
+<tr><td><span class="tip">MXFP8<template><h5>MXFP8</h5><p>The Open Compute Project 8-bit float: FP8 values in blocks of 32, each block with a power-of-two scale.</p><p class="tip-more"><a href="../cuda-tutorial/10-tensor-cores.html#tc-mxfp8">More ›</a></p></template></span> (8 bits + one scale byte per 32)</td><td class="n">8.25</td><td class="n">4,866,048</td></tr>
+<tr><td><span class="tip">MXFP4<template><h5>MXFP4</h5><p>The Open Compute Project (OCP) Microscaling 4-bit float: E2M1 values (2 exponent bits, 1 mantissa bit) in blocks of 32, each with a power-of-two scale (E8M0: 8 exponent bits, no mantissa). gpt-oss ships in it.</p><p class="tip-more"><a href="../vllm-inference/15-quantization.html#fmt-fp4">More ›</a></p></template></span> (4 bits + one scale byte per 32)</td><td class="n">4.25</td><td class="n">2,506,752</td></tr>
+<tr><td><b>LUT-B</b>, as stored for the kernel</td><td class="n"><b>3.5</b></td><td class="n"><b>2,064,384</b></td></tr>
+</tbody></table></div>
+<p>The model has 128 experts in each of 48 layers, so the experts drop from 58.0 GB to 12.7 GB. NVIDIA describes the format in one sentence: a 3-bit index into a small table that the <span class="tip">tensor core<template><h5>Tensor cores</h5><p>Matrix-multiply units inside each streaming multiprocessor (SM). They do most of the math in linear layers and attention; Triton's <code>tl.dot</code> runs on them. Their instructions are MMAs (matrix multiply-accumulate).</p></template></span> resolves inline (<a href="https://developer.nvidia.com/blog/inside-nvidia-rubin-gpu-architecture-powering-the-era-of-agentic-ai/">Rubin architecture post</a>).</p>
+<div class="why"><ul><li><b>Why only experts:</b> the online scheme <code>--quantization lut_b_moe</code> leaves dense layers alone. In an MoE model the experts hold nearly all the bytes.</li><li><b>Why FP8 activations:</b> the instruction accepts only FP8, FP6 or <span class="tip">FP4<template><h5>FP4</h5><p>4-bit floating point. With so few values, every small block of numbers gets its own scale.</p><p class="tip-more"><a href="../vllm-inference/15-quantization.html#fmt-fp4">More ›</a></p></template></span> for the other operand. An earlier vLLM attempt used BF16 activations and could only ever be emulated (<a href="https://github.com/vllm-project/vllm/pull/62759">PR #62759</a>).</li></ul></div>
+
+<h2 id="rl-format">The format: indices, codebook, scales</h2>
+<p class="lead">A tile of 8 output channels × 64 inputs has 192 bytes of indices and an 8-byte codebook. Separately, every channel has one scale byte per 32 inputs.</p>
+<p>Weights have shape <code>[N, K]</code>: N output channels (rows) and K inputs. The names come from the matrix multiply <code>C[m, n] = Σₖ A[m, k] × W[n, k]</code>.</p>
+<figure class="rb-fig" id="rl-format-fig">
+<svg class="rb-svg" viewBox="0 0 900 262" role="img" aria-label="One LUT-B tile and its parts">
+  <text class="h" x="20" y="22">Weights: 8 channels × 64 inputs</text>
+  <rect class="pa" x="20" y="34" width="180" height="128"/><rect class="pa" x="200" y="34" width="180" height="128"/>
+  <rect class="pb" x="20" y="34" width="180" height="16"/><text class="m" x="28" y="46">channel 0, k = 0–31</text>
+  <text class="xs" x="206" y="46">channel 0, k = 32–63</text>
+  <text class="xs" x="28" y="94">all 512 weights:</text><text class="xs" x="28" y="110">one codebook</text><text class="xs" x="28" y="136">marked 32 weights:</text><text class="xs" x="28" y="152">one scale</text>
+  <text class="h" x="430" y="22">Stored as</text>
+  <rect class="pa" x="430" y="34" width="288" height="34"/><text class="m" x="440" y="56">indices: 8 × 64 × 3 bits = 192 bytes</text>
+  <rect class="pd" x="430" y="80" width="288" height="34"/><text class="m" x="440" y="102">codebook: 8 FP8 (E4M3) = 8 bytes</text>
+  <rect class="pb" x="430" y="126" width="288" height="34"/><text class="m" x="440" y="148">scales: 8 channels × 2 = 16 bytes</text>
+  <text x="430" y="188">Bits per weight: (192 + 8 + 16) × 8 / 512 = 3.375</text>
+  <text class="h" x="20" y="214">Decode</text>
+  <text class="m" x="20" y="238">W[n, k] = codebook[ index[n, k] ] × 2^(scale[n, k / 32] − 127)</text>
+</svg>
+<figcaption>One tile. The scale is finer than the codebook: 16 scales and 1 codebook per tile.</figcaption>
+</figure>
+<p>vLLM's description of the format is the docstring in <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/model_executor/layers/quantization/utils/lut_b_utils.py#L3-L15"><code>lut_b_utils.py:3-15</code></a>. The hardware rule is in the <span class="tip">PTX<template><h5>PTX</h5><p>NVIDIA's portable GPU assembly. The compiler or the driver turns it into machine code (SASS) for one GPU type.</p><p class="tip-more"><a href="../cuda-tutorial/10-tensor-cores.html#tc-targets">More ›</a></p></template></span> manual: every 8-column slice of B shares 8 possible values, the only table type is <span class="tip">E4M3<template><h5>E4M3</h5><p>The FP8 (8-bit floating point) layout vLLM uses for weights, activations and the key/value (KV) cache: 1 sign, 4 exponent and 3 mantissa bits. Largest value 448; between 1 and 2 the steps are 1/8, so 0.33 is stored as 0.34375.</p><p class="tip-more"><a href="../vllm-inference/15-quantization.html#fmt-fp8">More ›</a></p></template></span>, and B cannot be transposed (<a href="https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#tcgen05-decompress-inp-mat">PTX ISA, decompression of input matrices</a>).</p>
+<doc-note tone="warn">The class docstring in <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/model_executor/layers/quantization/online/lut_b.py#L41-L47"><code>lut_b.py:41-47</code></a> still says "one codebook (with a <span class="tip">UE8M0<template><h5>UE8M0</h5><p>One unsigned byte that stores a power of two: byte e means 2^(e − 127).</p><p class="tip-more"><a href="../cuda-tutorial/10-tensor-cores.html#tc-mxfp8">More ›</a></p></template></span> scale) per 8x64 tile". Since <a href="https://github.com/vllm-project/vllm/pull/67267">PR #67267</a> the scale is per channel and per 32 inputs. The code and the format docstring agree on that.</doc-note>
+
+<h2 id="rl-hand">Decode eight weights by hand</h2>
+<p class="lead">Three bytes hold eight indices. Read the bits from the low end, look up the table, multiply by the scale.</p>
+<p>We gave vLLM's <code>quantize_lut_b()</code> a random 128 × 128 matrix (seed 0, standard deviation 0.02) and printed the bytes for channel 0. The first tile's codebook and the first three index bytes are:</p>
+<div class="example" data-label="Tile 0, channel 0, k = 0–7 (real output)">
+<div class="rb-gw"><table class="rb-t"><thead><tr><th>Codebook entry</th><th>0</th><th>1</th><th>2</th><th>3</th><th>4</th><th>5</th><th>6</th><th>7</th></tr></thead><tbody>
+<tr><td><span class="tip">E4M3<template><h5>E4M3</h5><p>The FP8 (8-bit floating point) layout vLLM uses for weights, activations and the key/value (KV) cache: 1 sign, 4 exponent and 3 mantissa bits. Largest value 448; between 1 and 2 the steps are 1/8, so 0.33 is stored as 0.34375.</p><p class="tip-more"><a href="../vllm-inference/15-quantization.html#fmt-fp8">More ›</a></p></template></span> byte</td><td class="n">F5</td><td class="n">EF</td><td class="n">E7</td><td class="n">D7</td><td class="n">60</td><td class="n">6A</td><td class="n">71</td><td class="n">79</td></tr>
+<tr><td>value</td><td class="n">−208</td><td class="n">−120</td><td class="n">−60</td><td class="n">−15</td><td class="n">32</td><td class="n">80</td><td class="n">144</td><td class="n">288</td></tr>
+</tbody></table></div>
+<p>Index bytes: <code>C9 D6 0E</code>. Scale byte for k = 0–31: <code>115</code>.</p>
+</div>
+
+<doc-anim id="rl-decode" caption="From three bytes to eight weights. Every value is the real output of vLLM's helper.">
+  <div data-step="Join the three bytes, first byte lowest: 0x0ED6C9. This is one 24-bit word.">
+    <div class="rb-calc">byte 0 = C9 = 1100 1001
+byte 1 = D6 = 1101 0110
+byte 2 = 0E = 0000 1110
+word   = 0E D6 C9 = 0000 1110 1101 0110 1100 1001</div>
+  </div>
+  <div data-step="Cut the word into groups of three bits, starting at the right. The rightmost group is k = 0.">
+    <div class="rb-calc">k :   7   6   5   4   3   2   1   0
+     000 011 101 101 011 011 001 001
+   =   0   3   5   5   3   3   1   1</div>
+  </div>
+  <div data-step="Look up each index in the codebook.">
+    <div class="rb-calc">k     :    0     1    2    3   4   5    6     7
+index :    1     1    3    3   5   5    3     0
+value : −120  −120  −15  −15  80  80  −15  −208</div>
+  </div>
+  <div data-step="The scale byte 115 means 2^(115 − 127) = 2^−12 = 1/4096. Multiply.">
+    <div class="rb-calc">k = 0 : −120 / 4096 = −0.02930   original −0.02252
+k = 2 :  −15 / 4096 = −0.00366   original −0.00501
+k = 4 :   80 / 4096 =  0.01953   original  0.01697
+k = 7 : −208 / 4096 = −0.05078   original −0.04230</div>
+  </div>
+</doc-anim>
+<p><b>Check one table byte yourself.</b> E4M3 has 1 sign bit, 4 exponent bits (bias 7) and 3 mantissa bits. <code>6A = 0 1101 010</code>: exponent 13 − 7 = 6, mantissa 1 + 2/8 = 1.25, so 1.25 × 64 = <b>80</b>.</p>
+<p>The packing code is one shift per index: <code>words |= groups[..., i] &lt;&lt; (3 * i)</code> (<a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/model_executor/layers/quantization/utils/lut_b_utils.py#L34-L44"><code>lut_b_utils.py:34-44</code></a>). The CPU reference decoder is <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/model_executor/layers/quantization/utils/lut_b_utils.py#L323-L351"><code>lut_b_utils.py:323-351</code></a>.</p>
+<h3 id="rl-scale">What the scale is for</h3>
+<p>We made channel 5 ten times smaller than its neighbours. All 8 channels share one codebook, so without its own scale channel 5 could use only the entries near zero.</p>
+<div class="rb-gw"><table class="rb-t"><thead><tr><th></th><th>Scale byte</th><th>Meaning</th><th>Largest value the table reaches (288)</th></tr></thead><tbody>
+<tr><td>channel 0, k = 0–31</td><td class="n">115</td><td class="n">2⁻¹²</td><td class="n">0.0703</td></tr>
+<tr><td>channel 5, k = 0–31</td><td class="n">111</td><td class="n">2⁻¹⁶</td><td class="n">0.0044</td></tr>
+</tbody></table></div>
+<p>With its own scale, channel 5 has the same relative error as the whole matrix: 3.4 % against 3.3 % (squared error divided by squared weight).</p>
+<h3 id="rl-fit">How the table is fitted</h3>
+<p>No calibration data is needed. For each tile <code>quantize_lut_b()</code> (<a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/model_executor/layers/quantization/utils/lut_b_utils.py#L219-L314"><code>lut_b_utils.py:219-314</code></a>) does this:</p>
+<ol>
+  <li><b>Fit twice</b>: once with one scale for the whole tile, once with a scale per 32 inputs from their largest value. Keep the better one.</li>
+  <li><b>Each fit</b> is Lloyd's algorithm (one-dimensional k-means): assign every weight to its nearest entry, move each entry to the mean of its weights, round it to E4M3, repeat 16 times. Three starting points are tried.</li>
+  <li><b>Refine for 4 rounds</b>: move each scale by −1, 0 or +1 if that lowers its error, then refit the table.</li>
+</ol>
+<div class="why"><ul><li><b>Why scales per 32 inputs</b> (<a href="https://github.com/vllm-project/vllm/pull/67267">PR #67267</a>): the instruction always takes that many scales, so finer scales cost nothing at run time. GSM8K on GLM-4.7-Flash rose from 0.832 to 0.853 (error ±0.010, one Rubin GPU).</li><li><b>Why the refinement:</b> choosing scales from the largest value alone was <em>worse</em> than one tile scale on plain Gaussian weights (0.0381 against 0.0371). Blocks that differ only by noise got different scales, and one table had to serve both. The price is loading time: 238 s instead of 96 s.</li></ul></div>
+
+<h2 id="rl-tile">The 7,168-byte tile the kernel loads</h2>
+<p class="lead">At load time vLLM rearranges the weights so that the kernel can copy a tile into shared memory byte for byte and use it as it is.</p>
+<p>The kernel works on tiles of 128 channels × 128 inputs. That is 16 × 2 = 32 format tiles. <code>lut_b_to_sm107_tiles()</code> (<a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/model_executor/layers/quantization/utils/lut_b_utils.py#L360-L397"><code>lut_b_utils.py:360-397</code></a>) returns <code>uint8 [E, N/128, K/128, 7168]</code>:</p>
+<figure class="rb-fig" id="rl-tile-fig">
+<svg class="rb-svg" viewBox="0 0 900 214" role="img" aria-label="Layout of the 7168-byte tile">
+  <rect class="pa" x="20" y="30" width="700" height="46"/><text class="h c" x="370" y="50">indices, 6,144 bytes</text><text class="xs c" x="370" y="67">128 channels × 48 bytes (128 inputs × 3 bits)</text>
+  <rect class="pb" x="720" y="30" width="80" height="46"/><text class="h c" x="760" y="50">scales</text><text class="xs c" x="760" y="67">512</text>
+  <rect class="pd" x="800" y="30" width="80" height="46"/><text class="h c" x="840" y="50">books</text><text class="xs c" x="840" y="67">512</text>
+  <text class="xs" x="20" y="22">byte 0</text><text class="xs c" x="720" y="22">6144</text><text class="xs c" x="800" y="22">6656</text><text class="xs c" x="872" y="22">7168</text>
+  <path class="ln" d="M20 76 L20 104 M306 76 L620 104"/>
+  <rect class="pa" x="20" y="104" width="200" height="44"/><rect class="pa" x="220" y="104" width="200" height="44"/><rect class="pa" x="420" y="104" width="200" height="44"/>
+  <text class="m c" x="120" y="122">bytes 0–127</text><text class="xs c" x="120" y="139">ch 0–7, bytes 0–15 of 48</text>
+  <text class="m c" x="320" y="122">bytes 128–255</text><text class="xs c" x="320" y="139">ch 0–7, bytes 16–31</text>
+  <text class="m c" x="520" y="122">bytes 256–383</text><text class="xs c" x="520" y="139">ch 0–7, bytes 32–47</text>
+  <text class="xs" x="634" y="130">then ch 8–15 from byte 384</text>
+  <text x="20" y="178">Scale of channel c, inputs 32q to 32q + 31: byte 6144 + 16 × (c mod 32) + 4 × (c div 32) + q</text>
+  <text x="20" y="200">Codebooks of channels 8g to 8g + 7: 16 bytes at 6656 + 16 × g (first inputs 0–63, then 64–127); the last 256 bytes are zero</text>
+</svg>
+<figcaption>One tile. 7,168 bytes × 8 / 16,384 weights = 3.5 bits per weight, padding included.</figcaption>
+</figure>
+<div class="example" data-label="Our matrix: the tile's bytes, checked against the format arrays">
+<div class="rb-gw"><table class="rb-t"><thead><tr><th>Tile bytes</th><th>Content</th></tr></thead><tbody>
+<tr><td class="n">0–15</td><td>channel 0's index bytes 0–15; they start <code>C9 D6 0E</code></td></tr>
+<tr><td class="n">16–31</td><td>channel 1's index bytes 0–15</td></tr>
+<tr><td class="n">128–143</td><td>channel 0's bytes 16–31: the last 8 bytes of format tile 0 and the first 8 of format tile 1</td></tr>
+<tr><td class="n">6144–6147</td><td>channel 0's four scales: <code>115 115 114 115</code></td></tr>
+<tr><td class="n">6148–6151</td><td>channel <b>32</b>'s four scales: <code>114 114 114 114</code></td></tr>
+<tr><td class="n">6160–6163</td><td>channel <b>1</b>'s four scales: <code>114 114 114 114</code></td></tr>
+<tr><td class="n">6656–6663</td><td>codebook of channels 0–7, inputs 0–63: <code>F5 EF E7 D7 60 6A 71 79</code></td></tr>
+</tbody></table></div>
+</div>
+<div class="why"><ul><li><b>Why groups of 8 channels × 16 bytes:</b> that is the layout the matrix instruction expects for an operand without <span class="tip">swizzling<template><h5>Swizzle</h5><p>Mix row bits into the shared-memory column address, so that threads that read one column hit different memory banks.</p><p class="tip-more"><a href="../cute-tutorial/01-layouts.html#ct1-swizzle">More ›</a></p></template></span>. A 48-byte row (K = 128) therefore spreads over three groups.</li><li><b>Why this order for the scales:</b> tensor memory has 128 lanes in 4 partitions of 32. The scale of channel <code>c</code> must sit in lane <code>c mod 32</code>, column <code>c div 32</code>. The same picture is copied to all four partitions.</li></ul></div>
+
+<h2 id="rl-kernel">One launch: which block computes what</h2>
+<p class="lead">One block computes 128 rows × 128 output channels of one expert. The whole MoE layer is one grid of such blocks.</p>
+<p>We reuse the toy batch of <a href="../vllm-inference/04-moe-vs-dense.html#mw-align">page 04</a>: 4 tokens, 2 experts per token. A <b>pair</b> is (token t, choice k) with id <code>2t + k</code>.</p>
+<div class="example" data-label="4 tokens, top-2, block size 128">
+<div class="rb-gw"><table class="rb-t"><thead><tr><th>Token</th><th>Experts</th><th>Pair ids</th></tr></thead><tbody>
+<tr><td>t0</td><td>e3, e5</td><td class="n">0, 1</td></tr><tr><td>t1</td><td>e1, e3</td><td class="n">2, 3</td></tr><tr><td>t2</td><td>e7, e5</td><td class="n">4, 5</td></tr><tr><td>t3</td><td>e1, e3</td><td class="n">6, 7</td></tr>
+</tbody></table></div>
+<p><code>moe_align_block_size</code> sorts the pairs by expert and pads each expert to a multiple of 128 rows. Padding slots hold the number of pairs, here 8.</p>
+<div class="rb-calc">sorted_token_ids  rows   0–127 : 2, 6, 8, 8, …      expert_ids[0] = 1
+                  rows 128–255 : 0, 3, 7, 8, …      expert_ids[1] = 3
+                  rows 256–383 : 1, 5, 8, 8, …      expert_ids[2] = 5
+                  rows 384–511 : 4, 8, 8, 8, …      expert_ids[3] = 7
+num_tokens_post_padded = 512        real rows = 8 of 512 (1.6 %)</div>
+</div>
+<p>For Qwen3-30B-A3B's first multiply, gate and up together have N = 2 × 768 = 1,536 outputs and K = 2,048 inputs:</p>
+<div class="rb-gw"><table class="rb-t"><thead><tr><th>Quantity</th><th>First multiply</th><th>Second multiply</th></tr></thead><tbody>
+<tr><td>Weights</td><td><code>[128, 12, 16, 7168]</code></td><td><code>[128, 16, 6, 7168]</code></td></tr>
+<tr><td>Grid (row blocks × N tiles)</td><td class="n">4 × 12 = 48 blocks</td><td class="n">4 × 16 = 64 blocks</td></tr>
+<tr><td>K tiles per block</td><td class="n">2,048 / 128 = 16</td><td class="n">768 / 128 = 6</td></tr>
+<tr><td>Bytes of weights each block reads</td><td class="n">16 × 7,168 = 114,688</td><td class="n">6 × 7,168 = 43,008</td></tr>
+</tbody></table></div>
+<p>The grid uses <code>expert_ids.size(0)</code>, an upper bound, because the real count is known only on the GPU. Blocks past <code>num_tokens_post_padded</code> return at once (<a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/csrc/moe/lut_b_moe_sm107.cu#L411-L412"><code>lut_b_moe_sm107.cu:411-412</code></a> and <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/csrc/moe/lut_b_moe_sm107.cu#L153"><code>lut_b_moe_sm107.cu:153</code></a>).</p>
+
+<h3 id="rl-mem">Memory plan of a block</h3>
+<figure class="rb-fig" id="rl-mem-fig">
+<svg class="rb-svg" viewBox="0 0 900 222" role="img" aria-label="Shared memory and tensor memory of one block">
+  <text class="h" x="20" y="22">Shared memory: 3 stages × 24,064 bytes + 1,024 for alignment = 73,216 bytes</text>
+  <rect class="pa" x="20" y="34" width="190" height="40"/><text class="m c" x="115" y="58">A 16,384</text><rect class="pb" x="210" y="34" width="24" height="40"/><rect class="pc" x="234" y="34" width="72" height="40"/><text class="m c" x="270" y="58">B 7,168</text>
+  <rect class="pa" x="312" y="34" width="190" height="40"/><text class="m c" x="407" y="58">A</text><rect class="pb" x="502" y="34" width="24" height="40"/><rect class="pc" x="526" y="34" width="72" height="40"/><text class="m c" x="562" y="58">B</text>
+  <rect class="pa" x="604" y="34" width="190" height="40"/><text class="m c" x="699" y="58">A</text><rect class="pb" x="794" y="34" width="24" height="40"/><rect class="pc" x="818" y="34" width="72" height="40"/><text class="m c" x="854" y="58">B</text>
+  <text class="xs" x="20" y="92">stage 0</text><text class="xs" x="312" y="92">stage 1</text><text class="xs" x="604" y="92">stage 2</text>
+  <text class="h" x="20" y="130">Tensor memory: 256 columns allocated</text>
+  <rect class="pd" x="20" y="142" width="435" height="40"/><text class="m c" x="237" y="166">columns 0–127: output accumulator, FP32</text>
+  <rect class="pb" x="455" y="142" width="54" height="40"/><rect class="pb" x="509" y="142" width="54" height="40"/><rect class="pc" x="563" y="142" width="54" height="40"/><rect class="px" x="617" y="142" width="273" height="40"/><text class="m c" x="753" y="166">columns 140–255 unused</text>
+  <text class="xs c" x="482" y="160">A sc.</text><text class="xs c" x="482" y="175">128</text><text class="xs c" x="536" y="160">B sc.</text><text class="xs c" x="536" y="175">132</text><text class="xs c" x="590" y="160">books</text><text class="xs c" x="590" y="175">136</text>
+  <text class="xs" x="20" y="206">Top row: the narrow part is A's scales, 512 bytes. Bottom row: each scale or book area is 4 columns, drawn wider.</text>
+</svg>
+<figcaption>Sizes from <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/csrc/moe/lut_b_moe_sm107.cu#L36-L56">lines 36–56</a>. 73 KB is far below even SM100's limit, so two blocks fit on one SM.</figcaption>
+</figure>
+<p>256 columns are requested although 140 are used, because a normal allocation must be a power of two.</p>
+
+<h2 id="rl-load">Setup and loading, line by line</h2>
+<p class="lead">All 128 threads load data. Thread <code>i</code> owns row <code>i</code> of A, and the threads share the weight tile between them.</p>
+<doc-code src="csrc/moe/lut_b_moe_sm107.cu" lines="150-201" lang="cpp" walk collapsed caption="Setup. Example values: block (1, 0) of the toy batch, expert 3.">
+<doc-pin line="153" tone="info" title="Leave early">Block 1: 1 × 128 &lt; 512, so it stays. Block 4 would leave.</doc-pin>
+<doc-pin line="163" tone="info" title="My row">Thread 0 gets pair 0, thread 1 pair 3, thread 2 pair 7, thread 3 padding (8).</doc-pin>
+<doc-pin line="164" tone="info" title="Real or padding">The caller passes the row count of c, 8. Pair 7 is valid, 8 is not.</doc-pin>
+<doc-pin line="171" tone="warn" title="Expert on another GPU">Its real rows must become zero, or the later sum would read old memory.</doc-pin>
+<doc-pin line="187" tone="info" title="One warp allocates">Allocating tensor memory is a warp-wide instruction, so only threads 0–31 do it.</doc-pin>
+<doc-pin line="193" tone="ok" title="Give the permit back now">Otherwise no other block on this SM can start. See the pitfall below.</doc-pin>
+<doc-pin line="197" tone="info" title="Pair to token">sid / top_k: pair 7 / 2 = token 3. The second multiply passes top_k = 1.</doc-pin>
+<doc-pin line="201" tone="info" title="Weight address">Expert 3, N tile 0: (3 × 12 + 0) × 16 × 7,168 = byte 4,128,768.</doc-pin>
+</doc-code>
+<doc-code src="csrc/moe/lut_b_moe_sm107.cu" lines="203-226" lang="cpp" walk caption="load_stage copies one K tile into one stage. All copies are asynchronous (cp.async).">
+<doc-pin line="207" tone="info" title="Where row tid goes">Groups of 8 rows × 16 bytes. Row 9 starts at 1 × 1024 + 1 × 16 = 1040.</doc-pin>
+<doc-pin line="211" tone="info" title="8 chunks of 16 bytes">A 128-byte row spreads over 8 groups that are 128 bytes apart. A padding row copies 0 bytes and is filled with zeros.</doc-pin>
+<doc-pin line="213" tone="info" title="Four scale bytes">Row 33: lane 1, column 1, so byte 16,384 + 16 + 4.</doc-pin>
+<doc-pin line="218" tone="info" title="448 chunks, 128 threads">Thread 0 copies chunks 0, 128, 256, 384; thread 64 copies only 64, 192, 320.</doc-pin>
+<doc-pin line="223" tone="info" title="Two tiles before the loop">Stages 0 and 1 get K tiles 0 and 1. Each commit closes one group of copies.</doc-pin>
+</doc-code>
+<doc-note tone="risk"><b>Holding the permit cost up to 30 %.</b> Allocation of tensor memory uses a permit that one block holds per <span class="tip">SM<template><h5>SM (streaming multiprocessor)</h5><p>One of the GPU's compute units: an H100 has 132. Each SM runs several thread blocks at once and has its own shared memory (on-chip static RAM, SRAM).</p><p class="tip-more"><a href="../attention-tutorial/03-flash-attention-in-vllm.html#the-gpu-words-you-need">More ›</a></p></template></span>. The first version returned it only at the end. While a block held it, the SM started no other block, although two would fit (2 × 256 = 512 columns). <a href="https://github.com/vllm-project/vllm/pull/76255">PR #76255</a> moved one line. One MoE layer of Qwen4-35B-A3B got 21 % faster at 16 tokens, 30 % at 256 and 0 % at 1 token (one <span class="tip">SM107<template><h5>SM107</h5><p>The compiler's name for NVIDIA Rubin GPUs: compute capability 10.7.</p><p class="tip-more"><a href="01-whats-new-in-sm107.html#rw-hw">More ›</a></p></template></span> GPU), with bit-identical results.</doc-note>
+
+<h2 id="rl-mma">The matrix instructions, line by line</h2>
+<p class="lead">Thread 0 copies the scales and codebooks into tensor memory and issues two K = 64 instructions per K tile. The first one keeps the weights in a buffer for the second.</p>
+<doc-code src="csrc/moe/lut_b_moe_sm107.cu" lines="232-268" lang="cpp" walk caption="Instruction descriptor and the body for one K tile.">
+<doc-pin line="234" tone="info" title="N = 128, scales are UE8M0">128 / 8 = 16 goes into bits 17–22. Bit 23 selects UE8M0 scales.</doc-pin>
+<doc-pin line="235" tone="ok" title="Bit 31 is the Rubin bit">K = 64. On SM100 this bit is not valid. 128 / 16 = 8 sets M = 128.</doc-pin>
+<doc-pin line="237" tone="info" title="Second half, other scales">Each scale word has 4 bytes for inputs 0–31, 32–63, 64–95, 96–127. Offset 2 picks the last two.</doc-pin>
+<doc-pin line="241" tone="info" title="Wait for the older group">One copy group may still be in flight: the next tile. This tile's group is complete.</doc-pin>
+<doc-pin line="243" tone="warn" title="Needed fence">Thread copies and tensor core reads use different paths. The fence makes the bytes visible.</doc-pin>
+<doc-pin line="251" tone="info" title="Three small copies">A's scales, B's scales and the codebooks go to columns 128, 132 and 136.</doc-pin>
+<doc-pin line="255" tone="info" title="Second half of A">Inputs 64–127 start 4 groups later: 4 × 128 = 512 bytes.</doc-pin>
+<doc-pin line="259" tone="ok" title="Same address, bit 53">Both halves of a 48-byte row have the same start address. Bit 53 selects bytes 24–47.</doc-pin>
+<doc-pin line="261" tone="info" title="Start or continue the sum">k_tile != 0 is false for the first tile: overwrite. Later tiles add to the accumulator.</doc-pin>
+<doc-pin line="262" tone="info" title="Other codebook">Book + 2 columns: 8 bytes are two 4-byte columns, so the books for inputs 64–127 start there.</doc-pin>
+<doc-pin line="265" tone="info" title="Signal when done">The hardware arrives at the barrier after both instructions have finished.</doc-pin>
+</doc-code>
+
+<h3 id="rl-collector">Why fill, then lastuse</h3>
+<p>The instruction always reads whole 48-byte rows of B, but K = 64 needs only 64 × 3 / 8 = 24 of them (<a href="https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#tcgen05-instruction-memory-descriptor-target-isa-note">PTX ISA, note on bit 53</a>). Without a buffer both instructions would read the same 6,144 bytes.</p>
+<div class="rb-gw"><table class="rb-t"><thead><tr><th></th><th>First instruction</th><th>Second instruction</th></tr></thead><tbody>
+<tr><td>Inputs</td><td>k = 0–63</td><td>k = 64–127</td></tr>
+<tr><td>Suffix</td><td><code>.collector::b::fill</code>: read B and keep it</td><td><code>.collector::b::lastuse</code>: take B from the buffer, then drop it</td></tr>
+<tr><td>B row bytes used</td><td>0–23</td><td>24–47 (bit 53 = 1)</td></tr>
+<tr><td>Codebook columns</td><td>136–137</td><td>138–139</td></tr>
+<tr><td>Scale bytes of each word</td><td>0, 1</td><td>2, 3</td></tr>
+<tr><td>A start</td><td>stage + 0</td><td>stage + 512</td></tr>
+</tbody></table></div>
+<div class="rb-wr"><div class="w"><b class="k">Forgetting one of the five changes</b>For example keeping the first codebook for k = 64–127. Index 1 would decode with the wrong table, and nothing reports an error.</div><div class="r"><b class="k">How the tests catch it</b>One test compares the kernel with a separate decoder that reads the tile element by element (<a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/tests/kernels/moe/test_lut_b_moe.py"><code>test_lut_b_moe.py</code></a>).</div></div>
+<div class="example" data-label="What the tensor core adds up: our weights with one activation row">
+<p>Take activations <code>A[k] = 0.5, −1, 0.25, 0.75, 1.5, −0.5, 1, 0.125</code> for k = 0–7 and channel 0 from <a href="#rl-hand">§3</a>.</p>
+<div class="rb-calc">decoded weights : −0.02930 −0.02930 −0.00366 −0.00366  0.01953  0.01953 −0.00366 −0.05078
+products        : −0.01465  0.02930 −0.00092 −0.00275  0.02930 −0.00977 −0.00366 −0.00635
+sum (LUT-B)     :  0.02051        sum with the original weights : 0.01096</div>
+<p>Eight terms show a large error. It averages out over the 2,048 terms of a real row, and real models tolerate most of the rest (see <a href="#rl-numbers">§12</a>).</p>
+</div>
+
+<h2 id="rl-ring">Three stages in rotation</h2>
+<p class="lead">While the tensor core reads one stage, the next is already loaded and the third is being filled.</p>
+<doc-code src="csrc/moe/lut_b_moe_sm107.cu" lines="270-285" lang="cpp" caption="Refill at the end of each K tile, and the final wait.">
+<doc-pin line="271" tone="info" title="Two tiles ahead">With 3 stages, iteration k loads tile k + 2.</doc-pin>
+<doc-pin line="275" tone="info" title="Do not overwrite early">Tile k + 2 goes into the stage of tile k − 1. Wait until its instructions are done.</doc-pin>
+<doc-pin line="279" tone="warn" title="Always commit">Even with nothing to load. wait_group counts groups, so a missing commit would shift the count.</doc-pin>
+</doc-code>
+<doc-anim id="rl-ring-anim" caption="The second multiply of the example: K = 768, so 6 K tiles pass through 3 stages.">
+  <div data-step="Before the loop: tiles 0 and 1 are being copied into stages 0 and 1.">
+    <div class="blocks"><div class="blk new"><b>stage 0</b>tile 0 loading</div><div class="blk new"><b>stage 1</b>tile 1 loading</div><div class="blk free"><b>stage 2</b>empty</div></div>
+  </div>
+  <div data-step="k_tile = 0: tile 0 is complete, multiply it. Load tile 2 into stage 2 at once: that stage was never used.">
+    <div class="blocks"><div class="blk used"><b>stage 0</b>tile 0 multiply</div><div class="blk new"><b>stage 1</b>tile 1 loading</div><div class="blk new"><b>stage 2</b>tile 2 loading</div></div>
+  </div>
+  <div data-step="k_tile = 1: multiply tile 1. Wait for the barrier of stage 0, then load tile 3 there.">
+    <div class="blocks"><div class="blk new"><b>stage 0</b>tile 3 loading</div><div class="blk used"><b>stage 1</b>tile 1 multiply</div><div class="blk cached"><b>stage 2</b>tile 2 loading</div></div>
+  </div>
+  <div data-step="k_tile = 2: multiply tile 2. Wait for stage 1, load tile 4 there.">
+    <div class="blocks"><div class="blk cached"><b>stage 0</b>tile 3 loading</div><div class="blk new"><b>stage 1</b>tile 4 loading</div><div class="blk used"><b>stage 2</b>tile 2 multiply</div></div>
+  </div>
+  <div data-step="k_tile = 3: multiply tile 3. Wait for stage 2, load tile 5, the last one.">
+    <div class="blocks"><div class="blk used"><b>stage 0</b>tile 3 multiply</div><div class="blk cached"><b>stage 1</b>tile 4 loading</div><div class="blk new"><b>stage 2</b>tile 5 loading</div></div>
+  </div>
+  <div data-step="k_tile = 4 and 5: nothing is left to load. Multiply tiles 4 and 5, then wait for the last barrier.">
+    <div class="blocks"><div class="blk free"><b>stage 0</b>done</div><div class="blk used"><b>stage 1</b>tile 4 multiply</div><div class="blk used"><b>stage 2</b>tile 5 multiply</div></div>
+  </div>
+</doc-anim>
+<p><b>The barrier's second argument.</b> <code>mbar_wait(bar, (prev / kStages) &amp; 1)</code> names the round to wait for. Stage 0 finishes tile 0 in round 0 and tile 3 in round 1. Without the round number, the wait for tile 3 would return at once, because tile 0 had already completed the barrier.</p>
+<p>The barriers that hold these stages apart, in a program you can run: <a href="../cuda-tutorial/11-warps-with-jobs.html#wj-mbar">CUDA tutorial 11</a>.</p>
+
+
+<h2 id="rl-epi">Writing the result</h2>
+<p class="lead">Tensor memory lane r holds output row r. Threads read it, apply the router weight, convert to BF16 and write each row to its pair's place.</p>
+<doc-code src="csrc/moe/lut_b_moe_sm107.cu" lines="287-345" lang="cpp" walk collapsed caption="The epilogue.">
+<doc-pin line="290" tone="info" title="Router weight">Only the second multiply passes one. For the first it is 1.0.</doc-pin>
+<doc-pin line="291" tone="info" title="Reuse the buffers">The load stages are free now: 128 × 128 × 2 = 32,768 bytes fit in 72,192.</doc-pin>
+<doc-pin line="292" tone="info" title="A warp reads its own lanes">Thread 40 is in warp 1, so it starts at lane 32 and gets lane 40.</doc-pin>
+<doc-pin line="297" tone="info" title="32 columns at a time">Each thread reads 32 FP32 values of its row, four times.</doc-pin>
+<doc-pin line="322" tone="info" title="Spread over banks">Neighbouring rows store their chunks in a different order, so threads do not hit the same memory bank.</doc-pin>
+<doc-pin line="331" tone="info" title="Free tensor memory">Early, so that the next block can start while this one still writes.</doc-pin>
+<doc-pin line="341" tone="info" title="Skip padding">Rows with id −1 are never written.</doc-pin>
+<doc-pin line="344" tone="info" title="Scatter">Row 1 of our block is pair 3: it goes to row 3 of the output.</doc-pin>
+</doc-code>
+
+<h2 id="rl-adapter">Around the kernel: from checkpoint to output</h2>
+<p class="lead">You start it with <code>--quantization lut_b_moe</code>. vLLM quantizes the experts while loading, and picks the native kernel only when GPU, build and sizes fit.</p>
+<doc-flow id="rl-flow" stack="hf quant nat emu a1 g1 act a2 g2 sum" caption="Load time (top row) and one forward pass (below). Shapes for 4 tokens of Qwen3-30B-A3B.">
+<script type="text/plain">
+legend: muted = load time; accent = the Rubin kernel; plain = existing vLLM operations; amber = other GPUs
+hf = BF16 experts [muted]
+  note: gate+up [128, 1536, 2048], down [128, 2048, 768]
+quant = quantize_lut_b() [muted href=#rl-fit]
+  note: Indices, codebooks, scales; then the 7,168-byte tiles.
+emu = Emulation [amber href=#rl-emu]
+  note: Not Rubin: decode once to BF16, use the Triton kernel.
+a1 = Activations to MXFP8
+  note: [4, 2048] BF16 to FP8 + 1 scale per 32
+g1 = lut_b_moe_gemm 1 [accent href=#rl-kernel]
+  note: Out [8, 1536]: one row per (token, expert) pair
+act = gate × up, SiLU
+  note: [8, 1536] to [8, 768], then MXFP8 again
+g2 = lut_b_moe_gemm 2 [accent href=#rl-kernel]
+  note: top_k = 1 and router weights; out [8, 2048]
+sum = moe_sum
+  note: Add each token's 2 rows: [4, 2048]
+| hf | quant | emu |
+| a1 | g1 | act |
+| . | sum | g2 |
+hf -> quant
+quant -> emu
+quant -> g1
+a1 -> g1
+g1 -> act
+act -> g2
+g2 -> sum
+</script>
+</doc-flow>
+<doc-code src="vllm/model_executor/layers/fused_moe/experts/lut_b_moe.py" lines="212-261" walk collapsed caption="LutBSm107Experts.apply(): the forward pass.">
+<doc-pin line="214" tone="info" title="128 rows per expert">LUT_B_SM107_BLOCK_M. Triton's kernels may use 16.</doc-pin>
+<doc-pin line="221" tone="info" title="Quantize the input">FP8 values and one scale byte per 32.</doc-pin>
+<doc-pin line="231" tone="info" title="top_k = 2 in the example">Pairs 6 and 7 both read token 3's row of a1.</doc-pin>
+<doc-pin line="241" tone="info" title="Quantize again">The activation's output is BF16; the second multiply needs MXFP8 too.</doc-pin>
+<doc-pin line="249" tone="info" title="Router weights here">The second multiply scales each row, so moe_sum only adds.</doc-pin>
+<doc-pin line="253" tone="warn" title="1, not top_k">a2 already has one row per pair. With top_k here, pair 7 would read row 3.</doc-pin>
+</doc-code>
+<h3 id="rl-emu">When the native kernel is not used</h3>
+<p>The choice is made once, when the layer is built (<a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/model_executor/layers/quantization/online/lut_b.py#L49-L83"><code>lut_b.py:49-83</code></a>). Native needs all of these:</p>
+<ul>
+  <li>compute capability exactly 10.7, and a build with the kernel (CUDA 13.4 or newer with a Rubin target, <a href="01-whats-new-in-sm107.html#rw-select-table">page 1</a>);</li>
+  <li>hidden size and this GPU's share of the intermediate size divisible by 128;</li>
+  <li>no bias and no <span class="tip">LoRA<template><h5>LoRA</h5><p>Low-rank adapters: small extra weight matrices that fine-tune a model. vLLM serves many adapters on one base model, so the adapter is part of a block's hash.</p><p class="tip-more"><a href="../vllm-inference/14-lora.html#low-rank">More ›</a></p></template></span>.</li>
+</ul>
+<p>Otherwise vLLM logs a line and <b>emulates</b>: it decodes the weights back to BF16 at load and rounds activations through <span class="tip">MXFP8<template><h5>MXFP8</h5><p>The Open Compute Project 8-bit float: FP8 values in blocks of 32, each block with a power-of-two scale.</p><p class="tip-more"><a href="../cuda-tutorial/10-tensor-cores.html#tc-mxfp8">More ›</a></p></template></span>. That gives you Rubin's accuracy on any GPU, but neither its memory saving nor its speed.</p>
+
+<h2 id="rl-compare">Compared with the SM100 kernels</h2>
+<p class="lead">LUT-B is the smallest format, and this kernel is the simplest one. It trades top speed for clarity.</p>
+<div class="rb-gw"><table class="rb-t">
+<thead><tr><th></th><th>DeepGEMM / <span class="tip">FlashInfer<template><h5>FlashInfer</h5><p>A library of attention and sampling kernels, and one of vLLM's attention backends (<code>--attention-backend FLASHINFER</code>).</p></template></span> on <span class="tip">SM100<template><h5>SM100</h5><p>Compute capability 10.0: data-center Blackwell (B200, GB200).</p></template></span> (<a href="../vllm-inference/04-moe-vs-dense.html#kernel-choice">page 04</a>)</th><th>LUT-B on SM107</th></tr></thead>
+<tbody>
+<tr><td>Expert weights</td><td>FP8 (8 bits) or FP4 (4 bits), plus scales</td><td>3-bit indices, plus tables and scales</td></tr>
+<tr><td>Who unpacks</td><td>FP4: the copy engine (<span class="tip">TMA<template><h5>TMA (Tensor Memory Accelerator)</h5><p>A Hopper hardware unit that copies a whole tile between high-bandwidth memory (HBM) and shared memory from one instruction, freeing threads for math.</p></template></span>), into one byte per value in shared memory</td><td>the tensor core, inside the instruction</td></tr>
+<tr><td>K per <span class="tip">MXFP8<template><h5>MXFP8</h5><p>The Open Compute Project 8-bit float: FP8 values in blocks of 32, each block with a power-of-two scale.</p><p class="tip-more"><a href="../cuda-tutorial/10-tensor-cores.html#tc-mxfp8">More ›</a></p></template></span> instruction</td><td>32</td><td>64</td></tr>
+<tr><td>Row block M</td><td>several sizes, chosen by tokens per expert</td><td>always 128</td></tr>
+<tr><td>Loading</td><td>TMA with tensor descriptors</td><td><code>cp.async</code>, 16 bytes per thread</td></tr>
+<tr><td>Block lifetime</td><td>some keep running and take more tiles</td><td>one tile, then exit</td></tr>
+<tr><td>Where the weights come from</td><td>a checkpoint in that format, or quantized while loading</td><td>quantized while loading, from BF16</td></tr>
+</tbody></table></div>
+<div class="why"><ul><li><b>Why it is simple on purpose:</b> the file header says it "favors clarity over peak throughput". <a href="https://github.com/vllm-project/vllm/pull/62759">PR #62759</a> lists what is missing: small row blocks for decode, TMA, and persistent blocks.</li><li><b>What that costs:</b> in our toy batch 8 of 512 rows are real. In decode the tensor core mostly multiplies zeros.</li></ul></div>
+
+<h2 id="rl-numbers">Numbers from the pull requests</h2>
+<p class="lead">Memory drops by more than 70 %. Speed against BF16 was mixed in the first version and improved since.</p>
+<div class="rb-gw"><table class="rb-t">
+<thead><tr><th>Measurement (one Rubin GPU)</th><th>BF16</th><th>LUT-B native</th><th>Source</th></tr></thead>
+<tbody>
+<tr><td>GLM-4.7-Flash, loaded size</td><td class="n">56.3 GiB</td><td class="n">15.9 GiB</td><td><a href="https://github.com/vllm-project/vllm/pull/62759">PR #62759</a></td></tr>
+<tr><td>Qwen3.6-35B-A3B, loaded size</td><td class="n">65.5 GiB</td><td class="n">18.6 GiB</td><td><a href="https://github.com/vllm-project/vllm/pull/62759">PR #62759</a></td></tr>
+<tr><td>GLM-4.7-Flash, GSM8K strict (±0.010)</td><td class="n">0.857</td><td class="n">0.839, later 0.853</td><td><a href="https://github.com/vllm-project/vllm/pull/62759">PR #62759</a>, <a href="https://github.com/vllm-project/vllm/pull/67267">PR #67267</a></td></tr>
+<tr><td>One Qwen3.6 MoE layer, 1 token</td><td class="n">19.3 µs</td><td class="n">25.2 µs</td><td><a href="https://github.com/vllm-project/vllm/pull/62759">PR #62759</a></td></tr>
+<tr><td>same, 256 tokens</td><td class="n">239.7 µs</td><td class="n">172.9 µs</td><td><a href="https://github.com/vllm-project/vllm/pull/62759">PR #62759</a></td></tr>
+<tr><td>same, 4,096 tokens</td><td class="n">327.6 µs</td><td class="n">358.8 µs</td><td><a href="https://github.com/vllm-project/vllm/pull/62759">PR #62759</a></td></tr>
+</tbody></table></div>
+<p>The timings are from before <a href="https://github.com/vllm-project/vllm/pull/76255">PR #76255</a>. That change made a layer up to 30 % faster and raised serving throughput by about 10 % at 64 and 256 parallel requests on Qwen4-35B-A3B. The two pull requests used different models, so their timings must not be combined. No one has published a comparison with <span class="tip">NVFP4<template><h5>NVFP4</h5><p>NVIDIA's 4-bit float: E2M1 values (2 exponent bits, 1 mantissa bit: 0, 0.5, 1, 1.5, 2, 3, 4, 6) in blocks of 16, each block with an E4M3 scale (8-bit float: 4 exponent, 3 mantissa bits), plus one FP32 (32-bit float) scale per tensor. About 4.5 bits per value; FP4 (4-bit floating point) tensor cores on Blackwell.</p><p class="tip-more"><a href="../vllm-inference/15-quantization.html#fmt-fp4">More ›</a></p></template></span> or <span class="tip">MXFP8<template><h5>MXFP8</h5><p>The Open Compute Project 8-bit float: FP8 values in blocks of 32, each block with a power-of-two scale.</p><p class="tip-more"><a href="../cuda-tutorial/10-tensor-cores.html#tc-mxfp8">More ›</a></p></template></span> experts on the same GPU that we could find.</p>
+
+<h2 id="rl-pitfalls">Easy to get wrong</h2>
+<p class="lead">Each of these gives plausible but wrong numbers.</p>
+<div class="rb-wr"><div class="w"><b class="k">Reading the bits from the left</b><code>C9 = 110 010 01…</code> gives first index 6: value 144.</div><div class="r"><b class="k">From the right</b><code>C9 = …001 001</code> gives first index 1: value −120.</div></div>
+<div class="rb-wr"><div class="w"><b class="k">Using 3 bits per weight for memory</b>4,718,592 × 3 / 8 = 1,769,472 bytes per expert.</div><div class="r"><b class="k">3.5 bits in GPU memory</b>2,064,384 bytes, 17 % more. The tile includes scales, tables and 256 bytes of padding. The format alone is 3.375.</div></div>
+<div class="rb-wr"><div class="w"><b class="k">Hidden size 2,112 on Rubin</b>Expecting the native kernel because the GPU is right.</div><div class="r"><b class="k">2,112 / 128 = 16.5</b>vLLM emulates, and the weights take BF16 memory again. Look for "falls back to emulation" in the log.</div></div>
+
+<h2 id="rl-gloss">Glossary</h2>
+<p class="lead">Terms from this page.</p>
+<dl class="glossary">
+<dt>GEMM</dt><dd>General matrix multiply. A <b>grouped</b> GEMM multiplies many matrices, here one per expert, in one launch.</dd>
+<dt>Codebook</dt><dd>The table of eight E4M3 values that 512 weights share.</dd>
+<dt>E4M3</dt><dd>FP8 with 4 exponent and 3 mantissa bits. The largest value is 448.</dd>
+<dt>UE8M0 scale</dt><dd>One byte <code>e</code> that means <code>2^(e−127)</code>. 115 means 1/4096.</dd>
+<dt>Pair</dt><dd>One (token, chosen expert) combination: one row for the kernel.</dd>
+<dt>Stage</dt><dd>One of the three load buffers in shared memory.</dd>
+<dt>Allocation permit</dt><dd>A right that a block needs to allocate tensor memory. One block per SM holds it until it gives it back.</dd>
+<dt>Epilogue</dt><dd>The part of a kernel after the multiply: scale, convert, write.</dd>
+<dt>BF16</dt><dd>16-bit floating point with FP32's exponent range: 2 bytes per number. Most models are served in it.</dd>
+<dt>FP8</dt><dd>8-bit floating point, 1 byte per number, with a scale factor that keeps the values in range.</dd>
+<dt>ISA (instruction set architecture)</dt><dd>The list of instructions a processor offers, and what each one does.</dd>
+<dt>LUT (lookup table)</dt><dd>Store a small index instead of the number, and look the number up in a table. LUT-B does it for the weights of a matrix multiply.</dd>
+<dt>MXFP4</dt><dd>The Open Compute Project 4-bit float: blocks of 32 values, each block with a power-of-two scale.</dd>
+<dt>MXFP8</dt><dd>The Open Compute Project 8-bit float: FP8 values in blocks of 32, each block with a power-of-two scale.</dd>
+<dt>NVFP4</dt><dd>NVIDIA's 4-bit float: blocks of 16 values, each block with an FP8 scale, plus one FP32 scale per tensor.</dd>
+<dt>SM (streaming multiprocessor)</dt><dd>One of the GPU's compute units: an H100 has 132. Each SM runs several thread blocks at once and has its own shared memory.</dd>
+<dt>Swizzle</dt><dd>Mix row bits into the shared-memory column address, so that threads that read one column hit different memory banks.</dd>
+<dt>TMA (Tensor Memory Accelerator)</dt><dd>A hardware unit, since Hopper, that copies a whole tile between HBM and shared memory from one instruction.</dd>
+</dl>
+
+<h2 id="rl-read">Read the code</h2>
+<p class="lead">Read the format first. The kernel is easy once the bytes are clear.</p>
+<ol class="read-path">
+<li><a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/model_executor/layers/quantization/utils/lut_b_utils.py#L34-L55"><code>lut_b_utils.py:34-55</code></a>: pack and unpack 3-bit indices.</li>
+<li><a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/model_executor/layers/quantization/utils/lut_b_utils.py#L360-L397"><code>lut_b_utils.py:360-397</code></a>: the kernel's tile.</li>
+<li><a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/csrc/moe/lut_b_moe_sm107.cu#L36-L56"><code>lut_b_moe_sm107.cu:36-56</code></a>: every size in the kernel.</li>
+<li><a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/csrc/moe/lut_b_moe_sm107.cu#L239-L280"><code>lut_b_moe_sm107.cu:239-280</code></a>: the main loop.</li>
+<li><a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/csrc/moe/lut_b_moe_sm107.cu#L351-L438"><code>lut_b_moe_sm107.cu:351-438</code></a>: the host function: checks, grid, launch.</li>
+<li><a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/model_executor/layers/fused_moe/experts/lut_b_moe.py#L149-L261"><code>lut_b_moe.py:149-261</code></a>: the adapter.</li>
+<li><a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/CMakeLists.txt#L1207-L1214"><code>CMakeLists.txt:1207-1214</code></a>: why only CUDA 13.4 and newer builds it.</li>
+</ol>
+
+<h2 id="rl-refs">References</h2>
+<p class="lead">The pull requests, the hardware manual and vLLM's documentation.</p>
+<ul>
+<li>vLLM: <a href="https://github.com/vllm-project/vllm/pull/62759">PR #62759</a> (kernel and emulation), <a href="https://github.com/vllm-project/vllm/pull/67267">PR #67267</a> (scales per 32 inputs), <a href="https://github.com/vllm-project/vllm/pull/76255">PR #76255</a> (allocation permit)</li>
+<li>vLLM docs: <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/features/quantization/online.md#L48-L67"><code>online.md:48-67</code></a> and <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/features/quantization/formats.md#L99-L101"><code>formats.md:99-101</code></a>, rendered under <a href="https://docs.vllm.ai/en/latest/features/quantization/">Quantization</a></li>
+<li>NVIDIA: <a href="https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#tcgen05-mma-instructions-mma">PTX ISA, tcgen05.mma</a> · <a href="https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#tcgen05-decompress-inp-mat">decompression of input matrices</a> · <a href="https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#tcgen05-instruction-descriptor">instruction descriptor</a> · <a href="https://developer.nvidia.com/blog/inside-nvidia-rubin-gpu-architecture-powering-the-era-of-agentic-ai/">Rubin architecture post</a></li>
+<li>This site: <a href="../vllm-inference/04-moe-vs-dense.html">MoE vs dense</a> · <a href="../vllm-inference/15-quantization.html#fmt-fp8">FP8 formats</a> · <a href="01-whats-new-in-sm107.html">page 1</a></li>
+</ul>
+<nav class="chapters"><a href="02-attention-on-sm107.html">← Attention on SM107</a></nav>
+</main>
+</body>
+</html>

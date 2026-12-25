@@ -1,0 +1,275 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="code-base" content="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/">
+<meta name="code-local" content="codedocs/cute-tutorial/=./">
+<title>A Complete GEMM</title>
+<link rel="stylesheet" href="/home/wangh/.claude/skills/html-design/runtime/htmlplan.css">
+<link rel="stylesheet" href="/home/wangh/.claude/skills/html-design/runtime/htmldesign.css">
+<script src="/home/wangh/.claude/skills/html-design/runtime/htmlplan.js" defer></script>
+<script src="/home/wangh/.claude/skills/html-design/runtime/htmldesign.js" defer></script>
+<style>
+/* page-local styles, prefix cu- (shared by the CUDA tutorial pages) */
+.cu-series { font: 13px/1.6 var(--mono); margin: 10px 0 0; padding: 6px 10px; border-left: 3px solid var(--accent); }
+.cu-series b { color: var(--accent); }
+.cu-fig { margin: 14px 0 18px; }
+.cu-fig img { max-width: 100%; height: auto; display: block; border: 1px solid var(--line); border-radius: 6px; background: #fff; }
+.cu-fig figcaption { font-size: 13px; color: var(--ink-3); margin-top: 6px; }
+.cu-pair { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 14px; align-items: start; }
+.cu-grid { display: grid; gap: 2px; font: 10px/1 var(--mono); margin: 8px 0; }
+.cu-grid > i { font-style: normal; border: 1px solid var(--line); border-radius: 2px; min-height: 16px; display: flex; align-items: center; justify-content: center; color: var(--ink-3); background: var(--card); }
+.cu-grid > b { font: 600 10px/1 var(--mono); color: var(--ink-3); display: flex; align-items: center; justify-content: center; }
+.cu-grid > i.a { background: var(--blue-soft); border-color: var(--blue); color: var(--ink); }
+.cu-grid > i.b { background: var(--purple-soft); border-color: var(--purple); color: var(--ink); }
+.cu-grid > i.c { background: var(--accent-soft); border-color: var(--accent); color: var(--ink); font-weight: 700; }
+.cu-grid > i.d { background: var(--green-soft); border-color: var(--green); color: var(--ink); }
+.cu-grid > i.e { background: var(--amber-soft); border-color: var(--amber); color: var(--ink); }
+.cu-grid > i.x { background: var(--sunk); color: var(--ink-3); opacity: .55; }
+.cu-k16 { grid-template-columns: 34px repeat(16, minmax(14px, 1fr)); max-width: 640px; }
+.cu-q16 { grid-template-columns: 60px repeat(16, minmax(14px, 1fr)); max-width: 640px; }
+.cu-v16 { grid-template-columns: 40px repeat(16, minmax(14px, 1fr)); max-width: 560px; }
+.cu-w4 { grid-template-columns: 70px repeat(3, 1fr); max-width: 520px; font-size: 12px; }
+.cu-w4 > i { min-height: 30px; padding: 3px; text-align: center; }
+.cu-key { display: flex; flex-wrap: wrap; gap: 6px 14px; font-size: 12px; color: var(--ink-3); margin: 4px 0 10px; }
+.cu-key span::before { content: ""; display: inline-block; width: 11px; height: 11px; border-radius: 2px; margin-right: 5px; vertical-align: -1px; border: 1px solid var(--line); }
+.cu-key .a::before { background: var(--blue-soft); border-color: var(--blue); }
+.cu-key .b::before { background: var(--purple-soft); border-color: var(--purple); }
+.cu-key .c::before { background: var(--accent-soft); border-color: var(--accent); }
+.cu-key .d::before { background: var(--green-soft); border-color: var(--green); }
+.cu-key .e::before { background: var(--amber-soft); border-color: var(--amber); }
+.cu-key .x::before { background: var(--sunk); }
+table.cu-t { font-size: 14px; }
+table.cu-t td, table.cu-t th { padding: 4px 9px; }
+table.cu-t td.n, table.cu-t th.n { text-align: right; font-family: var(--mono); white-space: nowrap; }
+table.cu-t code { white-space: nowrap; }
+table.cu-follow td { font-size: 13.5px; }
+table.cu-t tr.hi td { background: var(--accent-soft); }
+table.cu-t tr.cu-sum td { border-top: 2px solid var(--line); font-weight: 600; }
+table.cu-follow td.cu-ln { font-family: var(--mono); font-size: 12.5px; min-width: 6em; }
+table.cu-follow td.cu-ln a { white-space: nowrap; }
+table.cu-follow td:first-child { min-width: 11em; }
+table.cu-follow td:last-child { min-width: 12em; }
+table.cu-follow code { white-space: normal; }
+.cu-math { font: 14px/1.8 var(--mono); background: var(--sunk); border-radius: 6px; padding: 10px 16px; margin: 10px 0; overflow-x: auto; }
+.cu-math i { font-style: italic; }
+.cu-out { font: 12.5px/1.45 var(--mono); background: var(--sunk); border: 1px solid var(--line); border-radius: 6px; padding: 8px 12px; overflow-x: auto; white-space: pre; margin: 8px 0 14px; }
+.cu-out b { color: var(--accent); font-weight: 700; }
+.cu-out .dim { color: var(--ink-3); }
+.cu-try { font-size: 14px; border-left: 3px solid var(--green); padding: 4px 10px; margin: 10px 0; background: var(--green-soft); border-radius: 0 6px 6px 0; }
+.cu-try::before { content: "Try it: "; font-weight: 700; color: var(--green); }
+.cu-chart { width: 100%; max-width: 760px; height: auto; display: block; }
+.cu-chart .cu-grd { stroke: var(--line); stroke-width: 1; }
+.cu-chart .cu-ax1 { stroke: var(--ink-3); stroke-width: 1.5; stroke-dasharray: 5 4; }
+.cu-chart .cu-tk { font: 12px var(--mono); fill: var(--ink-3); }
+.cu-chart .cu-lb { font: 600 13px var(--sans); fill: var(--ink-2); }
+.cu-chart g[data-tip] { cursor: help; }
+.cu-svgw { margin: 12px 0 16px; overflow-x: auto; }
+.cu-svg { width: 100%; min-width: 580px; height: auto; display: block; }
+.cu-svg text { font: 12.5px var(--sans); fill: var(--ink-2); }
+.cu-svg .h { font-weight: 600; fill: var(--ink); }
+.cu-svg .m { font: 11.5px var(--mono); fill: var(--ink); }
+.cu-svg .xs { font: 11px var(--mono); fill: var(--ink-3); }
+.cu-svg .c { text-anchor: middle; }
+.cu-svg .r { text-anchor: end; }
+.cu-svg .ln { stroke: var(--ink-3); fill: none; }
+.cu-svg .gr { stroke: var(--line); fill: none; }
+.cu-svg .box { fill: var(--sunk); stroke: var(--line); }
+.cu-svg .pa { fill: var(--blue-soft); stroke: var(--blue); }
+.cu-svg .pb { fill: var(--amber-soft); stroke: var(--amber); }
+.cu-svg .pc { fill: var(--green-soft); stroke: var(--green); }
+.cu-svg .pd { fill: var(--purple-soft); stroke: var(--purple); }
+.cu-svg .pe { fill: var(--accent-soft); stroke: var(--accent); }
+.cu-svg .pr { fill: var(--red-soft); stroke: var(--red); }
+.cu-cap { font-size: 13px; color: var(--ink-3); margin: 4px 0 14px; }
+.cu-tw { overflow-x: auto; margin: 10px 0 16px; }
+.cu-wr { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 6px 0 14px; }
+.cu-wr > div { border-radius: 6px; padding: 6px 10px; font-size: 14px; min-width: 0; }
+.cu-wr > .w { background: var(--red-soft); border: 1px solid var(--red); }
+.cu-wr > .r { background: var(--green-soft); border: 1px solid var(--green); }
+.cu-wr b.k { display: block; font-size: 12px; text-transform: uppercase; letter-spacing: .04em; }
+.cu-real { font-size: 14px; border-left: 3px solid var(--blue); background: var(--blue-soft); padding: 5px 11px; margin: 10px 0 14px; border-radius: 0 6px 6px 0; }
+.cu-real::before { content: "In real code: "; font-weight: 700; color: var(--blue); }
+@media (max-width: 640px) { .cu-wr { grid-template-columns: 1fr; } }
+.cu-tw td code { white-space: normal; overflow-wrap: break-word; }
+.cu-out { font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+</style>
+<body class="design">
+<header>
+  <p class="kicker">CuTe tutorial · 3 · the whole kernel</p>
+  <h1>A Complete Matrix Multiply: First Simple, Then Pipelined, Then Measured</h1>
+  <p class="dek">All pieces come together in one kernel of about 50 lines. We follow one number, C[37, 5] = 97, through it. Then we let it load ahead, try tile sizes and a swizzle, and compare with cuBLAS. Not every idea helps, and the measurements show which.</p>
+  <p class="meta">Runnable: <a href="code/gemm.py">code/gemm.py</a> · nvidia-cutlass-dsl 4.8.0, torch 2.14.0+cu132 · run on 2026-12-24 on an RTX 5070 Ti Laptop (sm_120, 46 SMs) · FlashAttention at <code>928cdea0</code>, vLLM at <code>2cff16864d</code></p>
+  <nav class="cu-series" aria-label="CuTe tutorial">CuTe tutorial: <a href="01-layouts.html">1 Layouts</a> · <a href="02-tensors-and-atoms.html">2 Tensors and atoms</a> · <b>3 A complete GEMM</b> · <a href="04-cpp-and-debugging.html">4 C++ and debugging</a><br>Before: <a href="../cuda-tutorial/00-index.html">CUDA tutorial</a> · After: <a href="../attention-tutorial/08a-fa4-cute-dsl.html">8A CuTe in FlashAttention-4</a></nav>
+</header>
+<main>
+
+<div class="overview">
+  <h4>In one screen</h4>
+  <p><b><span class="tip">GEMM<template><h5>GEMM</h5><p>General matrix multiply, C = A × B. Every linear layer is one.</p></template></span></b> means general matrix multiply. One thread block computes one tile of C. It walks along k: load a tile of A and of B, multiply, add, next. That is the skeleton of nearly every CuTe kernel, attention included.</p>
+  <ol>
+    <li>The plan and the example (<a href="#ct3-plan">§1</a>).</li>
+    <li>The kernel in five steps (<a href="#ct3-kernel">§2</a>), and C[37, 5] by hand (<a href="#ct3-hand">§3</a>).</li>
+    <li>Loading ahead with stages (<a href="#ct3-stages">§4</a>).</li>
+    <li>Tile size, <span class="tip">swizzle<template><h5>Swizzle</h5><p>Mix row bits into the shared-memory column address, so that threads that read one column hit different memory banks.</p><p class="tip-more"><a href="01-layouts.html#ct1-swizzle">More ›</a></p></template></span>, stages: what really helps (<a href="#ct3-bench">§5</a>).</li>
+    <li>From here to attention (<a href="#ct3-attention">§6</a>).</li>
+  </ol>
+  <doc-flow id="ct3-map" caption="The five steps of the kernel. Click a box for the text.">
+<script type="text/plain">
+legend: accent = steps that run once; blue = the loop over k; -> = then
+s1 = 1 my tiles / local_tile [accent href=#ct3-kernel]
+s2 = 2 shared memory / one tile per stage [accent href=#ct3-kernel]
+s3 = 3 my parts / partition, registers [accent href=#ct3-kernel]
+ld = 4a load / tile of A and B [blue href=#ct3-stages]
+mm = 4b multiply / gemm [blue href=#ct3-hand]
+s5 = 5 store / fp32 to fp16 [accent href=#ct3-kernel]
+| s1 | s2 | s3 |
+| s5 | mm | ld |
+s1 -> s2
+s2 -> s3
+s3 -> ld
+ld -> mm
+mm -> ld : next k tile
+mm -> s5 : end
+</script>
+  </doc-flow>
+</div>
+
+<div class="example" data-label="Running example">
+<p>A[m, k] = (m + k) mod 4 and B[n, k] = (n × k) mod 3, both 64 × 64 in fp16. All sums are small whole numbers, so the result must be <b>exactly</b> right, and an error is easy to see. Block (1, 0) computes C rows 32 to 63, columns 0 to 31. We follow <b>C[37, 5]</b>, which is cell (5, 5) of that tile.</p>
+</div>
+
+<h2 id="ct3-plan">The plan: cut C, walk along k</h2>
+<p class="lead">C[m, n] is a sum over k of A[m, k] × B[n, k]. A tile of C needs all k, but not all at once. So m and n are cut into tiles and handed to different blocks, and k is cut into tiles that one block works through in time.</p>
+<div class="cu-tw"><table class="cu-t">
+<tr><th></th><th>whole</th><th>tile</th><th>who</th><th class="n">pieces</th></tr>
+<tr><td>m (rows of C)</td><td>64</td><td>32</td><td><code>blockIdx.x</code></td><td class="n">2</td></tr>
+<tr><td>n (columns of C)</td><td>64</td><td>32</td><td><code>blockIdx.y</code></td><td class="n">2</td></tr>
+<tr><td>k (summed)</td><td>64</td><td>32</td><td>the loop, one after another</td><td class="n">2</td></tr>
+</table></div>
+<p>That gives 2 × 2 = 4 thread blocks with 2 loop rounds each. In attention, m are the query tokens, k is the head dimension, and n are the key tokens. There the loop runs along <b>n</b> instead, because the softmax needs a whole row of scores (<a href="#ct3-attention">§6</a>).</p>
+
+<h2 id="ct3-kernel">The kernel in five steps</h2>
+<p class="lead">Every line uses something from <a href="01-layouts.html">page 1</a> or <a href="02-tensors-and-atoms.html">page 2</a>. No index formula appears.</p>
+<doc-code src="codedocs/cute-tutorial/code/gemm.py" lines="71-104" caption="Steps 1 to 3 and the simple loop. S is the number of stages; this branch is S = 1.">
+  <doc-pin line="78" tone="info" title="Step 1">Fix my row of tiles, leave k open. gA: (32, 32, 2).</doc-pin>
+  <doc-pin line="83" tone="info" title="Step 2">Room for S tiles of A and of B.</doc-pin>
+  <doc-pin line="87" tone="info" title="Step 3, for the copies">My 8 numbers per tile, in global and in shared memory.</doc-pin>
+  <doc-pin line="90" tone="info" title="Step 3, for the MMA">Partitioned again, now by the tiled MMA.</doc-pin>
+  <doc-pin line="93" tone="risk" title="fp32 sums">C is fp16, but we add in fp32. Adding thousands of products in fp16 would lose the small ones.</doc-pin>
+  <doc-pin line="102" tone="risk" title="First barrier">All threads have loaded; the tile is complete.</doc-pin>
+  <doc-pin line="104" tone="risk" title="Second barrier">All threads have read it; the next load may overwrite it.</doc-pin>
+</doc-code>
+<doc-code src="codedocs/cute-tutorial/code/gemm.py" lines="55-69" caption="The two helpers: load one tile, multiply one tile.">
+  <doc-pin line="59" tone="info" title="Slot">tile says which k tile to read, slot where to put it.</doc-pin>
+  <doc-pin line="66" tone="info" title="Shared memory to registers">autovec_copy finds the widest load that both layouts allow (page 1, §6).</doc-pin>
+  <doc-pin line="68" tone="info" title="A loop that disappears">range_constexpr runs while compiling: BK / 16 = 2 copies of the instruction, no loop on the GPU.</doc-pin>
+  <doc-pin line="69" tone="ok" title="cute.gemm">C += A × B with the tiled MMA. It also repeats along n: 2 instructions of width 8.</doc-pin>
+</doc-code>
+<p>Step 5, lines 120 to 124, converts the 32-bit sums to fp16 and writes them to global memory.</p>
+<doc-note tone="info"><b>Two kinds of loops and ifs.</b> <code>cutlass.range</code> is a loop on the GPU. <code>range_constexpr</code> and <code>const_expr</code> are decided while Python builds the kernel. The test <code>const_expr(S == 1)</code> leaves only one of the two branches in the compiled kernel.</doc-note>
+
+<h2 id="ct3-hand">C[37, 5] by hand</h2>
+<p class="lead">Cell (5, 5) of the tile belongs to warp 0 (rows 0 to 15, columns 0 to 7 and 16 to 23). Inside the 16 × 8 instruction, row 5 is held by lanes 20 to 23, and columns 4 and 5 by the third of them: <b>lane 22</b>, second accumulator. It is the same lane as in <a href="../cuda-tutorial/10-tensor-cores.html#tc-example">CUDA tutorial 10</a>.</p>
+<p>The first products: A[37, k] = 1, 2, 3, 0, 1, 2 … and B[5, k] = 0, 2, 1, 0, 2, 1 … So the sum begins 0 + 4 + 3 + 0 + 2 + 2.</p>
+<doc-anim id="ct3-anim" caption="The accumulator of C[37, 5] after every MMA. Each instruction covers 16 values of k. Step with › .">
+  <div data-step="Start."><div class="tok-row"><span class="tok-label">sum</span><span class="tok">0</span></div></div>
+  <div data-step="k tile 0, first instruction: k = 0…15 adds 25."><div class="tok-row"><span class="tok-label">sum</span><span class="tok new">25</span></div></div>
+  <div data-step="k tile 0, second instruction: k = 16…31 adds 22. Then barrier, next tile."><div class="tok-row"><span class="tok-label">sum</span><span class="tok acc">47</span></div></div>
+  <div data-step="k tile 1, first instruction: k = 32…47 adds 25."><div class="tok-row"><span class="tok-label">sum</span><span class="tok acc">72</span></div></div>
+  <div data-step="k tile 1, second instruction: k = 48…63 adds 25. Done: converted to fp16 and stored."><div class="tok-row"><span class="tok-label">sum</span><span class="tok new">97</span></div></div>
+</doc-anim>
+<div class="cu-out">$ python gemm.py check
+stages=1: C[37, 5] = 97 (torch 97), largest error 0.0
+stages=2: C[37, 5] = 97 (torch 97), largest error 0.0</div>
+<p>Both versions agree with PyTorch in all 4,096 cells.</p>
+
+<h2 id="ct3-stages">Loading ahead: stages</h2>
+<p class="lead">In the simple loop the tensor cores wait for every load. With two <b>stages</b>, two slots in shared memory, the next tile is loaded while the current one is multiplied. The idea and the timeline are in <a href="../cuda-tutorial/09-moving-data.html#md-async">CUDA tutorial 9 §7</a>. In CuTe only three things change.</p>
+<ol>
+<li>The <span class="tip">copy atom<template><h5>Atom (CuTe)</h5><p>One hardware instruction together with the layouts of its operands.</p><p class="tip-more"><a href="02-tensors-and-atoms.html#ct2-copy">More ›</a></p></template></span> becomes <code>CopyG2SOp</code>, which is <code>cp.async</code> (line 39).</li>
+<li>The shared-memory layout gets one more mode: <code>(rows, BK, S)</code> with stride rows × BK (line 34). Slot s is just the last coordinate.</li>
+<li>The loop starts one load ahead and waits for all but the newest S − 1 groups:</li>
+</ol>
+<doc-code src="codedocs/cute-tutorial/code/gemm.py" lines="105-118" caption="The pipelined loop.">
+  <doc-pin line="106" tone="info" title="Fill">Before the loop, all slots but one are being loaded.</doc-pin>
+  <doc-pin line="112" tone="info" title="Ahead">Tile t + S − 1 goes to slot (t + S − 1) % S.</doc-pin>
+  <doc-pin line="114" tone="risk" title="Empty group">Keeps the group count right at the end.</doc-pin>
+  <doc-pin line="117" tone="ok" title="Compute">On slot t % S.</doc-pin>
+</doc-code>
+<div class="cu-real"><span class="tip">FlashAttention<template><h5>FlashAttention</h5><p>An exact attention algorithm that works on tiles held in shared memory (on-chip static RAM, SRAM) with an online softmax, so the score matrix never goes to high-bandwidth memory (HBM). vLLM's default attention kernel on most NVIDIA GPUs (FlashInfer first on B200).</p><p class="tip-more"><a href="../attention-tutorial/03-flash-attention-in-vllm.html#naive-attention-vs-flashattention-in-pytorch">More ›</a></p></template></span>'s <span class="tip">SM80<template><h5>SM80</h5><p>Compute capability 8.0: NVIDIA Ampere (A100).</p></template></span> kernel uses <code>cp.async</code> copies in the same way (<a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/flash_fwd.py#L253-L257"><code>flash_fwd.py:253-257</code></a>) and hides the counting in a pipeline class (<a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/pipeline.py#L276-L309"><code>pipeline.py:276-309</code></a>). Pipelines as an object with acquire, commit, wait and release: <a href="../attention-tutorial/08a-fa4-cute-dsl.html#fa4a-pipe">8A §8</a>.</div>
+
+<h2 id="ct3-bench">Does it help? Measure</h2>
+<p class="lead">4,096 × 4,096 × 4,096 random numbers in fp16, median of seven runs, compared with <code>torch.matmul</code>, which calls NVIDIA's cuBLAS.</p>
+<div class="cu-out">$ python gemm.py bench
+tile (32, 32, 32), 1 stage(s)  6.85 ms  20.1 <span class="tip">TFLOP<template><h5>FLOP</h5><p>A floating-point operation; a multiply-add counts as 2. TFLOP/s is 10¹² per second, PFLOP/s is 10¹⁵.</p></template></span>/s  mean error 0.009
+tile (128, 128, 32), 1 stage(s)  3.20 ms  42.9 TFLOP/s  mean error 0.009
+tile (128, 128, 32), 2 stage(s)  3.17 ms  43.4 TFLOP/s  mean error 0.009
+tile (128, 128, 64), 1 stage(s)  3.33 ms  41.3 TFLOP/s  mean error 0.009
+tile (128, 128, 64), 1 stage(s), <span class="tip">swizzled<template><h5>Swizzle</h5><p>Mix row bits into the shared-memory column address, so that threads that read one column hit different memory banks.</p><p class="tip-more"><a href="01-layouts.html#ct1-swizzle">More ›</a></p></template></span>  2.82 ms  48.7 TFLOP/s  mean error 0.009
+tile (128, 128, 64), 2 stage(s), swizzled  3.09 ms  44.5 TFLOP/s  mean error 0.009
+torch.matmul (cuBLAS)  2.81 ms  49.0 TFLOP/s  mean error 0.009</div>
+<ul>
+<li><b>Bigger tiles</b> help most: 20 → 43 TFLOP/s. A 128 × 128 tile of C needs 128 + 128 rows of input for 16,384 results. A 32 × 32 tile needs 64 rows for 1,024 results: four times as much loading per result.</li>
+<li><b>The swizzle</b> helps when BK = 64: 41.3 → 48.7. Rows are then 128 bytes long, and without it all rows start in the same bank (<a href="01-layouts.html#ct1-swizzle">page 1 §7</a>).</li>
+<li><b>Two stages do not help here.</b> 42.9 → 43.4 is within the noise, and with the big swizzled tile it is even slower: 48.7 → 44.5.</li>
+</ul>
+<p>Why? An SM runs several thread blocks at once. While one waits for its load, another multiplies, so the overlap is already there. One stage of the 128 × 128 × 64 tile is 2 × 128 × 64 × 2 bytes = 32 KiB per block. Two stages are 64 KiB, and then only one block fits into the 100 KiB of an SM instead of three. We traded overlap between blocks for overlap inside a block. (This explanation follows from the sizes; we did not measure it with a profiler.)</p>
+<p>The best version reaches cuBLAS: 48.7 against 49.0 TFLOP/s. The mean error of 0.009 is the same for all, cuBLAS included: it is the rounding of the result to fp16.</p>
+<doc-note tone="warn"><b>A version that was fast and wrong.</b> Our first swizzle put a swizzled layout on the tensor. It compiled, ran at full speed, and had a mean error of 51. We did not find out why. The version here puts the swizzle on the <b>pointer</b> (<code>recast_ptr</code>, line 33), as NVIDIA's own example does, and is right. The lesson is not about swizzles: a benchmark without a correctness check is worthless. That is why every line above prints its error.</doc-note>
+<details class="quiz"><summary>How many thread blocks does the 128 × 128 version launch, and how many k tiles does each compute with BK = 64?</summary><p>(4,096 / 128)² = 32 × 32 = 1,024 blocks. 4,096 / 64 = 64 k tiles each.</p></details>
+
+<h2 id="ct3-attention">From here to attention</h2>
+<p class="lead">An attention kernel is two of these <span class="tip">GEMMs<template><h5>GEMM</h5><p>General matrix multiply, C = A × B. Every linear layer is one.</p></template></span> with a softmax between them, in one loop.</p>
+<div class="cu-tw"><table class="cu-t">
+<tr><th>this page</th><th>attention</th></tr>
+<tr><td>A × Bᵀ → C</td><td>Q × Kᵀ → S (scores), then P × V → O (output)</td></tr>
+<tr><td>loop along k</td><td>loop along the key tokens; the head dimension is done at once</td></tr>
+<tr><td>accumulate C</td><td>S starts from zero for each key tile, O accumulates</td></tr>
+<tr><td>nothing between tiles</td><td><span class="tip">online softmax<template><h5>Online softmax</h5><p>Softmax computed tile by tile. Keep a running max and a running sum, and rescale earlier partial results when the max grows; the full score matrix is never needed.</p><p class="tip-more"><a href="../attention-tutorial/01-attention-tutorial.html#online-softmax">More ›</a></p></template></span>: rescale O when a new row maximum appears</td></tr>
+<tr><td>store fp16</td><td>divide by the row sum, then store</td></tr>
+</table></div>
+<p>On <span class="tip">SM90<template><h5>SM90</h5><p>Compute capability 9.0: NVIDIA Hopper (H100, H200).</p></template></span> and <span class="tip">SM100<template><h5>SM100</h5><p>Compute capability 10.0: data-center Blackwell (B200, GB200).</p></template></span> the GEMM reads A and B straight from shared memory, the load is done by one warp, and the softmax by others. You know these parts from <a href="../cuda-tutorial/11-warps-with-jobs.html">CUDA tutorial 11</a>. <a href="../attention-tutorial/08a-fa4-cute-dsl.html">8A</a> shows them in CuTe, and <a href="../attention-tutorial/08b-fa4-sm100-forward.html">8B</a> puts them together. The online softmax itself is on the <a href="../attention-tutorial/05-flashattention-1-explained.html">FlashAttention-1 page</a>.</p>
+<div class="cu-real">vLLM has its own CuTe DSL GEMM for very small batches, a few tokens times a big weight matrix. With so few rows it does not use tensor cores. It loads straight into registers and multiplies with ordinary instructions, all in <code>range_constexpr</code> loops (<a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/model_executor/kernels/linear/cute_dsl/_skinny_gemm.py#L14-L23"><code>_skinny_gemm.py:14-23</code></a>, the loop at <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/model_executor/kernels/linear/cute_dsl/_skinny_gemm.py#L175-L196"><code>_skinny_gemm.py:175-196</code></a>). When it is used: <a href="../vllm-inference/15-quantization.html#skinny">Quantization, skinny GEMMs</a>.</div>
+
+<h2 id="ct3-pitfalls">Easy to get wrong</h2>
+<p class="lead">The first one happened to us while writing this page. The <span class="tip">DSL<template><h5>DSL (domain-specific language)</h5><p>A small language for one job. Here: CuTe DSL, which writes GPU kernels in Python.</p></template></span> caught it.</p>
+<div class="cu-wr"><div class="w"><b class="k">wrong</b>A helper function in a GPU loop that uses variables from outside.</div><div class="r"><b class="k">right</b>Pass everything as arguments to a <code>@cute.jit</code> method. The DSL refuses captured variables in <code>cutlass.range</code> loops.</div></div>
+<div class="cu-wr"><div class="w"><b class="k">wrong</b>Benchmark first, check later.</div><div class="r"><b class="k">right</b>Compare with a reference in every configuration (<a href="#ct3-bench">§5</a>).</div></div>
+<div class="cu-wr"><div class="w"><b class="k">wrong</b>More stages are always better.</div><div class="r"><b class="k">right</b>Each costs shared memory and may push out another block. Measure.</div></div>
+<div class="cu-wr"><div class="w"><b class="k">wrong</b>Accumulate in fp16 because C is fp16.</div><div class="r"><b class="k">right</b>Accumulate in fp32, convert once at the end.</div></div>
+
+<h2 id="ct3-try">Exercises</h2>
+<p class="lead">Each is a small edit of <code>gemm.py</code>.</p>
+<details class="quiz"><summary>Run <code>bench</code> with 3 stages and tile (128, 128, 32). How much shared memory does a block need, and what do you expect?</summary><p>One stage: 2 × 128 × 32 × 2 bytes = 16 KiB, three: 48 KiB. Two blocks fit into 100 KiB. With one stage it would be five. From the results above we expect no gain.</p></details>
+<details class="quiz"><summary>Remove the second barrier (line 104). Will <code>check</code> notice?</summary><p>Maybe not. A fast thread starts loading the next tile over data a slow thread has not read yet; with small tiles this may never happen in a short test. It is a race, and a passing test proves nothing about it.</p></details>
+<details class="quiz"><summary>The matrices are 100 × 100. What breaks?</summary><p>The grid is rounded up to 4 × 4 blocks (<code>ceil_div</code>), but the last blocks would read and write past the end of the matrices. A real kernel masks or predicates the edge tiles; ours simply requires multiples of the tile size.</p></details>
+
+<h2 id="ct3-glossary">Glossary</h2>
+<p class="lead">New words of this page.</p>
+<dl class="glossary">
+<dt>GEMM</dt><dd>General matrix multiply, C = A × B, possibly plus the old C.</dd>
+<dt>stage, slot</dt><dd>Room for one tile in shared memory; loads and multiplies take turns on them.</dd>
+<dt>staged loop</dt><dd>A <code>cutlass.range</code> loop: it runs on the GPU. (Not related to the slots above.)</dd>
+<dt>constexpr</dt><dd>Decided while the kernel is compiled.</dd>
+<dt>cuBLAS</dt><dd>NVIDIA's closed matrix library, used by <code>torch.matmul</code>.</dd>
+<dt>TFLOP/s</dt><dd>10<sup>12</sup> additions or multiplications per second; a GEMM has 2 × M × N × K of them.</dd>
+<dt>DSL (domain-specific language)</dt><dd>A small language for one job. Here: CuTe DSL, which writes GPU kernels in Python.</dd>
+<dt>Swizzle</dt><dd>Mix row bits into the shared-memory column address, so that threads that read one column hit different memory banks.</dd>
+</dl>
+
+<h2 id="ct3-read">Read the code</h2>
+<ol class="read-path">
+<li><a href="code/gemm.py">code/gemm.py</a> — the whole kernel is lines 36 to 124.</li>
+<li><a href="https://github.com/NVIDIA/cutlass/blob/2c85f497547eb441f0fe80bfb0fb2e6f9add1719/examples/cute/tutorial/sgemm_sm80.cu"><code>sgemm_sm80.cu</code></a> — NVIDIA's C++ version of the pipelined GEMM.</li>
+<li><a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/model_executor/kernels/linear/cute_dsl/_skinny_gemm.py"><code>_skinny_gemm.py</code></a> — a small production GEMM in vLLM.</li>
+<li><a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/flash_fwd.py"><code>flash_fwd.py</code></a> — attention for SM80 with the same parts.</li>
+</ol>
+<h2 id="ct3-refs">References</h2>
+<ul>
+<li><a href="https://docs.nvidia.com/cutlass/latest/">NVIDIA CUTLASS documentation</a>: CuTe DSL.</li>
+<li><a href="https://github.com/NVIDIA/cutlass/blob/2c85f497547eb441f0fe80bfb0fb2e6f9add1719/media/docs/cpp/cute/0x_gemm_tutorial.md"><code>0x_gemm_tutorial.md</code></a> — the authors' GEMM tutorial in C++.</li>
+</ul>
+<nav class="chapters"><a href="02-tensors-and-atoms.html">← 2 Tensors and atoms</a><a href="04-cpp-and-debugging.html">4 C++ and debugging →</a></nav>
+</main>
+</body>
+</html>

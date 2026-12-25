@@ -48,7 +48,7 @@
 <div class="overview">
   <h4>In one screen</h4>
   <p><b>What this page covers:</b> how the worker got request J's <span class="tip">grammar bitmask<template><h5>Grammar bitmask</h5><p>For structured output (a JSON schema, a regex), one bit per vocabulary token: allowed or not. Disallowed logits are set to −∞ before sampling.</p><p class="tip-more"><a href="09-cpu-gpu-overlap.html#structured-output">More ›</a></p></template></span> from host memory onto the GPU, and how it got the sampled tokens back, at <code>6d779a4ff1</code>.</p>
-  <p><b>Why read it today:</b> the old path is the textbook pattern for overlapping a copy with compute: a second <span class="tip">CUDA stream<template><h5>CUDA stream</h5><p>An ordered queue of GPU work. Work on different streams may overlap; the offloading connectors copy on their own streams so the copies overlap the forward pass.</p></template></span>, an asynchronous copy, and two <code>wait_stream</code> calls. Each wait guards against one race. Once you see why both are needed, the newer UVA path on the main page reads as "remove the copy, and both races go with it". The output side (§4) uses the same pattern in reverse and is still the current design.</p>
+  <p><b>Why read it today:</b> the old path is the textbook pattern for overlapping a copy with compute: a second <span class="tip">CUDA stream<template><h5>CUDA stream</h5><p>An ordered queue of GPU work. Work on different streams may overlap; the offloading connectors copy on their own streams so the copies overlap the forward pass.</p></template></span>, an asynchronous copy, and two <code>wait_stream</code> calls. Each wait guards against one race. Once you see why both are needed, the newer <span class="tip">UVA<template><h5>UVA (unified virtual addressing)</h5><p>One address space for CPU and GPU: a kernel can read pinned host memory directly, without a separate copy.</p><p class="tip-more"><a href="09-cpu-gpu-overlap.html#uva">More ›</a></p></template></span> path on the main page reads as "remove the copy, and both races go with it". The output side (§4) uses the same pattern in reverse and is still the current design.</p>
   <ol>
     <li><b>Buffers on the GPU, sized for the worst case</b> (§1).</li>
     <li><b>Two streams and two waits</b>: what each wait protects (§2).</li>
@@ -109,7 +109,7 @@
   <p><b>Wrong:</b> "the copy finished before the kernel started, so the buffer is free once the kernel is launched".</p>
   <p><b>Right:</b> launching is not running. Under <span class="tip">async scheduling<template><h5>Async scheduling</h5><p>The CPU plans step N+1 while the GPU still runs step N, so the GPU never waits for the scheduler. On by default.</p><p class="tip-more"><a href="01-continuous-batching.html#two-steps-in-flight-async-scheduling">More ›</a></p></template></span> the CPU is a step ahead, so step N + 1's copy can be enqueued while step N's kernel is still queued on the main stream. Without wait B the copy stream, which has nothing else to do, writes the buffer first. The masks of N would then come from N + 1's rows.</p>
 </div>
-<p>The same buffer-reuse question returns on the main page in another form: a UVA slot may only be rewritten once the kernel that read it has retired. There the answer is a pool of slots used in turn, not a stream wait.</p>
+<p>The same buffer-reuse question returns on the main page in another form: a <span class="tip">UVA<template><h5>UVA (unified virtual addressing)</h5><p>One address space for CPU and GPU: a kernel can read pinned host memory directly, without a separate copy.</p><p class="tip-more"><a href="09-cpu-gpu-overlap.html#uva">More ›</a></p></template></span> slot may only be rewritten once the kernel that read it has retired. There the answer is a pool of slots used in turn, not a stream wait.</p>
 
 <!-- ═════════════════════ 3 ═════════════════════ -->
 <h2 id="l9-walk">The code, line by line</h2>
@@ -140,14 +140,14 @@
   <div data-line="199-203" data-step="Turn the arrays into per-request token lists."><div class="walk-vars"><span class="tok">[[" Paris"], …]</span></div></div>
 </doc-anim>
 <div class="example" data-label="Easy to get wrong · &quot;the output is ready&quot; is not &quot;the step is done&quot;">
-  <p>At this pin the model runner built <code>AsyncOutput</code> before <code>speculator.propose()</code>. The event at line 190 therefore fired before the <span class="tip">drafter<template><h5>Speculator (drafter, proposer)</h5><p>The cheap component that guesses the next K tokens: an EAGLE head, MTP (multi-token prediction) layers, an n-gram matcher or a small model. Model Runner V2's classes are named after it: <code>EagleSpeculator</code>, <code>MTPSpeculator</code>.</p><p class="tip-more"><a href="07-speculative-decoding.html#proposing">More ›</a></p></template></span> had written its KV.</p>
+  <p>At this pin the model runner built <code>AsyncOutput</code> before <code>speculator.propose()</code>. The event at line 190 therefore fired before the <span class="tip">drafter<template><h5>Speculator (drafter, proposer)</h5><p>The cheap component that guesses the next K tokens: an EAGLE head, MTP (multi-token prediction) layers, an n-gram matcher or a small model. Model Runner V2's classes are named after it: <code>EagleSpeculator</code>, <code>MTPSpeculator</code>.</p><p class="tip-more"><a href="07-speculative-decoding.html#proposing">More ›</a></p></template></span> had written its <span class="tip">KV<template><h5>KV (keys and values)</h5><p>The key and value vectors of attention. The KV cache keeps them, so earlier tokens are not computed again.</p><p class="tip-more"><a href="../attention-tutorial/01-attention-tutorial.html#kvwhy">More ›</a></p></template></span>.</p>
   <p>The scheduler could free blocks the drafter was still writing. A KV producer could send blocks the drafter had not written yet (<a href="https://github.com/vllm-project/vllm/pull/69905">#69905</a>, which supersedes the earlier attempt <a href="https://github.com/vllm-project/vllm/pull/62346">#62346</a>). The fix adds <code>wait_for_stream()</code>, used only when a drafter runs and the <span class="tip">KV connector<template><h5>KV connector</h5><p>A plug-in that moves key/value (KV) cache between instances or to other storage: NIXL for prefill-to-decode transfer, LMCache for offloading.</p><p class="tip-more"><a href="06-distributed-vllm.html#disaggregated-prefill-kv-connectors-and-nixl">More ›</a></p></template></span> needs it.</p>
 </div>
 
 <!-- ═════════════════════ 5 ═════════════════════ -->
 <h2 id="l9-changed">What changed, and where to read on</h2>
-<p class="lead">The copy path worked, but its host cost grew with the number of mask rows, and it reserved GPU memory nobody might use. <a href="https://github.com/vllm-project/vllm/pull/71717">#71717</a> replaced it with UVA reads, +11 / −45 lines.</p>
-<p>The PR's microbenchmark (vocab 151,936, host µs per call, one H200 on <span class="tip">PCIe<template><h5>PCIe</h5><p>The bus that joins the CPU, GPUs and network cards in a server: about 64 GB/s each way for Gen5 ×16. Much slower than NVLink.</p><p class="tip-more"><a href="05-distributed.html#the-wires-nvlink-pcie-and-infiniband">More ›</a></p></template></span> Gen5, old path → UVA path):</p>
+<p class="lead">The copy path worked, but its host cost grew with the number of mask rows, and it reserved GPU memory nobody might use. <a href="https://github.com/vllm-project/vllm/pull/71717">#71717</a> replaced it with <span class="tip">UVA<template><h5>UVA (unified virtual addressing)</h5><p>One address space for CPU and GPU: a kernel can read pinned host memory directly, without a separate copy.</p><p class="tip-more"><a href="09-cpu-gpu-overlap.html#uva">More ›</a></p></template></span> reads, +11 / −45 lines.</p>
+<p>The PR's microbenchmark (vocab 151,936, host µs per call, one <span class="tip">H200<template><h5>H200</h5><p>NVIDIA Hopper GPU (SM90) like the H100, with 141 GB of faster HBM3e.</p></template></span> on <span class="tip">PCIe<template><h5>PCIe</h5><p>The bus that joins the CPU, GPUs and network cards in a server: about 64 GB/s each way for Gen5 ×16. Much slower than NVLink.</p><p class="tip-more"><a href="05-distributed.html#the-wires-nvlink-pcie-and-infiniband">More ›</a></p></template></span> Gen5, old path → UVA path):</p>
 <table class="ov-tab">
   <tr><th>mask rows</th><th>8</th><th>64</th><th>256</th><th>1,024</th><th>4,096</th></tr>
   <tr><td>host µs, copy stream</td><td>126</td><td>267</td><td>553</td><td>1,793</td><td>9,431</td></tr>
@@ -155,11 +155,11 @@
   <tr><td>GPU tail µs, copy stream</td><td>9</td><td>40</td><td>156</td><td>617</td><td>7,380</td></tr>
   <tr><td>GPU tail µs, UVA</td><td>19</td><td>66</td><td>207</td><td>664</td><td>3,519</td></tr>
 </table>
-<p>The UVA kernel is slower on the GPU at 8–1,024 rows (it reads over PCIe), but the CPU saves more than that, and in a CPU-bound server the CPU is the bottleneck. Serving Qwen3-0.6B with 100% JSON requests on one H200 gained 2.4–5.5% throughput. The main page has the full numbers and the GB200 results.</p>
+<p>The UVA kernel is slower on the GPU at 8–1,024 rows (it reads over PCIe), but the CPU saves more than that, and in a CPU-bound server the CPU is the bottleneck. Serving Qwen3-0.6B with 100% JSON requests on one H200 gained 2.4–5.5% throughput. The main page has the full numbers and the <span class="tip">GB200<template><h5>GB200</h5><p>Grace Blackwell superchip: one Grace CPU and two B200 GPUs, joined by NVLink-C2C.</p></template></span> results.</p>
 <table class="ov-tab">
   <tr><th>topic</th><th>then (≤ 6d779a4ff1)</th><th>now (2cff16864d)</th></tr>
   <tr><td>bitmask storage</td><td>GPU tensor <code>[max_num_logits, ⌈V/32⌉]</code>, reserved at start-up</td><td><code>UvaBufferPool</code> in pinned host memory, starts at one row, grows by powers of two</td></tr>
-  <tr><td>moving it</td><td>pinned staging + H2D copy on <code>copy_stream</code>, twice per call</td><td>CPU-to-CPU copy into a pinned slot; the kernel reads it in place</td></tr>
+  <tr><td>moving it</td><td>pinned staging + <span class="tip">H2D<template><h5>H2D (host to device)</h5><p>A copy from CPU memory to GPU memory.</p></template></span> copy on <code>copy_stream</code>, twice per call</td><td>CPU-to-CPU copy into a pinned slot; the kernel reads it in place</td></tr>
   <tr><td>ordering</td><td>wait A + wait B</td><td>none; slots are reused round-robin, two or more per pool</td></tr>
   <tr><td>kernel block size</td><td>constant <code>GRAMMAR_BITMASK_BLOCK_SIZE = 8192</code></td><td><code>@triton.heuristics</code>, 8,192 on CUDA (<a href="https://github.com/vllm-project/vllm/pull/65708">#65708</a>)</td></tr>
   <tr><td>output event</td><td>recorded before the drafter runs</td><td><code>wait_for_stream()</code> re-records it after the drafter when the KV connector requires it (<a href="https://github.com/vllm-project/vllm/pull/69905">#69905</a>)</td></tr>
@@ -187,6 +187,8 @@
   <dt>pinned (page-locked) memory</dt><dd>Host memory the OS will not move, so the GPU's copy engine can read it directly. Allocating it is slow.</dd>
   <dt>H2D / D2H</dt><dd>Host-to-device and device-to-host copies.</dd>
   <dt>CUDA event</dt><dd>A marker recorded on a stream; the CPU or another stream can wait until the GPU passes it.</dd>
+<dt>KV (keys and values)</dt><dd>The key and value vectors of attention. The KV cache keeps them, so earlier tokens are not computed again.</dd>
+<dt>UVA (unified virtual addressing)</dt><dd>One address space for CPU and GPU: a kernel can read pinned host memory directly, without a separate copy.</dd>
 </dl>
 
 <h2>Read the code</h2>

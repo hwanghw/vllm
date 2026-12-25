@@ -1,0 +1,427 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="code-base" content="https://github.com/sgl-project/sglang/blob/bd2e0edd7747395cd614e9f96d967e03fd2a42e9/">
+<meta name="code-base-vllm" content="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/">
+<title>SGLang: Speculative Decoding</title>
+<link rel="stylesheet" href="runtime/htmlplan.css">
+<link rel="stylesheet" href="runtime/htmldesign.css">
+<script src="runtime/htmlplan.js" defer></script>
+<script src="runtime/htmldesign.js" defer></script>
+<style>
+.grid td, .grid th { text-align: center; padding: 4px 7px; font-size: 14px; }
+.grid td:first-child, .grid th:first-child { text-align: left; white-space: nowrap; }
+.g-p { background: var(--green-soft); } .g-d { background: var(--blue-soft); } .g-w { color: var(--ink-3); font-style: italic; } .g-x { background: var(--red-soft); }
+.nw td:first-child code { white-space: nowrap; }
+.num td:not(:first-child), .num th:not(:first-child) { text-align: right; }
+.key span { padding: 1px 8px; margin-right: 4px; border-radius: 4px; }
+figure svg text { font-family: var(--sans, sans-serif); }
+.f-cpu { fill: var(--blue-soft); stroke: var(--blue); } .f-gpu { fill: var(--green-soft); stroke: var(--green); } .f-wait { fill: none; stroke: var(--ink-3); stroke-dasharray: 4 3; } .f-idle { fill: var(--red-soft); stroke: var(--red); stroke-dasharray: 3 3; }
+.dim { opacity: .28; }
+.s-root { fill: var(--blue-soft); stroke: var(--blue); } .s-dr { fill: none; stroke: var(--ink-3); } .s-ok { fill: var(--green-soft); stroke: var(--green); } .s-no { fill: var(--red-soft); stroke: var(--red); }
+@media (max-width: 700px) { /* phone: wide drawings and tables scroll in their own frame */
+main figure:has(> svg), .an-show { overflow-x: auto; }
+main figure > svg, .an-show svg:not(.nw) { min-width: 620px; }
+.fig-frame > svg.nw:is([width^="5"], [width^="6"], [width^="7"]) { min-width: 480px; }
+.fig-frame > svg.nw[width^="4"] { min-width: 400px; }
+figcaption, .an-show > p { position: sticky; left: 0; }
+main table:is(:has(th:nth-child(4)), :has(td:nth-child(3) code), .nw:has(th:nth-child(3))):not(.grid, .num) { display: block; overflow-x: auto; }
+main table:is(:has(th:nth-child(4)), :has(td:nth-child(3) code), .nw:has(th:nth-child(3))):not(.grid, .num) > tbody { display: table; width: 560px; }
+main table:has(th:nth-child(4)):not(.grid, .num) > tbody { width: 700px; }
+}
+</style>
+<body class="design">
+<header>
+  <p class="kicker">SGLang · page 07</p>
+  <h1>Speculative Decoding</h1>
+  <p class="dek">How SGLang guesses several tokens with a cheap method, checks them all in one pass of the large model, and keeps the ones that were right.</p>
+  <p class="meta">SGLang <code>bd2e0edd77</code> (2026-12-25) · vLLM <code>2cff16864d</code> (2026-12-22) · <a href="README.html">all pages</a> · previous: <a href="06a-pd-disaggregation.html">06a, separate prefill and decode</a> · next: <a href="08-sampling-and-constrained-decoding.html">08, sampling</a></p>
+</header>
+<main>
+
+<div class="overview">
+  <h4>In one screen</h4>
+  <p>A decode step reads all the weights of the model to make one token per request. Feeding it four tokens instead of one costs little more. So SGLang lets something cheap <b>guess</b> the next tokens, and the large model <b>checks</b> the guesses in one pass. Right guesses are kept; the first wrong one is replaced.</p>
+  <ol>
+    <li><b>One step</b> gives between one token and all guesses plus one (<a href="#one-step">§2</a>).</li>
+    <li><b>The loop</b> is: draft, verify, publish the new length, prepare the next draft (<a href="#loop">§3</a>). It runs with the <span class="tip">overlap scheduler<template><h5>Overlap scheduler</h5><p>Plans the next step while the GPU runs this one. vLLM: async scheduling.</p><p class="tip-more"><a href="09-overlap-scheduler.html#timeline">More ›</a></p></template></span>, so the CPU plans a step before it knows how many tokens the last one kept (<a href="#overlap">§4</a>).</li>
+    <li><b>Wrong guesses</b> leave KV in <span class="tip">slots<template><h5>Slot</h5><p>The place in the KV pool for one token's key and value, in every layer.</p><p class="tip-more"><a href="00-sglang-inference.html#step-2-tensors">More ›</a></p></template></span> behind the end of the text. The next step writes over it (<a href="#slots">§5</a>).</li>
+    <li><b>Guesses can form a tree</b>, so that a second choice is checked as well (<a href="#tree">§6</a>).</li>
+    <li><b>The gain depends on the guesses.</b> On our laptop: from about 3% to 80% more tokens per second for good settings, and a loss for others (<a href="#speed">§10</a>).</li>
+  </ol>
+  <doc-flow id="map" stack dashed="next step" caption="One speculative step. A box opens its section.">
+<script type="text/plain">
+legend: blue = the large model; green = the draft model; muted = data
+draft = draft / 3 guesses [green href=#loop]
+  note: Two short runs of a one-layer model.
+verify = verify / 4 tokens in one pass [blue href=#one-step]
+  note: One row of logits per token.
+accept = accept / 4, 2 or 1 tokens [blue href=#accept]
+  note: Compare, or draw, on the GPU.
+len = new length / published on the GPU [muted href=#overlap]
+  note: The CPU learns it one step later.
+ext = draft extend / first guess of the next step [green href=#loop]
+  note: The draft model reads the accepted tokens.
+slots = KV slots / reused if wrong [muted href=#slots]
+| draft | verify |
+| ext | accept |
+| slots | len |
+draft -> verify : guesses
+verify -> accept : logits
+accept -> ext : tokens
+accept -> len : how many
+ext --> draft : topk
+</script>
+  </doc-flow>
+</div>
+
+<div class="example" data-label="Before you read">
+  <p>vLLM's <a href="../vllm-inference/07-speculative-decoding.html#why-guessing-helps">deep dive 7</a> explains from zero why guessing helps, with the arithmetic. This page repeats only the idea. It uses KV slots (<a href="03-model-execution.html#slots">page 03</a>), the <span class="tip">prefix cache<template><h5>Prefix cache</h5><p>Keeps the KV of earlier prompts, so that a new prompt with the same start does not compute it again.</p><p class="tip-more"><a href="02-prefix-cache.html#match">More ›</a></p></template></span> (<a href="02-prefix-cache.html#walk">page 02</a>) and the <span class="tip">FutureMap<template><h5>FutureMap</h5><p>GPU buffers that carry sampled ids, one per row, from one step to the next.</p><p class="tip-more"><a href="09-overlap-scheduler.html#future-map">More ›</a></p></template></span> (<a href="09-overlap-scheduler.html#future-map">page 09</a>).</p>
+</div>
+
+<h2 id="setup">The runs behind this page</h2>
+<p class="lead">All tokens, slots and lengths on this page come from a real run with a small model and a public draft head.</p>
+<ul>
+  <li><b>Target model:</b> Qwen3-0.6B. <b>Draft head:</b> <code>GavinLucky/SGLang-EAGLE3-Qwen3-0.6B-SpecForge</code> from Hugging Face, one transformer layer, 112 MB, with an output vocabulary of 32,000 tokens.</li>
+  <li><b>Request A:</b> "Please answer in one short word. The capital of France is", 12 tokens, up to 12 new tokens, temperature 0. The answer is " Paris, and the capital of Italy is Rome. The capital".</li>
+  <li><b>Chain run:</b> 3 draft steps, one candidate per step: 4 tokens go into each verify pass, the known one and 3 guesses.</li>
+  <li><b>Tree run:</b> 3 draft steps, two candidates per step, 6 tokens per verify pass.</li>
+  <li><b>Others:</b> n-gram guessing without a draft model, and a changing draft length.</li>
+  <li><b>Machine:</b> one RTX 5070 Ti Laptop GPU (12 GB), WSL2, FlashInfer <span class="tip">attention backend<template><h5>Attention backend</h5><p>The code between the batch and one attention library: it builds the index the kernel wants and calls it.</p><p class="tip-more"><a href="04-attention-backends.html#default">More ›</a></p></template></span>, <span class="tip">page size<template><h5>Page</h5><p>The smallest run of tokens the prefix tree stores; 1 token unless the attention backend needs more.</p><p class="tip-more"><a href="02-prefix-cache.html#page-size">More ›</a></p></template></span> 1.</li>
+  <li><b>Not run:</b> MTP heads, DFLASH and the other methods of <a href="#algorithms">§9</a>, several GPUs, large models. We describe those from code and docs.</li>
+</ul>
+
+<h2 id="one-step">One step: guess, check, keep</h2>
+<p class="lead">The large model does not compute faster. It computes more positions in one pass, and we hope that they are the right ones.</p>
+<doc-anim id="frames" caption="Steps 4, 5 and 3 of our run. ↵ is a line break.">
+  <div data-step="Step 4 begins. The request has 14 tokens in the KV cache. One more token, &quot; and&quot;, is known but not yet fed to the model.">
+    <svg viewBox="0 0 680 235" role="img" aria-label="root token" style="width:100%;max-width:680px;height:auto" fill="currentColor"><text x="8" y="22" font-size="12" opacity=".8">position</text><text x="8" y="66" font-size="13">fed in</text><text x="205" y="22" text-anchor="middle" font-size="12" opacity=".8">14</text><rect x="150" y="38" width="110" height="44" rx="5" class="s-root"/><text x="205.0" y="59.0" text-anchor="middle" font-size="14"> and</text><text x="205.0" y="74.0" text-anchor="middle" font-size="11" opacity=".75">known token</text><text x="335" y="22" text-anchor="middle" font-size="12" opacity=".8">15</text><text x="465" y="22" text-anchor="middle" font-size="12" opacity=".8">16</text><text x="595" y="22" text-anchor="middle" font-size="12" opacity=".8">17</text></svg>
+    <p class="frame-note">In a plain decode step, only this one token would be fed in, and one token would come out.</p>
+  </div>
+  <div data-step="Draft: the small model guesses three tokens after &quot; and&quot;, one after the other.">
+    <svg viewBox="0 0 680 235" role="img" aria-label="with drafts" style="width:100%;max-width:680px;height:auto" fill="currentColor"><text x="8" y="22" font-size="12" opacity=".8">position</text><text x="8" y="66" font-size="13">fed in</text><text x="205" y="22" text-anchor="middle" font-size="12" opacity=".8">14</text><rect x="150" y="38" width="110" height="44" rx="5" class="s-root"/><text x="205.0" y="59.0" text-anchor="middle" font-size="14"> and</text><text x="205.0" y="74.0" text-anchor="middle" font-size="11" opacity=".75">known token</text><text x="335" y="22" text-anchor="middle" font-size="12" opacity=".8">15</text><rect x="280" y="38" width="110" height="44" rx="5" class="s-dr"/><text x="335.0" y="59.0" text-anchor="middle" font-size="14"> the</text><text x="335.0" y="74.0" text-anchor="middle" font-size="11" opacity=".75">draft</text><text x="465" y="22" text-anchor="middle" font-size="12" opacity=".8">16</text><rect x="410" y="38" width="110" height="44" rx="5" class="s-dr"/><text x="465.0" y="59.0" text-anchor="middle" font-size="14"> capital</text><text x="465.0" y="74.0" text-anchor="middle" font-size="11" opacity=".75">draft</text><text x="595" y="22" text-anchor="middle" font-size="12" opacity=".8">17</text><rect x="540" y="38" width="110" height="44" rx="5" class="s-dr"/><text x="595.0" y="59.0" text-anchor="middle" font-size="14"> of</text><text x="595.0" y="74.0" text-anchor="middle" font-size="11" opacity=".75">draft</text></svg>
+    <p class="frame-note">The first guess was made at the end of step 3. So three guesses need two runs of the draft model.</p>
+  </div>
+  <div data-step="Verify: the large model gets all four tokens in one forward pass. For each of them it says which token should come next.">
+    <svg viewBox="0 0 680 235" role="img" aria-label="with target answers" style="width:100%;max-width:680px;height:auto" fill="currentColor"><text x="8" y="22" font-size="12" opacity=".8">position</text><text x="8" y="66" font-size="13">fed in</text><text x="8" y="142" font-size="13">target model says</text><text x="205" y="22" text-anchor="middle" font-size="12" opacity=".8">14</text><rect x="150" y="38" width="110" height="44" rx="5" class="s-root"/><text x="205.0" y="59.0" text-anchor="middle" font-size="14"> and</text><text x="205.0" y="74.0" text-anchor="middle" font-size="11" opacity=".75">known token</text><g><path d="M205 84 V112" stroke="currentColor" fill="none"/><path d="M201 108 l4 7 l4 -7 z"/><rect x="150" y="116" width="110" height="40" rx="5" class="s-dr"/><text x="205.0" y="141.0" text-anchor="middle" font-size="14"> the</text></g><text x="335" y="22" text-anchor="middle" font-size="12" opacity=".8">15</text><rect x="280" y="38" width="110" height="44" rx="5" class="s-dr"/><text x="335.0" y="59.0" text-anchor="middle" font-size="14"> the</text><text x="335.0" y="74.0" text-anchor="middle" font-size="11" opacity=".75">draft</text><g><path d="M335 84 V112" stroke="currentColor" fill="none"/><path d="M331 108 l4 7 l4 -7 z"/><rect x="280" y="116" width="110" height="40" rx="5" class="s-dr"/><text x="335.0" y="141.0" text-anchor="middle" font-size="14"> capital</text></g><text x="465" y="22" text-anchor="middle" font-size="12" opacity=".8">16</text><rect x="410" y="38" width="110" height="44" rx="5" class="s-dr"/><text x="465.0" y="59.0" text-anchor="middle" font-size="14"> capital</text><text x="465.0" y="74.0" text-anchor="middle" font-size="11" opacity=".75">draft</text><g><path d="M465 84 V112" stroke="currentColor" fill="none"/><path d="M461 108 l4 7 l4 -7 z"/><rect x="410" y="116" width="110" height="40" rx="5" class="s-dr"/><text x="465.0" y="141.0" text-anchor="middle" font-size="14"> of</text></g><text x="595" y="22" text-anchor="middle" font-size="12" opacity=".8">17</text><rect x="540" y="38" width="110" height="44" rx="5" class="s-dr"/><text x="595.0" y="59.0" text-anchor="middle" font-size="14"> of</text><text x="595.0" y="74.0" text-anchor="middle" font-size="11" opacity=".75">draft</text><g><path d="M595 84 V112" stroke="currentColor" fill="none"/><path d="M591 108 l4 7 l4 -7 z"/><rect x="540" y="116" width="110" height="40" rx="5" class="s-dr"/><text x="595.0" y="141.0" text-anchor="middle" font-size="14"> Italy</text></g></svg>
+    <p class="frame-note">The pass gives 4 rows of logits, 4 × 151,936 numbers. A prefill works the same way: many positions in one pass.</p>
+  </div>
+  <div data-step="Compare each draft with the answer one column to the left. &quot; the&quot;, &quot; capital&quot; and &quot; of&quot; are all right.">
+    <svg viewBox="0 0 680 235" role="img" aria-label="all accepted" style="width:100%;max-width:680px;height:auto" fill="currentColor"><text x="8" y="22" font-size="12" opacity=".8">position</text><text x="8" y="66" font-size="13">fed in</text><text x="8" y="142" font-size="13">target model says</text><text x="8" y="212" font-size="13">appended</text><text x="205" y="22" text-anchor="middle" font-size="12" opacity=".8">14</text><rect x="150" y="38" width="110" height="44" rx="5" class="s-root"/><text x="205.0" y="59.0" text-anchor="middle" font-size="14"> and</text><text x="205.0" y="74.0" text-anchor="middle" font-size="11" opacity=".75">known token</text><g><path d="M205 84 V112" stroke="currentColor" fill="none"/><path d="M201 108 l4 7 l4 -7 z"/><rect x="150" y="116" width="110" height="40" rx="5" class="s-dr"/><text x="205.0" y="141.0" text-anchor="middle" font-size="14"> the</text></g><rect x="150" y="188" width="110" height="38" rx="5" class="s-ok"/><text x="205.0" y="206.0" text-anchor="middle" font-size="14"> the</text><text x="205.0" y="221.0" text-anchor="middle" font-size="11" opacity=".75">kept draft</text><text x="335" y="22" text-anchor="middle" font-size="12" opacity=".8">15</text><rect x="280" y="38" width="110" height="44" rx="5" class="s-ok"/><text x="335.0" y="59.0" text-anchor="middle" font-size="14"> the</text><text x="335.0" y="74.0" text-anchor="middle" font-size="11" opacity=".75">draft</text><g><path d="M335 84 V112" stroke="currentColor" fill="none"/><path d="M331 108 l4 7 l4 -7 z"/><rect x="280" y="116" width="110" height="40" rx="5" class="s-dr"/><text x="335.0" y="141.0" text-anchor="middle" font-size="14"> capital</text></g><rect x="280" y="188" width="110" height="38" rx="5" class="s-ok"/><text x="335.0" y="206.0" text-anchor="middle" font-size="14"> capital</text><text x="335.0" y="221.0" text-anchor="middle" font-size="11" opacity=".75">kept draft</text><text x="465" y="22" text-anchor="middle" font-size="12" opacity=".8">16</text><rect x="410" y="38" width="110" height="44" rx="5" class="s-ok"/><text x="465.0" y="59.0" text-anchor="middle" font-size="14"> capital</text><text x="465.0" y="74.0" text-anchor="middle" font-size="11" opacity=".75">draft</text><g><path d="M465 84 V112" stroke="currentColor" fill="none"/><path d="M461 108 l4 7 l4 -7 z"/><rect x="410" y="116" width="110" height="40" rx="5" class="s-dr"/><text x="465.0" y="141.0" text-anchor="middle" font-size="14"> of</text></g><rect x="410" y="188" width="110" height="38" rx="5" class="s-ok"/><text x="465.0" y="206.0" text-anchor="middle" font-size="14"> of</text><text x="465.0" y="221.0" text-anchor="middle" font-size="11" opacity=".75">kept draft</text><text x="595" y="22" text-anchor="middle" font-size="12" opacity=".8">17</text><rect x="540" y="38" width="110" height="44" rx="5" class="s-ok"/><text x="595.0" y="59.0" text-anchor="middle" font-size="14"> of</text><text x="595.0" y="74.0" text-anchor="middle" font-size="11" opacity=".75">draft</text><g><path d="M595 84 V112" stroke="currentColor" fill="none"/><path d="M591 108 l4 7 l4 -7 z"/><rect x="540" y="116" width="110" height="40" rx="5" class="s-dr"/><text x="595.0" y="141.0" text-anchor="middle" font-size="14"> Italy</text></g><rect x="540" y="188" width="110" height="38" rx="5" class="s-ok"/><text x="595.0" y="206.0" text-anchor="middle" font-size="14"> Italy</text><text x="595.0" y="221.0" text-anchor="middle" font-size="11" opacity=".75">from the target</text></svg>
+    <p class="frame-note">Three drafts are kept. The answer in the last column, &quot; Italy&quot;, is a real token of the large model, so it is kept too. 4 tokens from one step.</p>
+  </div>
+  <div data-step="Step 5: &quot; is&quot; is right. Then the draft says &quot; Paris&quot;, but the large model says &quot; Rome&quot;.">
+    <svg viewBox="0 0 680 235" role="img" aria-label="one accepted" style="width:100%;max-width:680px;height:auto" fill="currentColor"><text x="8" y="22" font-size="12" opacity=".8">position</text><text x="8" y="66" font-size="13">fed in</text><text x="8" y="142" font-size="13">target model says</text><text x="8" y="212" font-size="13">appended</text><text x="205" y="22" text-anchor="middle" font-size="12" opacity=".8">18</text><rect x="150" y="38" width="110" height="44" rx="5" class="s-root"/><text x="205.0" y="59.0" text-anchor="middle" font-size="14"> Italy</text><text x="205.0" y="74.0" text-anchor="middle" font-size="11" opacity=".75">known token</text><g><path d="M205 84 V112" stroke="currentColor" fill="none"/><path d="M201 108 l4 7 l4 -7 z"/><rect x="150" y="116" width="110" height="40" rx="5" class="s-dr"/><text x="205.0" y="141.0" text-anchor="middle" font-size="14"> is</text></g><rect x="150" y="188" width="110" height="38" rx="5" class="s-ok"/><text x="205.0" y="206.0" text-anchor="middle" font-size="14"> is</text><text x="205.0" y="221.0" text-anchor="middle" font-size="11" opacity=".75">kept draft</text><text x="335" y="22" text-anchor="middle" font-size="12" opacity=".8">19</text><rect x="280" y="38" width="110" height="44" rx="5" class="s-ok"/><text x="335.0" y="59.0" text-anchor="middle" font-size="14"> is</text><text x="335.0" y="74.0" text-anchor="middle" font-size="11" opacity=".75">draft</text><g><path d="M335 84 V112" stroke="currentColor" fill="none"/><path d="M331 108 l4 7 l4 -7 z"/><rect x="280" y="116" width="110" height="40" rx="5" class="s-dr"/><text x="335.0" y="141.0" text-anchor="middle" font-size="14"> Rome</text></g><rect x="280" y="188" width="110" height="38" rx="5" class="s-ok"/><text x="335.0" y="206.0" text-anchor="middle" font-size="14"> Rome</text><text x="335.0" y="221.0" text-anchor="middle" font-size="11" opacity=".75">from the target</text><text x="465" y="22" text-anchor="middle" font-size="12" opacity=".8">20</text><rect x="410" y="38" width="110" height="44" rx="5" class="s-no"/><text x="465.0" y="59.0" text-anchor="middle" font-size="14"> Paris</text><text x="465.0" y="74.0" text-anchor="middle" font-size="11" opacity=".75">draft</text><g class="dim"><path d="M465 84 V112" stroke="currentColor" fill="none"/><path d="M461 108 l4 7 l4 -7 z"/><rect x="410" y="116" width="110" height="40" rx="5" class="s-dr"/><text x="465.0" y="141.0" text-anchor="middle" font-size="14">.</text></g><text x="595" y="22" text-anchor="middle" font-size="12" opacity=".8">21</text><rect x="540" y="38" width="110" height="44" rx="5" class="s-no"/><text x="595.0" y="59.0" text-anchor="middle" font-size="14">.↵</text><text x="595.0" y="74.0" text-anchor="middle" font-size="11" opacity=".75">draft</text><g class="dim"><path d="M595 84 V112" stroke="currentColor" fill="none"/><path d="M591 108 l4 7 l4 -7 z"/><rect x="540" y="116" width="110" height="40" rx="5" class="s-dr"/><text x="595.0" y="141.0" text-anchor="middle" font-size="14">Answer</text></g></svg>
+    <p class="frame-note">One draft is kept and &quot; Rome&quot; replaces the wrong one. Everything to the right was computed after a wrong token, so it is worthless. 2 tokens.</p>
+  </div>
+  <div data-step="Step 3: the first draft, &quot; France&quot;, is already wrong.">
+    <svg viewBox="0 0 680 235" role="img" aria-label="none accepted" style="width:100%;max-width:680px;height:auto" fill="currentColor"><text x="8" y="22" font-size="12" opacity=".8">position</text><text x="8" y="66" font-size="13">fed in</text><text x="8" y="142" font-size="13">target model says</text><text x="8" y="212" font-size="13">appended</text><text x="205" y="22" text-anchor="middle" font-size="12" opacity=".8">13</text><rect x="150" y="38" width="110" height="44" rx="5" class="s-root"/><text x="205.0" y="59.0" text-anchor="middle" font-size="14">,</text><text x="205.0" y="74.0" text-anchor="middle" font-size="11" opacity=".75">known token</text><g><path d="M205 84 V112" stroke="currentColor" fill="none"/><path d="M201 108 l4 7 l4 -7 z"/><rect x="150" y="116" width="110" height="40" rx="5" class="s-dr"/><text x="205.0" y="141.0" text-anchor="middle" font-size="14"> and</text></g><rect x="150" y="188" width="110" height="38" rx="5" class="s-ok"/><text x="205.0" y="206.0" text-anchor="middle" font-size="14"> and</text><text x="205.0" y="221.0" text-anchor="middle" font-size="11" opacity=".75">from the target</text><text x="335" y="22" text-anchor="middle" font-size="12" opacity=".8">14</text><rect x="280" y="38" width="110" height="44" rx="5" class="s-no"/><text x="335.0" y="59.0" text-anchor="middle" font-size="14"> France</text><text x="335.0" y="74.0" text-anchor="middle" font-size="11" opacity=".75">draft</text><g class="dim"><path d="M335 84 V112" stroke="currentColor" fill="none"/><path d="M331 108 l4 7 l4 -7 z"/><rect x="280" y="116" width="110" height="40" rx="5" class="s-dr"/><text x="335.0" y="141.0" text-anchor="middle" font-size="14">.</text></g><text x="465" y="22" text-anchor="middle" font-size="12" opacity=".8">15</text><rect x="410" y="38" width="110" height="44" rx="5" class="s-no"/><text x="465.0" y="59.0" text-anchor="middle" font-size="14">.</text><text x="465.0" y="74.0" text-anchor="middle" font-size="11" opacity=".75">draft</text><g class="dim"><path d="M465 84 V112" stroke="currentColor" fill="none"/><path d="M461 108 l4 7 l4 -7 z"/><rect x="410" y="116" width="110" height="40" rx="5" class="s-dr"/><text x="465.0" y="141.0" text-anchor="middle" font-size="14"> The</text></g><text x="595" y="22" text-anchor="middle" font-size="12" opacity=".8">16</text><rect x="540" y="38" width="110" height="44" rx="5" class="s-no"/><text x="595.0" y="59.0" text-anchor="middle" font-size="14"> The</text><text x="595.0" y="74.0" text-anchor="middle" font-size="11" opacity=".75">draft</text><g class="dim"><path d="M595 84 V112" stroke="currentColor" fill="none"/><path d="M591 108 l4 7 l4 -7 z"/><rect x="540" y="116" width="110" height="40" rx="5" class="s-dr"/><text x="595.0" y="141.0" text-anchor="middle" font-size="14"> capital</text></g></svg>
+    <p class="frame-note">No draft is kept. The step still gives one token, &quot; and&quot;, as a plain step would. It never gives less than one.</p>
+  </div>
+</doc-anim>
+<p>The rule at temperature 0 is simple: a guess is right if it is the token the large model would have chosen itself. So the text is the same as without guessing. In our run it was, for this request. Longer texts can differ in rare cases; see <a href="#pitfalls">the pitfalls</a>.</p>
+<h3 id="all-steps">The whole request</h3>
+<table>
+  <tr><th>Step</th><th>Known token</th><th>Guesses</th><th>Right</th><th>Tokens appended</th></tr>
+  <tr><td>1 (prefill)</td><td>the prompt</td><td>none</td><td></td><td>" Paris"</td></tr>
+  <tr><td>2</td><td>" Paris"</td><td>".↵" ".↵" ".↵"</td><td>0</td><td>","</td></tr>
+  <tr><td>3</td><td>","</td><td>" France" "." " The"</td><td>0</td><td>" and"</td></tr>
+  <tr><td>4</td><td>" and"</td><td>" the" " capital" " of"</td><td>3</td><td>" the" " capital" " of" " Italy"</td></tr>
+  <tr><td>5</td><td>" Italy"</td><td>" is" " Paris" ".↵"</td><td>1</td><td>" is" " Rome"</td></tr>
+  <tr><td>6</td><td>" Rome"</td><td>".↵" "Answer" "."</td><td>0</td><td>"."</td></tr>
+  <tr><td>7</td><td>"."</td><td>" So" " the" " capital"</td><td>0</td><td>" The"</td></tr>
+  <tr><td>8</td><td>" The"</td><td>" capital" " of" " Italy"</td><td>2</td><td>" capital" and two more, which are cut off: 12 tokens is the limit</td></tr>
+</table>
+<p>One prefill and 7 verify passes made 12 tokens; plain decoding needs a prefill and 11 steps. 6 of 21 guesses were right. SGLang reports two numbers for this. <b>Accept length</b> is tokens per verify pass: 12 / 7 = 1.71. <b>Accept rate</b> is right guesses per guess: 6 / 21 = 0.29.</p>
+
+<h2 id="loop">One step, line by line</h2>
+<p class="lead">The worker owns two models, the target and the draft. For a decode step it calls them in a fixed order: draft, verify, draft extend.</p>
+<p>We follow step 4 of the chain run.</p>
+<doc-anim bubble id="walk" caption="EagleWorkerV2.forward_batch_generation(), the decode branch, in step 4.">
+<doc-code src="python/sglang/srt/speculative/eagle_worker_v2.py" lines="1880-1935"></doc-code>
+<div data-line="1881" data-step="How many guesses for this batch size? With a fixed setting, always 3. Section 8 shows the variable case."><div class="walk-vars"><span class="tok">batch size = 1</span><span class="tok">speculative_num_steps = 3</span></div></div>
+<div data-line="1883" data-step="batch.spec_info carries what step 3 left behind: the last token, the first guess, and a hidden state."><div class="walk-vars"><span class="tok">bonus_tokens = [323] " and"</span><span class="tok">topk_index: 1 candidate</span></div></div>
+<div data-line="1905" data-step="Zero steps would mean: do not guess, run a plain step in the same shape. Not here."><div class="walk-vars"><span class="tok">3 == 0: False</span></div></div>
+<div data-line="1915" data-step="Draft. The first guess is there already, so the draft model runs twice for the other two. The result describes the verify pass."><div class="walk-vars"><span class="tok">draft_token = [323, 279, 6722, 315]</span><span class="tok">positions = [14, 15, 16, 17]</span></div></div>
+<div data-line="1918" data-step="Verify. The target model runs once over the four tokens, then the accept rule runs on the GPU."><div class="walk-vars"><span class="tok">logits [4, 151936]</span><span class="tok">hidden states [4, 3072]</span><span class="tok">accept_lens = [4]</span></div></div>
+<div data-line="1920-1921" data-step="Publish the new length on the GPU, before anything else. The CPU needs it to prepare the next step."><div class="walk-vars"><span class="tok">new_seq_lens = [18]</span></div></div>
+<div data-line="1933-1935" data-step="Draft extend. The draft model reads the accepted tokens and their hidden states. This fills its own KV cache and gives the first guess for step 5."><div class="walk-vars"><span class="tok">in: 279, 6722, 315, 15344</span><span class="tok">first guess of step 5: 374 " is"</span></div></div>
+</doc-anim>
+<p>Two details explain the shapes. First, an EAGLE-3 head does not start from the text alone. It gets the target model's <b>hidden states</b>, the numbers inside the large model from which the logits are made. This head takes them from three layers, so a row has 3 × 1,024 = 3,072 numbers. That is why such a small model can guess at all. Second, <code>accept_lens</code> counts the token from the target too: 4 means 3 right guesses plus one.</p>
+<p>The prefill is a separate branch (line 1863): the target reads the prompt, then the draft model reads it as well, so that both have KV for it. In our run they share the slots. Each has its own tensors, and the same slot number is used in both.</p>
+<div class="why"><ul>
+  <li><b>This is "Spec V2".</b> The older worker could not run with overlap. <a href="https://github.com/sgl-project/sglang/pull/8490">#8490</a> (August 2025) first tried overlap for EAGLE, <a href="https://github.com/sgl-project/sglang/pull/11398">#11398</a> (October 2025) added the worker as a beta. Today every algorithm uses a worker of this kind, also with overlap switched off, and the variable <code>SGLANG_ENABLE_SPEC_V2</code> is gone. Older texts still mention it.</li>
+  <li><b>Publish before draft extend.</b> The comment in the code gives the reason: the waiting point is then at the end of verify, and not at the end of the whole step.</li>
+</ul></div>
+
+<h2 id="overlap">The CPU does not know the length</h2>
+<p class="lead">With overlap, step 5 is planned while step 4 still runs. Without speculation the CPU can count: one more token. Here it cannot, because step 4 may add 1, 2, 3 or 4.</p>
+<p>So two things change compared with <a href="09-overlap-scheduler.html#future-map">page 09</a>:</p>
+<ul>
+  <li><b>More data takes the way over the GPU.</b> The FutureMap holds the last token, the guess of the draft extend, its hidden state, and the new length of each request (<code>srt/managers/overlap_utils.py:819</code> and <code>:850</code>). The next step picks them up by row number (<code>:591</code>).</li>
+  <li><b>Slots are handed out for the worst case.</b> The CPU adds twice the size of a step to the last length it is sure of.</li>
+</ul>
+<doc-code src="python/sglang/srt/mem_cache/allocation_sizing.py" lines="38-73" hl="41,64,73" caption="get_decode_ahead(): how many slots beyond the known length? Chain run.">
+  <doc-pin line="41" tone="info" title="The reason">One step may be running that the CPU has not counted yet.</doc-pin>
+  <doc-pin line="64" tone="info" title="max(3 × 1, 4) = 4">What one step may write.</doc-pin>
+  <doc-pin line="73" tone="info" title="8">Two steps. In the tree run: 2 × 6 = 12.</doc-pin>
+</doc-code>
+<table class="num">
+  <tr><th>Step</th><th>Length known to the CPU</th><th>Slots allocated up to</th><th>Real length on the GPU</th><th>Needed for 4 tokens</th></tr>
+  <tr><td>2</td><td>12</td><td>20</td><td>12</td><td>16</td></tr>
+  <tr><td>3</td><td>12</td><td>20</td><td>13</td><td>17</td></tr>
+  <tr><td>4</td><td>13</td><td>21</td><td>14</td><td>18</td></tr>
+  <tr><td>5</td><td>14</td><td>22</td><td><b>18</b></td><td><b>22</b></td></tr>
+  <tr><td>6</td><td>18</td><td>26</td><td>20</td><td>24</td></tr>
+</table>
+<p>Step 5 is the worst case. The CPU believes in 14 tokens, but the GPU is at 18, because step 4 kept everything. 14 + 8 = 22 is exactly enough.</p>
+<p>When the result of a step arrives, the CPU moves the known length forward by the number of accepted tokens (<code>srt/managers/scheduler_components/batch_result_processor.py:1168</code>). If a request ends in step 8, step 9 may have been launched for it already. That result is dropped, as on <a href="09-overlap-scheduler.html#stopping">page 09</a>; here the cost is a whole draft and verify for that row.</p>
+
+<h2 id="slots">What happens to wrong guesses</h2>
+<p class="lead">Nothing is deleted. The length of the request says which slots count. KV behind the end is garbage, and the next step writes over it.</p>
+<table class="grid">
+  <tr><th>Slot</th><th>13</th><th>14</th><th>15</th><th>16</th><th>17</th><th>18</th><th>19</th><th>20</th><th>21</th><th>22</th></tr>
+  <tr><td>Step 2 writes</td><td class="g-p">Paris</td><td class="g-x">.↵</td><td class="g-x">.↵</td><td class="g-x">.↵</td><td></td><td></td><td></td><td></td><td></td><td></td></tr>
+  <tr><td>Step 3 writes</td><td></td><td class="g-p">,</td><td class="g-x">France</td><td class="g-x">.</td><td class="g-x">The</td><td></td><td></td><td></td><td></td><td></td></tr>
+  <tr><td>Step 4 writes</td><td></td><td></td><td class="g-p">and</td><td class="g-p">the</td><td class="g-p">capital</td><td class="g-p">of</td><td></td><td></td><td></td><td></td></tr>
+  <tr><td>Step 5 writes</td><td></td><td></td><td></td><td></td><td></td><td></td><td class="g-p">Italy</td><td class="g-p">is</td><td class="g-x">Paris</td><td class="g-x">.↵</td></tr>
+</table>
+<p class="key"><span class="g-p">stays</span><span class="g-x">garbage, written over by the next step</span></p>
+<p>The newest token never has KV yet: " Rome" came out of step 5 but goes into slot 21 only in step 6. That is the same as in plain decoding.</p>
+<p>At the end, the slots behind the text go back to the pool. Only accepted tokens reach the prefix cache, so a wrong guess can never be reused by another request.</p>
+<h3 id="bigram">The prefix cache counts pairs</h3>
+<p>There is one surprise. A's prompt has 12 tokens, but the prefix cache stored 11. A second request with 25 tokens, of which 24 were A's prompt and answer, found 23 cached tokens, not 24.</p>
+<p>The reason is the draft model. At each position it reads a hidden state <i>and the token that follows</i> (<code>srt/speculative/eagle_worker_v2.py:1226</code> shifts the ids by one). So the draft KV of position 11 depends on token 12. It may be shared only if token 12 is the same too. SGLang therefore uses pairs of neighbours as keys for the EAGLE family:</p>
+<doc-code src="python/sglang/srt/mem_cache/radix_cache.py" lines="159-176" hl="161-162,169-171" caption="RadixKey: with is_bigram, N tokens are N − 1 pairs.">
+  <doc-pin line="162" tone="info" title="12 tokens → 11 pairs">(Please, answer), (answer, in), … (France, is).</doc-pin>
+</doc-code>
+<p>Each token is still one entry with one slot; only the last one has no partner yet. With a page size above 1, a page holds that many pairs, and one token is lost at the end in the same way.</p>
+
+<h2 id="tree">Chains and trees</h2>
+<p class="lead">A chain bets on one continuation. A tree also carries the second-best guess, so that one early mistake does not end the step.</p>
+<p>With <code>--speculative-eagle-topk 2</code> the draft model keeps two candidates at each point. From all nodes the best ones are chosen, 6 in our run, and all go into one verify pass. The attention mask makes every node see only its own ancestors.</p>
+<figure><svg viewBox="0 0 580 150" role="img" aria-label="draft tree of step 6" style="width:100%;max-width:580px;height:auto" fill="currentColor"><path d="M114 82 C132 82 142 50 160 50" fill="none" stroke="currentColor"/><path d="M114 82 C132 82 142 118 160 118" fill="none" stroke="currentColor"/><path d="M264 50 C282 50 292 50 310 50" fill="none" stroke="currentColor"/><path d="M264 50 C282 50 292 118 310 118" fill="none" stroke="currentColor"/><path d="M414 118 C432 118 442 118 460 118" fill="none" stroke="currentColor"/><rect x="10" y="60" width="104" height="44" rx="5" class="s-root"/><text x="62.0" y="81.0" text-anchor="middle" font-size="14"> Rome</text><text x="62.0" y="96.0" text-anchor="middle" font-size="11" opacity=".75">slot 21</text><rect x="160" y="28" width="104" height="44" rx="5" class="s-no"/><text x="212.0" y="49.0" text-anchor="middle" font-size="14">.↵</text><text x="212.0" y="64.0" text-anchor="middle" font-size="11" opacity=".75">slot 22</text><rect x="160" y="96" width="104" height="44" rx="5" class="s-ok"/><text x="212.0" y="117.0" text-anchor="middle" font-size="14">.</text><text x="212.0" y="132.0" text-anchor="middle" font-size="11" opacity=".75">slot 23</text><rect x="310" y="28" width="104" height="44" rx="5" class="s-no"/><text x="362.0" y="49.0" text-anchor="middle" font-size="14">Answer</text><text x="362.0" y="64.0" text-anchor="middle" font-size="11" opacity=".75">slot 24</text><rect x="310" y="96" width="104" height="44" rx="5" class="s-no"/><text x="362.0" y="117.0" text-anchor="middle" font-size="14">&lt;/think&gt;</text><text x="362.0" y="132.0" text-anchor="middle" font-size="11" opacity=".75">slot 25</text><rect x="460" y="96" width="104" height="44" rx="5" class="s-no"/><text x="512.0" y="117.0" text-anchor="middle" font-size="14"> answer</text><text x="512.0" y="132.0" text-anchor="middle" font-size="11" opacity=".75">slot 26</text><text x="62" y="14" text-anchor="middle" font-size="12" opacity=".8">position 20</text><text x="212" y="14" text-anchor="middle" font-size="12" opacity=".8">21</text><text x="362" y="14" text-anchor="middle" font-size="12" opacity=".8">22</text><text x="512" y="14" text-anchor="middle" font-size="12" opacity=".8">23</text></svg><figcaption>Step 6 of the tree run. The best guess after " Rome" was a dot with a line break. The large model wanted a plain dot, the second choice. Green: kept. Red: wrong.</figcaption></figure>
+<p>A chain has only the first choice and gets no guess right here; that is what happened in step 6 of the chain run. The tree gets one right, and " The" from the target on top.</p>
+<h3 id="move">Accepted nodes must move together</h3>
+<p>In a tree, siblings stand side by side in memory, so the accepted path has holes.</p>
+<figure><svg viewBox="0 0 580 200" role="img" aria-label="draft tree of step 4" style="width:100%;max-width:580px;height:auto" fill="currentColor"><path d="M114 82 C132 82 142 82 160 82" fill="none" stroke="currentColor"/><path d="M264 82 C282 82 292 50 310 50" fill="none" stroke="currentColor"/><path d="M264 82 C282 82 292 152 310 152" fill="none" stroke="currentColor"/><path d="M414 50 C432 50 442 50 460 50" fill="none" stroke="currentColor"/><path d="M414 152 C432 152 442 152 460 152" fill="none" stroke="currentColor"/><rect x="10" y="60" width="104" height="44" rx="5" class="s-root"/><text x="62.0" y="81.0" text-anchor="middle" font-size="14"> and</text><text x="62.0" y="96.0" text-anchor="middle" font-size="11" opacity=".75">slot 15</text><rect x="160" y="60" width="104" height="44" rx="5" class="s-ok"/><text x="212.0" y="81.0" text-anchor="middle" font-size="14"> the</text><text x="212.0" y="96.0" text-anchor="middle" font-size="11" opacity=".75">slot 16</text><rect x="310" y="28" width="104" height="44" rx="5" class="s-ok"/><text x="362.0" y="49.0" text-anchor="middle" font-size="14"> capital</text><text x="362.0" y="64.0" text-anchor="middle" font-size="11" opacity=".75">slot 17</text><rect x="310" y="130" width="104" height="44" rx="5" class="s-no"/><text x="362.0" y="151.0" text-anchor="middle" font-size="14"> answer</text><text x="362.0" y="166.0" text-anchor="middle" font-size="11" opacity=".75">slot 18</text><rect x="460" y="28" width="104" height="44" rx="5" class="s-ok"/><text x="512.0" y="49.0" text-anchor="middle" font-size="14"> of</text><text x="512.0" y="64.0" text-anchor="middle" font-size="11" opacity=".75">slot 19</text><rect x="460" y="130" width="104" height="44" rx="5" class="s-no"/><text x="512.0" y="151.0" text-anchor="middle" font-size="14"> is</text><text x="512.0" y="166.0" text-anchor="middle" font-size="11" opacity=".75">slot 20</text><text x="62" y="14" text-anchor="middle" font-size="12" opacity=".8">position 14</text><text x="212" y="14" text-anchor="middle" font-size="12" opacity=".8">15</text><text x="362" y="14" text-anchor="middle" font-size="12" opacity=".8">16</text><text x="512" y="14" text-anchor="middle" font-size="12" opacity=".8">17</text></svg><figcaption>Step 4 of the tree run. The accepted path uses slots 15, 16, 17 and 19. Slot 18 lies in between and holds a wrong guess.</figcaption></figure>
+<p>The next step expects one block without holes. So SGLang copies the KV: slot 19 goes to 18, on all layers. In step 6 it copied 23 to 22.</p>
+<doc-code src="python/sglang/srt/speculative/eagle_worker_common.py" lines="554-583" hl="570-575" caption="_finalize_accept_tree_path() in step 4. A chain has no holes and does not need it.">
+  <doc-pin line="571" tone="info" title="accept_index = [0, 1, 2, 4]">Source slots 15, 16, 17, 19; target slots 15, 16, 17, 18.</doc-pin>
+  <doc-pin line="573" tone="info" title="The tokens too">And below, the hidden states for the draft model.</doc-pin>
+</doc-code>
+<table class="num">
+  <tr><th>Request A</th><th>Tokens per verify</th><th>Verify passes</th><th>Right / proposed</th><th>Accept length</th></tr>
+  <tr><td>Chain (3 steps, 1 candidate)</td><td>4</td><td>7</td><td>6 / 21</td><td>1.71</td></tr>
+  <tr><td>Tree (3 steps, 2 candidates)</td><td>6</td><td>6</td><td>7 / 30</td><td>2.00</td></tr>
+</table>
+<p>The tree keeps more per step, but a step costs more: more tokens to verify, more draft work, and the copy. In our timing below, the chain was faster. SGLang's automatic choice is a tree only for Llama and Grok (5 steps, 4 candidates, 8 tokens). All other models get the chain of 3 steps (<code>srt/arg_groups/speculative_hook.py:2141</code>). The code gives no reason for the split; it points to a benchmark script for tuning.</p>
+
+<h2 id="accept">Accept or reject when tokens are drawn</h2>
+<p class="lead">At temperature 0, "right" means equal. With sampling, the engine draws tokens at random, and the guesses must not change the odds.</p>
+<p>Say the large model gives these probabilities for the next token: Paris 0.50, Rome 0.30, a 0.15, the 0.05. The draft model guessed " Rome". SGLang's rule is:</p>
+<ol>
+  <li>Draw a number between 0 and 1. If it is below 0.30, the probability of the guess, keep " Rome".</li>
+  <li>Otherwise draw from the other three. Their probabilities are scaled up to a sum of 1: Paris 0.50 / 0.70 = 0.714, a 0.214, the 0.071.</li>
+</ol>
+<p>So " Paris" comes out with 0.70 × 0.714 = 0.50, as it should. The same works for every token. We called SGLang's CUDA kernel with 400,000 random numbers per row:</p>
+<table class="num">
+  <tr><th>Guess</th><th>Kept</th><th>Paris</th><th>Rome</th><th>a</th><th>the</th></tr>
+  <tr><td><i>The large model alone</i></td><td></td><td>0.500</td><td>0.300</td><td>0.150</td><td>0.050</td></tr>
+  <tr><td>Rome</td><td>0.300</td><td>0.501</td><td>0.300</td><td>0.150</td><td>0.050</td></tr>
+  <tr><td>Paris</td><td>0.499</td><td>0.499</td><td>0.300</td><td>0.150</td><td>0.051</td></tr>
+  <tr><td>the</td><td>0.050</td><td>0.499</td><td>0.301</td><td>0.151</td><td>0.050</td></tr>
+  <tr><td>Paris, then Rome (two siblings)</td><td>0.799</td><td>0.500</td><td>0.299</td><td>0.151</td><td>0.050</td></tr>
+</table>
+<p>A bad guess lowers the chance of being kept, not the quality of the text. The last row shows what a tree adds: with two siblings the chances add up.</p>
+<doc-code src="python/sglang/kernels/ops/speculative/target_only_sampling.py" lines="92-116" hl="95-98,113-114" caption="The same rule in SGLang's Triton port, which is easier to read than the CUDA kernel. Guesses Paris, then Rome; the coin is 0.62.">
+  <doc-pin line="96" tone="info" title="0.50, then 0.80">The probabilities of the siblings are added up.</doc-pin>
+  <doc-pin line="98" tone="info" title="0.62 &lt; 0.50? 0.62 &lt; 0.80?">Paris is not kept, Rome is.</doc-pin>
+  <doc-pin line="113" tone="info" title="Remember the rejected one">The final draw takes it out.</doc-pin>
+</doc-code>
+<p>This rule never asks how likely the <i>draft</i> model thought its guess was. The usual rule from the literature does: it keeps a guess with probability min(1, p / q), where q is the draft model's own probability. That can keep more sampled guesses. SGLang offers it with <code>--speculative-use-rejection-sampling</code>, for chains. vLLM uses it by default and <a href="../vllm-inference/07-speculative-decoding.html#rejection-sampling">explains it with numbers</a>.</p>
+<p>Two thresholds, <code>--speculative-accept-threshold-single</code> and <code>-acc</code>, are 1.0 by default. Lower values keep more guesses, and then the output no longer follows the large model exactly.</p>
+
+<h2 id="adaptive">A draft length that adapts</h2>
+<p class="lead">Easy text deserves long guesses, hard text short ones, and a busy server none at all. <code>--speculative-adaptive</code> changes the number of draft steps while the server runs.</p>
+<p>SGLang keeps a moving average of the right guesses per step: 80% old value, 20% newest step. After 10 steps of warm-up it compares every 5 steps:</p>
+<table>
+  <tr><th>Batch size</th><th>Allowed draft steps</th></tr>
+  <tr><td>1 to 7</td><td>1, 3, 5, 7</td></tr>
+  <tr><td>8 to 31</td><td>0, 1, 3</td></tr>
+  <tr><td>32 to 63</td><td>0, 1</td></tr>
+  <tr><td>64 and more</td><td>0: no guessing</td></tr>
+</table>
+<p>From 3 steps it goes up to 5 if the average is above 2.5, and down to 1 if it is 0.25 or lower. To see it move, we sent "ha ha ha …" (200 tokens), which is easy to guess, and then a story (120 tokens):</p>
+<table class="num">
+  <tr><th>Verify pass</th><th>Text</th><th>Average of right guesses</th><th>Draft steps</th></tr>
+  <tr><td>1</td><td>ha ha</td><td>starts at 2.00</td><td>3</td></tr>
+  <tr><td>15</td><td>ha ha</td><td>2.97</td><td>3 → 5</td></tr>
+  <tr><td>25</td><td>ha ha</td><td>4.73</td><td>5 → 7</td></tr>
+  <tr><td>40</td><td>story</td><td>3.69</td><td>7 → 5</td></tr>
+  <tr><td>45</td><td>story</td><td>1.79</td><td>5 → 3</td></tr>
+</table>
+<doc-code src="python/sglang/srt/speculative/adaptive_spec_params.py" lines="222-243" hl="228,238" caption="_recompute_params(): going down, then going up. Pass 15 of our run: steps 3, average 2.97.">
+  <doc-pin line="227" tone="info" title="1 − 0.5 − 0.25 = 0.25">The next lower choice is 1.</doc-pin>
+  <doc-pin line="237" tone="info" title="3 − 0.5 = 2.5">The bar for going up.</doc-pin>
+  <doc-pin line="238" tone="info" title="2.97 &gt; 2.5: up">Next candidate: 5. There the bar is 4.5, so it stops.</doc-pin>
+</doc-code>
+<p>With ordinary text (a story, some code, a repeated list) our small model never left 3 steps: the average stayed between 0.7 and 1.6.</p>
+<p>The CPU does this when it handles a result, which is one step late anyway, so the GPU does not wait for it. For each allowed number of steps the server keeps its own <span class="tip">CUDA graphs<template><h5>CUDA graph</h5><p>A recording of a step's kernel launches, which the GPU can replay without waiting for Python.</p><p class="tip-more"><a href="03-model-execution.html#decode-graph">More ›</a></p></template></span> (<code>srt/speculative/eagle_worker_v2.py:2217</code>), so it starts more slowly and needs more memory. At 0 steps the draft model still reads every accepted token, so that it can start guessing again at once.</p>
+<div class="why"><ul>
+  <li><b>Why at all:</b> <a href="https://github.com/sgl-project/sglang/pull/21599">#21599</a> shows that no fixed number wins everywhere. With text that is easy to guess, 7 steps gave 999 tokens/s against 461 without guessing. With text that is hard to guess, 7 steps gave 426 against 453: a loss. These are the author's numbers from March 2026, for GLM-4.7-FP8 with EAGLE on 8 GPUs; the pull request does not name the GPU.</li>
+  <li><b>Why an average per batch size:</b> <a href="https://github.com/sgl-project/sglang/pull/24055">#24055</a>. What was seen with small batches should not steer large ones.</li>
+  <li><b>Not possible with</b> anything but EAGLE and EAGLE3 with one candidate, and not with <span class="tip">attention data parallelism<template><h5>Attention DP</h5><p>The attention runs as several independent copies, the feed-forward part on all GPUs together.</p><p class="tip-more"><a href="06-distributed.html#attn-dp">More ›</a></p></template></span>: "decisions are not synchronized across DP ranks" (<code>srt/speculative/adaptive_spec_params.py:53</code>).</li>
+</ul></div>
+
+<h2 id="algorithms">Who makes the guesses</h2>
+<p class="lead">All methods share the verify step. They differ in where the guesses come from, and in what you must have to use them.</p>
+<table>
+  <tr><th><code>--speculative-algorithm</code></th><th>Guesses come from</th><th>What you need</th><th>Limits</th></tr>
+  <tr><td><code>EAGLE3</code>, <code>EAGLE</code></td><td>A small head that reads the target's hidden states, token by token</td><td>A head trained for exactly this target model</td><td>Trees only on some attention backends if the page size is above 1</td></tr>
+  <tr><td><code>NEXTN</code> or <code>MTP</code> (runs as <code>EAGLE</code>)</td><td>Extra layers that came with the model (multi-token prediction)</td><td>A model with such layers, for example DeepSeek-V3. No second download.</td><td>as above</td></tr>
+  <tr><td><code>STANDALONE</code></td><td>A small ordinary language model</td><td>A small model with the same tokenizer</td><td>No attention data parallelism</td></tr>
+  <tr><td><code>NGRAM</code></td><td>Text seen before: prompts and outputs, searched on the CPU</td><td>Nothing</td><td>No attention data parallelism, no <a href="01-scheduler-and-batching.html#mixed">mixed prefill</a></td></tr>
+  <tr><td><code>DFLASH</code></td><td>A draft model that fills in a whole block of tokens in one run, not one by one</td><td>A DFlash checkpoint. DSpine and XPress checkpoints run here too.</td><td>One pipeline stage; data parallelism needs <code>--enable-dp-lm-head</code></td></tr>
+  <tr><td><code>DSPARK</code></td><td>A block draft that also says how sure it is, so that weak ends are not verified</td><td>A DSpark checkpoint</td><td>as DFLASH</td></tr>
+  <tr><td><code>DFLY</code></td><td>A block draft, a relative of the above</td><td>A DFly checkpoint</td><td>No data or pipeline parallelism, no <span class="tip">grammar<template><h5>Grammar</h5><p>The rules that say which tokens may come next, for example made from a JSON schema.</p><p class="tip-more"><a href="08-sampling-and-constrained-decoding.html#mask">More ›</a></p></template></span></td></tr>
+  <tr><td><code>UNO</code></td><td>The target model itself, with a LoRA adapter for guessing</td><td>A UNO adapter</td><td>One GPU, no grammar, no penalties</td></tr>
+  <tr><td><code>CLOVER</code></td><td>A second path inside the same checkpoint</td><td>A Clover model</td><td>One pipeline stage, recent GPUs. <b>Accepts approximately</b>: the text may differ from plain decoding.</td></tr>
+</table>
+<p>The full list is <code>SpeculativeAlgorithm</code> in <code>srt/speculative/spec_info.py:46</code>. It also has <code>FROZEN_KV_MTP</code>, for heads that read the target's KV instead of keeping their own. A plug-in can register more. The SGLang docs recommend EAGLE-3 for speed when a head exists.</p>
+<h3 id="ngram">N-gram: copying from the text</h3>
+<p>N-gram guessing is the odd one out: no second model at all. It looks for the last few tokens in the text seen so far, and proposes what followed them there. We asked for a copy of a list:</p>
+<pre>Copy this list again. List: red apple, green pear, blue plum, red grape. Copy: red apple, green</pre>
+<p>The first step proposed " pear, blue plum, red grape." from the prompt. The first 6 of the 7 proposed tokens after " pear" were right, so with the target's own token the step gave 7. After that the model wrote something new, and the next steps gave one token each: 6 right out of 49 in total.</p>
+<p>So n-gram pays when the answer repeats its input: editing code, extracting, summarizing with quotes. Two properties to know: after a prefill it learns only the last 1,024 tokens of the prompt (<code>srt/speculative/ngram_worker.py:49</code>), and flushing the cache empties its memory (<code>:157</code>).</p>
+
+<h2 id="speed">Does it pay on the laptop?</h2>
+<p class="lead">Yes for free text, hardly for a task where the head guesses badly. The step count alone does not decide it.</p>
+<table class="num">
+  <tr><th>Tokens per second, one request at a time</th><th>Story</th><th>Code</th><th>Repeated list</th></tr>
+  <tr><td>No speculation</td><td colspan="3">292 to 301 for all three</td></tr>
+  <tr><td>EAGLE3 chain, 3 steps, 4 tokens</td><td>475–482</td><td>478–482</td><td>303–312</td></tr>
+  <tr><td>EAGLE3 tree, 3 steps, 4 candidates, 8 tokens</td><td>373–439</td><td>355–384</td><td>246–278</td></tr>
+  <tr><td>N-gram, 8 tokens</td><td>523–536</td><td>529–550</td><td>280–296</td></tr>
+  <tr><td><i>Accept length: chain / tree / n-gram</i></td><td>2.72 / 3.05 / 2.72</td><td>2.84 / 3.16 / 2.78</td><td>1.77 / 2.17 / 1.45</td></tr>
+</table>
+<p>Setup: Qwen3-0.6B, 256 new tokens, temperature 0, three repeats after one warm-up, RTX 5070 Ti Laptop. The ranges are the slowest and the fastest repeat.</p>
+<ul>
+  <li>The tree has the best accept length and is slower than the chain in every column.</li>
+  <li>N-gram has the same accept length as the chain and is faster, because it runs no draft model. A 0.6B model repeats itself a lot, which helps n-gram here.</li>
+  <li><b>Do not carry these numbers over.</b> The target is so small that the draft head is a large part of the work. With a large target the head costs next to nothing, but there the batch is usually larger too, and then the spare computing power is gone.</li>
+</ul>
+
+<h2 id="limits">What it does to other features</h2>
+<p class="lead">Speculation touches sampling, memory and scheduling at once, so many features need a special case.</p>
+<table>
+  <tr><th>Feature</th><th>With speculation</th></tr>
+  <tr><td>Overlap</td><td>On, as described above. With a CPU as the device it is switched off.</td></tr>
+  <tr><td>Grammar, JSON schema</td><td>Works with most methods. Each node of the draft gets its own mask of allowed tokens, computed on the CPU by walking the grammar along the guesses (<code>srt/sampling/grammar_mask.py:201</code>). The step waits for the last result before the accept rule runs, the <a href="09-overlap-scheduler.html#grammar">sampling barrier</a> (<a href="https://github.com/sgl-project/sglang/pull/54834">#54834</a>). For n-gram, the last result is handled before planning instead. UNO and DFLY refuse grammars.</td></tr>
+  <tr><td><code>min_p</code></td><td>Refused, for every built-in method (<code>srt/managers/scheduler.py:4271</code>).</td></tr>
+  <tr><td>Data parallelism of the attention layers</td><td>EAGLE: yes. STANDALONE, NGRAM, UNO and DFLY: refused at startup. Adaptive length: no.</td></tr>
+  <tr><td>Several pipeline stages</td><td>EAGLE can: the last stage drafts at the end of a step and sends the guesses to the others (<code>srt/speculative/eagle_worker_v2.py:1945</code>). The block methods need one stage, except on a server that only does prefills.</td></tr>
+  <tr><td>Mixed prefill and decode</td><td>Only EAGLE, EAGLE3, DFLASH and DSPARK. In a mixed step the running requests get one plain token (<code>srt/arg_groups/speculative_hook.py:1761</code>).</td></tr>
+  <tr><td>Number of running requests</td><td>48 at most, unless you set <code>--max-running-requests</code>. Easy to miss in a benchmark.</td></tr>
+  <tr><td>Memory</td><td>The draft model's weights and its KV, and slots for two steps ahead per request. Our pool shrank from 28,983 slots (n-gram, no draft model) to 24,129 with the EAGLE-3 head.</td></tr>
+</table>
+
+<h2 id="sglang-vs-vllm">SGLang vs vLLM</h2>
+<p class="lead">Both engines guess, verify in one pass, and plan ahead without knowing the result. SGLang can also verify trees. vLLM verifies chains and uses the draft model's probabilities when tokens are drawn.</p>
+<h3 id="vs-example">The same example, side by side</h3>
+<p>vLLM's page follows <a href="../vllm-inference/07-speculative-decoding.html#worked">the same prompt</a> with other guesses, so we compare the bookkeeping, for a step with 3 guesses of which 2 are right.</p>
+<table>
+  <tr><th></th><th>SGLang</th><th>vLLM</th></tr>
+  <tr><td>Tokens in the verify pass</td><td>4: one known, 3 guesses</td><td>4, the same</td></tr>
+  <tr><td>Length before the result is known</td><td>stays at the last sure value; slots for 8 more</td><td>counted as if all guesses were right</td></tr>
+  <tr><td>Result: 2 right</td><td>length + 3</td><td><a href="../vllm-inference/07-speculative-decoding.html#rollback">rolled back</a> by 1 (<code>vllm/v1/core/sched/scheduler.py:2882</code>)</td></tr>
+  <tr><td>KV of the wrong guess</td><td>written over by the next step</td><td>the same</td></tr>
+</table>
+<h3 id="vs-same">What is the same</h3>
+<ul>
+  <li>The verify pass, and one extra token from the target in every step.</li>
+  <li>Guesses stay on the GPU from step to step; the CPU learns the count later (<a href="../vllm-inference/07-speculative-decoding.html#async-drafts">vLLM's version</a>).</li>
+  <li>The prefix cache looks one token further when draft KV depends on the next token. vLLM adds the token to the hash of the block (<code>vllm/config/vllm.py:521</code>), SGLang uses pairs as keys.</li>
+  <li>EAGLE, MTP, small draft models, n-gram, DFlash, DSpark and DFly exist in both.</li>
+</ul>
+<h3 id="vs-differs">What differs, and why</h3>
+<table>
+  <tr><th></th><th>SGLang</th><th>vLLM</th><th>What it means</th></tr>
+  <tr><td>Shape of the guesses</td><td>Chain or tree</td><td>Chain. "Tree" in its code means a search structure for the suffix method.</td><td>A tree helps when the second choice is often right, and costs more per step.</td></tr>
+  <tr><td>Accept rule for sampled tokens</td><td>Uses only the target's probabilities; rejection sampling is an option for chains</td><td>Rejection sampling with both probabilities (<code>vllm/config/speculative.py:624</code>)</td><td>Both keep the target's odds. Rejection sampling can keep more, but needs the draft's probabilities in memory.</td></tr>
+  <tr><td>Draft length</td><td><code>--speculative-adaptive</code>: by moving average and batch size</td><td>By batch size, from a table you write (<code>vllm/config/speculative.py:584</code>); by <a href="../vllm-inference/07-speculative-decoding.html#adaptive">predicted confidence</a>, as an option; <a href="../vllm-inference/07-speculative-decoding.html#early-exit">early exit</a></td><td>SGLang looks back at the last steps, vLLM's option at the guesses themselves. SGLang's works only for EAGLE chains.</td></tr>
+  <tr><td>Slots for guesses</td><td>Always for two steps</td><td>For the guesses in flight, taken back if wrong</td><td>SGLang's way needs no correction, but holds more slots per request.</td></tr>
+  <tr><td>N-gram</td><td>Memory shared by all requests, on the CPU</td><td>Prompt lookup on the CPU, a GPU version (<code>ngram_gpu</code>), and <code>suffix</code>, which also remembers earlier outputs</td><td>For repeated answers across requests, compare SGLang's <code>NGRAM</code> with vLLM's <code>suffix</code>.</td></tr>
+</table>
+<h3 id="vs-flags">Flags and defaults</h3>
+<table>
+  <tr><th>Purpose</th><th>SGLang</th><th>vLLM</th></tr>
+  <tr><td>Turn on</td><td><code>--speculative-algorithm</code>, off by default</td><td><code>--speculative-config</code> with a <code>method</code>, off by default</td></tr>
+  <tr><td>Draft model</td><td><code>--speculative-draft-model-path</code></td><td><code>model</code></td></tr>
+  <tr><td>Number of guesses</td><td><code>--speculative-num-steps</code>, <code>--speculative-eagle-topk</code>, <code>--speculative-num-draft-tokens</code>; without them 3, 1, 4 for most models. Set all three or none.</td><td><code>num_speculative_tokens</code>; must be given unless the draft's config has it (<code>vllm/config/speculative.py:458</code>)</td></tr>
+  <tr><td>Adapt</td><td><code>--speculative-adaptive</code>: off. <code>srt/arg_groups/fields/spec.py:312</code></td><td><code>num_speculative_tokens_per_batch_size</code>: none</td></tr>
+  <tr><td>Accept rule</td><td><code>--speculative-use-rejection-sampling</code>: off. <code>srt/arg_groups/fields/spec.py:139</code></td><td><code>rejection_sample_method</code>: <code>standard</code></td></tr>
+</table>
+<p>SGLang counts the known token: <code>--speculative-num-draft-tokens 4</code> is <code>num_speculative_tokens: 3</code> in vLLM.</p>
+<h3 id="vs-when">When it matters</h3>
+<ul>
+  <li><b>Few users, long answers.</b> The best case for speculation in both engines.</li>
+  <li><b>A full server.</b> Verify passes compete with other requests. Measure with your batch size, or let SGLang's adaptive mode switch guessing off.</li>
+  <li><b>High temperature.</b> Compare the accept rules: in SGLang, try rejection sampling with a chain.</li>
+  <li><b>A model with MTP layers.</b> Start there: nothing to download, nothing to train.</li>
+  <li><b>Comparing the engines.</b> Use the same number of guesses, chains in both, and set SGLang's request limit yourself.</li>
+</ul>
+
+<h2 id="pitfalls">Easy to get wrong</h2>
+<p class="lead">Points that cost us time, or that the logs do not explain.</p>
+<ul>
+  <li><b>The accept rate can be above 1.</b> With the adaptive length we saw 1.56. The rate divides by the number of guesses in the <i>settings</i> (<code>srt/speculative/spec_decoding_metrics.py:45</code>), while the server had moved to more. Use the accept length instead.</li>
+  <li><b>A longer accept length is not a faster server.</b> The tree in <a href="#speed">§10</a> shows it.</li>
+  <li><b>"Same text" is not guaranteed bit by bit.</b> At temperature 0, story and code were equal for all 256 tokens, but the repeated list differed from token 111 on. The verify pass has another shape than a decode step. Our reading: rounding then tips the choice between two nearly equal tokens. We did not prove it.</li>
+  <li><b><code>accept_lens</code> is not the number of right guesses.</b> It counts the target's own token too.</li>
+  <li><b>A draft head fits one model.</b> A head for Qwen3-8B is useless for Qwen3-0.6B, and a fine-tuned target may need a new head.</li>
+  <li><b>Benchmarks with random tokens say nothing here.</b> The guesses depend on the text.</li>
+</ul>
+
+<h2 id="glossary">Glossary</h2>
+<p class="lead">The words of this page, in the sense used here.</p>
+<dl class="glossary">
+  <dt>accept length</dt><dd>Tokens appended per verify pass. At least 1.</dd>
+  <dt>bigram key</dt><dd>A pair of neighbouring tokens, used as a key in the prefix cache for the EAGLE family.</dd>
+  <dt>bonus token</dt><dd>The token the target adds itself after the last right guess.</dd>
+  <dt>draft</dt><dd>A guess for a coming token. Also: making such guesses.</dd>
+  <dt>draft extend</dt><dd>The run of the draft model over the accepted tokens. It fills its KV and makes the first guess of the next step.</dd>
+  <dt>draft head</dt><dd>A small network that uses the hidden states of the target to guess.</dd>
+  <dt>hidden state</dt><dd>The numbers inside a model for one position, before they become logits.</dd>
+  <dt>MTP</dt><dd>Multi-token prediction: extra layers, trained together with the model, that predict further tokens.</dd>
+  <dt>rejection sampling</dt><dd>A rule that keeps or rejects random guesses so that the final odds are those of the target.</dd>
+  <dt>target</dt><dd>The large model whose text we want.</dd>
+  <dt>verify</dt><dd>The pass of the target over the known token and all guesses.</dd>
+</dl>
+
+<h2 id="read-path">Read the code</h2>
+<p class="lead">Start with the worker's decode branch, then follow the result back to the scheduler.</p>
+<ol class="read-path">
+  <li><code>srt/speculative/spec_info.py:46</code>: the list of algorithms and what each supports.</li>
+  <li><code>srt/speculative/eagle_worker_v2.py:1852</code>: one step.</li>
+  <li><code>srt/speculative/eagle_worker_v2.py:809</code>: <code>draft()</code>, and <code>draft_forward()</code> at line 906.</li>
+  <li><code>srt/speculative/eagle_worker_common.py:657</code>: <code>run_eagle_verify()</code>.</li>
+  <li><code>srt/speculative/eagle_utils.py:867</code>: <code>_tree_accept()</code>, the choice of the accept rule.</li>
+  <li><code>srt/managers/scheduler_components/batch_result_processor.py:1126</code>: the CPU settles the lengths.</li>
+  <li><code>srt/mem_cache/allocation_sizing.py:38</code>: slots ahead.</li>
+  <li><code>srt/speculative/ngram_worker.py:435</code>: the worker without a draft model.</li>
+  <li>In vLLM: <a href="../vllm-inference/07-speculative-decoding.html#one-step">deep dive 7</a>.</li>
+</ol>
+
+<h2 id="references">References</h2>
+<p class="lead">The code at the two commits above wins where a text disagrees.</p>
+<ul>
+  <li>SGLang documentation: <a href="https://docs.sglang.io/docs/advanced_features/speculative_decoding">speculative decoding</a> (all methods, launch commands) and <a href="https://docs.sglang.io/docs/advanced_features/adaptive_speculative_decoding">adaptive speculative decoding</a>.</li>
+  <li>vLLM codedocs: <a href="../vllm-inference/07-speculative-decoding.html">deep dive 7</a>.</li>
+  <li>Y. Leviathan, M. Kalman, Y. Matias, <a href="https://arxiv.org/abs/2211.17192">Fast Inference from Transformers via Speculative Decoding</a>: the idea and the rejection rule.</li>
+  <li>Y. Li et al., <a href="https://arxiv.org/abs/2401.15077">EAGLE</a>, <a href="https://arxiv.org/abs/2406.16858">EAGLE-2</a> (trees), <a href="https://arxiv.org/abs/2503.01840">EAGLE-3</a>.</li>
+  <li>Pull requests in <code>sgl-project/sglang</code>: <a href="https://github.com/sgl-project/sglang/pull/8490">#8490</a>, <a href="https://github.com/sgl-project/sglang/pull/11398">#11398</a> (overlap), <a href="https://github.com/sgl-project/sglang/pull/21599">#21599</a>, <a href="https://github.com/sgl-project/sglang/pull/24055">#24055</a> (adaptive length), <a href="https://github.com/sgl-project/sglang/pull/54834">#54834</a> (grammar at the sampling barrier).</li>
+</ul>
+</main>
+</body>
+</html>

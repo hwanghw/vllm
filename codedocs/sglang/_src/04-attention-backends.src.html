@@ -1,0 +1,415 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="code-base" content="https://github.com/sgl-project/sglang/blob/bd2e0edd7747395cd614e9f96d967e03fd2a42e9/">
+<meta name="code-base-vllm" content="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/">
+<title>SGLang: Attention Backends</title>
+<link rel="stylesheet" href="runtime/htmlplan.css">
+<link rel="stylesheet" href="runtime/htmldesign.css">
+<script src="runtime/htmlplan.js" defer></script>
+<script src="runtime/htmldesign.js" defer></script>
+<style>
+.grid td, .grid th { text-align: center; padding: 4px 7px; font-size: 14px; }
+.grid td:first-child, .grid th:first-child { text-align: left; white-space: nowrap; }
+.g-p { background: var(--green-soft); } .g-d { background: var(--blue-soft); } .g-w { color: var(--ink-3); font-style: italic; } .g-x { background: var(--red-soft); }
+.nw td:first-child code { white-space: nowrap; }
+.num td:not(:first-child), .num th:not(:first-child) { text-align: right; }
+.key span { padding: 1px 8px; margin-right: 4px; border-radius: 4px; }
+@media (max-width: 700px) { /* phone: wide drawings and tables scroll in their own frame */
+main figure:has(> svg), .an-show { overflow-x: auto; }
+main figure > svg, .an-show svg:not(.nw) { min-width: 620px; }
+.fig-frame > svg.nw:is([width^="5"], [width^="6"], [width^="7"]) { min-width: 480px; }
+.fig-frame > svg.nw[width^="4"] { min-width: 400px; }
+figcaption, .an-show > p { position: sticky; left: 0; }
+main table:is(:has(th:nth-child(4)), :has(td:nth-child(3) code), .nw:has(th:nth-child(3))):not(.grid, .num) { display: block; overflow-x: auto; }
+main table:is(:has(th:nth-child(4)), :has(td:nth-child(3) code), .nw:has(th:nth-child(3))):not(.grid, .num) > tbody { display: table; width: 560px; }
+main table:has(th:nth-child(4)):not(.grid, .num) > tbody { width: 700px; }
+}
+</style>
+<body class="design">
+<header>
+  <p class="kicker">SGLang · page 04</p>
+  <h1>Attention Backends</h1>
+  <p class="dek">Which library computes attention, how SGLang picks it for a GPU and a model, and what each one needs instead of a plain list of slots.</p>
+  <p class="meta">SGLang <code>bd2e0edd77</code> (2026-12-25) · vLLM <code>2cff16864d</code> (2026-12-22) · <a href="README.html">all pages</a> · previous: <a href="03-model-execution.html">03, model execution</a> · next: <a href="05-moe.html">05, mixture of experts</a></p>
+</header>
+<main>
+
+<div class="overview">
+  <h4>In one screen</h4>
+  <p>SGLang does not have one attention kernel. It has more than twenty-five names to choose from, and behind each name stands a <b>backend</b>. That is a piece of Python that turns the batch's <span class="tip">slot table<template><h5>Slot table</h5><p>One row per request, one slot number per position. The code calls it <code>req_to_token</code>.</p><p class="tip-more"><a href="03-model-execution.html#slots">More ›</a></p></template></span> into the form one kernel library wants, and then calls it. An H100 gets FlashAttention-3, a B200 gets TRT-LLM's kernels, most other NVIDIA GPUs get FlashInfer.</p>
+  <ol>
+    <li><b>The default</b> depends on the GPU generation first, and then on the model (<a href="#default">§2</a>).</li>
+    <li><b>The same batch looks different</b> to each library: a flat list of <span class="tip">slots<template><h5>Slot</h5><p>The place in the KV pool for one token's key and value, in every layer.</p><p class="tip-more"><a href="00-sglang-inference.html#step-2-tensors">More ›</a></p></template></span>, a table of slots, or a table of pages (<a href="#flashinfer">§4</a>, <a href="#fa3">§5</a>, <a href="#pages">§6</a>).</li>
+    <li><b>Some kernels need pages</b> of 64 or 128 tokens. Then the <span class="tip">prefix cache<template><h5>Prefix cache</h5><p>Keeps the KV of earlier prompts, so that a new prompt with the same start does not compute it again.</p><p class="tip-more"><a href="02-prefix-cache.html#match">More ›</a></p></template></span> works in pages too, and finds less (<a href="#page-size">§7</a>).</li>
+    <li><b>Prefill and decode</b> may use two different backends (<a href="#split">§8</a>).</li>
+    <li><b>Data-center Blackwell</b> goes to TRT-LLM with 64-token pages (<a href="#blackwell">§9</a>).</li>
+  </ol>
+  <doc-flow id="map" stack caption="From a batch to a kernel. A box opens its section.">
+<script type="text/plain">
+legend: blue = chosen once, at start-up; muted = data; green = work on the GPU, every step
+pick = pick a backend / GPU + model [blue href=#default]
+  note: Or a name given by --attention-backend.
+page = set the page size / 1, 64 or 128 [blue href=#page-size]
+  note: Some backends overrule the flag.
+r2t  = slot table / req_to_token [muted href=#example]
+  note: One slot number per token.
+meta = make the metadata / once per step [green href=#pages]
+  note: The list or table this kernel wants.
+kv   = KV pool / keys and values [muted href=#pages]
+  note: Viewed as slots or as pages.
+kern = run the kernel / once per layer [green href=#flashinfer]
+  note: FA3, FlashInfer, TRT-LLM, ...
+| pick | page |
+| r2t | meta |
+| kv | kern |
+pick -> page : backend
+page -> meta : size
+r2t -> meta : slots
+meta -> kern : index
+kv -> kern : K, V
+</script>
+  </doc-flow>
+</div>
+
+<div class="example" data-label="Before you read">
+  <p><a href="03-model-execution.html#slots">Page 03</a> explains the slot table, which this page starts from. What happens <i>inside</i> the kernels is the subject of other pages: <a href="../attention-tutorial/03-flash-attention-in-vllm.html">FlashAttention with a paged cache</a>, and <a href="../flashinfer-tutorial/02-concepts.html">FlashInfer's concepts</a>.</p>
+</div>
+
+<h2 id="setup">The runs behind this page</h2>
+<p class="lead">The laptop shows the FlashInfer and TRT-LLM paths with real numbers. The H100 path is read from the code.</p>
+<ul>
+  <li><b>Two requests.</b> X is <code>The cat sat on</code> (4 tokens). Y is <code>The cat sat on the mat and</code> (7 tokens) and arrives after X's third step. So Y shares X's four tokens, and the two decode together from step 5 on.</li>
+  <li><b>Model:</b> Qwen3-0.6B. 28 layers, 16 query heads, 8 key/value heads, 128 numbers per head.</li>
+  <li><b>Machine:</b> one RTX 5070 Ti Laptop GPU (compute capability 12.0) under WSL2.</li>
+  <li><b>Settings:</b> context length 512, greedy sampling, <span class="tip">CUDA graphs<template><h5>CUDA graph</h5><p>A recording of a step's kernel launches, which the GPU can replay without waiting for Python.</p><p class="tip-more"><a href="03-model-execution.html#decode-graph">More ›</a></p></template></span> off, so that we could record every call to a kernel. The backend was the default, then <code>trtllm_mha</code>, <code>fa4</code>, and <code>triton</code> for prefill with <code>flashinfer</code> for decode. All four runs gave the same tokens.</li>
+  <li><b>Not run:</b> H100, data-center Blackwell, several GPUs. <code>--attention-backend fa3</code> refuses to start on the laptop: "FlashAttention v3 Backend requires SM&gt;=80 and SM&lt;=90" (<code>srt/layers/attention/attention_registry.py:412</code>).</li>
+</ul>
+
+<h2 id="default">How the default is chosen</h2>
+<p class="lead">If you give no flag, SGLang looks at the GPU generation, then asks whether the kernels of that choice exist for this model's head size. The result is one name, fixed at start-up.</p>
+<p>Two words first. <b>MHA</b> here means ordinary attention with separate heads, including models that share key/value heads (GQA), such as Llama and Qwen. <b>MLA</b> is the compressed attention of DeepSeek models. They have separate lists.</p>
+<table>
+  <tr><th>GPU</th><th>MHA models</th><th>MLA models</th></tr>
+  <tr><td><b>H100</b>, H200 (Hopper)</td><td><code>fa3</code></td><td><code>fa3</code></td></tr>
+  <tr><td><b>B200</b>, GB200, B300 (data-center Blackwell)</td><td><code>trtllm_mha</code>; <code>fa4</code> or <code>triton</code> if it has no kernel for the head size</td><td><code>flashinfer</code></td></tr>
+  <tr><td>A100, L40S, RTX cards, <b>our laptop</b></td><td><code>flashinfer</code>; <code>triton</code> if FlashInfer cannot take the model</td><td><code>triton</code></td></tr>
+</table>
+<p>The MHA half of the function, with our two GPUs marked:</p>
+<doc-code src="python/sglang/srt/arg_groups/model_override_base.py" lines="438-476" hl="447,457,466" caption="get_default_attn_backend(), the MHA branch.">
+  <doc-pin line="442" tone="info" title="H100 stops here">Hopper with CUDA 12.3 or newer, and no speculative decoding that drafts a tree of several candidates per step.</doc-pin>
+  <doc-pin line="446" tone="info" title="The reason is in the comment">Hopper used FlashInfer before. See "Why it is built this way" below.</doc-pin>
+  <doc-pin line="457" tone="info" title="B200 stops here">A second function then checks the model's head size.</doc-pin>
+  <doc-pin line="464" tone="info" title="Attention sinks">A few models add a learned extra term to the softmax. FlashInfer's FA2 kernels cannot do that.</doc-pin>
+  <doc-pin line="466" tone="info" title="The laptop stops here">Compute capability 12.0 is neither 9 nor 10. The head size is 128, a multiple of 64, so FlashInfer can take it.</doc-pin>
+</doc-code>
+<p>The log of our run says: "Attention backend not specified. Use flashinfer backend by default." Three more things can decide the choice:</p>
+<ul>
+  <li><b>Whisper</b> always gets <code>flashinfer</code>, for its attention between encoder and decoder (line 436).</li>
+  <li><b>The head size.</b> FlashInfer's FA2 needs a multiple of 64. Phi-3-mini has 96. FlashInfer would refuse it at the first prefill, so it goes to <code>triton</code> (<code>srt/arg_groups/model_override_base.py:394</code>).</li>
+  <li><b>You.</b> <code>--attention-backend</code> takes any name from <code>srt/arg_groups/choices.py:89</code>. Many of them exist for one model family or one other vendor.</li>
+</ul>
+<h3 id="names">The names you will meet</h3>
+<table class="nw">
+  <tr><th>Name</th><th>What it calls</th><th>Learn more</th></tr>
+  <tr><td><code>fa3</code></td><td>FlashAttention-3, from the separate package <code>sgl-fa3</code></td><td><a href="../attention-tutorial/07-flashattention-3-explained.html">FA3 explained</a></td></tr>
+  <tr><td><code>fa4</code></td><td>FlashAttention-4, from a copy inside SGLang (<a href="#fa4-copy">§10</a>)</td><td><a href="../attention-tutorial/08-flashattention-4-explained.html">FA4 explained</a></td></tr>
+  <tr><td><code>flashinfer</code></td><td>FlashInfer's own API. In SGLang it is pinned to its FA2 kernels for cached keys.</td><td><a href="../flashinfer-tutorial/04-build-and-choose.html#fb-pick">how FlashInfer chooses</a></td></tr>
+  <tr><td><code>trtllm_mha</code></td><td>NVIDIA's TRT-LLM kernels, also through FlashInfer</td><td><a href="../attention-tutorial/03c-flashinfer-in-vllm.html#fi-gen">what is known about them</a></td></tr>
+  <tr><td><code>triton</code></td><td>SGLang's own kernels, written in Triton</td><td><a href="../attention-tutorial/03d-triton-attn-in-vllm.html#tn-zero">Triton from zero</a> (vLLM's version)</td></tr>
+  <tr><td><code>flashmla</code>, <code>trtllm_mla</code>, <code>cutedsl_mla</code></td><td>Kernels for DeepSeek's MLA; pages of 32 or 64</td><td></td></tr>
+</table>
+<div class="why"><ul>
+  <li><b>Why FA3 on Hopper.</b> After FlashInfer 0.6.1, <a href="https://github.com/sgl-project/sglang/issues/17411">issue #17411</a> reported a slowdown on an H20 with Qwen3-235B: the median time between tokens rose from 39 to 284 ms (January 2026, the reporter's numbers). <a href="https://github.com/sgl-project/sglang/pull/17425">#17425</a> switched the default. The comment still says "before the kernel is fixed", but the default has stayed.</li>
+  <li><b>Why TRT-LLM on Blackwell.</b> <a href="https://github.com/sgl-project/sglang/pull/14291">#14291</a> made it the default in December 2025. Its text gives no reason. The backend itself came with <a href="https://github.com/sgl-project/sglang/pull/8782">#8782</a> in August 2025.</li>
+  <li><b>Why check the head size.</b> A missing TRT-LLM kernel used to show up only when a graph was recorded or at the first request. <a href="https://github.com/sgl-project/sglang/pull/52653">#52653</a> and <a href="https://github.com/sgl-project/sglang/pull/51967">#51967</a> (November 2026) moved the check to start-up.</li>
+</ul></div>
+
+<h2 id="example">The batch all backends get</h2>
+<p class="lead">The scheduler and the slot table know nothing about kernels. Every backend starts from the same three things: which rows, how many tokens each, and one slot number per token.</p>
+<p>Recorded with the laptop's default, page size 1:</p>
+<table class="grid">
+  <tr><th>Step</th><th>What runs</th><th>Tokens computed</th><th>X's slots (row 4)</th><th>Y's slots (row 3)</th></tr>
+  <tr><td>1</td><td>prefill X</td><td class="g-p">4</td><td>1 2 3 4</td><td></td></tr>
+  <tr><td>2, 3</td><td>decode X</td><td class="g-d">1 each</td><td>1 2 3 4 <b>5 6</b></td><td></td></tr>
+  <tr><td>4</td><td>prefill Y</td><td class="g-p">3</td><td>1 2 3 4 5 6</td><td>1 2 3 4 <b>7 8 9</b></td></tr>
+  <tr><td>5</td><td>decode X and Y</td><td class="g-d">1 each</td><td>1 2 3 4 5 6 <b>10</b></td><td>1 2 3 4 7 8 9 <b>11</b></td></tr>
+</table>
+<p>In step 4 the prefix cache finds Y's first four tokens in slots 1 to 4, so only <code> the</code>, <code> mat</code> and <code> and</code> are computed. Keep steps 4 and 5 in mind. We now send them through three libraries.</p>
+
+<h2 id="flashinfer">FlashInfer: a flat list of slots</h2>
+<p class="lead">FlashInfer has no table with one row per request. It takes all slot numbers in one long list, plus a second list that says where each request begins. A prefill with a cached prefix needs two kernel calls.</p>
+<h3 id="csr">Decode: step 5</h3>
+<p>The format is called <b>CSR</b>. <a href="../flashinfer-tutorial/02-concepts.html#fc-tables">FlashInfer's page</a> explains it from zero. These are the recorded arguments:</p>
+<div class="tok-row"><span class="tok-label">kv_indices</span><span class="tok hit">1</span><span class="tok hit">2</span><span class="tok hit">3</span><span class="tok hit">4</span><span class="tok hit">5</span><span class="tok hit">6</span><span class="tok new">10</span><span class="tok acc">1</span><span class="tok acc">2</span><span class="tok acc">3</span><span class="tok acc">4</span><span class="tok acc">7</span><span class="tok acc">8</span><span class="tok acc">9</span><span class="tok new">11</span></div>
+<div class="tok-row"><span class="tok-label">kv_indptr</span><span class="tok">0</span><span class="tok">7</span><span class="tok">15</span></div>
+<p>Entries 0 to 6 belong to X, entries 7 to 14 to Y. Slots 1 to 4 appear twice, because both requests read them. Page size: 1. Query: <code>[2, 16, 128]</code>, one token for each request.</p>
+<doc-code src="python/sglang/srt/layers/attention/flashinfer_backend.py" lines="2057-2078" hl="2059,2070" caption="call_begin_forward(), decode: make the two lists. It runs once per step; all 28 layers share the result.">
+  <doc-pin line="2059" tone="info" title="Where each request begins">The running sum of the lengths 7 and 8 gives 0, 7, 15.</doc-pin>
+  <doc-pin line="2064" tone="info" title="With a CUDA graph">The list goes into a buffer the recorded graph already points to.</doc-pin>
+  <doc-pin line="2067" tone="info" title="One entry per token">7 + 8 = 15 numbers here. With 100 requests of 10,000 tokens it is a million.</doc-pin>
+  <doc-pin line="2070" tone="info" title="Copy from the slot table">A small GPU kernel reads each request's row and writes it behind the one before.</doc-pin>
+</doc-code>
+<h3 id="two-passes">Prefill with a cached prefix: step 4</h3>
+<p>Y's three new tokens must look at seven tokens: four that are cached and three that are new. SGLang asks two kernels, one for each group, and joins the answers.</p>
+<doc-anim id="passes" caption="Step 4 with the FlashInfer backend: Y's prefill in one layer.">
+  <div data-step="The layer has computed query, key and value for three new tokens. The keys and values of the first four are in the pool.">
+    <div class="tok-row"><span class="tok-label">in the pool</span><span class="tok hit">The · 1</span><span class="tok hit">cat · 2</span><span class="tok hit">sat · 3</span><span class="tok hit">on · 4</span></div>
+    <div class="tok-row"><span class="tok-label">just computed</span><span class="tok new">the</span><span class="tok new">mat</span><span class="tok new">and</span></div>
+    <p class="frame-note">The new tokens will get slots 7, 8, 9, but nothing has been written there yet.</p>
+  </div>
+  <div data-step="Pass 1, new on new. The kernel reads the fresh keys directly. A token may not look at later ones, so the mask is causal.">
+    <div class="tok-row"><span class="tok-label">the looks at</span><span class="tok new">the</span></div>
+    <div class="tok-row"><span class="tok-label">mat looks at</span><span class="tok new">the</span><span class="tok new">mat</span></div>
+    <div class="tok-row"><span class="tok-label">and looks at</span><span class="tok new">the</span><span class="tok new">mat</span><span class="tok new">and</span></div>
+    <p class="frame-note">"Ragged" kernel: query and key start lists are both [0, 3]. No slots involved.</p>
+  </div>
+  <div data-step="Pass 2, new on cached. This one reads the pool through a slot list. All four cached tokens are earlier, so no mask is needed.">
+    <div class="tok-row"><span class="tok-label">all three look at</span><span class="tok hit">The · 1</span><span class="tok hit">cat · 2</span><span class="tok hit">sat · 3</span><span class="tok hit">on · 4</span></div>
+    <p class="frame-note">"Paged" kernel: kv_indices 1, 2, 3, 4 and kv_indptr [0, 4].</p>
+  </div>
+  <div data-step="Merge. Each pass also returned how much total weight its softmax saw. The two results are averaged with these weights.">
+    <div class="tok-row"><span class="tok-label">result</span><span class="tok new">pass 1 × its share</span><span class="tok">+</span><span class="tok hit">pass 2 × its share</span></div>
+    <p class="frame-note">This gives the result of one softmax over all seven keys, up to rounding.</p>
+  </div>
+  <div data-step="Last, the new keys and values are written into the pool, so that step 5 finds them.">
+    <div class="tok-row"><span class="tok-label">in the pool</span><span class="tok hit">The · 1</span><span class="tok hit">cat · 2</span><span class="tok hit">sat · 3</span><span class="tok hit">on · 4</span><span class="tok new">the · 7</span><span class="tok new">mat · 8</span><span class="tok new">and · 9</span></div>
+    <p class="frame-note">In a decode step the order is the other way round: write first, then read.</p>
+  </div>
+</doc-anim>
+<p>The weight in the merge is the <b>LSE</b>, the logarithm of the sum of <code>exp(score)</code>. With weights <code>e^s1</code> and <code>e^s2</code>, the joined result is <code>(e^s1 · o1 + e^s2 · o2) / (e^s1 + e^s2)</code>. FlashAttention uses the same formula when it <a href="../attention-tutorial/03-flash-attention-in-vllm.html#fa-kv-split">splits a long key list</a>.</p>
+<doc-code src="python/sglang/srt/layers/attention/flashinfer_backend.py" lines="1735-1756" hl="1735,1744,1756" caption="forward_extend(): the two passes and the merge.">
+  <doc-pin line="1737" tone="info" title="k and v are plain tensors">[3, 8, 128] each, straight from the layer. They are not in the pool yet.</doc-pin>
+  <doc-pin line="1739" tone="info" title="causal = True">New tokens must not see later new tokens.</doc-pin>
+  <doc-pin line="1746" tone="info" title="The pool">Two tensors of shape [29009, 8, 128]: 29,009 slots, 8 heads, 128 numbers.</doc-pin>
+  <doc-pin line="1747" tone="info" title="causal = False">Every cached token is earlier than every new one.</doc-pin>
+</doc-code>
+<p>Step 1 has no cached prefix, so only pass 1 runs. The test is for the whole batch: one request with a cached prefix is enough, and all requests go through both passes (<code>srt/layers/attention/flashinfer_backend.py:1246</code>).</p>
+<details class="quiz"><summary>Why must pass 1 be causal and pass 2 not?</summary><p>Pass 1 compares new tokens with new tokens, and <code> the</code> must not see <code> mat</code>. In pass 2 the keys are the cached prefix. All of it comes before the first new token, so everything is allowed.</p></details>
+
+<h2 id="fa3">FlashAttention-3, the H100's choice: a table of slots</h2>
+<p class="lead">FA3 takes a table with one row per request. With a page size of 1, that is a piece of the slot table itself. One call serves cached and new tokens together.</p>
+<p>We did not run this. The values below follow from the code and from the slots recorded above.</p>
+<table>
+  <tr><th>Argument</th><th>Step 4, prefill Y</th><th>Step 5, decode X and Y</th></tr>
+  <tr><td><code>q</code></td><td><code>[3, 16, 128]</code></td><td><code>[2, 16, 128]</code></td></tr>
+  <tr><td><code>cu_seqlens_q</code>: where each request's queries begin</td><td>0, 3</td><td>0, 1, 2</td></tr>
+  <tr><td><code>cache_seqlens</code>: keys to read</td><td>7</td><td>7, 8</td></tr>
+  <tr><td><code>page_table</code></td><td>[1 2 3 4 7 8 9]</td><td>[1 2 3 4 5 6 10 –]<br>[1 2 3 4 7 8 9 11]</td></tr>
+  <tr><td>K and V</td><td colspan="2">the pool, seen as <code>[slots, 1, 8, 128]</code>: pages of one token</td></tr>
+</table>
+<p>The dash is an entry past X's length. Its value does not matter, because the kernel stops at <code>cache_seqlens</code>.</p>
+<doc-code src="python/sglang/srt/layers/attention/flashattention_backend.py" lines="1519-1531" hl="1521,1529-1531" caption="init_forward_metadata(), a normal decode step.">
+  <doc-pin line="1521" tone="info" title="7, 8">Length of each request, the new token included.</doc-pin>
+  <doc-pin line="1523" tone="info" title="0, 1, 2">One query token per request.</doc-pin>
+  <doc-pin line="1529" tone="info" title="Rows 4 and 3">Pick the rows of the batch, and cut them at the longest length, 8.</doc-pin>
+</doc-code>
+<p>In both kinds of step the new keys and values are first written into the pool. Then the kernel reads old and new ones the same way (<code>srt/layers/attention/flashattention_backend.py:2508</code> for prefill, <code>:3080</code> for decode). There is no second pass and nothing to merge at this level.</p>
+<table>
+  <tr><th>Step 4, side by side</th><th>FlashInfer (laptop)</th><th>FA3 (H100)</th></tr>
+  <tr><td>Kernel calls per layer</td><td>2, then a merge</td><td>1</td></tr>
+  <tr><td>New keys come from</td><td>the layer's own tensors</td><td>the pool, just written</td></tr>
+  <tr><td>Index</td><td>4 slots of the prefix</td><td>7 slots</td></tr>
+  <tr><td>Work on the CPU</td><td>FlashInfer <a href="../flashinfer-tutorial/02-concepts.html#fc-run">plans</a> each step on the CPU</td><td>only the longest length is needed</td></tr>
+</table>
+
+<h2 id="pages">From slots to pages <span class="eli5-tag">ELI5</span></h2>
+<p class="lead">A table with one entry per token gets long, and a kernel that follows it jumps to a new address at every token. With pages of 64 tokens, one entry covers 64 neighbours. The slot table stays as it is; the backend derives the page table from it at every step.</p>
+<details class="eli5"><summary>Like seats in a cinema for a school trip.</summary>
+  <p>You can write down a seat number for every child. Or each class gets whole rows of 64 seats, and you only write down the row. The list is much shorter, and a class sits together. But a class of 70 needs two rows and leaves 58 seats empty.</p>
+  <p><b>Where the picture stops being true:</b> a full row can belong to several requests at once, if their text up to there is the same.</p>
+</details>
+<p>The rule needs two promises from the memory pool: a page's slots stand next to each other, and a page begins at a multiple of its size. Then <b>page = slot at the start of the page ÷ page size</b>. We ran X and Y again with <code>--attention-backend trtllm_mha</code>, which set the page size to 64.</p>
+<doc-anim id="paging" caption="Step 5 with 64-token pages, as recorded.">
+  <div data-step="The slot table still has one number per token. But the pool now hands out 64 slots at a time: X got 64 to 127, Y got 128 to 191.">
+    <div class="tok-row"><span class="tok-label">X, row 4</span><span class="tok acc">64</span><span class="tok">65</span><span class="tok">66</span><span class="tok">67</span><span class="tok">68</span><span class="tok">69</span><span class="tok new">70</span></div>
+    <div class="tok-row"><span class="tok-label">Y, row 3</span><span class="tok acc">128</span><span class="tok">129</span><span class="tok">130</span><span class="tok">131</span><span class="tok">132</span><span class="tok">133</span><span class="tok">134</span><span class="tok new">135</span></div>
+    <p class="frame-note">Slots 0 to 63 are page 0. It is kept for padding, as slot 0 is with a page size of 1.</p>
+  </div>
+  <div data-step="Take the slot at token 0, 64, 128 and so on. Both requests are shorter than 64, so there is one each.">
+    <div class="tok-row"><span class="tok-label">X</span><span class="tok acc">64</span></div>
+    <div class="tok-row"><span class="tok-label">Y</span><span class="tok acc">128</span></div>
+    <p class="frame-note">A request with 70 tokens would have two.</p>
+  </div>
+  <div data-step="Divide by 64. That is the page table the kernel gets.">
+    <div class="tok-row"><span class="tok-label">X</span><span class="tok acc">page 1</span></div>
+    <div class="tok-row"><span class="tok-label">Y</span><span class="tok acc">page 2</span></div>
+    <p class="frame-note">Our record shows [1, …] and [2, …]. The table is 9 wide; the other 8 entries are never read.</p>
+  </div>
+  <div data-step="The kernel finds token 7 of Y as page 2, place 7. The pool is seen as pages: 29,056 slots become 454 pages.">
+    <div class="tok-row"><span class="tok-label">page 2</span><span class="tok">0</span><span class="tok">1</span><span class="tok">2</span><span class="tok">3</span><span class="tok">4</span><span class="tok">5</span><span class="tok">6</span><span class="tok new">7</span><span class="tok free">8 … 63 free</span></div>
+    <p class="frame-note">2 × 64 + 7 = 135, the slot from the first frame.</p>
+  </div>
+</doc-anim>
+<p>For FA3 and FA4 this is two lines of PyTorch:</p>
+<doc-code src="python/sglang/srt/layers/attention/flashattention_backend.py" lines="1816-1829" hl="1818-1820,1827-1829" caption="The step from slots to pages, for the FlashAttention backends.">
+  <doc-pin line="1817" tone="info" title="H100 default: skipped">With a page size of 1 the slot table is already the page table.</doc-pin>
+  <doc-pin line="1818" tone="info" title="0, 64, 128, ...">The places where a page begins.</doc-pin>
+  <doc-pin line="1828" tone="info" title="Every 64th column, divided by 64">64 becomes 1, 128 becomes 2.</doc-pin>
+</doc-code>
+<p>The TRT-LLM backend does the same with a small Triton kernel (<code>python/sglang/kernels/ops/attention/trtllm_mha_page_table.py:44</code>). It reads the lengths on the GPU. So the CPU need not know them, which helps when the <a href="09-overlap-scheduler.html#counting">next step is planned early</a>.</p>
+<p>The keys and values do not move either. <code>paged_view()</code> only gives the same memory a new shape: <code>[29056, 8, 128]</code> is read as <code>[454, 64, 8, 128]</code> (<code>srt/mem_cache/layout/paged_view.py:11</code>).</p>
+<details class="quiz"><summary>An H100 with <code>--page-size 64</code>: what does FA3 get in step 5?</summary><p>The page table [1] and [2], the same as above, and the lengths 7 and 8. The pool has the shape [pages, 64, 8, 128]. (From the code, not run.)</p></details>
+
+<h2 id="page-size">How the backend sets the cache's page size</h2>
+<p class="lead">The prefix cache can only share whole pages. So the choice of a kernel, made for speed, also decides how much of a prompt can be found in the cache.</p>
+<table>
+  <tr><th>Step 4 again: Y after X</th><th>FlashInfer, page size 1</th><th>TRT-LLM, page size 64</th></tr>
+  <tr><td>Tokens found in the cache</td><td class="g-p">4</td><td class="g-x">0</td></tr>
+  <tr><td>Tokens computed</td><td>3</td><td>7</td></tr>
+  <tr><td>"The cat sat on" is stored</td><td>once, slots 1–4</td><td>twice, in pages 1 and 2</td></tr>
+  <tr><td>Answer</td><td> the mat was on</td><td>the same</td></tr>
+</table>
+<p>A shared start is rounded down to full pages: of 4 tokens nothing is left, of 200 tokens 192. Long system prompts lose little. <a href="02-prefix-cache.html#page-size">Page 02</a> shows the tree with a larger page size.</p>
+<p>At start-up the page size goes through a chain of small functions. Each may change it:</p>
+<ol>
+  <li><b>You</b> give <code>--page-size</code>, or nothing.</li>
+  <li><b>The backend</b> may overrule it. <code>trtllm_mha</code> accepts 16, 32, 64 and 128. Everything else, also "nothing", becomes 64, with a line in the log (<code>srt/arg_groups/overrides.py:1831</code>).</li>
+  <li><b><code>fa4</code> on data-center Blackwell</b> always gets 128, even if you asked for 64 (<code>srt/arg_groups/overrides.py:1933</code>). On our laptop <code>fa4</code> ran with 1.</li>
+  <li><b>If it is still empty,</b> it becomes 1 (<code>srt/arg_groups/overrides.py:2119</code>).</li>
+</ol>
+<p>Our log: "TensorRT-LLM MHA only supports page_size of 16, 32, 64 or 128, changing page_size from None to 64."</p>
+<p>It works in one direction only. The backend moves the page size; a small page size does not move the backend. To share short prefixes on a B200, choose <code>--page-size 16</code>, or another backend.</p>
+<p>The FlashInfer backend is a special case. You may give it <code>--page-size 64</code>, and the cache then works in pages. The kernel still gets one entry per token, because the backend always tells FlashInfer "page size 1" (<code>srt/layers/attention/flashinfer_backend.py:2116</code>).</p>
+<div class="why"><ul>
+  <li><b>Why 64 for TRT-LLM?</b> The kernels are compiled in advance for certain page sizes. <a href="https://github.com/sgl-project/sglang/pull/30971">#30971</a> (August 2026) added 128, through kernels that take the size as a parameter. On data-center Blackwell these exist only for models with fewer key/value heads than query heads (<code>srt/layers/attention/trtllm_mha_backend.py:489</code>).</li>
+  <li><b>Why 128 for FA4?</b> <a href="https://github.com/sgl-project/sglang/pull/11606">#11606</a> brought it in October 2025. Neither the pull request nor the code gives the reason.</li>
+</ul></div>
+
+<h2 id="split">Different backends for prefill and decode</h2>
+<p class="lead">Prefill compares many queries with many keys; decode compares one query with many keys. The best kernel need not be the same, so there are two more flags.</p>
+<p><code>--prefill-attention-backend</code> and <code>--decode-attention-backend</code> override <code>--attention-backend</code>, each for its own kind of step. If only one is given, the other kind uses the general choice (<code>srt/arg_groups/model_override_base.py:155</code>). If the two names differ, SGLang builds both backends and puts a small switch in front:</p>
+<doc-code src="python/sglang/srt/layers/attention/hybrid_attn_backend.py" lines="93-98" caption="HybridAttnBackend: one decision per step.">
+  <doc-pin line="94" tone="info" title="Steps 2, 3, 5, ...">In our run: FlashInfer.</doc-pin>
+  <doc-pin line="96" tone="info" title="Speculative decoding">Checking drafted tokens is a mix of both kinds. --speculative-attention-mode decides; without it, the prefill backend does it.</doc-pin>
+  <doc-pin line="98" tone="info" title="Steps 1 and 4">In our run: Triton.</doc-pin>
+</doc-code>
+<p>We ran Triton for prefill and FlashInfer for decode. The recorded calls alternate as expected, both read the same pool, and the tokens did not change. The log warns: "The feature of hybrid attention backend is experimental and unstable."</p>
+<p>Both backends read one pool, so there is only <b>one page size</b>: if one of the two is <code>trtllm_mha</code>, both get 64. The feature came with <a href="https://github.com/sgl-project/sglang/pull/6338">#6338</a> (July 2025). Its example is FA3 for prefill and FlashInfer for decode.</p>
+<p>The laptop's <code>trtllm_mha</code> run shows such a split <i>inside</i> one backend. Prefill called <code>trtllm_fmha_v2_prefill</code>, decode called <code>trtllm_batch_decode_with_kv_cache</code>, which on this GPU leads to a kernel family called XQA.</p>
+
+<h2 id="blackwell">Data-center Blackwell: TRT-LLM and 64-token pages</h2>
+<p class="lead">On a B200 the default is not FlashInfer's own code but NVIDIA's prebuilt kernels, reached through FlashInfer's Python package. One table of pages, one call, no plan on the CPU. Read from the code, not run.</p>
+<ul>
+  <li><b>Who gets it.</b> Models whose heads have 64, 128, 256 or 512 numbers, the same for keys and values (<code>srt/arg_groups/model_override_base.py:339</code>). Qwen3-0.6B, with 128, qualifies.</li>
+  <li><b>Prefill</b> calls <code>trtllm_batch_context_with_kv_cache</code>, <b>decode</b> calls <code>trtllm_batch_decode_with_kv_cache</code>. Both get the page table from <a href="#pages">§6</a> and the lengths. As with FA3, new keys are written first and read through the table.</li>
+  <li><b>What the two families are.</b> The package brings compiled kernels without source code. <a href="../attention-tutorial/03c-flashinfer-in-vllm.html#fi-sm100">Page 3C</a> says what is known. It holds here too, because vLLM calls the same functions.</li>
+</ul>
+<p>If TRT-LLM has no kernel for the model, a second choice is made:</p>
+<table>
+  <tr><th>Model</th><th>Backend on a B200</th><th>Page size</th></tr>
+  <tr><td>head size 64, 128, 256 or 512</td><td><code>trtllm_mha</code></td><td>64</td></tr>
+  <tr><td>other sizes that FA4 can do, for example 96 (Phi-3-mini)</td><td><code>fa4</code></td><td>128</td></tr>
+  <tr><td>keys and values of different width</td><td><code>fa4</code></td><td>128</td></tr>
+  <tr><td>neither can do it</td><td><code>triton</code></td><td>1</td></tr>
+  <tr><td>DeepSeek's MLA</td><td><code>flashinfer</code></td><td>1</td></tr>
+</table>
+<p>So the prefix cache is finer or coarser from model to model on the same GPU. To read on: <a href="../attention-tutorial/08b-fa4-sm100-forward.html">the FA4 kernel on this chip</a>, tile by tile.</p>
+<p><b>And Rubin?</b> SGLang's test looks only at the first number of the compute capability, which must be 10 (<code>srt/utils/device.py:339</code>). Rubin reports 10.7, so it would take the same path. The comments here name only SM100 and SM103, and we could not try it. vLLM's test works the same way; <a href="../rubin-sm107/02-attention-on-sm107.html#ra-select">the Rubin page</a> follows that case.</p>
+
+<h2 id="fa4-copy">SGLang's copy of FlashAttention-4</h2>
+<p class="lead">FA4 is Python code that is compiled when it first runs. SGLang does not install it as a package. It keeps a copy of the files in its own tree, with a note that lists every change.</p>
+<table>
+  <tr><th></th><th>SGLang</th><th>vLLM</th></tr>
+  <tr><td>Form</td><td>40 of the 58 original files, copied into the tree; forward pass only</td><td>A <a href="../attention-tutorial/08d-fa4-in-vllm.html#fa4d-fork">fork of the whole repository</a>, built into vLLM's wheel</td></tr>
+  <tr><td>Based on</td><td>tag <code>fa4-v4.0.0.beta43</code>, plus one later commit</td><td>the last sync, of 2026-11-01, plus its own commits</td></tr>
+  <tr><td>Own changes, examples</td><td>a mode whose results do not depend on the batch, a cache for compiled kernels, several splits of the keys on Hopper</td><td>8-bit output combined in one kernel, a compile API, sparse MLA decode</td></tr>
+  <tr><td>Record of the changes</td><td><code>UPSTREAM.md</code>, file by file, with reasons</td><td>commit history</td></tr>
+  <tr><td>FA3</td><td>a separate package, <code>sgl-fa3</code> 0.1.0.post1, for x86 only</td><td>in the same fork</td></tr>
+</table>
+<p>The copy was brought up to date just before our pin (<a href="https://github.com/sgl-project/sglang/pull/58526">#58526</a>, 2026-12-17, and <a href="https://github.com/sgl-project/sglang/pull/58529">#58529</a>, 2026-12-24). An older frozen copy still serves consumer Blackwell GPUs, our laptop included, and a few 8-bit cases (<code>srt/layers/attention/flashattention_backend.py:88</code>). FA3 moved into its own package in November 2026 (<a href="https://github.com/sgl-project/sglang/pull/50260">#50260</a>), because it "dominates" the build time of SGLang's kernel package.</p>
+
+<h2 id="sglang-vs-vllm">SGLang vs vLLM</h2>
+<p class="lead">The two engines call mostly the same libraries. The order of preference is different, and so is the unit in which they see the cache: vLLM always has blocks, SGLang has slots unless a kernel wants pages.</p>
+<h3 id="vs-example">The same example, side by side</h3>
+<p>X and Y at step 5. vLLM's values follow its <a href="../attention-tutorial/03-flash-attention-in-vllm.html#fa-bt-walk">block table</a> with the default block size of 64; we did not run it for this page.</p>
+<table>
+  <tr><th></th><th>SGLang</th><th>vLLM</th></tr>
+  <tr><td>H100</td><td>FA3; table [1 2 3 4 5 6 10] and [1 2 3 4 7 8 9 11]</td><td>FA3; one block for X, one for Y</td></tr>
+  <tr><td>Our laptop</td><td>FlashInfer; one list of 15 slots</td><td><code>FLASH_ATTN</code> with FA2; the same table of two blocks</td></tr>
+  <tr><td>B200</td><td>TRT-LLM; pages 1 and 2</td><td><code>FLASHINFER</code>, which also leads to TRT-LLM; the same two blocks</td></tr>
+  <tr><td>Y finds in the cache</td><td>4 tokens on H100 and laptop, 0 on B200</td><td>0: the block is not full</td></tr>
+</table>
+<h3 id="vs-same">What is the same</h3>
+<ul>
+  <li>FA3 on Hopper and TRT-LLM on data-center Blackwell are the first choice for ordinary attention in both.</li>
+  <li>Both check at start-up whether the kernel can take the model, and move to the next choice if not.</li>
+  <li>The index is made once per step and shared by all layers.</li>
+</ul>
+<h3 id="vs-differs">What differs, and why</h3>
+<table>
+  <tr><th></th><th>SGLang</th><th>vLLM</th><th>What it means</th></tr>
+  <tr><td>Unit of the cache</td><td>1 token, or what the backend asks for</td><td>a block of <code>--block-size</code>, 64 by default (<code>vllm/config/cache.py:201</code>)</td><td>SGLang can share any prefix with FA3 and FlashInfer. Its tables are longer.</td></tr>
+  <tr><td>Who follows whom</td><td>The backend may change the page size</td><td>Backends <a href="../attention-tutorial/03b-attention-backends.html#ab-features">say</a> which block sizes they accept; one that does not fit is skipped</td><td>In vLLM the block size can rule out a backend. In SGLang it is the reverse.</td></tr>
+  <tr><td>Other NVIDIA GPUs</td><td>FlashInfer</td><td>FlashAttention-2 (<code>vllm/v1/attention/backends/fa_utils.py:107</code>)</td><td>Compare engines on such a card and you also compare two libraries.</td></tr>
+  <tr><td>Choice</td><td><code>if</code> branches that end in one name</td><td>a <a href="../attention-tutorial/03b-attention-backends.html#ab-select">list in order of priority</a>, tried from the top (<code>vllm/platforms/cuda.py:158</code>)</td><td>vLLM can say why each candidate was refused.</td></tr>
+  <tr><td>FlashInfer prefill with a cached prefix</td><td>two passes and a merge</td><td><a href="../attention-tutorial/03c-flashinfer-in-vllm.html#fi-fwd-pre">one pass</a> through the block list</td><td>The same result, up to rounding.</td></tr>
+  <tr><td>Prefill and decode</td><td>two flags</td><td>no such flags in its attention config; <code>FLASHINFER</code> splits a mixed batch by itself</td><td>SGLang's steps are one kind or the other by default, so a switch per step is enough.</td></tr>
+</table>
+<h3 id="vs-flags">Flags and defaults</h3>
+<table>
+  <tr><th>Purpose</th><th>SGLang</th><th>vLLM</th></tr>
+  <tr><td>Backend</td><td><code>--attention-backend</code>: chosen by GPU and model. <code>srt/arg_groups/fields/exec_.py:257</code></td><td><a href="../attention-tutorial/03b-attention-backends.html#ab-force"><code>--attention-backend</code></a>: chosen by the list</td></tr>
+  <tr><td>Only prefill, only decode</td><td><code>--prefill-attention-backend</code>, <code>--decode-attention-backend</code>: none</td><td>none</td></tr>
+  <tr><td>Page or block</td><td><code>--page-size</code>: 1, or set by the backend</td><td><code>--block-size</code>: 64</td></tr>
+  <tr><td>Names</td><td><code>fa3</code>, <code>fa4</code>, <code>flashinfer</code>, <code>trtllm_mha</code>, <code>triton</code></td><td><code>FLASH_ATTN</code> (FA2, FA3 or FA4), <code>FLASHINFER</code> (with or without TRT-LLM), <code>TRITON_ATTN</code></td></tr>
+</table>
+<h3 id="vs-when">When it matters</h3>
+<ul>
+  <li><b>Many requests with a short common start.</b> On an H100, SGLang's 1-token pages find it. On a B200 the default does not; try <code>--page-size 16</code>.</li>
+  <li><b>Comparing speed.</b> Write down the backend and the page size of both engines. The start-up log has them.</li>
+  <li><b>A new or unusual model.</b> Check the log for <code>triton</code>. It means that no faster kernel could take the head size.</li>
+  <li><b>Looking for a wrong result.</b> Run once with <code>--attention-backend triton</code>. If the error goes away, look at the kernel or its index.</li>
+</ul>
+
+<h2 id="pitfalls">Easy to get wrong</h2>
+<p class="lead">Names and defaults that mislead.</p>
+<ul>
+  <li><b><code>flashinfer</code> and <code>trtllm_mha</code> are two backends</b> in SGLang, although both come from the FlashInfer package. In vLLM they are one name.</li>
+  <li><b><code>--page-size 1</code> on a B200 does not stay 1.</b> The default backend turns it into 64 and only logs a warning.</li>
+  <li><b>Two GPUs, two hit rates.</b> The same requests can hit the cache on an H100 and miss it on a B200.</li>
+  <li><b><code>fa3</code> is not "the newest that works".</b> It is for compute capability 8 and 9 only.</li>
+  <li><b>A page table does not move data.</b> The pool is the same memory, seen in another shape.</li>
+  <li><b>The function's own description is not complete.</b> It says FA3 is skipped "if page_size &gt; 1". The code below it does not check the page size.</li>
+</ul>
+
+<h2 id="glossary">Glossary</h2>
+<p class="lead">The words of this page, in the sense used here.</p>
+<dl class="glossary">
+  <dt>backend</dt><dd>The code between the batch and one attention library: it makes the index and calls the kernel.</dd>
+  <dt>compute capability</dt><dd>NVIDIA's number for a GPU generation: 9.0 is an H100 (SM90), 10.0 a B200 (SM100), 12.0 our laptop (SM120).</dd>
+  <dt>CSR</dt><dd>Two lists instead of a table: all entries in a row, and where each request begins.</dd>
+  <dt>FA2, FA3, FA4</dt><dd>Generations of FlashAttention kernels.</dd>
+  <dt>head size</dt><dd>How many numbers one attention head has per token (<code>head_dim</code>).</dd>
+  <dt>LSE</dt><dd>Log-sum-exp: the logarithm of the softmax's total weight. It is what lets two partial results be merged.</dd>
+  <dt>MHA, MLA</dt><dd>Ordinary multi-head attention, and DeepSeek's compressed form.</dd>
+  <dt>page size</dt><dd>How many neighbouring slots are handed out and shared together. vLLM: block size.</dd>
+  <dt>ragged</dt><dd>Requests of different length, one behind the other, without padding.</dd>
+  <dt>slot</dt><dd>The place in the KV pool for one token.</dd>
+  <dt>TRT-LLM, trtllm-gen</dt><dd>NVIDIA's kernels from TensorRT-LLM, delivered in compiled form with FlashInfer.</dd>
+</dl>
+
+<h2 id="read-path">Read the code</h2>
+<p class="lead">From the choice to the call.</p>
+<ol class="read-path">
+  <li><code>srt/arg_groups/model_override_base.py:407</code>: <code>get_default_attn_backend()</code>.</li>
+  <li><code>srt/arg_groups/overrides.py:1788</code>: how the backend changes the page size.</li>
+  <li><code>srt/layers/attention/attention_registry.py:404</code>: from a name to a class, with <code>fa3</code> as the example.</li>
+  <li><code>srt/layers/attention/flashinfer_backend.py:1181</code>: <code>init_forward_metadata()</code>, then <code>forward_extend()</code> at line 1575.</li>
+  <li><code>srt/layers/attention/flashattention_backend.py:1412</code>: the same method for FA3 and FA4.</li>
+  <li><code>srt/layers/attention/trtllm_mha_backend.py:1734</code>: and for TRT-LLM.</li>
+  <li><code>python/sglang/kernels/ops/attention/trtllm_mha_page_table.py:44</code>: slots to pages in one short Triton kernel.</li>
+  <li>In vLLM: <code>vllm/platforms/cuda.py:158</code>, the priority list, walked through in <a href="../attention-tutorial/03b-attention-backends.html#ab-select">page 3B</a>.</li>
+</ol>
+
+<h2 id="references">References</h2>
+<p class="lead">The code at the two commits above wins where a text disagrees.</p>
+<ul>
+  <li>SGLang documentation: <a href="https://docs.sglang.io/docs/advanced_features/attention_backend">Attention Backend</a>, with a table of what each backend supports.</li>
+  <li>codedocs: <a href="../attention-tutorial/03b-attention-backends.html">vLLM's backends</a>, <a href="../attention-tutorial/03c-flashinfer-in-vllm.html">FlashInfer in vLLM</a>, <a href="../attention-tutorial/08d-fa4-in-vllm.html">FA4 in vLLM</a>, <a href="../flashinfer-tutorial/02-concepts.html">FlashInfer's concepts</a>, <a href="../rubin-sm107/02-attention-on-sm107.html">attention on Rubin</a>.</li>
+  <li><a href="https://github.com/Dao-AILab/flash-attention">FlashAttention</a> and <a href="https://github.com/flashinfer-ai/flashinfer">FlashInfer</a> (SGLang pins 0.7.8).</li>
+  <li>Pull requests in <code>sgl-project/sglang</code>: <a href="https://github.com/sgl-project/sglang/pull/6338">#6338</a> (two backends), <a href="https://github.com/sgl-project/sglang/pull/8782">#8782</a>, <a href="https://github.com/sgl-project/sglang/pull/14291">#14291</a> and <a href="https://github.com/sgl-project/sglang/pull/30971">#30971</a> (TRT-LLM), <a href="https://github.com/sgl-project/sglang/pull/17425">#17425</a> (FA3 on Hopper), <a href="https://github.com/sgl-project/sglang/pull/52653">#52653</a> and <a href="https://github.com/sgl-project/sglang/pull/51967">#51967</a> (head sizes), <a href="https://github.com/sgl-project/sglang/pull/50260">#50260</a>, <a href="https://github.com/sgl-project/sglang/pull/58526">#58526</a> and <a href="https://github.com/sgl-project/sglang/pull/58529">#58529</a> (FA3 and FA4 copies).</li>
+</ul>
+</main>
+</body>
+</html>

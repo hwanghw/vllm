@@ -1,0 +1,482 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="code-base" content="https://github.com/sgl-project/sglang/blob/bd2e0edd7747395cd614e9f96d967e03fd2a42e9/">
+<meta name="code-base-vllm" content="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/">
+<title>SGLang: Mixture of experts</title>
+<link rel="stylesheet" href="runtime/htmlplan.css">
+<link rel="stylesheet" href="runtime/htmldesign.css">
+<script src="runtime/htmlplan.js" defer></script>
+<script src="runtime/htmldesign.js" defer></script>
+<style>
+.num td:not(:first-child), .num th:not(:first-child) { text-align: right; }
+.nw td:first-child { white-space: nowrap; }
+figure svg text { font-family: var(--sans, sans-serif); }
+.f-p { fill: var(--blue-soft); stroke: var(--blue); } .f-g { fill: var(--green-soft); stroke: var(--green); } .f-n { fill: none; stroke: currentColor; }
+@media (max-width: 700px) { /* phone: wide drawings and tables scroll in their own frame */
+main figure:has(> svg), .an-show { overflow-x: auto; }
+main figure > svg, .an-show svg:not(.nw) { min-width: 620px; }
+.fig-frame > svg.nw:is([width^="5"], [width^="6"], [width^="7"]) { min-width: 480px; }
+.fig-frame > svg.nw[width^="4"] { min-width: 400px; }
+figcaption, .an-show > p { position: sticky; left: 0; }
+main table:is(:has(th:nth-child(4)), :has(td:nth-child(3) code), .nw:has(th:nth-child(3))):not(.grid, .num) { display: block; overflow-x: auto; }
+main table:is(:has(th:nth-child(4)), :has(td:nth-child(3) code), .nw:has(th:nth-child(3))):not(.grid, .num) > tbody { display: table; width: 560px; }
+main table:has(th:nth-child(4)):not(.grid, .num) > tbody { width: 700px; }
+}
+</style>
+<body class="design">
+<header>
+  <p class="kicker">SGLang · page 05</p>
+  <h1>Mixture of experts</h1>
+  <p class="dek">What happens inside one MoE layer: how tokens find their experts, how the experts are spread over GPUs, what the GPUs send each other, and how SGLang keeps the load even.</p>
+  <p class="meta">SGLang <code>bd2e0edd77</code> (2026-12-25) · vLLM <code>2cff16864d</code> (2026-12-22) · <a href="README.html">all pages</a> · previous: <a href="04-attention-backends.html">04, attention backends</a> · next: <a href="06-distributed.html">06, many GPUs</a></p>
+</header>
+<main>
+
+<div class="overview">
+  <h4>In one screen</h4>
+  <p>In an MoE layer, each token uses only a few of many small feed-forward networks, the <b>experts</b>. SGLang splits the work into parts that can be exchanged: something that picks, something that sends, something that computes.</p>
+  <ol>
+    <li><b>One layer, five steps:</b> score, pick, dispatch, compute, combine. We follow 4 tokens and 8 experts with real numbers (<a href="#layer">§2</a>, <a href="#compute">§3</a>).</li>
+    <li><b>Over several GPUs</b> there are two ways: every GPU sees all tokens and the partial results are summed, or each token travels to its experts and back (<a href="#gpus">§4</a>).</li>
+    <li><b>The second way needs a library.</b> SGLang supports nine of them on NVIDIA GPUs, each with its own conditions (<a href="#a2a">§5</a>).</li>
+    <li><b>Waiting for the network</b> can be filled with a second half batch (<a href="#tbo">§6</a>).</li>
+    <li><b>Busy experts</b> get copies on other GPUs, and the layout is redone while the server runs (<a href="#eplb">§7</a>, <a href="#elastic">§8</a>).</li>
+  </ol>
+  <doc-flow id="map" stack caption="One MoE layer. A box opens its section.">
+<script type="text/plain">
+legend: blue = decides or sends; green = computes
+gate = router / a score per expert [green href=#layer]
+topk = TopK / ids and weights [blue href=#layer]
+disp = dispatcher / tokens to experts [blue href=#gpus]
+  note: Two kinds of dispatcher do very different things here.
+run = runner / the experts [green href=#compute]
+comb = dispatcher / combine [blue href=#gpus]
+eplb = EPLB / where experts live [blue href=#eplb]
+| gate | topk |
+| disp | eplb |
+| run | comb |
+gate -> topk : scores
+topk -> disp : picks
+eplb -> disp : layout
+disp -> run : tokens
+run -> comb : outputs
+</script>
+  </doc-flow>
+</div>
+
+<div class="example" data-label="Before you read">
+  <p>What an MoE layer is, and why it costs less than a dense one, is explained in the vLLM series: <a href="../vllm-inference/04-moe-vs-dense.html#dense-and-moe-in-one-layer">dense and MoE in one layer</a>. The processes behind <code>--tp-size</code> and <span class="tip">attention DP<template><h5>Attention DP</h5><p>The attention runs as several independent copies, the feed-forward part on all GPUs together.</p><p class="tip-more"><a href="06-distributed.html#attn-dp">More ›</a></p></template></span> are on <a href="06-distributed.html#attn-dp">page 06</a>.</p>
+</div>
+
+<h2 id="setup">What this page is based on</h2>
+<p class="lead">The small example was run with SGLang's own routing and grouping code. Everything about several GPUs is read from the code.</p>
+<ul>
+  <li><b>The example</b> has 4 tokens, 8 experts and 2 picks per token. It is the same as in <a href="../vllm-inference/04-moe-vs-dense.html#ep-worked">the vLLM series</a>, so you can compare the two pages.</li>
+  <li><b>What we ran:</b> <code>fused_topk</code>, <code>moe_align_block_size</code> and the packing code of the load balancer, on an RTX 5070 Ti Laptop GPU (12 GB) or on the CPU.</li>
+  <li><b>What we did not run:</b> a real MoE model, or anything on several GPUs. We found no small public MoE model that fits this machine. For the "4 GPUs" of the example we computed the four parts one after the other.</li>
+  <li><b>For real sizes</b> we use Qwen3-30B-A3B: 48 layers, 128 experts, 8 picks per token, hidden size 2,048, expert width 768. One expert has 4.7 million weights, or 9 MiB in bf16.</li>
+</ul>
+
+<h2 id="layer">One layer, step by step</h2>
+<p class="lead">The router gives each token a score for each expert. The two best experts are kept, and their scores become weights that add up to 1.</p>
+<table class="num">
+  <tr><th>Router scores</th><th>e0</th><th>e1</th><th>e2</th><th>e3</th><th>e4</th><th>e5</th><th>e6</th><th>e7</th></tr>
+  <tr><td>token t0</td><td>0.1</td><td>0.4</td><td>−0.3</td><td><b>2.0</b></td><td>0.2</td><td><b>1.5</b></td><td>−1.0</td><td>0.0</td></tr>
+  <tr><td>token t1</td><td>0.3</td><td><b>1.8</b></td><td>0.0</td><td><b>1.2</b></td><td>−0.5</td><td>0.1</td><td>0.4</td><td>−0.2</td></tr>
+  <tr><td>token t2</td><td>−0.4</td><td>0.2</td><td>0.5</td><td>0.0</td><td>0.3</td><td><b>1.1</b></td><td>−0.1</td><td><b>1.9</b></td></tr>
+  <tr><td>token t3</td><td>0.0</td><td><b>1.6</b></td><td>−0.2</td><td><b>1.4</b></td><td>0.1</td><td>−0.3</td><td>0.6</td><td>0.2</td></tr>
+</table>
+<p>For t0 the winners are e3 (2.0) and e5 (1.5). A softmax over all eight scores, divided by the sum of the two winners, gives 0.622 and 0.378. SGLang's kernel printed the same picks and weights for all four tokens:</p>
+<table class="num">
+  <tr><th>Token</th><th>First pick</th><th>Weight</th><th>Second pick</th><th>Weight</th></tr>
+  <tr><td>t0</td><td>e3</td><td>0.622</td><td>e5</td><td>0.378</td></tr>
+  <tr><td>t1</td><td>e1</td><td>0.646</td><td>e3</td><td>0.354</td></tr>
+  <tr><td>t2</td><td>e7</td><td>0.690</td><td>e5</td><td>0.310</td></tr>
+  <tr><td>t3</td><td>e1</td><td>0.550</td><td>e3</td><td>0.450</td></tr>
+</table>
+<p>To make the results easy to check, our toy expert number <i>e</i> multiplies its input by <i>e</i> + 1. A real expert is a small feed-forward network with three matrices. With the token t0 = [1, 2]:</p>
+<pre><code>e3 returns 4 × [1, 2] = [4, 8]      0.622 × [4, 8]  = [2.486, 4.973]
+e5 returns 6 × [1, 2] = [6, 12]     0.378 × [6, 12] = [2.262, 4.523]
+                                    output of t0    = [4.748, 9.496]</code></pre>
+<p>The results are what the kernel returned. It calculates with 16-bit numbers inside, so they differ a little from the exact product, 2.490.</p>
+<doc-code src="python/sglang/srt/models/qwen3_moe.py" lines="334-348" hl="343,344,347" caption="Qwen3's MoE block. The model file knows nothing about GPUs or kernels.">
+  <doc-pin line="343" tone="info" title="Router">One linear layer: hidden size in, one score per expert out. Its weights are on every GPU.</doc-pin>
+  <doc-pin line="344" tone="info" title="Pick">Gives ids and weights, both of shape [tokens, 2] in our example.</doc-pin>
+  <doc-pin line="346" tone="info" title="No tokens?">A GPU can have an empty batch while others are busy. It still has to take part, with an empty list of picks.</doc-pin>
+  <doc-pin line="347" tone="info" title="The rest">Dispatch, compute and combine are inside this call.</doc-pin>
+</doc-code>
+<p>The call in line 347 ends in <code>FusedMoE</code>. Its core is short:</p>
+<doc-code src="python/sglang/srt/layers/moe/fused_moe_triton/layer.py" lines="2074-2098" hl="2074,2078,2088,2096" caption="FusedMoE.forward_impl(): send, compute, bring back.">
+  <doc-pin line="2074" tone="info" title="Dispatch">Hands the tokens to the experts. What that means depends on <code>--moe-a2a-backend</code>.</doc-pin>
+  <doc-pin line="2078" tone="info" title="Compute">The quantization method starts a runner, because the kernel depends on the format of the weights.</doc-pin>
+  <doc-pin line="2088" tone="info" title="Combine">The reverse of dispatch.</doc-pin>
+  <doc-pin line="2096" tone="info" title="A sum over the GPUs">Only when each GPU has a partial result. Many models ask to leave this sum open, so that it can be merged with later work: see <a href="06-distributed.html#owed">page 06</a>.</doc-pin>
+</doc-code>
+<div class="why"><ul>
+  <li><b>Why so many parts?</b> There are many ways to send and many kernels to compute. <a href="https://github.com/sgl-project/sglang/pull/9269">#9269</a> began the split into a dispatcher and a runner, with small adapter functions between them, so that they can be combined.</li>
+  <li><b>When one kernel does more than one part,</b> a "fused" function replaces the adapters and the runner (<code>srt/layers/moe/moe_runner/runner.py:249</code>). With LoRA on the experts, the separate parts are used (<code>srt/layers/moe/moe_runner/runner.py:243</code>).</li>
+</ul></div>
+
+<h2 id="compute">How the experts are computed</h2>
+<p class="lead">There is no loop over experts. The kernel gets one table with the rows sorted by expert, and works through it in blocks.</p>
+<p>The 4 tokens with 2 picks each make 8 <b>token copies</b>. Number them 0 to 7: copies 0 and 1 belong to t0, copies 2 and 3 to t1, and so on. Sorted by expert, and filled up to whole blocks of 4:</p>
+<figure><svg viewBox="0 0 680 172" role="img" aria-label="Eight token copies sorted by expert into four blocks of four rows" style="width:100%;max-width:680px;height:auto" fill="currentColor">
+<text x="20" y="24" font-size="13" font-weight="600">block 0: e1</text><text x="185" y="24" font-size="13" font-weight="600">block 1: e3</text><text x="350" y="24" font-size="13" font-weight="600">block 2: e5</text><text x="515" y="24" font-size="13" font-weight="600">block 3: e7</text>
+<rect x="20" y="36" width="35" height="46" class="f-g"/><text x="37" y="64" text-anchor="middle" font-size="14">2</text>
+<rect x="55" y="36" width="35" height="46" class="f-g"/><text x="72" y="64" text-anchor="middle" font-size="14">6</text>
+<rect x="90" y="36" width="35" height="46" class="f-n" stroke-dasharray="4 3"/><text x="107" y="64" text-anchor="middle" font-size="12">–</text>
+<rect x="125" y="36" width="35" height="46" class="f-n" stroke-dasharray="4 3"/><text x="142" y="64" text-anchor="middle" font-size="12">–</text>
+<rect x="185" y="36" width="35" height="46" class="f-g"/><text x="202" y="64" text-anchor="middle" font-size="14">0</text>
+<rect x="220" y="36" width="35" height="46" class="f-g"/><text x="237" y="64" text-anchor="middle" font-size="14">3</text>
+<rect x="255" y="36" width="35" height="46" class="f-g"/><text x="272" y="64" text-anchor="middle" font-size="14">7</text>
+<rect x="290" y="36" width="35" height="46" class="f-n" stroke-dasharray="4 3"/><text x="307" y="64" text-anchor="middle" font-size="12">–</text>
+<rect x="350" y="36" width="35" height="46" class="f-g"/><text x="367" y="64" text-anchor="middle" font-size="14">1</text>
+<rect x="385" y="36" width="35" height="46" class="f-g"/><text x="402" y="64" text-anchor="middle" font-size="14">5</text>
+<rect x="420" y="36" width="35" height="46" class="f-n" stroke-dasharray="4 3"/><text x="437" y="64" text-anchor="middle" font-size="12">–</text>
+<rect x="455" y="36" width="35" height="46" class="f-n" stroke-dasharray="4 3"/><text x="472" y="64" text-anchor="middle" font-size="12">–</text>
+<rect x="515" y="36" width="35" height="46" class="f-g"/><text x="532" y="64" text-anchor="middle" font-size="14">4</text>
+<rect x="550" y="36" width="35" height="46" class="f-n" stroke-dasharray="4 3"/><text x="567" y="64" text-anchor="middle" font-size="12">–</text>
+<rect x="585" y="36" width="35" height="46" class="f-n" stroke-dasharray="4 3"/><text x="602" y="64" text-anchor="middle" font-size="12">–</text>
+<rect x="620" y="36" width="35" height="46" class="f-n" stroke-dasharray="4 3"/><text x="637" y="64" text-anchor="middle" font-size="12">–</text>
+<text x="20" y="108" font-size="12.5">from t1, t3</text><text x="185" y="108" font-size="12.5">from t0, t1, t3</text><text x="350" y="108" font-size="12.5">from t0, t2</text><text x="515" y="108" font-size="12.5">from t2</text>
+<text x="20" y="140" font-size="13">8 rows of work in 16 places. e0, e2, e4 and e6 were not picked and get no block.</text>
+<text x="20" y="160" font-size="13">A row number tells the kernel which token to read: copy 7 is token 7 ÷ 2 = 3.</text>
+</svg><figcaption>What <code>moe_align_block_size</code> returned for the example, with block size 4. A dash is padding. The tokens themselves are not moved here; only this list of numbers is made.</figcaption></figure>
+<ol>
+  <li><b>Sort</b> the copies by expert and pad (<code>srt/layers/moe/moe_runner/triton_utils/moe_align_block_size.py:37</code>).</li>
+  <li><b>Multiply.</b> Each GPU thread block takes one block of rows, looks up its expert, and uses that expert's weights. This runs twice, for the matrices before and after the activation function (<code>srt/layers/moe/moe_runner/triton_utils/fused_moe.py:579</code>).</li>
+  <li><b>Weigh and add</b> the copies of each token.</li>
+</ol>
+<h3 id="runners">Which kernel?</h3>
+<p>The part that computes is called the <b>runner</b>. <code>--moe-runner-backend</code> is <code>auto</code> by default. What this becomes depends on the weights and the GPU:</p>
+<table>
+  <tr><th>Expert weights</th><th>With <code>auto</code></th><th>Where it is decided</th></tr>
+  <tr><td>unquantized (bf16)</td><td>Triton</td><td><code>srt/layers/quantization/unquant.py:1917</code></td></tr>
+  <tr><td>FP8, with a <code>deepep</code>, <code>mooncake</code> or <code>nixl</code> backend</td><td>DeepGEMM, if installed</td><td><code>srt/layers/quantization/fp8.py:3907</code></td></tr>
+  <tr><td>FP8, otherwise</td><td>Triton</td><td><code>srt/layers/quantization/fp8.py:3931</code></td></tr>
+  <tr><td>MXFP8, or NVFP4 made while loading</td><td>FlashInfer's TensorRT-LLM kernels</td><td><code>srt/arg_groups/overrides.py:2263</code>, <code>srt/arg_groups/overrides.py:2221</code></td></tr>
+  <tr><td>NVFP4 checkpoint (ModelOpt) on SM110 or SM120</td><td>FlashInfer's CUTLASS kernels</td><td><code>srt/arg_groups/overrides.py:2279</code></td></tr>
+</table>
+<ul>
+  <li><b>SM100, SM120</b> and so on are NVIDIA's names for GPU generations. SM90 is Hopper (H100), SM100 is Blackwell for servers (B200), SM120 is Blackwell for desktops and laptops.</li>
+  <li><b>A choice can be overruled.</b> If you ask for a FlashInfer CUTLASS runner and some layers have FP8 experts, those layers run on Triton (<code>srt/layers/quantization/fp8.py:3940</code>).</li>
+  <li><b>How such kernels work inside</b> is told in the vLLM series: <a href="../vllm-inference/04-moe-vs-dense.html#kernel-choice">how a kernel is chosen</a>, <a href="../vllm-inference/04-moe-vs-dense.html#mw-block">a Triton MoE kernel, line by line</a>. The number formats are explained in <a href="../vllm-inference/15-quantization.html#formats">its quantization page</a>.</li>
+</ul>
+
+<h2 id="gpus">The experts on several GPUs <span class="eli5-tag">ELI5</span></h2>
+<p class="lead">Expert parallelism (EP) puts whole experts on different GPUs. With 8 experts on 4 GPUs, GPU 0 has e0 and e1, GPU 1 has e2 and e3, and so on. Then a token has to meet its experts, in one of two ways.</p>
+<figure><svg viewBox="0 0 680 420" role="img" aria-label="Two ways to bring tokens and experts together on four GPUs" style="width:100%;max-width:680px;height:auto" fill="currentColor">
+<text x="10" y="22" font-size="14" font-weight="600">Way 1: everybody sees all tokens, then sum</text><text x="670" y="22" font-size="12.5" text-anchor="end">--moe-a2a-backend none</text>
+<rect x="10" y="36" width="155" height="104" rx="8" class="f-n"/><rect x="180" y="36" width="155" height="104" rx="8" class="f-n"/><rect x="350" y="36" width="155" height="104" rx="8" class="f-n"/><rect x="520" y="36" width="150" height="104" rx="8" class="f-n"/>
+<text x="22" y="56" font-size="12.5">GPU 0: e0 e1</text><text x="192" y="56" font-size="12.5">GPU 1: e2 e3</text><text x="362" y="56" font-size="12.5">GPU 2: e4 e5</text><text x="532" y="56" font-size="12.5">GPU 3: e6 e7</text>
+<rect x="20" y="66" width="135" height="26" rx="5" class="f-p"/><text x="87" y="84" text-anchor="middle" font-size="12.5">t0 t1 t2 t3</text>
+<rect x="190" y="66" width="135" height="26" rx="5" class="f-p"/><text x="257" y="84" text-anchor="middle" font-size="12.5">t0 t1 t2 t3</text>
+<rect x="360" y="66" width="135" height="26" rx="5" class="f-p"/><text x="427" y="84" text-anchor="middle" font-size="12.5">t0 t1 t2 t3</text>
+<rect x="530" y="66" width="130" height="26" rx="5" class="f-p"/><text x="595" y="84" text-anchor="middle" font-size="12.5">t0 t1 t2 t3</text>
+<rect x="20" y="102" width="135" height="28" rx="5" class="f-g"/><text x="87" y="121" text-anchor="middle" font-size="12.5">e1: t1 t3</text>
+<rect x="190" y="102" width="135" height="28" rx="5" class="f-g"/><text x="257" y="121" text-anchor="middle" font-size="12.5">e3: t0 t1 t3</text>
+<rect x="360" y="102" width="135" height="28" rx="5" class="f-g"/><text x="427" y="121" text-anchor="middle" font-size="12.5">e5: t0 t2</text>
+<rect x="530" y="102" width="130" height="28" rx="5" class="f-g"/><text x="595" y="121" text-anchor="middle" font-size="12.5">e7: t2</text>
+<path d="M87 140V162M257 140V162M427 140V162M595 140V162" stroke="currentColor" stroke-width="1.4" fill="none"/>
+<rect x="10" y="162" width="660" height="28" rx="6" class="f-p"/><text x="340" y="181" text-anchor="middle" font-size="13">all-reduce: add the four partial outputs of all 4 tokens</text>
+<text x="10" y="226" font-size="14" font-weight="600">Way 2: tokens travel to their experts and back</text><text x="670" y="226" font-size="12.5" text-anchor="end">deepep and others</text>
+<rect x="10" y="240" width="155" height="66" rx="8" class="f-n"/><rect x="180" y="240" width="155" height="66" rx="8" class="f-n"/><rect x="350" y="240" width="155" height="66" rx="8" class="f-n"/><rect x="520" y="240" width="150" height="66" rx="8" class="f-n"/>
+<text x="22" y="260" font-size="12.5">GPU 0 owns</text><text x="192" y="260" font-size="12.5">GPU 1 owns</text><text x="362" y="260" font-size="12.5">GPU 2 owns</text><text x="532" y="260" font-size="12.5">GPU 3 owns</text>
+<rect x="60" y="270" width="54" height="26" rx="5" class="f-p"/><text x="87" y="288" text-anchor="middle" font-size="12.5">t0</text>
+<rect x="230" y="270" width="54" height="26" rx="5" class="f-p"/><text x="257" y="288" text-anchor="middle" font-size="12.5">t1</text>
+<rect x="400" y="270" width="54" height="26" rx="5" class="f-p"/><text x="427" y="288" text-anchor="middle" font-size="12.5">t2</text>
+<rect x="568" y="270" width="54" height="26" rx="5" class="f-p"/><text x="595" y="288" text-anchor="middle" font-size="12.5">t3</text>
+<path d="M95 296L240 366M100 296L405 366M250 296L105 366M257 296V366M427 296V366M435 296L580 366M585 296L112 366M590 296L275 366" stroke="currentColor" stroke-width="1.3" fill="none"/>
+<rect x="20" y="366" width="135" height="28" rx="5" class="f-g"/><text x="87" y="385" text-anchor="middle" font-size="12.5">e1: t1 t3</text>
+<rect x="190" y="366" width="135" height="28" rx="5" class="f-g"/><text x="257" y="385" text-anchor="middle" font-size="12.5">e3: t0 t1 t3</text>
+<rect x="360" y="366" width="135" height="28" rx="5" class="f-g"/><text x="427" y="385" text-anchor="middle" font-size="12.5">e5: t0 t2</text>
+<rect x="530" y="366" width="130" height="28" rx="5" class="f-g"/><text x="595" y="385" text-anchor="middle" font-size="12.5">e7: t2</text>
+<text x="10" y="414" font-size="12.5">8 copies; 6 cross to another GPU, 2 stay. The results go back along the same lines.</text>
+</svg><figcaption>The same picks as above. The green boxes are the same in both ways. Only the messages differ.</figcaption></figure>
+<details class="eli5"><summary>Like asking several specialists about a file.</summary>
+  <p>You can give every specialist a full copy of all files. Each one writes on the pages in his field, and at the end you put the notes together. Or you send each file only to the two specialists it needs, and they send back their notes. The second way copies less, but somebody has to run a mail room.</p>
+  <p><b>Where the picture stops being true:</b> the specialists work at the same moment, and nobody can go on before the slowest mail has arrived.</p>
+</details>
+<h3 id="way1">Way 1: a sum</h3>
+<p>This is the default. The attention ran with tensor parallelism, so every GPU already has all tokens. Each GPU computes only the copies whose expert it holds. For t0 that gives, from our run:</p>
+<table class="num">
+  <tr><th></th><th>GPU 0</th><th>GPU 1 (e3)</th><th>GPU 2 (e5)</th><th>GPU 3</th><th>Sum</th></tr>
+  <tr><td>t0</td><td>[0, 0]</td><td>[2.486, 4.973]</td><td>[2.262, 4.523]</td><td>[0, 0]</td><td>[4.748, 9.496]</td></tr>
+  <tr><td>t1</td><td>[3.871, −1.290]</td><td>[4.250, −1.416]</td><td>[0, 0]</td><td>[0, 0]</td><td>[8.121, −2.706]</td></tr>
+</table>
+<p>For all four tokens the sums were equal to the output of one GPU with all experts. How does a GPU know which copies to skip? By a small table:</p>
+<doc-code src="python/sglang/srt/layers/moe/token_dispatcher/standard.py" lines="170-178" hl="175,176" caption="The table that turns a global expert number into a place on this GPU.">
+  <doc-pin line="175" tone="info" title="−1 means: not here">On GPU 1 of the example the table is [−1, −1, 0, 1, −1, −1, −1, −1].</doc-pin>
+  <doc-pin line="176" tone="info" title="This GPU's range">GPU 1 holds experts 2 and 3. So t0's picks [3, 5] become [1, −1]. The kernel leaves out a −1.</doc-pin>
+</doc-code>
+<ul>
+  <li><b><code>--ep-size</code> can be smaller than <code>--tp-size</code>,</b> in this way only. With 8 GPUs and <code>--ep-size 4</code>, each expert lives on 2 GPUs, and each has half of its width (<code>srt/runtime_context.py:157</code>).</li>
+  <li><b>The default is <code>--ep-size 1</code>.</b> Then every GPU has a slice of <i>every</i> expert, as in ordinary tensor parallelism.</li>
+  <li><b>With attention DP</b> each GPU has different tokens. Way 1 then first collects all tokens on all GPUs, and at the end each GPU gets back the sum for its own tokens. If the experts are in NVFP4, the collected vectors can travel in 4 bits too (<code>srt/layers/moe/token_dispatcher/standard.py:229</code>).</li>
+</ul>
+<h3 id="way2">Way 2: all-to-all</h3>
+<p>Now each token has one home GPU. The home GPU sends a copy to each GPU that holds one of the experts. "Everybody may send to everybody" is called <b>all-to-all</b>, or a2a. Follow the token t0:</p>
+<doc-anim id="a2a-seq" caption="Token t0 lives on GPU 0. Its experts are on GPUs 1 and 2.">
+<doc-seq>
+<script type="text/plain">
+participants: g0 "GPU 0 (home)" g1 "GPU 1 (e3)" g2 "GPU 2 (e5)"
+g0 -> g0 : e3 and e5
+g0 -> g1 : t0
+g0 -> g2 : t0
+g1 -> g1 : e3 (t0,t1,t3)
+g2 -> g2 : e5 (t0,t2)
+g1 -> g0 : [4, 8]
+g2 -> g0 : [6, 12]
+g0 -> g0 : weigh, add
+</script>
+</doc-seq>
+<script type="text/plain">
+step GPU 0 scores t0 and picks e3 and e5. Every GPU does this for its own tokens.
+  msg 1
+step Dispatch. The vector of t0 goes to both owners. In Qwen3-30B-A3B it is 2,048 numbers, so 4 KiB in bf16, or about half in FP8.
+  msg 2
+  msg 3
+step The owners sort what they got by expert, and compute. GPU 1 has three rows for e3, from three different homes.
+  msg 4
+  msg 5
+step Combine. The results travel back.
+  msg 6
+  msg 7
+step The home GPU adds them with the weights 0.622 and 0.378: [4.748, 9.496]. In DeepEP's normal mode, the weights are sent along, and the owner multiplies.
+  msg 8
+</script>
+</doc-anim>
+<ul>
+  <li><b>What does it save?</b> With way 1, every GPU needs room and messages for all tokens. With way 2, a GPU handles only its own tokens and those sent to it. This pays off when there are many GPUs and each token goes to few of them.</li>
+  <li><b>What does it cost?</b> The amount to send is different for each pair of GPUs and in each step, which is hard for ordinary <span class="tip">collectives<template><h5>Collective</h5><p>A call that all ranks of a group must make together, in the same order, to exchange data.</p><p class="tip-more"><a href="06-distributed.html#collectives">More ›</a></p></template></span>. Hence the special libraries.</li>
+  <li><b>All these backends set <code>--ep-size</code> to <code>--tp-size</code>,</b> whatever you wrote (<code>srt/arg_groups/overrides.py:2388</code>).</li>
+</ul>
+
+<h2 id="a2a">The all-to-all backends</h2>
+<p class="lead">You choose one with <code>--moe-a2a-backend</code>. SGLang does not choose for you: without the flag it uses way 1.</p>
+<table class="nw">
+  <tr><th>Backend</th><th>What it is</th><th>What it needs</th></tr>
+  <tr><td><code>none</code></td><td>Way 1. No all-to-all.</td><td>Nothing. The only one that allows <code>--ep-size</code> below <code>--tp-size</code>.</td></tr>
+  <tr><td><code>deepep</code></td><td>DeepSeek's library. Two modes, see below.</td><td>DeepEP installed. The normal mode needs the DeepGEMM runner.</td></tr>
+  <tr><td><code>deepep_v2</code></td><td>DeepEP's newer interface. The buffers have a fixed size.</td><td>DeepGEMM runner, certain models, FP8, MXFP8, MXFP4 or bf16 experts. No overlap (<a href="#tbo">§6</a>). For several machines, add <code>--deepep-v2-mode hybrid</code>.</td></tr>
+  <tr><td><code>mooncake</code></td><td>A version of DeepEP that goes on when a GPU drops out.</td><td>Mooncake. Made for elastic EP (<a href="#elastic">§8</a>).</td></tr>
+  <tr><td><code>nixl</code></td><td>EP on NVIDIA's NIXL transfer library.</td><td>NIXL. Low-latency mode only. Made for elastic EP.</td></tr>
+  <tr><td><code>pplx</code></td><td>Perplexity's kernels, built on NVSHMEM.</td><td>FP8 on Hopper, DeepGEMM runner, NVSHMEM 3.2.5, at least 2 attention-DP groups.</td></tr>
+  <tr><td><code>flashinfer_&#8203;nvlink_one_sided</code></td><td>FlashInfer: the sender writes directly into the receiver's memory.</td><td>NVLink between all GPUs, attention DP, a FlashInfer or DeepGEMM runner.</td></tr>
+  <tr><td><code>megamoe</code>, <code>flashinfer_&#8203;megamoe</code></td><td>One large kernel that sends <i>and</i> computes. From DeepGEMM and from FlashInfer.</td><td>Certain formats per GPU generation. The FlashInfer one needs one attention-DP group per GPU.</td></tr>
+  <tr><td><code>mscclpp</code></td><td>All-to-all on Microsoft's MSCCL++.</td><td>Qwen2/3 MoE or DeepSeek V2/V3. No overlap.</td></tr>
+</table>
+<p>Backends for other makers' chips are left out. None of these was run by us; the conditions come from the checks in <code>srt/arg_groups/</code>, the pull requests and <a href="https://docs.sglang.io/docs/advanced_features/expert_parallelism">the documentation</a>.</p>
+<h3 id="deepep-modes">DeepEP's two modes</h3>
+<table>
+  <tr><th></th><th>normal</th><th>low latency</th></tr>
+  <tr><td>Used for</td><td>prefill, with many tokens</td><td>decode, with few</td></tr>
+  <tr><td>Received tokens</td><td>packed: exactly as many rows as arrived</td><td>a fixed area for each expert, mostly empty</td></tr>
+  <tr><td>Shapes</td><td>change from step to step</td><td>always the same</td></tr>
+  <tr><td><span class="tip">CUDA graphs<template><h5>CUDA graph</h5><p>A recording of a step's kernel launches, which the GPU can replay without waiting for Python.</p><p class="tip-more"><a href="03-model-execution.html#decode-graph">More ›</a></p></template></span></td><td>no, the shape is not known in advance</td><td>yes</td></tr>
+</table>
+<p><code>--deepep-mode auto</code>, the default, picks normal when any request in the batch is in prefill, else low latency (<code>srt/layers/moe/utils.py:409</code>). Why fixed shapes matter for CUDA graphs is on <a href="03-model-execution.html#graphs">page 03</a>.</p>
+<div class="why"><ul>
+  <li><b>Why <code>deepep_v2</code>?</b> <a href="https://github.com/sgl-project/sglang/pull/29525">#29525</a> says: a fixed capacity gives fixed shapes, so decode can use a CUDA graph also across machines, where the old low-latency mode cannot. It was taken back once because of its test setup, and returned in <a href="https://github.com/sgl-project/sglang/pull/35634">#35634</a> (August 2026).</li>
+  <li><b>Why one-sided?</b> The receiver does not take part in the copy. <a href="https://github.com/sgl-project/sglang/pull/14668">#14668</a> describes it as a strategy for throughput.</li>
+</ul></div>
+
+<h2 id="tbo">Two-batch overlap</h2>
+<p class="lead">While tokens are on their way, the GPU has nothing to compute. So SGLang can cut the batch in two halves, A and B, and let B compute while A's tokens travel.</p>
+<figure><svg viewBox="0 0 680 196" role="img" aria-label="Time line of two half batches: compute of one overlaps the messages of the other" style="width:100%;max-width:680px;height:auto" fill="currentColor">
+<text x="10" y="50" font-size="13">compute</text><text x="10" y="106" font-size="13">network</text>
+<rect x="80" y="26" width="92" height="38" rx="5" class="f-g"/><text x="126" y="50" text-anchor="middle" font-size="12.5">A attention</text>
+<rect x="176" y="26" width="92" height="38" rx="5" class="f-p"/><text x="222" y="50" text-anchor="middle" font-size="12.5">B attention</text>
+<rect x="272" y="26" width="92" height="38" rx="5" class="f-g"/><text x="318" y="50" text-anchor="middle" font-size="12.5">A experts</text>
+<rect x="368" y="26" width="92" height="38" rx="5" class="f-p"/><text x="414" y="50" text-anchor="middle" font-size="12.5">B experts</text>
+<rect x="464" y="26" width="92" height="38" rx="5" class="f-g"/><text x="510" y="50" text-anchor="middle" font-size="12.5">A finish</text>
+<rect x="560" y="26" width="92" height="38" rx="5" class="f-p"/><text x="606" y="50" text-anchor="middle" font-size="12.5">B finish</text>
+<rect x="176" y="82" width="92" height="38" rx="5" class="f-g"/><text x="222" y="106" text-anchor="middle" font-size="12.5">A dispatch</text>
+<rect x="272" y="82" width="92" height="38" rx="5" class="f-p"/><text x="318" y="106" text-anchor="middle" font-size="12.5">B dispatch</text>
+<rect x="368" y="82" width="92" height="38" rx="5" class="f-g"/><text x="414" y="106" text-anchor="middle" font-size="12.5">A combine</text>
+<rect x="464" y="82" width="92" height="38" rx="5" class="f-p"/><text x="510" y="106" text-anchor="middle" font-size="12.5">B combine</text>
+<path d="M80 142H652M646 138L652 142L646 146" stroke="currentColor" fill="none" stroke-width="1.3"/><text x="652" y="162" text-anchor="end" font-size="12.5">time</text>
+<text x="80" y="184" font-size="12.5">The lengths are only a drawing. The real fit depends on model, batch and network.</text>
+</svg><figcaption>One layer in prefill. Green is half batch A, blue is half batch B. "Finish" is the last part of the layer; after it, the attention of the next layer follows.</figcaption></figure>
+<p>The layer is written as a list of small operations with <b>yield points</b> between them. A simple loop then changes between the two lists, on one CPU thread:</p>
+<doc-code src="python/sglang/srt/batch_overlap/operations.py" lines="60-71" hl="60,63,67" caption="execute_overlapped_operations(): the whole interleaving.">
+  <doc-pin line="60" tone="info" title="A head start for A">0 stages in prefill, 2 in decode (<code>srt/batch_overlap/operations_strategy.py:127</code>).</doc-pin>
+  <doc-pin line="63" tone="info" title="In turn">One stage of A, one stage of B. A stage ends at a yield point, which stands right after the start of a message.</doc-pin>
+  <doc-pin line="67" tone="info" title="B catches up">With a head start, B has some stages left.</doc-pin>
+</doc-code>
+<ul>
+  <li><b>Turn it on</b> with <code>--enable-two-batch-overlap</code>. It is off by default. Without an all-to-all backend it needs attention DP (<code>srt/arg_groups/validation_hook.py:1271</code>).</li>
+  <li><b>The cut.</b> In decode, half of the requests go to each side (<code>srt/batch_overlap/two_batch_overlap.py:92</code>). In prefill, the tokens should be about equal. If no cut between requests gives the smaller side 48% of the tokens, one request is cut in the middle (<code>srt/batch_overlap/two_batch_overlap.py:109</code>).</li>
+  <li><b>Small batches can lose.</b> A comment says so and leaves an automatic switch for later (<code>srt/batch_overlap/two_batch_overlap.py:80</code>).</li>
+  <li><b>Only for models with such a list.</b> The operations are written by hand in the model file, for example <code>srt/models/qwen3_moe.py:412</code>.</li>
+  <li><b>There is also a single-batch overlap,</b> <code>--enable-single-batch-overlap</code>: work and messages of the <i>same</i> batch overlap where they do not depend on each other.</li>
+</ul>
+
+<h2 id="eplb">Busy experts</h2>
+<p class="lead">Some experts are picked far more often than others. The GPU that holds them is late in every step, and all others wait. The remedy is a second copy of a busy expert, and a better layout.</p>
+<p>Say we counted these picks for our 8 experts (made-up numbers):</p>
+<table class="num">
+  <tr><th></th><th>e0</th><th>e1</th><th>e2</th><th>e3</th><th>e4</th><th>e5</th><th>e6</th><th>e7</th></tr>
+  <tr><td>picks</td><td>10</td><td>90</td><td>20</td><td>140</td><td>10</td><td>70</td><td>20</td><td>40</td></tr>
+</table>
+<p>We gave them to SGLang's packing code, for 4 GPUs. A fraction is one of several copies of an expert.</p>
+<table>
+  <tr><th>Layout</th><th>GPU 0</th><th>GPU 1</th><th>GPU 2</th><th>GPU 3</th><th>Average ÷ busiest</th></tr>
+  <tr><td>In order, 2 per GPU</td><td>e0 e1<br><b>100</b></td><td>e2 e3<br><b>160</b></td><td>e4 e5<br><b>80</b></td><td>e6 e7<br><b>60</b></td><td>0.63</td></tr>
+  <tr><td>Packed, 2 per GPU</td><td>e3 e4<br><b>150</b></td><td>e1 e0<br><b>100</b></td><td>e5 e6<br><b>90</b></td><td>e7 e2<br><b>60</b></td><td>0.67</td></tr>
+  <tr><td>Packed, with 4 extra places</td><td>⅓e3 e7 e0<br><b>97</b></td><td>⅓e3 ½e5 e2<br><b>102</b></td><td>⅓e3 ½e5 e6<br><b>102</b></td><td>½e1 ½e1 e4<br><b>100</b></td><td>0.98</td></tr>
+</table>
+<ol>
+  <li><b>Moving alone does not help much:</b> e3 has 140 picks and cannot be cut. So it needs copies, called <b>redundant experts</b>.</li>
+  <li><b>Who gets a copy?</b> Each extra place goes to the expert with the most picks per copy. First e3 (140 → 70 each), then e1 (90 → 45), then e3 again and e5, which are both at 70. See <code>srt/eplb/eplb_algorithms/deepseek.py:100</code>.</li>
+  <li><b>Who goes where?</b> The heaviest first, each to the GPU with the least so far that still has room (<code>srt/eplb/eplb_algorithms/deepseek.py:67</code>). This is DeepSeek's published code.</li>
+  <li><b>It is not perfect.</b> Both copies of e1 landed on GPU 3 here. The load is even, but the second copy was of no use.</li>
+</ol>
+<p>Extra copies cost memory. For Qwen3-30B-A3B in bf16, one extra expert per GPU is 9 MiB in each of 48 layers, together 432 MiB per GPU.</p>
+<h3 id="eplb-loop">While the server runs</h3>
+<p>With <code>--enable-eplb</code>, SGLang counts the picks. After 1,000 forward passes it computes a new layout, and the GPUs send each other the experts that move (<code>srt/eplb/eplb_manager.py:97</code>). Then it counts again.</p>
+<ul>
+  <li><b>It happens between two steps.</b> By default all layers are done at once, and the requests wait. <code>--eplb-rebalance-layers-per-chunk</code> spreads it over several passes.</li>
+  <li><b>It always moves, by default.</b> The threshold <code>--eplb-min-rebalancing-utilization-threshold</code> is 1.0: skip only if the average ÷ busiest is above that, which cannot happen (<code>srt/eplb/eplb_manager.py:416</code>).</li>
+  <li><b>No extra places by default.</b> Set <code>--ep-num-redundant-experts</code>. Experts and copies together must be divisible by <code>--ep-size</code> (<code>srt/eplb/expert_location.py:285</code>).</li>
+  <li><b>The moves got their own transfer code</b> in <a href="https://github.com/sgl-project/sglang/pull/59322">#59322</a> (December 2026): many small copies are joined, and sent in groups per pair of GPUs. The reason given is that the transfer holds up decoding.</li>
+</ul>
+<h3 id="replica">Which copy does a token use?</h3>
+<p>The router knows only the 8 <b>logical</b> experts. The <b>physical</b> experts are the 12 places. The step from one to the other depends on how the tokens travel:</p>
+<table class="nw">
+  <tr><th><code>--ep-dispatch-algorithm</code></th><th>Rule</th><th>Default for</th></tr>
+  <tr><td><code>static</code></td><td>Each GPU has a fixed table: a copy on this GPU if there is one, then one on this machine, else a fair share of the rest.</td><td>all-to-all backends</td></tr>
+  <tr><td><code>dynamic</code></td><td>With way 1: by the token's row number, in turn. Else at random.</td><td>way 1</td></tr>
+  <tr><td><code>lp</code></td><td>Solves a small balancing problem in every step.</td><td>never; must be asked for</td></tr>
+</table>
+<doc-code src="python/sglang/srt/eplb/expert_location_dispatch.py" lines="187-202" hl="188,196,202" caption="The dynamic rule.">
+  <doc-pin line="187" tone="info" title="How many copies">e3 has 3 in the example, e0 has 1.</doc-pin>
+  <doc-pin line="188" tone="warn" title="All GPUs must agree">Set when there is no all-to-all backend.</doc-pin>
+  <doc-pin line="196" tone="info" title="By row">t0 is in row 0, t1 in row 1, t3 in row 3. For e3 with 3 copies they use copies 0, 1 and 0.</doc-pin>
+  <doc-pin line="202" tone="info" title="Logical to physical">From here on, only physical numbers are used.</doc-pin>
+</doc-code>
+<div class="why"><ul>
+  <li><b>Why must they agree?</b> With way 1 all GPUs work on the same tokens, and the parts are summed. If GPU 0 thinks that GPU 1 computes t0's e3, and GPU 1 thinks that GPU 2 does, nobody computes it. No error appears. <a href="https://github.com/sgl-project/sglang/pull/32962">#32962</a> (July 2026) found exactly this: the score of a test model in a maths test fell from about 0.63 to 0.42.</li>
+  <li><b>Since then</b> <code>static</code> and <code>lp</code> are refused without an all-to-all backend (<code>srt/arg_groups/parallel_hook.py:1046</code>).</li>
+</ul></div>
+
+<h2 id="elastic">Changing the number of GPUs, and doing with too few</h2>
+<p class="lead">Two features for special situations. In short:</p>
+<h3 id="elastic-ep">Elastic EP</h3>
+<ul>
+  <li><b>What:</b> GPUs can leave or join a running server. The experts are laid out again for the new number.</li>
+  <li><b>How:</b> start with <code>--elastic-ep-backend mooncake</code> or <code>nixl</code>, and with <code>--max-ep-size</code> if it may grow. Later send <code>new_ep_size</code> to <code>/scale_elastic_ep</code> (<code>srt/entrypoints/elastic_ep.py:14</code>). A mask of active <span class="tip">ranks<template><h5>Rank</h5><p>The number of a process in its group; here one process has one GPU. Often the process itself is meant.</p><p class="tip-more"><a href="06-distributed.html#setup">More ›</a></p></template></span> tells the all-to-all library whom to leave out.</li>
+  <li><b>Why:</b> at first to survive a broken GPU (<a href="https://github.com/sgl-project/sglang/pull/10423">#10423</a>). Later to give back GPUs of a server with little work: <a href="https://github.com/sgl-project/sglang/pull/33111">#33111</a> (November 2026) names Kubernetes as the driving case. Growing with Mooncake came in <a href="https://github.com/sgl-project/sglang/pull/47859">#47859</a>.</li>
+  <li><b>Limits:</b> no pipeline parallelism, and an EPLB algorithm of its own, chosen automatically (<code>srt/arg_groups/parallel_hook.py:704</code>).</li>
+</ul>
+<h3 id="paged">Paged experts</h3>
+<ul>
+  <li><b>What:</b> an MoE model that does not fit on the GPU. With <code>--enable-paged-experts</code>, only K of the experts per layer are on the GPU. All of them are in the host's memory, and the missing ones are copied in when a step needs them. It is an LRU cache for weights.</li>
+  <li><b>The results do not change.</b> Everything is still computed on the GPU (<a href="https://github.com/sgl-project/sglang/pull/42557">#42557</a>, October 2026).</li>
+  <li><b>Limits:</b> one GPU, and formats that run on the Triton or Marlin runner. A prompt touches nearly every expert, so prefill has to copy much. With many requests at once, a step can need more than K experts, and it takes several rounds.</li>
+</ul>
+
+<h2 id="sglang-vs-vllm">SGLang vs vLLM</h2>
+<p class="lead">Both do the same mathematics and use many of the same libraries. They differ in defaults, in what is chosen for you, and in how two batches are interleaved.</p>
+<h3 id="vs-example">The same example, side by side</h3>
+<p>4 tokens, 8 experts, 4 GPUs. The vLLM column comes from <a href="../vllm-inference/04-moe-vs-dense.html#ep-worked">its page</a> and its code. The step over GPUs was run in neither.</p>
+<table>
+  <tr><th></th><th>SGLang</th><th>vLLM</th></tr>
+  <tr><td>Picks and weights for t0</td><td>e3 0.622, e5 0.378</td><td>the same</td></tr>
+  <tr><td>Rows after sorting, block of 4</td><td>16 places for 8 copies</td><td>the same method</td></tr>
+  <tr><td>Start command</td><td><code>--tp-size 4 --ep-size 4</code></td><td><code>--tensor-parallel-size 4 --enable-expert-parallel</code></td></tr>
+  <tr><td>Bringing the parts together</td><td>all-reduce over 4 GPUs</td><td>all-reduce over 4 GPUs (<code>vllm/model_executor/layers/fused_moe/runner/moe_runner.py:539</code>)</td></tr>
+  <tr><td>Each GPU with its own tokens</td><td>add <code>--attn-dp-size 4</code></td><td><code>--data-parallel-size 4</code> instead of TP</td></tr>
+  <tr><td>Then, without more flags</td><td>collect all tokens, sum, hand back</td><td>one-sided all-to-all on certain Blackwell and Rubin systems; else the same as SGLang (<code>vllm/config/parallel.py:111</code>)</td></tr>
+</table>
+<h3 id="vs-same">What is the same</h3>
+<ul>
+  <li>One router, one top-k, one sorted table of rows, and kernels from Triton, DeepGEMM and FlashInfer.</li>
+  <li>Experts are spread in order at first. Hot experts get copies by DeepSeek's method, and the layout is redone online.</li>
+  <li>Both have DeepEP with two modes, DeepEP v2, NIXL, Mooncake and FlashInfer's one-sided backend, elastic EP, and an overlap of two half batches.</li>
+</ul>
+<h3 id="vs-differs">What differs, and why</h3>
+<table>
+  <tr><th></th><th>SGLang</th><th>vLLM</th><th>What it means</th></tr>
+  <tr><td>Choosing the backend</td><td><code>none</code> unless you say otherwise</td><td><code>auto</code> looks at GPU, network and model</td><td>In SGLang you have to know your hardware, and to name the backend.</td></tr>
+  <tr><td>EP size</td><td>a number; may be smaller than TP with <code>none</code></td><td>on or off; then all GPUs of TP × DP</td><td>SGLang can mix: experts spread over 4 pairs, each pair sharing the width.</td></tr>
+  <tr><td>Interleaving two half batches</td><td>a list of operations per model, one thread</td><td>two threads that hand over to each other (<code>vllm/v1/worker/gpu/ubatch_utils.py:593</code>)</td><td>vLLM's model code needs no list of stages. SGLang's order is visible in one place.</td></tr>
+  <tr><td>Small batches</td><td>no lower limit in tokens</td><td>overlap only above 32 decode or 512 prefill tokens (<code>vllm/config/parallel.py:444</code>)</td><td>Measure with your real load before you turn it on in SGLang.</td></tr>
+  <tr><td>Rebalancing</td><td>between two steps, in the forward loop</td><td>planned in the background by default (<code>vllm/config/parallel.py:218</code>)</td><td>Expect a visible pause in SGLang; chunks make it shorter.</td></tr>
+  <tr><td>Which copy of an expert</td><td>a fixed table, row number, or a solver</td><td>a hash of the token's row (<code>vllm/model_executor/layers/fused_moe/eplb_triton.py:32</code>)</td><td>SGLang can prefer a copy on the same GPU, which saves a message.</td></tr>
+  <tr><td>Experts in host memory</td><td>paged experts, on one GPU: missing ones are copied in</td><td>weights can stay in host memory, where the GPU reads them again in each step (<code>vllm/config/offload.py:34</code>); no cache of experts that we found</td><td>Paging helps when the steps use the same experts again and again.</td></tr>
+</table>
+<p>For the first three rows we found no pull request that compares the two designs and gives a reason.</p>
+<h3 id="vs-flags">Flags and defaults</h3>
+<table class="nw">
+  <tr><th>Purpose</th><th>SGLang</th><th>vLLM</th></tr>
+  <tr><td>Spread experts</td><td><code>--ep-size</code>, 1 (<code>srt/arg_groups/fields/parallel.py:354</code>)</td><td><code>--enable-expert-parallel</code>, off</td></tr>
+  <tr><td>All-to-all</td><td><code>--moe-a2a-backend</code>, <code>none</code></td><td><code>--all2all-backend</code>, <code>auto</code></td></tr>
+  <tr><td>Kernel</td><td><code>--moe-runner-backend</code>, <code>auto</code></td><td><code>--moe-backend</code>, <code>auto</code></td></tr>
+  <tr><td>Overlap</td><td><code>--enable-two-batch-overlap</code>, off</td><td><code>--enable-dbo</code>, off</td></tr>
+  <tr><td>Load balancing</td><td><code>--enable-eplb</code>, off; every 1,000 passes</td><td><code>--enable-eplb</code>, off; every 3,000 steps, counting the last 1,000</td></tr>
+  <tr><td>Extra copies</td><td><code>--ep-num-redundant-experts</code>, 0</td><td><code>num_redundant_experts</code> in <code>--eplb-config</code>; by default as few as the division needs</td></tr>
+  <tr><td>Elastic</td><td><code>--elastic-ep-backend</code>, off</td><td><code>--enable-elastic-ep</code>, off</td></tr>
+</table>
+<h3 id="vs-when">When it matters</h3>
+<ul>
+  <li><b>One GPU.</b> No difference that this page is about. Way 1 and way 2 are the same with one GPU.</li>
+  <li><b>One machine, few GPUs.</b> Start with the defaults. Then try an all-to-all backend together with attention DP, and measure.</li>
+  <li><b>Moving a vLLM command to SGLang.</b> <code>--enable-expert-parallel --data-parallel-size 8</code> is <code>--tp-size 8 --attn-dp-size 8 --ep-size 8</code>, and then name a backend yourself.</li>
+  <li><b>Redundant experts.</b> A layout that helps with one kind of text can be wrong for another. Watch the reported balance (<code>--expert-balancedness-report-mode</code>) before you spend memory on copies.</li>
+</ul>
+
+<h2 id="pitfalls">Easy to get wrong</h2>
+<p class="lead">Names that mislead, and defaults that surprise.</p>
+<ul>
+  <li><b>"Dispatch" does not always send something.</b> With <code>none</code> and plain tensor parallelism it only rewrites the expert numbers.</li>
+  <li><b><code>--tp-size 8</code> does not spread whole experts.</b> With the default <code>--ep-size 1</code>, each expert is cut in 8 slices.</li>
+  <li><b><code>--ep-size</code> is overwritten</b> by the all-to-all backends. Look in the log for the real value.</li>
+  <li><b>An expert has several numbers:</b> logical (what the router says), physical (a place in the whole layout), and local (a place on this GPU).</li>
+  <li><b>EPLB without extra copies helps little</b> when one expert is much busier than the rest, as in the example.</li>
+  <li><b>GPUs without tokens still take part.</b> If one stays out, the others wait for ever. See <a href="06-distributed.html#attn-dp">idle batches</a>.</li>
+</ul>
+
+<h2 id="glossary">Glossary</h2>
+<p class="lead">The words of this page, in the sense used here.</p>
+<dl class="glossary">
+  <dt>all-to-all (a2a)</dt><dd>An exchange in which each GPU may send different data to each other GPU.</dd>
+  <dt>combine</dt><dd>Bringing the experts' outputs back to the token's home, and adding them.</dd>
+  <dt>dispatch</dt><dd>Bringing tokens to the GPUs that hold their experts.</dd>
+  <dt>EP</dt><dd>Expert parallelism: different GPUs hold different experts.</dd>
+  <dt>EPLB</dt><dd>Expert-parallel load balancer. It counts picks, makes copies and moves experts.</dd>
+  <dt>expert</dt><dd>One of the small feed-forward networks in an MoE layer.</dd>
+  <dt>logical, physical expert</dt><dd>An expert of the model; one of the places that hold a copy of it.</dd>
+  <dt>redundant expert</dt><dd>An extra copy of an expert, on another place.</dd>
+  <dt>router, gate</dt><dd>The linear layer that scores the experts for each token.</dd>
+  <dt>runner</dt><dd>The part of SGLang that computes the experts with a certain kernel library.</dd>
+  <dt>token copy</dt><dd>One token for one of its experts. A token with 8 picks has 8 copies.</dd>
+  <dt>two-batch overlap (TBO)</dt><dd>Computing one half batch while the messages of the other are under way.</dd>
+</dl>
+
+<h2 id="read-path">Read the code</h2>
+<p class="lead">From the model file to the balancer.</p>
+<ol class="read-path">
+  <li><code>srt/models/qwen3_moe.py:229</code>: a small MoE block. DeepSeek's, with shared experts, is <code>srt/models/deepseek_v2.py:770</code>.</li>
+  <li><code>srt/layers/moe/topk.py:1304</code>: <code>fused_topk()</code>.</li>
+  <li><code>srt/layers/moe/fused_moe_triton/layer.py:256</code>: <code>create_moe_dispatcher()</code>, which backend gets which class.</li>
+  <li><code>srt/layers/moe/token_dispatcher/standard.py:188</code>: way 1.</li>
+  <li><code>srt/layers/moe/token_dispatcher/deepep.py:777</code> and <code>srt/layers/moe/token_dispatcher/deepep.py:985</code>: DeepEP's two modes.</li>
+  <li><code>srt/layers/moe/moe_runner/runner.py:271</code>: <code>run()</code>, the fused way and the way in parts.</li>
+  <li><code>srt/batch_overlap/operations_strategy.py:93</code>: the lists of operations, with the yield points.</li>
+  <li><code>srt/eplb/eplb_manager.py:102</code>: one rebalance.</li>
+  <li>In vLLM: <code>vllm/model_executor/layers/fused_moe/runner/moe_runner.py:539</code> and <code>vllm/distributed/eplb/eplb_state.py:1080</code>.</li>
+</ol>
+
+<h2 id="references">References</h2>
+<p class="lead">The code at the two commits above wins where a text disagrees.</p>
+<ul>
+  <li>SGLang documentation: <a href="https://docs.sglang.io/docs/advanced_features/expert_parallelism">Expert Parallelism</a>, <a href="https://docs.sglang.io/docs/advanced_features/paged_experts">Paged Experts</a>.</li>
+  <li>codedocs: <a href="../vllm-inference/04-moe-vs-dense.html">MoE and dense models in vLLM</a>, <a href="../vllm-inference/06-distributed-vllm.html#eplb-moving-hot-experts">EPLB in vLLM</a>, <a href="../vllm-inference/06-distributed-vllm.html#dbo-overlapping-the-all-to-all">its overlap</a>.</li>
+  <li>Libraries: <a href="https://github.com/deepseek-ai/DeepEP">DeepEP</a>, <a href="https://github.com/deepseek-ai/DeepGEMM">DeepGEMM</a>, <a href="https://github.com/deepseek-ai/EPLB">EPLB</a>, <a href="https://github.com/ai-dynamo/nixl">NIXL</a>, <a href="https://github.com/perplexityai/pplx-kernels">pplx-kernels</a>.</li>
+  <li>Pull requests in <code>sgl-project/sglang</code>: <a href="https://github.com/sgl-project/sglang/pull/4068">#4068</a> (two-batch overlap), <a href="https://github.com/sgl-project/sglang/pull/6469">#6469</a> (EPLB), <a href="https://github.com/sgl-project/sglang/pull/19248">#19248</a> (NIXL), <a href="https://github.com/sgl-project/sglang/pull/30756">#30756</a> (pplx), <a href="https://github.com/sgl-project/sglang/pull/31470">#31470</a> (FlashInfer's MegaMoE), and those named above.</li>
+</ul>
+</main>
+</body>
+</html>

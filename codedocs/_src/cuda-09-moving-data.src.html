@@ -1,0 +1,337 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="code-base" content="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/">
+<meta name="code-local" content="codedocs/cuda-tutorial/=./">
+<title>Moving Data in CUDA</title>
+<link rel="stylesheet" href="/home/wangh/.claude/skills/html-design/runtime/htmlplan.css">
+<link rel="stylesheet" href="/home/wangh/.claude/skills/html-design/runtime/htmldesign.css">
+<script src="/home/wangh/.claude/skills/html-design/runtime/htmlplan.js" defer></script>
+<script src="/home/wangh/.claude/skills/html-design/runtime/htmldesign.js" defer></script>
+<style>
+/* page-local styles, prefix cu- (shared by the CUDA tutorial pages) */
+.cu-series { font: 13px/1.6 var(--mono); margin: 10px 0 0; padding: 6px 10px; border-left: 3px solid var(--accent); }
+.cu-series b { color: var(--accent); }
+.cu-fig { margin: 14px 0 18px; }
+.cu-fig img { max-width: 100%; height: auto; display: block; border: 1px solid var(--line); border-radius: 6px; background: #fff; }
+.cu-fig figcaption { font-size: 13px; color: var(--ink-3); margin-top: 6px; }
+.cu-pair { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 14px; align-items: start; }
+.cu-grid { display: grid; gap: 2px; font: 10px/1 var(--mono); margin: 8px 0; }
+.cu-grid > i { font-style: normal; border: 1px solid var(--line); border-radius: 2px; min-height: 16px; display: flex; align-items: center; justify-content: center; color: var(--ink-3); background: var(--card); }
+.cu-grid > b { font: 600 10px/1 var(--mono); color: var(--ink-3); display: flex; align-items: center; justify-content: center; }
+.cu-grid > i.a { background: var(--blue-soft); border-color: var(--blue); color: var(--ink); }
+.cu-grid > i.b { background: var(--purple-soft); border-color: var(--purple); color: var(--ink); }
+.cu-grid > i.c { background: var(--accent-soft); border-color: var(--accent); color: var(--ink); font-weight: 700; }
+.cu-grid > i.d { background: var(--green-soft); border-color: var(--green); color: var(--ink); }
+.cu-grid > i.e { background: var(--amber-soft); border-color: var(--amber); color: var(--ink); }
+.cu-grid > i.x { background: var(--sunk); color: var(--ink-3); opacity: .55; }
+.cu-k16 { grid-template-columns: 34px repeat(16, minmax(14px, 1fr)); max-width: 640px; }
+.cu-q16 { grid-template-columns: 60px repeat(16, minmax(14px, 1fr)); max-width: 640px; }
+.cu-v16 { grid-template-columns: 40px repeat(16, minmax(14px, 1fr)); max-width: 560px; }
+.cu-w4 { grid-template-columns: 70px repeat(3, 1fr); max-width: 520px; font-size: 12px; }
+.cu-w4 > i { min-height: 30px; padding: 3px; text-align: center; }
+.cu-key { display: flex; flex-wrap: wrap; gap: 6px 14px; font-size: 12px; color: var(--ink-3); margin: 4px 0 10px; }
+.cu-key span::before { content: ""; display: inline-block; width: 11px; height: 11px; border-radius: 2px; margin-right: 5px; vertical-align: -1px; border: 1px solid var(--line); }
+.cu-key .a::before { background: var(--blue-soft); border-color: var(--blue); }
+.cu-key .b::before { background: var(--purple-soft); border-color: var(--purple); }
+.cu-key .c::before { background: var(--accent-soft); border-color: var(--accent); }
+.cu-key .d::before { background: var(--green-soft); border-color: var(--green); }
+.cu-key .e::before { background: var(--amber-soft); border-color: var(--amber); }
+.cu-key .x::before { background: var(--sunk); }
+table.cu-t { font-size: 14px; }
+table.cu-t td, table.cu-t th { padding: 4px 9px; }
+table.cu-t td.n, table.cu-t th.n { text-align: right; font-family: var(--mono); white-space: nowrap; }
+table.cu-t code { white-space: nowrap; }
+table.cu-follow td { font-size: 13.5px; }
+table.cu-t tr.hi td { background: var(--accent-soft); }
+table.cu-t tr.cu-sum td { border-top: 2px solid var(--line); font-weight: 600; }
+table.cu-follow td.cu-ln { font-family: var(--mono); font-size: 12.5px; min-width: 6em; }
+table.cu-follow td.cu-ln a { white-space: nowrap; }
+table.cu-follow td:first-child { min-width: 11em; }
+table.cu-follow td:last-child { min-width: 12em; }
+table.cu-follow code { white-space: normal; }
+.cu-math { font: 14px/1.8 var(--mono); background: var(--sunk); border-radius: 6px; padding: 10px 16px; margin: 10px 0; overflow-x: auto; }
+.cu-math i { font-style: italic; }
+.cu-out { font: 12.5px/1.45 var(--mono); background: var(--sunk); border: 1px solid var(--line); border-radius: 6px; padding: 8px 12px; overflow-x: auto; white-space: pre; margin: 8px 0 14px; }
+.cu-out b { color: var(--accent); font-weight: 700; }
+.cu-out .dim { color: var(--ink-3); }
+.cu-try { font-size: 14px; border-left: 3px solid var(--green); padding: 4px 10px; margin: 10px 0; background: var(--green-soft); border-radius: 0 6px 6px 0; }
+.cu-try::before { content: "Try it: "; font-weight: 700; color: var(--green); }
+.cu-chart { width: 100%; max-width: 760px; height: auto; display: block; }
+.cu-chart .cu-grd { stroke: var(--line); stroke-width: 1; }
+.cu-chart .cu-ax1 { stroke: var(--ink-3); stroke-width: 1.5; stroke-dasharray: 5 4; }
+.cu-chart .cu-tk { font: 12px var(--mono); fill: var(--ink-3); }
+.cu-chart .cu-lb { font: 600 13px var(--sans); fill: var(--ink-2); }
+.cu-chart g[data-tip] { cursor: help; }
+.cu-svgw { margin: 12px 0 16px; overflow-x: auto; }
+.cu-svg { width: 100%; min-width: 580px; height: auto; display: block; }
+.cu-svg text { font: 12.5px var(--sans); fill: var(--ink-2); }
+.cu-svg .h { font-weight: 600; fill: var(--ink); }
+.cu-svg .m { font: 11.5px var(--mono); fill: var(--ink); }
+.cu-svg .xs { font: 11px var(--mono); fill: var(--ink-3); }
+.cu-svg .c { text-anchor: middle; }
+.cu-svg .r { text-anchor: end; }
+.cu-svg .ln { stroke: var(--ink-3); fill: none; }
+.cu-svg .gr { stroke: var(--line); fill: none; }
+.cu-svg .box { fill: var(--sunk); stroke: var(--line); }
+.cu-svg .pa { fill: var(--blue-soft); stroke: var(--blue); }
+.cu-svg .pb { fill: var(--amber-soft); stroke: var(--amber); }
+.cu-svg .pc { fill: var(--green-soft); stroke: var(--green); }
+.cu-svg .pd { fill: var(--purple-soft); stroke: var(--purple); }
+.cu-svg .pe { fill: var(--accent-soft); stroke: var(--accent); }
+.cu-svg .pr { fill: var(--red-soft); stroke: var(--red); }
+.cu-cap { font-size: 13px; color: var(--ink-3); margin: 4px 0 14px; }
+.cu-tw { overflow-x: auto; margin: 10px 0 16px; }
+.cu-wr { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 6px 0 14px; }
+.cu-wr > div { border-radius: 6px; padding: 6px 10px; font-size: 14px; min-width: 0; }
+.cu-wr > .w { background: var(--red-soft); border: 1px solid var(--red); }
+.cu-wr > .r { background: var(--green-soft); border: 1px solid var(--green); }
+.cu-wr b.k { display: block; font-size: 12px; text-transform: uppercase; letter-spacing: .04em; }
+.cu-real { font-size: 14px; border-left: 3px solid var(--blue); background: var(--blue-soft); padding: 5px 11px; margin: 10px 0 14px; border-radius: 0 6px 6px 0; }
+.cu-real::before { content: "In real code: "; font-weight: 700; color: var(--blue); }
+@media (max-width: 640px) { .cu-wr { grid-template-columns: 1fr; } }
+.cu-tw td code { white-space: normal; overflow-wrap: break-word; }
+.cu-out { font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+</style>
+<body class="design">
+<header>
+  <p class="kicker">CUDA tutorial · 09 · streams, events and copies</p>
+  <h1>Moving Data: Streams, Events, Graphs and Loading Ahead</h1>
+  <p class="dek">A GPU that waits for data does nothing useful. This page shows how work and copies overlap without breaking each other: first between the CPU and the GPU, then between two kernels, then inside one kernel.</p>
+  <p class="meta">Runnable: <a href="code/moving_data.cu">code/moving_data.cu</a> (six demos, <code>make moving_data</code>) · run on 2026-12-24 on an RTX 5070 Ti Laptop (sm_120, 46 SMs), WSL2, driver 596.13, nvcc 13.1 · vLLM code at <code>2cff16864d</code></p>
+  <nav class="cu-series" aria-label="CUDA tutorial">CUDA tutorial: <a href="00-index.html">00 Roadmap</a> · <a href="01-cuda-basics.html">01 CUDA basics</a> · <a href="02-example-slides.html">02 Example slides</a> · <a href="03-end-to-end.html">03 End to end</a> · <a href="04-paged-attention-kernel.html">04 The kernel</a> · <a href="05-demo-code-walk.html">05 Demo code walk</a> · <a href="06-lab.html">06 Lab</a> · <a href="07-performance.html">07 Performance</a> · <a href="08-today.html">08 Today</a> · <b>09 Moving data</b> · <a href="10-tensor-cores.html">10 Tensor cores</a> · <a href="11-warps-with-jobs.html">11 Warps with jobs</a></nav>
+</header>
+<main>
+
+<div class="overview">
+  <h4>In one screen</h4>
+  <p>The CPU does not run GPU work, it <b>queues</b> it. Three questions follow, and this page answers them in order. When has a queued step really happened? What may run at the same time? And how does a kernel load its next piece of data while it computes on the current one?</p>
+  <ol>
+    <li><b>Stream</b>: a queue of GPU work that runs in order (<a href="#md-stream">§1</a>).</li>
+    <li><b>Pinned memory</b>: host memory the GPU can read by itself; copies from it are faster and need no CPU (<a href="#md-pinned">§2</a>).</li>
+    <li><b>Event</b>: a marker in a stream. It tells the CPU, or another stream, "everything before me is done" (<a href="#md-race">§3</a>, <a href="#md-overlap">§4</a>).</li>
+    <li><b>CUDA graph</b>: a recorded list of launches, replayed with one call (<a href="#md-graph">§5</a>).</li>
+    <li><b><span class="tip">PDL<template><h5>PDL (programmatic dependent launch)</h5><p>The next kernel may start before the last one has ended; it waits for its data inside the kernel.</p><p class="tip-more"><a href="#md-pdl">More ›</a></p></template></span></b>: the next kernel may start before the last one has fully ended (<a href="#md-pdl">§6</a>).</li>
+    <li><b><span class="tip">cp.async<template><h5>cp.async</h5><p>An instruction, since Ampere, that copies 16 bytes from HBM to shared memory in the background.</p><p class="tip-more"><a href="#md-async">More ›</a></p></template></span> and slots</b>: the same overlap inside a kernel; tile 2 loads while tile 1 is computed (<a href="#md-async">§7</a>).</li>
+  </ol>
+  <doc-flow id="md-map" dashed="order is enforced" caption="The path of one KV block, from the CPU to a register. Click a box for its section.">
+<script type="text/plain">
+legend: blue = host side; accent = GPU work; db green = GPU memory; -> = data moves; --> = order is enforced
+cpu = CPU / fills buffers, queues work [blue href=#md-stream]
+pin = pinned buffer / host memory [blue href=#md-pinned]
+gm  = global memory / KV blocks 7, 2, 9 [db green href=#md-overlap]
+sm  = shared memory / 1 to 3 tile slots [db green href=#md-async]
+reg = registers / the math [accent href=#md-async]
+ev  = event / "the copy is done" [accent href=#md-race]
+| cpu | pin | gm |
+| ev  | .   | sm |
+| .   | .   | reg |
+cpu -> pin : memcpy
+pin -> gm : async copy
+gm -> sm : cp.async
+sm -> reg : load
+gm --> ev
+ev --> cpu : safe to refill
+</script>
+  </doc-flow>
+</div>
+
+<div class="example" data-label="Running example (page 00)">
+<p>One <span class="tip">decode<template><h5>Decode</h5><p>Generating one new token per request per step, attending to all the request's cached keys and values (K/V).</p><p class="tip-more"><a href="../vllm-inference/01-continuous-batching.html#prefill-decode">More ›</a></p></template></span> step: a 37-token sequence whose keys and values live in <span class="tip">KV<template><h5>KV (keys and values)</h5><p>The key and value vectors of attention. The KV cache keeps them, so earlier tokens are not computed again.</p><p class="tip-more"><a href="../attention-tutorial/01-attention-tutorial.html#kvwhy">More ›</a></p></template></span> blocks <b>[7, 2, 9]</b>. Two things have to reach the GPU before the attention kernel may run. The <b>block table</b> is three 4-byte integers, 12 bytes. And if block 2 was moved to host memory earlier, its <b>KV data</b> has to come back: 16 tokens × 8 <span class="tip">KV heads<template><h5>KV head</h5><p>A key/value head. With grouped-query attention (GQA) there are fewer KV heads than query heads: Llama-3-8B stores 8 KV heads of 128 numbers per token per layer.</p></template></span> × 128 numbers × 2 bytes = 32 KiB of keys, plus 32 KiB of values, <b>64 KiB</b> per layer.</p>
+</div>
+
+<h2 id="md-stream">A stream is a queue <span class="eli5-tag">ELI5</span></h2>
+<p class="lead">A <b>stream</b> is an ordered queue of GPU work: launches, copies, markers. The CPU adds an entry and goes on at once; the GPU takes entries from the front. Inside one stream, order is guaranteed. Between two streams nothing is guaranteed.</p>
+<details class="eli5"><summary>Like orders on a kitchen rail</summary>
+<p>A waiter (the CPU) clips orders on a rail and walks away. The cook (the GPU) works through the rail from left to right. The waiter is fast, so the rail fills up: an order that was written long ago may not have been started. A second rail with a second cook runs at the same time, and neither cook knows what the other has finished, unless somebody rings a bell. That bell is an event.</p>
+<p>Where the picture stops: the cooks share one kitchen. Two streams compete for the same SMs and the same memory bandwidth, so a second stream makes overlap possible, not free.</p>
+</details>
+<p>"The CPU goes on at once" is the source of both the speed and the bugs on this page. Three calls end the uncertainty, from the roughest to the finest:</p>
+<div class="cu-tw"><table class="cu-t">
+<tr><th>call</th><th>who waits</th><th>for what</th></tr>
+<tr><td><code>cudaDeviceSynchronize()</code></td><td>the CPU</td><td>all work in all streams</td></tr>
+<tr><td><code>cudaStreamSynchronize(s)</code></td><td>the CPU</td><td>all work queued in stream <code>s</code></td></tr>
+<tr><td><code>cudaEventSynchronize(e)</code></td><td>the CPU</td><td>only the work queued before event <code>e</code> was recorded</td></tr>
+<tr><td><code>cudaStreamWaitEvent(s, e)</code></td><td>stream <code>s</code>; the CPU does not wait</td><td>the same, but on the GPU side</td></tr>
+</table></div>
+<p>The last row is the important one: it orders two streams while the CPU is free to prepare the next step.</p>
+
+<h2 id="md-pinned">Pinned memory: let the GPU fetch by itself</h2>
+<p class="lead">Ordinary host memory is <b>pageable</b>: the operating system may move a page or write it to disk. The GPU's copy engine cannot follow that, so the driver first copies the bytes into a buffer of its own. <b>Pinned</b> memory (<code>cudaMallocHost</code>) has a fixed place, so the copy engine reads it directly.</p>
+<p>The demo moves 1, 16, 256 and 1,024 KV blocks of 64 KiB both ways:</p>
+<div class="cu-out">$ ./moving_data copy
+     bytes  KV blks |  pageable  ms    GB/s |  pinned    ms    GB/s
+     65536        1 |        0.027      2.4 |        0.024      2.8
+   1048576       16 |        0.133      7.9 |        0.084     12.5
+  16777216      256 |        1.729      9.7 |        0.692     24.2
+  67108864     1024 |        4.590     14.6 |        2.414     27.8</div>
+<p>For 256 blocks (16 MiB) pinned memory is 2.5 times faster: 24.2 against 9.7 GB/s. For a single block the two are nearly equal, because 0.02 ms is mostly the fixed cost of starting a copy. In an earlier run of the same demo pinned was the slower one at 64 KiB: do not read much into one small copy.</p>
+<p>Speed is only half of the reason. A copy from pinned memory is also <b>really asynchronous</b>: <code>cudaMemcpyAsync</code> returns and the bytes move later. That is what makes overlap possible, and it is also what makes the next section necessary.</p>
+<div class="cu-real">vLLM asks the platform whether it may pin memory: <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/platforms/cuda.py#L346-L365"><code>cuda.py:346-365</code></a>. On WSL2, the machine of this lab, the answer is "no" unless you set <code>VLLM_WSL2_ENABLE_PIN_MEMORY=1</code>. The KV offloading worker pins its whole host region (<a href="../vllm-inference/11d-kv-offload-worker.html#region-pin">11D, pinning the region</a>).</div>
+<doc-note tone="warn"><b>Pinned memory is taken away from everybody else.</b> The operating system can no longer use those pages for anything. Pin buffers you reuse, once, at start-up. Pinning per request is slow and can starve the host.</doc-note>
+
+<h2 id="md-race">The staging race, and the event that fixes it</h2>
+<p class="lead">A <b>staging buffer</b> is a small pinned buffer that is filled again for every step. If the CPU refills it before the GPU has read it, step 1 runs with step 2's data. Nothing crashes. An <b>event</b> recorded right after the copy tells the CPU when the buffer is free.</p>
+<doc-anim id="md-raceanim" caption="Step 1 uses block table [7, 2, 9]; step 2 wants [4, 5, 6] in the same buffer. Values from ./moving_data race. Step with › .">
+  <div data-step="The CPU writes step 1's table into the staging buffer and queues copy 1 and kernel 1. The stream is still busy with earlier work, so nothing has moved."><div class="tok-row"><span class="tok-label">staging (host)</span><span class="tok new">7</span><span class="tok new">2</span><span class="tok new">9</span></div><div class="tok-row"><span class="tok-label">table (GPU)</span><span class="tok">?</span><span class="tok">?</span><span class="tok">?</span></div><p>Stream: earlier work → copy 1 → kernel 1</p></div>
+  <div data-step="Without an event, the CPU goes on to step 2 at once and overwrites the buffer. Copy 1 has still not run."><div class="tok-row"><span class="tok-label">staging (host)</span><span class="tok acc">4</span><span class="tok acc">5</span><span class="tok acc">6</span></div><div class="tok-row"><span class="tok-label">table (GPU)</span><span class="tok">?</span><span class="tok">?</span><span class="tok">?</span></div><p>Waited: 0.0 ms. The damage is done, but nobody can see it yet.</p></div>
+  <div data-step="Now copy 1 runs. It reads what is in the buffer now, not what was there when it was queued."><div class="tok-row"><span class="tok-label">staging (host)</span><span class="tok">4</span><span class="tok">5</span><span class="tok">6</span></div><div class="tok-row"><span class="tok-label">table (GPU)</span><span class="tok acc">4</span><span class="tok acc">5</span><span class="tok acc">6</span></div><p>Kernel 1 attends to blocks 4, 5, 6: another request's cache.</p></div>
+  <div data-step="With an event recorded after copy 1, the CPU waits before it refills. Copy 1 reads the right table."><div class="tok-row"><span class="tok-label">staging (host)</span><span class="tok new">7</span><span class="tok new">2</span><span class="tok new">9</span></div><div class="tok-row"><span class="tok-label">table (GPU)</span><span class="tok new">7</span><span class="tok new">2</span><span class="tok new">9</span></div><p>Waited: 33.5 ms, until the event fired. Then the buffer is free for [4, 5, 6].</p></div>
+</doc-anim>
+<doc-code src="codedocs/cuda-tutorial/code/moving_data.cu" lines="73-88" caption="demo_race: the same step without and with the wait.">
+  <doc-pin line="75" tone="info" title="Earlier work">A kernel that keeps the stream busy, so the copy cannot start at once. On a loaded server this is the normal case.</doc-pin>
+  <doc-pin line="78" tone="ok" title="Record">Puts the marker into the stream, after the copy. It costs almost nothing.</doc-pin>
+  <doc-pin line="81" tone="ok" title="Wait">The CPU waits for the marker, not for the whole stream: kernel 1 may still be running.</doc-pin>
+  <doc-pin line="83" tone="risk" title="Refill">Safe only if line 81 ran.</doc-pin>
+</doc-code>
+<div class="cu-out">$ ./moving_data race
+no event:     step 1's kernel read [4, 5, 6]   CPU waited 0.0 ms
+with event:   step 1's kernel read [7, 2, 9]   CPU waited 33.5 ms</div>
+<p>Waiting 33.5 ms is correct but slow. Real programs avoid it by having <b>several</b> staging buffers and taking one whose event has already fired. <code>cudaEventQuery</code> asks "has it fired?" without waiting.</p>
+<div class="cu-real">vLLM's KV offloading puts a start and an end event around every transfer: <code>done()</code> is an event query, <code>synchronize()</code> a wait (<a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/kv_offload/cpu/engines/torch.py#L37-L88"><code>torch.py:37-88</code></a>). For the sampled tokens the direction is reversed: the GPU writes host memory, and the CPU may read it only after <code>copy_event</code> (<a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/worker/gpu/async_utils.py#L155-L169"><code>async_utils.py:155-169</code></a>, recorded at <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/worker/gpu/async_utils.py#L211"><code>async_utils.py:211</code></a>, awaited at <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/worker/gpu/async_utils.py#L220"><code>async_utils.py:220</code></a>). The whole asynchronous step is <a href="../vllm-inference/09-cpu-gpu-overlap.html#async-output">page 09 of the inference series</a>.</div>
+<details class="quiz"><summary>Your staging buffer is pageable, not pinned. Can the race still happen?</summary><p>For this 12-byte table, usually not. For pageable memory the driver normally copies the bytes into its own buffer before <code>cudaMemcpyAsync</code> returns. That is why adding <code>pin_memory=True</code> to working code can uncover a race that was always in the design.</p></details>
+
+<h2 id="md-overlap">Two streams, one event: copy while computing</h2>
+<p class="lead">A copy uses the copy engine, a kernel uses the SMs. They can run at the same time, but only from two different streams. The kernel that needs the copied blocks must then be told to wait, with an event.</p>
+<div class="cu-svgw"><svg class="cu-svg" viewBox="0 0 620 200" role="img" aria-label="Copy and kernel on one stream and on two streams"><path d="M120 18L120 196" class="gr"/><text x="120" y="12" class="xs c">0</text><path d="M172 18L172 196" class="gr"/><text x="172" y="12" class="xs c">1</text><path d="M224 18L224 196" class="gr"/><text x="224" y="12" class="xs c">2</text><path d="M276 18L276 196" class="gr"/><text x="276" y="12" class="xs c">3</text><path d="M328 18L328 196" class="gr"/><text x="328" y="12" class="xs c">4</text><path d="M380 18L380 196" class="gr"/><text x="380" y="12" class="xs c">5</text><path d="M432 18L432 196" class="gr"/><text x="432" y="12" class="xs c">6</text><path d="M484 18L484 196" class="gr"/><text x="484" y="12" class="xs c">7</text><path d="M536 18L536 196" class="gr"/><text x="536" y="12" class="xs c">8</text><path d="M588 18L588 196" class="gr"/><text x="588" y="12" class="xs c">9</text><text x="606" y="12" class="xs r">ms</text><text x="4" y="42" class="h">one stream</text><rect x="120.0" y="28" width="124.8" height="24" rx="3" class="pb"/><text x="182.4" y="45" class="m c">copy 2.40</text><rect x="244.8" y="28" width="338.0" height="24" rx="3" class="pa"/><text x="411.2" y="45" class="m c">kernel (needs none of it)</text><text x="578.8" y="66" class="m r">8.90</text><text x="4" y="98" class="h">two streams</text><text x="4" y="122" class="xs">copy</text><text x="4" y="154" class="xs">compute</text><rect x="120.0" y="106" width="124.8" height="24" rx="3" class="pb"/><text x="182.4" y="123" class="m c">copy 2.40</text><rect x="120.0" y="138" width="335.4" height="24" rx="3" class="pa"/><text x="286.4" y="155" class="m c">kernel</text><rect x="455.4" y="138" width="7.0" height="24" rx="3" class="pc"/><text x="471.2" y="155" class="m">next kernel</text><path d="M244.8 130L244.8 134" class="ln"/><path d="M244.8 118 H457.48 V136" class="ln" stroke-dasharray="4 3"/><text x="250.0" y="114" class="xs">event &quot;landed&quot;</text><text x="459.03999999999996" y="180" class="m">6.52</text></svg></div>
+<p class="cu-cap">Bar lengths are the measured times of <code>./moving_data overlap</code>; the green sliver is the next kernel, which waits for the event.</p>
+<doc-code src="codedocs/cuda-tutorial/code/moving_data.cu" lines="104-114" caption="One stream (first lambda) against two streams with an event (second lambda).">
+  <doc-pin line="106" tone="warn" title="Needless wait">This kernel does not use the blocks, but it stands behind the copy in the same queue.</doc-pin>
+  <doc-pin line="110" tone="info" title="Marker in the copy stream">"landed" fires when the 64 MiB have arrived.</doc-pin>
+  <doc-pin line="112" tone="ok" title="GPU-side wait">Only work queued on compute after this line waits. The CPU does not stop here.</doc-pin>
+</doc-code>
+<div class="cu-out">$ ./moving_data overlap
+kernel alone 6.73 ms | copy alone 2.40 ms | one stream 8.90 ms | two streams + event 6.52 ms</div>
+<p>One stream needs the sum, 8.90 ms. Two streams need only the longer of the two, 6.52 ms. The 2.40 ms copy costs nothing extra.</p>
+<div class="cu-real">This is how vLLM loads offloaded KV blocks: <code>wait_for_compute</code> makes the copy stream wait for the model, <code>make_compute_wait</code> makes the model wait for the copy (<a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/kv_offload/cpu/engines/torch.py#L47-L51"><code>torch.py:47-51</code></a>). The comment at <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/kv_offload/cpu/engines/torch.py#L62-L66"><code>torch.py:62-66</code></a> is worth reading: a copy <em>from</em> the GPU must keep stream order, because the model goes on writing the KV cache. See <a href="../vllm-inference/11d-kv-offload-worker.html#streams">11D, streams</a> and <a href="../vllm-inference/11d-kv-offload-worker.html#fences">fences</a>.</div>
+
+<h2 id="md-graph">CUDA graphs: record once, replay with one call</h2>
+<p class="lead">Every launch costs CPU time. A decode step of a language model is hundreds of small kernels, and the GPU can finish one before the CPU has queued the next. A <b>CUDA graph</b> records the whole list once; after that one call queues all of it.</p>
+<doc-code src="codedocs/cuda-tutorial/code/moving_data.cu" lines="121-133" caption="demo_graph: 200 small kernels, launched one by one and as a graph.">
+  <doc-pin line="126" tone="info" title="Begin capture">From here on, launches on stream s are written down, not executed.</doc-pin>
+  <doc-pin line="127" tone="warn" title="Recorded, not run">x does not change here.</doc-pin>
+  <doc-pin line="129" tone="info" title="Instantiate">Turns the list into something the GPU can run. This is the expensive step; it happens once.</doc-pin>
+  <doc-pin line="133" tone="ok" title="Replay">One call for 200 kernels.</doc-pin>
+</doc-code>
+<div class="cu-out">$ ./moving_data graph
+graph has 200 nodes; one replay added 200
+200 launches : 1.615 ms total, last run spent 0.719 ms in launch calls
+graph replay : 0.280 ms total, last run spent 0.045 ms in the launch call</div>
+<p>The CPU spends 0.045 ms instead of 0.719 ms, and the whole step takes 0.280 instead of 1.615 ms. The kernels do not get faster. The gaps between them disappear. With kernels that run for a millisecond each you would see almost no gain.</p>
+<p>A graph repeats <b>exactly</b> what was recorded. That gives four rules:</p>
+<div class="cu-tw"><table class="cu-t">
+<tr><th>frozen at capture</th><th>what this means for you</th></tr>
+<tr><td>memory addresses</td><td>Put new inputs into the <b>same</b> buffers before each replay. A new tensor is simply not read.</td></tr>
+<tr><td>grid sizes and shapes</td><td>One graph per batch size. vLLM captures a set of sizes and pads up to the next one.</td></tr>
+<tr><td>values passed as arguments</td><td>An <code>int</code> argument keeps its old value for ever. Pass changing values through GPU memory.</td></tr>
+<tr><td>the GPU work only</td><td>Python and C++ code between the launches does not run in a replay: no <code>if</code>, no counter, no print.</td></tr>
+</table></div>
+<div class="cu-real">vLLM captures one graph per batch description at start-up (<a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/worker/gpu/cudagraph_utils.py#L549-L562"><code>cudagraph_utils.py:549-562</code></a>). Which batch takes which path: <a href="../vllm-inference/03-model-execution.html#capture-once-replay-every-step">Model execution, capture once</a>.</div>
+<details class="quiz"><summary>In a captured step, the block table goes from [7, 2, 9] to [7, 2, 9, 4]. What has to happen?</summary><p>The recorded kernel reads a fixed address, and it was launched for a fixed shape. The new table must be copied into that same buffer, and the buffer must have been large enough at capture time. The kernel then learns the real length from a value in GPU memory (the sequence length), not from an argument.</p></details>
+
+<h2 id="md-pdl">PDL: let the next kernel start early</h2>
+<p class="lead">Normally kernel B starts when the last thread block of kernel A has ended and its writes are visible. <b>Programmatic dependent launch</b> (<span class="tip">PDL<template><h5>PDL (programmatic dependent launch)</h5><p>The next kernel may start before the last one has ended; it waits for its data inside the kernel.</p><p class="tip-more"><a href="#md-pdl">More ›</a></p></template></span>, <span class="tip">SM90<template><h5>SM90</h5><p>Compute capability 9.0: NVIDIA Hopper (H100, H200).</p></template></span> and newer) lets B's thread blocks move in while A is still finishing. B does its set-up work, and waits only at the line that reads A's results.</p>
+<doc-code src="codedocs/cuda-tutorial/code/moving_data.cu" lines="145-162" caption="The three parts of PDL.">
+  <doc-pin line="148" tone="info" title="Part 1, in kernel A">"My outputs are written." When all blocks of A have said this or ended, B may launch.</doc-pin>
+  <doc-pin line="151" tone="risk" title="Part 2, in kernel B">Wait until A has completely ended and its memory is visible. Everything before this line overlaps with A.</doc-pin>
+  <doc-pin line="158" tone="info" title="Part 3, at the launch of B">Without this attribute parts 1 and 2 do nothing.</doc-pin>
+</doc-code>
+<div class="cu-out">$ ./moving_data pdl
+without PDL  0 of 23552 values wrong | 100 pairs take 2.050 ms (20.50 us per pair)
+PDL   0 of 23552 values wrong | 100 pairs take 2.339 ms (23.39 us per pair)
+PDL, wait forgotten  0 of 23552 values wrong | 100 pairs take 1.923 ms (19.23 us per pair)</div>
+<doc-note tone="warn"><b>No gain on this GPU, and that is the honest result.</b> The three times differ by less than they differ between runs. Even the version with a <em>forgotten</em> wait gave right answers. Do not conclude that the wait is optional: the promise is gone, and the error would show up under load, on another GPU, or with another driver. The demo only proves that a passing test cannot show this bug is absent.</doc-note>
+<div class="cu-real">vLLM's <span class="tip">FP32<template><h5>FP32</h5><p>Ordinary 32-bit floating point, 4 bytes per number.</p></template></span> router <span class="tip">GEMM<template><h5>GEMM</h5><p>General matrix multiply, C = A × B. Every linear layer is one: Llama-3-8B's <code>qkv_proj</code> is [tokens, 4096] × [4096, 6144].</p></template></span> waits at <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/csrc/fp32_router_gemm.cu#L110"><code>fp32_router_gemm.cu:110</code></a> and signals at <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/csrc/fp32_router_gemm.cu#L116"><code>fp32_router_gemm.cu:116</code></a>. The launch helper of the QK-norm + <span class="tip">RoPE<template><h5>RoPE (rotary position embedding)</h5><p>q and k are rotated by an angle that grows with the token's position. Then q·k depends on how far apart two tokens are, not on where they sit.</p><p class="tip-more"><a href="../attention-tutorial/01-attention-tutorial.html#rope">More ›</a></p></template></span> kernel explains that the attribute is the only switch (<a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/csrc/fused_qknorm_rope_kernel.cu#L606-L610"><code>fused_qknorm_rope_kernel.cu:606-610</code></a>). The <span class="tip">FP8<template><h5>FP8</h5><p>8-bit floating point, 1 byte per number. Weights, activations or the key/value (KV) cache can be stored in it, with a scale factor that keeps values in range.</p><p class="tip-more"><a href="../vllm-inference/15-quantization.html#fmt-fp8">More ›</a></p></template></span> quantization kernel is launched with it too (<a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/csrc/quantization/w8a8/fp8/per_token_group_quant.cu#L411-L416"><code>per_token_group_quant.cu:411-416</code></a>).</div>
+
+<h2 id="md-async">Inside a kernel: load tile 2 while computing tile 1</h2>
+<p class="lead">The same idea one level down. A thread block copies a <b>tile</b> (a piece small enough for shared memory) from global memory, computes on it, and repeats. If it waits for every copy, the arithmetic units are idle during the copy. <code>cp.async</code> starts a copy and goes on; with two <b>slots</b> in shared memory, one is filled while the other is used.</p>
+<p>The instruction is <code>cp.async</code>, on every GPU since <span class="tip">SM80<template><h5>SM80</h5><p>Compute capability 8.0: NVIDIA Ampere (A100).</p></template></span>. It copies 16 bytes per thread from global to shared memory, without passing through a register. Copies are tracked in <b>groups</b>:</p>
+<ul>
+<li><code>cp.async.commit_group</code> closes the current group: "all copies I started since the last commit".</li>
+<li><code>cp.async.wait_group n</code> waits until at most the <b>n newest</b> groups are still open. So 0 means "everything", and 1 means "everything but the last one".</li>
+</ul>
+<doc-anim id="md-slots" caption="Two slots, four tiles. The number in wait_group is the number of slots minus one. Step with › .">
+  <div data-step="Before the loop: start loading tile 0 into slot 0. Group 0 is committed."><div class="tok-row"><span class="tok-label">slot 0</span><span class="tok new">tile 0 loading</span></div><div class="tok-row"><span class="tok-label">slot 1</span><span class="tok">empty</span></div><p>Open groups: 0</p></div>
+  <div data-step="Round t = 0: start tile 1 into slot 1 (group 1), then wait_group 1: all but the newest group must be done, so tile 0 has landed."><div class="tok-row"><span class="tok-label">slot 0</span><span class="tok acc">tile 0 ready</span></div><div class="tok-row"><span class="tok-label">slot 1</span><span class="tok new">tile 1 loading</span></div><p>Open groups: 1</p></div>
+  <div data-step="Compute on slot 0. Tile 1 arrives during the arithmetic."><div class="tok-row"><span class="tok-label">slot 0</span><span class="tok acc">tile 0 computing</span></div><div class="tok-row"><span class="tok-label">slot 1</span><span class="tok new">tile 1 loading</span></div><p>This is the overlap we wanted.</p></div>
+  <div data-step="Barrier: every thread of the block has finished with slot 0. Round t = 1: start tile 2 into slot 0, wait_group 1, and compute on slot 1."><div class="tok-row"><span class="tok-label">slot 0</span><span class="tok new">tile 2 loading</span></div><div class="tok-row"><span class="tok-label">slot 1</span><span class="tok acc">tile 1 computing</span></div><p>Tile t lives in slot t % 2.</p></div>
+  <div data-step="Round t = 3, the last one: there is no tile 4. An empty group is committed so that wait_group 1 still means 'tile 3 has landed'."><div class="tok-row"><span class="tok-label">slot 0</span><span class="tok">done</span></div><div class="tok-row"><span class="tok-label">slot 1</span><span class="tok acc">tile 3 computing</span></div><p>Without the empty group, the newest group would be tile 3 itself, and nobody would wait for it.</p></div>
+</doc-anim>
+<doc-code src="codedocs/cuda-tutorial/code/moving_data.cu" lines="192-213" caption="start_copy and sum_tiles: kStages is the number of slots. With 1 it is the simple load, wait, compute loop.">
+  <doc-pin line="194" tone="info" title="16 bytes per thread">256 threads × 16 bytes = 4 KiB: one step covers the whole tile. Both addresses must be divisible by 16.</doc-pin>
+  <doc-pin line="206" tone="risk" title="Empty group">Easy to forget. The last tile would then be read before it has arrived.</doc-pin>
+  <doc-pin line="207" tone="info" title="My own copies">wait_group knows only this thread's copies ...</doc-pin>
+  <doc-pin line="208" tone="risk" title="... the barrier covers the others">The tile was loaded by all 256 threads.</doc-pin>
+  <doc-pin line="210" tone="risk" title="Before the slot is reused">Otherwise a fast thread overwrites a tile that a slow one still reads.</doc-pin>
+</doc-code>
+<div class="cu-out">$ ./moving_data tiles
+46 blocks x 512 tiles x 1024 floats, all 1.0 (24117248 values)
+1 multiply-adds per element
+  1 buffer,    4 KiB shared:   0.435 ms   sum 24117248
+  2 buffers,   8 KiB shared:   0.295 ms   sum 24117248
+  3 buffers,  12 KiB shared:   0.300 ms   sum 24117248
+16 multiply-adds per element
+  1 buffer,    4 KiB shared:   0.463 ms   sum 24117248
+  2 buffers,   8 KiB shared:   0.298 ms   sum 24117248
+  3 buffers,  12 KiB shared:   0.295 ms   sum 24117248
+64 multiply-adds per element
+  1 buffer,    4 KiB shared:   0.765 ms   sum 24117248
+  2 buffers,   8 KiB shared:   0.574 ms   sum 24117248
+  3 buffers,  12 KiB shared:   0.570 ms   sum 24117248</div>
+<p>Two slots save about a third at 1 and 16 multiply-adds per element (0.435 → 0.295 ms, 0.463 → 0.298 ms) and a quarter at 64. A third slot brings nothing here: once a tile is always ready in time, more tiles in advance do not help. It costs 4 KiB more shared memory per thread block, and shared memory limits how many blocks fit on an SM (<a href="01-cuda-basics.html#cb-occupancy">page 01, how many blocks fit</a>).</p>
+<div class="cu-real">vLLM's <span class="tip">RMS<template><h5>RMS (root mean square)</h5><p>Square the numbers, average them, take the square root: the typical size of a number.</p></template></span>/quant kernel has exactly this loop, including the empty commit: <code>issue_load</code> commits even when there is nothing left to load (<a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/csrc/activation_kernels.cu#L633-L655"><code>activation_kernels.cu:633-655</code></a>). The helpers are in <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/csrc/async_util.cuh#L22-L38"><code>async_util.cuh:22-38</code></a>; on GPUs before SM80 they fall back to an ordinary load. FlashAttention-2 uses two slots in the same way, and <a href="../cute-tutorial/03-gemm.html#ct3-stages">CuTe tutorial 3</a> writes it with CuTe.</div>
+<p>On SM90 and newer a single thread can start the copy of a whole tile, and barriers in shared memory count the bytes that arrive. That is <a href="11-warps-with-jobs.html#wj-tma">page 11</a>.</p>
+
+<h2 id="md-pitfalls">Easy to get wrong</h2>
+<p class="lead">All five give wrong numbers or lost time, not an error message.</p>
+<div class="cu-wr"><div class="w"><b class="k">wrong</b>Refill a staging buffer because <code>cudaMemcpyAsync</code> has returned.</div><div class="r"><b class="k">right</b>Refill it when the event recorded after the copy has fired (<a href="#md-race">§3</a>).</div></div>
+<div class="cu-wr"><div class="w"><b class="k">wrong</b>Put the copy on a second stream and launch the kernel that needs it on the first.</div><div class="r"><b class="k">right</b>Add <code>cudaStreamWaitEvent</code> before that kernel. Two streams have no order of their own (<a href="#md-overlap">§4</a>).</div></div>
+<div class="cu-wr"><div class="w"><b class="k">wrong</b>Hand a replayed graph a new input tensor.</div><div class="r"><b class="k">right</b>Copy the new values into the tensor that was captured (<a href="#md-graph">§5</a>).</div></div>
+<div class="cu-wr"><div class="w"><b class="k">wrong</b><code>cp.async.wait_group</code>, then read the tile.</div><div class="r"><b class="k">right</b><code>wait_group</code>, then <code>__syncthreads()</code>: other threads loaded parts of the tile (<a href="#md-async">§7</a>).</div></div>
+<div class="cu-wr"><div class="w"><b class="k">wrong</b>Time a kernel with a CPU clock around the launch.</div><div class="r"><b class="k">right</b>Synchronize before you stop the clock, or record an event before and after the kernel and ask for the elapsed time.</div></div>
+
+<h2 id="md-try">Exercises</h2>
+<p class="lead">Each takes a small change to <code>moving_data.cu</code> and a few seconds to run.</p>
+<details class="quiz"><summary>Remove line 206 (the empty group) and run <code>tiles</code>. Which sums can change, and why might they not?</summary><p>The versions with 2 and 3 slots: their last one or two tiles are read without a wait. All values are 1.0, and the slot still holds an older tile that is also full of 1.0, so the sum stays right. This is a weak test. Fill each tile with its own number and the error becomes visible.</p></details>
+<details class="quiz"><summary>In <code>overlap</code>, make the kernel much shorter than the copy (work = 1,000,000). What is the gain of two streams now?</summary><p>The total is the longer of the two, now the copy: about 2.4 ms. One stream needs copy plus kernel, about 2.4 + 0.7 ms. The gain is never more than the shorter of the two parts.</p></details>
+<details class="quiz"><summary>Why does <code>demo_graph</code> set x to zero before its last replay?</summary><p>To count. The timing loops have already added to x many times. After one replay x must be 200, which shows that the graph holds all 200 launches and that the capture itself ran none of them.</p></details>
+
+<h2 id="md-glossary">Glossary</h2>
+<p class="lead">The words this page adds to the <a href="01-cuda-basics.html#cb-glossary">glossary of page 01</a>.</p>
+<dl class="glossary">
+<dt>stream</dt><dd>An ordered queue of GPU work. Two streams have no order between them.</dd>
+<dt>event</dt><dd>A marker in a stream. It fires when everything queued before it is done.</dd>
+<dt>pageable, pinned memory</dt><dd>Host memory the operating system may move; host memory with a fixed place that the GPU can read directly.</dd>
+<dt>staging buffer</dt><dd>A pinned buffer that is filled again for every step.</dd>
+<dt>copy engine</dt><dd>The unit that moves data between host and GPU. It works beside the SMs.</dd>
+<dt>CUDA graph</dt><dd>A recorded list of launches and copies that one call replays.</dd>
+<dt>PDL</dt><dd>Programmatic dependent launch: the next kernel may start before the previous one has ended.</dd>
+<dt>tile</dt><dd>A piece of a matrix that fits into shared memory.</dd>
+<dt>slot, stage</dt><dd>Room for one tile in shared memory. "Two stages" means two slots.</dd>
+<dt>copy group</dt><dd>The <code>cp.async</code> copies between two commits; the unit <code>wait_group</code> counts.</dd>
+<dt>cp.async</dt><dd>An instruction, since Ampere, that copies 16 bytes from HBM to shared memory in the background.</dd>
+<dt>FP8</dt><dd>8-bit floating point, 1 byte per number, with a scale factor that keeps the values in range.</dd>
+<dt>GEMM</dt><dd>General matrix multiply, C = A × B. Every linear layer is one.</dd>
+<dt>KV (keys and values)</dt><dd>The key and value vectors of attention. The KV cache keeps them, so earlier tokens are not computed again.</dd>
+</dl>
+
+<h2 id="md-read">Read the code</h2>
+<p class="lead">From the lab to vLLM.</p>
+<ol class="read-path">
+<li><a href="code/moving_data.cu">code/moving_data.cu</a> — the six demos; <code>make moving_data &amp;&amp; ./moving_data race</code>.</li>
+<li><a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/csrc/async_util.cuh"><code>async_util.cuh</code></a> — the <code>cp.async</code> helpers.</li>
+<li><a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/csrc/activation_kernels.cu#L625-L655"><code>activation_kernels.cu:625-655</code></a> — a kernel with <code>NUM_STAGES</code> slots.</li>
+<li><a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/kv_offload/cpu/engines/torch.py#L37-L110"><code>torch.py:37-110</code></a> — streams and events around a KV transfer.</li>
+<li><a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/worker/gpu/cudagraph_utils.py#L545-L575"><code>cudagraph_utils.py:545-575</code></a> — graph capture.</li>
+</ol>
+<h2 id="md-refs">References</h2>
+<ul>
+<li><a href="https://docs.nvidia.com/cuda/cuda-programming-guide/index.html">NVIDIA CUDA Programming Guide</a>: asynchronous execution, CUDA graphs, programmatic dependent launch.</li>
+<li><a href="https://docs.nvidia.com/cuda/cuda-runtime-api/index.html">CUDA Runtime API</a>: stream, event and graph functions.</li>
+<li><a href="https://docs.nvidia.com/cuda/parallel-thread-execution/index.html">PTX ISA</a>: <code>cp.async</code>, <code>cp.async.commit_group</code>, <code>cp.async.wait_group</code>.</li>
+<li>On this site: <a href="../vllm-inference/09-cpu-gpu-overlap.html">CPU and GPU overlap</a>, <a href="../vllm-inference/11d-kv-offload-worker.html">the KV offload worker</a>.</li>
+</ul>
+<nav class="chapters"><a href="08-today.html">← 08 Today</a><a href="10-tensor-cores.html">10 Tensor cores →</a></nav>
+</main>
+</body>
+</html>

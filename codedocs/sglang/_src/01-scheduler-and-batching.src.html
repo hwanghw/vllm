@@ -1,0 +1,531 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="code-base" content="https://github.com/sgl-project/sglang/blob/bd2e0edd7747395cd614e9f96d967e03fd2a42e9/">
+<meta name="code-base-vllm" content="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/">
+<title>SGLang: the Scheduler and Batching</title>
+<link rel="stylesheet" href="runtime/htmlplan.css">
+<link rel="stylesheet" href="runtime/htmldesign.css">
+<script src="runtime/htmlplan.js" defer></script>
+<script src="runtime/htmldesign.js" defer></script>
+<style>
+.grid td, .grid th { text-align: center; padding: 4px 7px; font-size: 14px; }
+.grid td:first-child, .grid th:first-child { text-align: left; white-space: nowrap; }
+.g-p { background: var(--green-soft); } .g-d { background: var(--blue-soft); } .g-w { color: var(--ink-3); font-style: italic; }
+.nw td:first-child code { white-space: nowrap; }
+.key span { padding: 1px 8px; margin-right: 4px; border-radius: 4px; }
+@media (max-width: 700px) { /* phone: wide drawings and tables scroll in their own frame */
+main figure:has(> svg), .an-show { overflow-x: auto; }
+main figure > svg, .an-show svg:not(.nw) { min-width: 620px; }
+.fig-frame > svg.nw:is([width^="5"], [width^="6"], [width^="7"]) { min-width: 480px; }
+.fig-frame > svg.nw[width^="4"] { min-width: 400px; }
+figcaption, .an-show > p { position: sticky; left: 0; }
+main table:is(:has(th:nth-child(4)), :has(td:nth-child(3) code), .nw:has(th:nth-child(3))):not(.grid, .num) { display: block; overflow-x: auto; }
+main table:is(:has(th:nth-child(4)), :has(td:nth-child(3) code), .nw:has(th:nth-child(3))):not(.grid, .num) > tbody { display: table; width: 560px; }
+main table:has(th:nth-child(4)):not(.grid, .num) > tbody { width: 700px; }
+}
+</style>
+<body class="design">
+<header>
+  <p class="kicker">SGLang · page 01</p>
+  <h1>The Scheduler and Batching</h1>
+  <p class="dek">How SGLang decides, before every forward pass, which tokens of which requests to run, and what it does when the memory for keys and values runs out.</p>
+  <p class="meta">SGLang <code>bd2e0edd77</code> (2026-12-25) · vLLM <code>2cff16864d</code> (2026-12-22) · <a href="README.html">all pages</a> · previous: <a href="00-sglang-inference.html">00, the hub</a> · next: <a href="02-prefix-cache.html">02, the prefix cache</a></p>
+</header>
+<main>
+
+<div class="overview">
+  <h4>In one screen</h4>
+  <p>Before each forward pass the scheduler asks two questions, in this order. <b>Can any prompt make progress?</b> If yes, this step is a <b>prefill</b> step and holds prompt tokens only. If no, it is a <b>decode</b> step: one new token for every running request. By default one step never does both.</p>
+  <ol>
+    <li><b>Prefill first</b>: running requests wait while a prompt is being computed (<a href="#example">§2</a>).</li>
+    <li><b>Chunks</b>: a long prompt is cut into pieces of at most <code>--chunked-prefill-size</code> tokens (<a href="#build-prefill">§5</a>).</li>
+    <li><b>Admission by estimate</b>: a new request is let in if its tokens fit, after setting aside a guess of what the running ones still need (<a href="#admission">§6</a>).</li>
+    <li><b>Retraction</b>: if the guess was too low and the memory is full, a running request is taken back and computed again later (<a href="#retraction">§8</a>).</li>
+    <li><b>Mixed chunks</b>, off by default, put prompt tokens and decodes in one step, as vLLM does (<a href="#mixed">§9</a>).</li>
+  </ol>
+  <doc-flow id="map" stack dashed="only when the pool is full" caption="One turn of the scheduler. A box opens its section. The dashed arrow is a running request that is taken back.">
+<script type="text/plain">
+legend: muted = a list of requests; accent = a decision; green = a prefill step; blue = a decode step
+wait = waiting_queue / arrived, not started [muted href=#lists]
+  note: Step 3: C, 9 prompt tokens. Empty at step 5.
+next = get_next_batch_to_run() / prefill or decode? [accent href=#one-turn]
+  note: Asks for a prefill batch first, every turn.
+run  = running batch / prompt done [muted href=#lists]
+  note: Step 3: A and B. They wait until step 5.
+pre  = get_new_batch_prefill() / up to 8 prompt tokens [green href=#build-prefill]
+  note: Step 3: C's tokens 0 to 7.
+dec  = update_running_batch() / 1 token each [blue href=#decode-turn]
+  note: Step 5: A, B and C.
+fwd  = run_batch() / one forward pass [href=00-sglang-inference.html#follow]
+  note: Twelve of them for A, B, C and D.
+| wait | run |
+| next | .   |
+| pre  | dec |
+| fwd  | .   |
+wait -> next : new prompts
+run -> next : ready
+next -> pre : first
+next -> dec : else
+pre -> fwd : EXTEND
+dec -> fwd : DECODE
+run --> wait : retract
+</script>
+  </doc-flow>
+</div>
+
+<div class="example" data-label="Before you read">
+  <ul>
+    <li><a href="00-sglang-inference.html">Page 00</a> shows the processes around the scheduler and one request end to end.</li>
+    <li>New to batching? <a href="../vllm-inference/01-continuous-batching.html#prefill-decode">Prefill and decode</a> explains the two kinds of work, and <a href="../vllm-inference/01a-continuous-batching-first-principles.html">continuous batching from first principles</a> explains why requests share a forward pass.</li>
+    <li>For the comparison, have vLLM's <a href="../vllm-inference/01-continuous-batching.html">deep dive 1</a> at hand. It runs the same requests.</li>
+  </ul>
+</div>
+
+<h2 id="setup">The run behind this page</h2>
+<p class="lead">Every step table here comes from a real run. We traced the scheduler while it served four small requests.</p>
+<div class="example" id="requests" data-label="Running example · the four requests">
+  <table>
+    <tr><th>request</th><th>prompt</th><th>prompt tokens</th><th><code>max_new_tokens</code></th><th>arrives before</th><th>output of the run</th></tr>
+    <tr><td>A</td><td>"Please answer in one short word. The capital of France is"</td><td>12</td><td>5</td><td>step 1</td><td>" Paris. The capital of"</td></tr>
+    <tr><td>B</td><td>"Hello there,"</td><td>3</td><td>8</td><td>step 1</td><td>" I'm a new user. I'm"</td></tr>
+    <tr><td>C</td><td>"One two three four five six seven eight nine"</td><td>9</td><td>3</td><td>step 3</td><td>" ten ten one"</td></tr>
+    <tr><td>D</td><td>"Please answer in one short word. The largest planet"</td><td>10</td><td>3</td><td>step 8</td><td>" in the solar"</td></tr>
+  </table>
+  <p>D begins with the same 8 tokens as A. Sizes and arrival times are those of <a href="../vllm-inference/00-vllm-inference.html#example-steps">vLLM's running example</a>, so the two engines can be compared step by step.</p>
+</div>
+<ul>
+  <li><b>Machine and model:</b> Qwen3-0.6B on an NVIDIA RTX 5070 Ti Laptop GPU (12 GB), SGLang <code>bd2e0edd77</code>, 2026-12-25, temperature 0.</li>
+  <li><b>Settings:</b> <code>--chunked-prefill-size 8</code>, to match the 8-token budget of vLLM's example, and small limits for memory and running requests. Everything else is the default: first come, first served; <span class="tip">overlap scheduling<template><h5>Overlap scheduler</h5><p>Plans the next step while the GPU runs this one. vLLM: async scheduling.</p><p class="tip-more"><a href="09-overlap-scheduler.html#timeline">More ›</a></p></template></span> on; one token per cache page.</li>
+  <li><b>What we did not run:</b> nothing here was run on an H100. Statements about an H100 (default sizes, for example) are read from the code. The run gives step contents, not speeds.</li>
+</ul>
+<p>A <b>step</b> is one forward pass of the model. A <b>slot</b> is the place for one token's key and value in every layer; the pool in this run has 29,008. <b>KV</b> is short for these keys and values.</p>
+
+<h2 id="example">Prefill goes first <span class="eli5-tag">ELI5</span></h2>
+<p class="lead">In steps 3 and 4 the requests A and B are ready to produce tokens, but C's prompt is served instead. That is the default rule, and the largest difference from vLLM.</p>
+<details class="eli5"><summary>A restaurant that seats new guests first</summary>
+<p>One waiter serves all tables. Guests at the door need a long talk: the menu, the drinks, the order. Guests who are eating need one short visit after another. This waiter always looks at the door first. While anybody stands there, nobody at the tables gets the next dish. New guests are seated fast. The guests at the tables notice a pause each time the door opens. vLLM's waiter visits every table first and uses the time left for the door.</p></details>
+
+<doc-anim id="steps" caption="Press play or use ‹ ›. Green = prompt tokens, blue = one decode token for that request, · = an unused place of the 8. The vLLM row is the same step of vLLM's example.">
+<!-- gen:FRAMES -->
+  <div data-step="Step 1, prefill: A's prompt is 12 tokens, the chunk budget is 8. A gets all of it, and B is not even looked at.">
+    <div class="tok-row"><span class="tok-label">SGLang runs</span><span class="tok new">A0</span><span class="tok new">A1</span><span class="tok new">A2</span><span class="tok new">A3</span><span class="tok new">A4</span><span class="tok new">A5</span><span class="tok new">A6</span><span class="tok new">A7</span></div>
+    <div class="tok-row"><span class="tok-label">waiting queue</span><span class="tok">B</span></div>
+    <div class="tok-row"><span class="tok-label">vLLM, same step</span><span class="tok new">A0</span><span class="tok new">A1</span><span class="tok new">A2</span><span class="tok new">A3</span><span class="tok new">A4</span><span class="tok new">A5</span><span class="tok new">A6</span><span class="tok new">A7</span></div>
+    <p class="frame-note">A holds table row 4 and slots 1–8. Slots free: 29,008 → 29,000.</p>
+  </div>
+  <div data-step="Step 2, prefill: A's last 4 tokens go first, then B's 3 fit in the 4 left. Both finish their prompts.">
+    <div class="tok-row"><span class="tok-label">SGLang runs</span><span class="tok new">A8</span><span class="tok new">A9</span><span class="tok new">A10</span><span class="tok new">A11</span><span class="tok new">B0</span><span class="tok new">B1</span><span class="tok new">B2</span><span class="tok free">·</span></div>
+    <div class="tok-row"><span class="tok-label">waiting queue</span><span class="tok">none</span></div>
+    <div class="tok-row"><span class="tok-label">vLLM, same step</span><span class="tok new">A8</span><span class="tok new">A9</span><span class="tok new">A10</span><span class="tok new">A11</span><span class="tok new">B0</span><span class="tok new">B1</span><span class="tok new">B2</span><span class="tok free">·</span></div>
+    <p class="frame-note">A: slots 9–12. B: row 3, slots 13–15.<br>Result handled after this launch: step 1: A computed 8 tokens, no output.</p>
+  </div>
+  <div data-step="Step 3, prefill: C has arrived. A and B could decode, but a prefill is possible, so it goes first. They wait.">
+    <div class="tok-row"><span class="tok-label">SGLang runs</span><span class="tok new">C0</span><span class="tok new">C1</span><span class="tok new">C2</span><span class="tok new">C3</span><span class="tok new">C4</span><span class="tok new">C5</span><span class="tok new">C6</span><span class="tok new">C7</span></div>
+    <div class="tok-row"><span class="tok-label">waiting queue</span><span class="tok">none</span></div>
+    <div class="tok-row"><span class="tok-label">ready to decode</span><span class="tok">A waits</span><span class="tok">B waits</span></div>
+    <div class="tok-row"><span class="tok-label">vLLM, same step</span><span class="tok hit">A</span><span class="tok hit">B</span><span class="tok new">C0</span><span class="tok new">C1</span><span class="tok new">C2</span><span class="tok new">C3</span><span class="tok new">C4</span><span class="tok new">C5</span></div>
+    <p class="frame-note">C: row 2, slots 16–23. vLLM runs A and B in this step, and 6 tokens of C.<br>Result handled after this launch: step 2: A → " Paris", B → " I".</p>
+  </div>
+  <div data-step="Step 4, prefill: one token of C's prompt is left. It gets a step of its own, and A and B wait again.">
+    <div class="tok-row"><span class="tok-label">SGLang runs</span><span class="tok new">C8</span><span class="tok free">·</span><span class="tok free">·</span><span class="tok free">·</span><span class="tok free">·</span><span class="tok free">·</span><span class="tok free">·</span><span class="tok free">·</span></div>
+    <div class="tok-row"><span class="tok-label">waiting queue</span><span class="tok">none</span></div>
+    <div class="tok-row"><span class="tok-label">ready to decode</span><span class="tok">A waits</span><span class="tok">B waits</span></div>
+    <div class="tok-row"><span class="tok-label">vLLM, same step</span><span class="tok hit">A</span><span class="tok hit">B</span><span class="tok new">C6</span><span class="tok new">C7</span><span class="tok new">C8</span><span class="tok free">·</span><span class="tok free">·</span><span class="tok free">·</span></div>
+    <p class="frame-note">C: slot 24. Seven of the eight chunk places stay empty.<br>Result handled after this launch: step 3: C computed 8 tokens, no output.</p>
+  </div>
+  <div data-step="Step 5, decode: nothing is waiting, so the running batch gets its first decode step.">
+    <div class="tok-row"><span class="tok-label">SGLang runs</span><span class="tok hit">A</span><span class="tok hit">B</span><span class="tok hit">C</span></div>
+    <div class="tok-row"><span class="tok-label">waiting queue</span><span class="tok">none</span></div>
+    <div class="tok-row"><span class="tok-label">vLLM, same step</span><span class="tok hit">A</span><span class="tok hit">B</span><span class="tok hit">C</span></div>
+    <p class="frame-note">Slots 25, 26, 27, one per request.<br>Result handled after this launch: step 4: C → " ten".</p>
+  </div>
+  <div data-step="Step 6, decode: all three again.">
+    <div class="tok-row"><span class="tok-label">SGLang runs</span><span class="tok hit">A</span><span class="tok hit">B</span><span class="tok hit">C</span></div>
+    <div class="tok-row"><span class="tok-label">waiting queue</span><span class="tok">none</span></div>
+    <div class="tok-row"><span class="tok-label">vLLM, same step</span><span class="tok hit">A</span><span class="tok hit">B</span><span class="tok hit">C</span></div>
+    <p class="frame-note">Slots 28, 29, 30. C's third and last token is computed here.<br>Result handled after this launch: step 5: A → ".", B → "'m", C → " ten".</p>
+  </div>
+  <div data-step="Step 7, decode: C's last token is still on its way from step 6, and the scheduler knows it is the last. It leaves C out.">
+    <div class="tok-row"><span class="tok-label">SGLang runs</span><span class="tok hit">A</span><span class="tok hit">B</span></div>
+    <div class="tok-row"><span class="tok-label">waiting queue</span><span class="tok">none</span></div>
+    <div class="tok-row"><span class="tok-label">vLLM, same step</span><span class="tok hit">B</span></div>
+    <p class="frame-note">C's 11 slots stay in the prefix cache, now free to evict.<br>Result handled after this launch: step 6: C → " one", finished.</p>
+  </div>
+  <div data-step="Step 8, prefill: D arrives. Its first 8 tokens are A's first 8, already cached. Only 2 tokens run; A and B wait.">
+    <div class="tok-row"><span class="tok-label">SGLang runs</span><span class="tok new">D8</span><span class="tok new">D9</span><span class="tok free">·</span><span class="tok free">·</span><span class="tok free">·</span><span class="tok free">·</span><span class="tok free">·</span><span class="tok free">·</span></div>
+    <div class="tok-row"><span class="tok-label">waiting queue</span><span class="tok">none</span></div>
+    <div class="tok-row"><span class="tok-label">ready to decode</span><span class="tok">A waits</span><span class="tok">B waits</span></div>
+    <p class="frame-note">D: row 2 (C's old row), slots 33, 34. Its first 8 table entries point at slots 1–8.<br>Result handled after this launch: step 7: A → " capital", B → " new".</p>
+  </div>
+  <div data-step="Step 9, decode: A, B and D.">
+    <div class="tok-row"><span class="tok-label">SGLang runs</span><span class="tok hit">A</span><span class="tok hit">B</span><span class="tok hit">D</span></div>
+    <div class="tok-row"><span class="tok-label">waiting queue</span><span class="tok">none</span></div>
+    <p class="frame-note">A's fifth and last token is computed here.<br>Result handled after this launch: step 8: D → " in".</p>
+  </div>
+  <div data-step="Step 10, decode: A is left out for the same reason as C in step 7.">
+    <div class="tok-row"><span class="tok-label">SGLang runs</span><span class="tok hit">B</span><span class="tok hit">D</span></div>
+    <div class="tok-row"><span class="tok-label">waiting queue</span><span class="tok">none</span></div>
+    <p class="frame-note">D's last token is computed here.<br>Result handled after this launch: step 9: A → " of", finished.</p>
+  </div>
+  <div data-step="Step 11, decode: only B is left.">
+    <div class="tok-row"><span class="tok-label">SGLang runs</span><span class="tok hit">B</span></div>
+    <div class="tok-row"><span class="tok-label">waiting queue</span><span class="tok">none</span></div>
+    <p class="frame-note">Slot 40.<br>Result handled after this launch: step 10: D → " solar", finished.</p>
+  </div>
+  <div data-step="Step 12, decode: B's eighth token ends the run.">
+    <div class="tok-row"><span class="tok-label">SGLang runs</span><span class="tok hit">B</span></div>
+    <div class="tok-row"><span class="tok-label">waiting queue</span><span class="tok">none</span></div>
+    <p class="frame-note">Everything the four requests computed (41 slots) is now cache that may be evicted.<br>Result handled after this launch: step 11: B → " I"; last of all step 12: B → "'m", finished.</p>
+  </div>
+<!-- /gen:FRAMES -->
+</doc-anim>
+
+<p>The same run as one table. A number is how many tokens the request ran in that step.</p>
+<div id="grid-sglang">
+<!-- gen:GRID_SG -->
+<table class="grid"><tr><th>SGLang, step</th><th>1</th><th>2</th><th>3</th><th>4</th><th>5</th><th>6</th><th>7</th><th>8</th><th>9</th><th>10</th><th>11</th><th>12</th></tr><tr><td>A</td><td class="g-p">8</td><td class="g-p">4</td><td class="g-w">waits</td><td class="g-w">waits</td><td class="g-d">1</td><td class="g-d">1</td><td class="g-d">1</td><td class="g-w">waits</td><td class="g-d">1</td><td></td><td></td><td></td></tr><tr><td>B</td><td class="g-w">waits</td><td class="g-p">3</td><td class="g-w">waits</td><td class="g-w">waits</td><td class="g-d">1</td><td class="g-d">1</td><td class="g-d">1</td><td class="g-w">waits</td><td class="g-d">1</td><td class="g-d">1</td><td class="g-d">1</td><td class="g-d">1</td></tr><tr><td>C</td><td></td><td></td><td class="g-p">8</td><td class="g-p">1</td><td class="g-d">1</td><td class="g-d">1</td><td></td><td></td><td></td><td></td><td></td><td></td></tr><tr><td>D</td><td></td><td></td><td></td><td></td><td></td><td></td><td></td><td class="g-p">2</td><td class="g-d">1</td><td class="g-d">1</td><td></td><td></td></tr></table>
+<!-- /gen:GRID_SG -->
+</div>
+<p class="key"><span class="g-p">prompt tokens</span><span class="g-d">one decode token</span><span class="g-w">ready, or in the queue, but not run</span></p>
+<p>Three things to see:</p>
+<ul>
+  <li><b>A and B pause twice.</b> Steps 3 and 4 serve C, step 8 serves D. Each arrival stops all decoding until its prompt is done.</li>
+  <li><b>Step 4 runs one token.</b> C has 9 prompt tokens and the chunk size is 8. The ninth token gets its own forward pass.</li>
+  <li><b>C is missing in step 7, A in step 10.</b> Their last token was already being computed. The scheduler plans step 7 before it has seen the result of step 6, but C asked for 3 tokens, so it can count: 2 received, 1 on the way (<a href="#decode-turn">§7</a>).</li>
+</ul>
+
+<h2 id="lists">Where a request waits</h2>
+<p class="lead">A request is always in exactly one list. The list says what the scheduler may do with it next.</p>
+<table>
+  <tr><th>List</th><th>Who is in it</th><th>In the example</th></tr>
+  <tr><td><code>waiting_queue</code></td><td>Arrived, or taken back. No forward pass yet since then.</td><td>B during step 1</td></tr>
+  <tr><td><code>chunked_reqs</code></td><td>The one request whose prompt is partly done. <code>self.chunked_req</code> reads it.</td><td>A after step 1, C after step 3</td></tr>
+  <tr><td><code>prefill_launched_reqs</code></td><td>Its last prompt chunk has been sent to the GPU.</td><td>A and B after step 2</td></tr>
+  <tr><td><code>running_reqs</code></td><td>Its prompt is done and it decodes. Its row is in <code>running_batch</code>.</td><td>A and B from step 3 on</td></tr>
+</table>
+<p>The kinds of list are named in <code>srt/managers/scheduler_components/request_list.py:22</code>. The other kinds belong to features such as <a href="06a-pd-disaggregation.html#queues">separate prefill and decode servers</a>, or <a href="08-sampling-and-constrained-decoding.html#queue">grammars that are still being compiled</a>.</p>
+<figure><svg viewBox="0 0 680 300" role="img" aria-label="Life of a request: waiting, chunked, running, finished" style="width:100%;max-width:680px;height:auto" fill="currentColor">
+<defs><marker id="lc-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker></defs>
+<rect x="10" y="112" width="130" height="46" rx="23" fill="none" stroke="currentColor" stroke-width="1.6"/><text x="75.0" y="140" text-anchor="middle" font-size="15" font-weight="600">waiting</text><rect x="230" y="226" width="130" height="46" rx="23" fill="none" stroke="currentColor" stroke-width="1.6"/><text x="295.0" y="254" text-anchor="middle" font-size="15" font-weight="600">chunked</text><rect x="330" y="112" width="130" height="46" rx="23" fill="none" stroke="currentColor" stroke-width="1.6"/><text x="395.0" y="140" text-anchor="middle" font-size="15" font-weight="600">running</text><rect x="540" y="112" width="130" height="46" rx="23" fill="none" stroke="currentColor" stroke-width="1.6"/><text x="605.0" y="140" text-anchor="middle" font-size="15" font-weight="600">finished</text><path d="M140 135H328" fill="none" stroke="currentColor" stroke-width="1.5" marker-end="url(#lc-arrow)"/><text x="234" y="108" text-anchor="middle" font-size="13" font-weight="600">admit</text><text x="234" y="154" text-anchor="middle" font-size="12" opacity=".75">prompt fits the chunk</text><path d="M75 158V249H228" fill="none" stroke="currentColor" stroke-width="1.5" marker-end="url(#lc-arrow)"/><text x="85" y="205" text-anchor="start" font-size="13" font-weight="600">cut</text><text x="85" y="221" text-anchor="start" font-size="12" opacity=".75">prompt is longer than the chunk</text><path d="M360 249H395V160" fill="none" stroke="currentColor" stroke-width="1.5" marker-end="url(#lc-arrow)"/><text x="405" y="215" text-anchor="start" font-size="13" font-weight="600">done</text><text x="405" y="231" text-anchor="start" font-size="12" opacity=".75">last chunk computed</text><path d="M460 135H538" fill="none" stroke="currentColor" stroke-width="1.5" marker-end="url(#lc-arrow)"/><text x="499" y="125" text-anchor="middle" font-size="13" font-weight="600">finish</text><text x="499" y="141" text-anchor="middle" font-size="12" opacity=".75"></text><path d="M395 112V48H75V110" fill="none" stroke="currentColor" stroke-width="1.5" marker-end="url(#lc-arrow)" stroke-dasharray="5 4"/><text x="235" y="38" text-anchor="middle" font-size="13" font-weight="600">retract</text><text x="235" y="66" text-anchor="middle" font-size="12" opacity=".75">only when the pool is full</text>
+</svg><figcaption>The life of a request.</figcaption></figure>
+<ul>
+  <li><b>waiting</b>: in <code>waiting_queue</code>. It holds no table row and no slots of its own. A request that was taken back joins at the <b>end</b> of the queue. In vLLM a preempted request goes to the front.</li>
+  <li><b>chunked</b>: part of the prompt is computed. Only one request at a time can be here. A second long prompt cannot start until this one is through; its place in the chunk stays empty, or goes to a prompt that fits whole.</li>
+  <li><b>running</b>: the prompt is done. It gets one token in every decode step.</li>
+  <li><b>finished</b>: length limit, stop token or abort. Its KV may stay in the <span class="tip">prefix cache<template><h5>Prefix cache</h5><p>Keeps the KV of earlier prompts, so that a new prompt with the same start does not compute it again.</p><p class="tip-more"><a href="02-prefix-cache.html#match">More ›</a></p></template></span>.</li>
+</ul>
+
+<h2 id="one-turn">One turn: <code>get_next_batch_to_run()</code></h2>
+<p class="lead">This function runs before every forward pass. It first adds the last prefill's requests to the running batch, then tries to build a new prefill, and decodes only if there is none.</p>
+<h3 id="merge">First: the last prefill joins the running batch</h3>
+<p><b>In:</b> <code>running_batch</code> (the requests that decode) and <code>last_batch</code> (what the previous step ran). At step 3 the first is empty and the second is step 2's prefill of A and B. <b>Out of this part:</b> a running batch with A and B.</p>
+<doc-code src="python/sglang/srt/managers/scheduler.py" lines="5322-5362" hl="5337,5351-5355,5360" caption="Requests that finished their prompt become running requests at the start of the next turn.">
+  <doc-pin line="5325" tone="info" title="Only after a prefill">Step 6 follows a decode step, so nothing is merged there.</doc-pin>
+  <doc-pin line="5337" tone="info" title="Leave out the unfinished one">At step 4 this removes C: its ninth prompt token has not run yet.</doc-pin>
+  <doc-pin line="5339" tone="info" title="There may be room again">Clears the flag that stops the search for new requests.</doc-pin>
+  <doc-pin line="5352" tone="info" title="Step 3">Nothing was running, so step 2's batch simply becomes the running batch.</doc-pin>
+  <doc-pin line="5355" tone="info" title="Step 5">C joins A and B. From here on they decode together.</doc-pin>
+  <doc-pin line="5360" tone="info" title="Drop finished requests">At step 8 this removes C, whose end was seen after step 7 was launched.</doc-pin>
+</doc-code>
+<h3 id="choose">Then: prefill, or else decode</h3>
+<doc-anim id="choosewalk" bubble caption="The choice, line by line, at step 3 and at step 5. Step with › or click the code.">
+<doc-code src="python/sglang/srt/managers/scheduler.py" lines="5369-5405"></doc-code>
+  <div data-line="5371" data-step="Step 3. Is prefill on hold? Only with --prefill-decode-interval, which is off by default. So no.">
+    <div class="walk-vars"><span class="tok">running A, B</span><span class="tok">waiting C</span></div></div>
+  <div data-line="5375" data-step="So the scheduler asks for a prefill batch, although A and B are ready to decode.">
+    <div class="walk-vars"><span class="tok acc">prefill_plan: C, tokens 0–7</span></div></div>
+  <div data-line="5376" data-step="It got one: 8 tokens of C.">
+    <div class="walk-vars"><span class="tok acc">new_batch: EXTEND, 8 tokens</span></div></div>
+  <div data-line="5392-5394" data-step="A prefill batch exists, so it is this step's batch. A and B get nothing. This is the prefill-first rule.">
+    <div class="walk-vars"><span class="tok acc">ret = new_batch</span></div></div>
+  <div data-line="5375-5376" data-step="Step 5. The queue is empty and C's prompt is done, so there is nothing to prefill.">
+    <div class="walk-vars"><span class="tok">waiting: none</span><span class="tok acc">new_batch: None</span></div></div>
+  <div data-line="5397-5398" data-step="Only now does the running batch get a turn.">
+    <div class="walk-vars"><span class="tok">running A, B, C</span><span class="tok acc">decode_batch: 3 rows, 1 token each</span></div></div>
+</doc-anim>
+<p>The code calls a prefill step <code>EXTEND</code>, because it extends a prompt whose beginning may already be computed. Decode steps are <code>DECODE</code>, and mixed ones <code>MIXED</code> (<code>srt/model_executor/forward_mode.py:20</code>).</p>
+<div class="why"><ul>
+  <li><b>What does prefill first give?</b> A new request gets its first token as early as possible, and each step is of one kind, so prefill and decode can each have their own prepared <a href="../vllm-inference/03-model-execution.html#me-graphs">CUDA graphs</a>. This is our reading: the code says only "Run prefill first if possible", and we found no pull request that argues for it.</li>
+  <li><b>What does it cost?</b> Running requests see a pause between two tokens. The length of the pause is the length of all prompts that arrive in a row.</li>
+  <li><b>Where it went wrong.</b> With data-parallel attention, all GPUs must run the same kind of step. One GPU with many chunks could then keep the others from decoding. <a href="https://github.com/sgl-project/sglang/pull/35017">PR #35017</a> (August 2026) added <code>--prefill-decode-interval</code>: run this many decode steps after each prefill.</li>
+</ul></div>
+
+<h2 id="build-prefill">Building a prefill: <code>get_new_batch_prefill()</code></h2>
+<p class="lead">The prefill batch is filled from two places: first the request whose prompt is half done, then the waiting queue. Three budgets say when to stop.</p>
+<doc-calls title="The calls inside one prefill turn" caption="Tap a row to see its code. At step 2 the resumed request is A; the scan then admits B.">
+<script type="text/plain">
+  Scheduler.get_new_batch_prefill()                  @ python/sglang/srt/managers/scheduler.py:5535 -- calls the next one
+    Scheduler._get_new_batch_prefill_raw()           @ python/sglang/srt/managers/scheduler.py:5615
+      Scheduler._prepare_prefill_admission()         @ python/sglang/srt/managers/scheduler.py:5720 -- anything to do? any free row?
+      Scheduler._create_prefill_adder()              @ python/sglang/srt/managers/scheduler.py:5781 -- the budgets
+      PrefillAdder.add_chunked_req()                 @ python/sglang/srt/managers/scheduler_components/prefill_admission.py:692 -- step 2: A's last 4
+      Scheduler._scan_waiting_queue()                @ python/sglang/srt/managers/scheduler.py:5848
+        PrefillAdder.add_one_req()                   @ python/sglang/srt/managers/scheduler_components/prefill_admission.py:974 -- step 2: B's 3
+      Scheduler._finish_prefill_batch()              @ python/sglang/srt/managers/scheduler.py:6056 -- move requests between lists
+        Scheduler._build_prefill_batch()             @ python/sglang/srt/managers/scheduler.py:6118 -- takes slots
+        Scheduler._mix_prefill_with_running()        @ python/sglang/srt/managers/scheduler.py:6169 -- only with mixed chunks
+</script>
+</doc-calls>
+<doc-code src="python/sglang/srt/managers/scheduler.py" lines="5672-5718" hl="5677,5690,5706" caption="The core of the function: resume the half-done prompt, then scan the queue.">
+  <doc-pin line="5672" tone="info" title="The budgets for this step">Step 2: 8 prompt tokens, 29,000 slots minus what is promised.</doc-pin>
+  <doc-pin line="5677" tone="info" title="Step 2: A">8 of A's 12 prompt tokens are done.</doc-pin>
+  <doc-pin line="5690" tone="info" title="A's next chunk">min(4 left, 8 allowed) = 4 tokens. Nothing of A remains, so this returns None.</doc-pin>
+  <doc-pin line="5696" tone="info" title="A leaves the chunked list">Another long prompt may now take its place.</doc-pin>
+  <doc-pin line="5706" tone="info" title="Fill up from the queue">4 of the 8 places are left, and B needs 3.</doc-pin>
+</doc-code>
+<h3 id="scan">The scan stops at the first request that does not fit</h3>
+<doc-code src="python/sglang/srt/managers/scheduler.py" lines="5880-5886" caption="Before each candidate: is there any budget left?">
+  <doc-pin line="5880" tone="info" title="In queue order">Default policy: the order of arrival.</doc-pin>
+  <doc-pin line="5885" tone="info" title="Step 1">A used all 8 places, so the loop ends before B is tried.</doc-pin>
+</doc-code>
+<doc-code src="python/sglang/srt/managers/scheduler.py" lines="5942-5964" caption="After each candidate: go on, or stop here?">
+  <doc-pin line="5942" tone="info" title="Try to admit">Checks the budgets, cuts a chunk if needed, and charges the budgets.</doc-pin>
+  <doc-pin line="5955" tone="warn" title="Memory is the problem">Also marks the batch as full, so later turns do not scan until a request leaves.</doc-pin>
+  <doc-pin line="5964" tone="warn" title="No skipping ahead">If the first request does not fit, a smaller one behind it is not tried.</doc-pin>
+</doc-code>
+<h3 id="budgets">The three budgets</h3>
+<table class="nw">
+  <tr><th>Budget</th><th>Starts at</th><th>Step 1</th><th>Step 2</th><th>What it protects</th></tr>
+  <tr><td><code>rem_chunk_tokens</code></td><td><code>--chunked-prefill-size</code> (8 here)</td><td>A −8 → 0</td><td>A −4, B −3 → 1</td><td>The length of one step. It covers the whole batch, not each request.</td></tr>
+  <tr><td><code>rem_input_tokens</code></td><td><code>--max-prefill-tokens</code> (16,384)</td><td>→ 16,376</td><td>→ 16,377</td><td>The same thing when chunking is off. It is always at least one chunk (<code>srt/arg_groups/memory_hook.py:36</code>), so with chunking on the first budget ends first.</td></tr>
+  <tr><td><code>rem_total_tokens</code></td><td>free slots + slots that could be <span class="tip">evicted<template><h5>Eviction</h5><p>Freeing the slots of cached KV that no running request uses.</p><p class="tip-more"><a href="02-prefix-cache.html#evict">More ›</a></p></template></span> − promises to running requests</td><td>29,008 → 28,999</td><td>29,000 → 28,990 → 28,978</td><td>The KV memory (<a href="#admission">§6</a>).</td></tr>
+</table>
+<p>There is a fourth limit: a request needs a free row in the <span class="tip">slot table<template><h5>Slot table</h5><p>One row per request, one slot number per position. The code calls it <code>req_to_token</code>.</p><p class="tip-more"><a href="03-model-execution.html#slots">More ›</a></p></template></span>, at most <code>--max-running-requests</code> of them.</p>
+<h3 id="cut">The cut: 12 tokens become 8 + 4</h3>
+<doc-code src="python/sglang/srt/managers/scheduler_components/prefill_admission.py" lines="1290-1306" caption="Inside add_one_req(): a prompt longer than the chunk budget is cut.">
+  <doc-pin line="1290" tone="info" title="Step 1: 12 > 8">B at step 2 does not come here: 3 fits in 4.</doc-pin>
+  <doc-pin line="1291" tone="info" title="One at a time">If another prompt is half done, this one must wait.</doc-pin>
+  <doc-pin line="1296" tone="info" title="8 tokens">All of the budget, unless the cache wants page-aligned cuts.</doc-pin>
+  <doc-pin line="1305" tone="info" title="No output counted yet">A first chunk is charged for its own tokens only.</doc-pin>
+</doc-code>
+<div class="why"><ul>
+  <li><b>Why chunks at all?</b> A step that computes a 30,000-token prompt at once needs a lot of memory and stops everything else. Chunks bound both. The flag came in <a href="https://github.com/sgl-project/sglang/pull/800">PR #800</a> (July 2024) and became the default in <a href="https://github.com/sgl-project/sglang/pull/1040">PR #1040</a> (August 2024).</li>
+  <li><b>But chunks do not let decodes in between.</b> After step 1 the next step resumes A again. With the defaults, all chunks of a prompt run back to back. Chunks alone do not shorten the pause of the running requests; mixed chunks do.</li>
+</ul></div>
+<details class="quiz"><summary>On an idle server, E (20 prompt tokens) and F (4) arrive together, E first. Chunk size 8. Which steps run?</summary><p>E 8, E 8, then E 4 + F 4: the last chunk leaves 4 places, and F fits exactly. Then both decode. (Worked out from the rules above, not run.)</p></details>
+
+<h2 id="admission">Admission by estimate</h2>
+<p class="lead">A new request is charged for its whole possible output. The running ones are charged only a share of theirs, because most requests stop before their limit. The share is called the <b>new-token ratio</b>.</p>
+<p>The question at admission: if this request comes in, will the pool last? Nobody knows how long each answer will be. Two simple answers are both bad. Reserving <code>max_new_tokens</code> for all leaves most of the pool empty when answers are short. Reserving nothing fills the pool until requests must be thrown out. </p>
+<p>SGLang takes a number in between and adjusts it while it runs.</p>
+<doc-code src="python/sglang/srt/managers/scheduler_components/prefill_admission.py" lines="346-356" caption="What one running request is expected to need.">
+  <doc-pin line="348" tone="info" title="ignore_eos">Such a request always runs to its limit, so nothing is taken off.</doc-pin>
+  <doc-pin line="352" tone="info" title="What is still allowed">For A at step 3 of the small-pool run: 40 − 0 = 40.</doc-pin>
+  <doc-pin line="353" tone="info" title="At most 4,096">A request that asks for 100,000 tokens is counted as 4,096.</doc-pin>
+  <doc-pin line="355" tone="info" title="Times the ratio">40 × 0.7 = 28, or 40 × 0.21 = 8.4.</doc-pin>
+</doc-code>
+<doc-code src="python/sglang/srt/managers/scheduler_components/prefill_admission.py" lines="1186-1192" caption="What the new request is charged: the uncached prompt, the full output limit, and one page.">
+  <doc-pin line="1188" tone="info" title="Cached tokens are free">D at step 8: 10 − 8 = 2.</doc-pin>
+  <doc-pin line="1189" tone="info" title="No ratio here">The new request's own output counts in full.</doc-pin>
+  <doc-pin line="1190" tone="info" title="One page more">With paging, the last page of a request may be partly empty. The page is 1 token here.</doc-pin>
+</doc-code>
+<div class="example" id="admission-example" data-label="Worked example · step 3 with a pool of only 100 slots">
+  <p>To see the estimate at work we ran A, B and C again with a pool of 100 slots (<code>--max-total-tokens 100</code>) and <code>max_new_tokens = 40</code> each. At step 3, A and B hold 12 + 3 = 15 slots and 85 are free. C needs 9 prompt + 40 output + 1 page = <b>50</b>.</p>
+  <table>
+    <tr><th><code>--schedule-conservativeness</code></th><th>ratio at start</th><th>promised to A and B</th><th>left for C</th><th>C at step 3</th><th>what followed in the run</th></tr>
+    <tr><td>1.0 (default)</td><td>0.7</td><td>(40 + 40) × 0.7 = 56</td><td>85 − 56 = 29</td><td>29 &lt; 50: refused</td><td>C waits until A and B are done. It starts at step 42 and ends at step 82. Nothing is taken back.</td></tr>
+    <tr><td>0.3</td><td>0.21</td><td>(40 + 40) × 0.21 = 16.8</td><td>85 − 16.8 = 68.2</td><td>68.2 &gt; 50: admitted</td><td>All three run together until the pool is full before step 30. A is taken back, computed again, and ends at step 62.</td></tr>
+  </table>
+  <p>If all three run to their limit they need about 140 slots, and the pool has 100. The careful setting left slots empty. The bold one computed A's 37 tokens twice, and still needed fewer steps, because more requests shared each step. That is one tiny case, not a rule.</p>
+</div>
+<h3 id="ratio">The ratio moves</h3>
+<doc-code src="python/sglang/srt/managers/scheduler_components/new_token_ratio_tracker.py" lines="20-49" hl="22-26,35,45-48" caption="Start high, come down slowly, jump up after a retraction.">
+  <doc-pin line="23" tone="info" title="0.7">Times the conservativeness flag, and never above 1.</doc-pin>
+  <doc-pin line="28" tone="info" title="0.14">The lowest value is 0.7 × 0.14 = 0.098.</doc-pin>
+  <doc-pin line="31" tone="info" title="600 decode steps">(0.7 − 0.098) / 600 = 0.001 per decode step.</doc-pin>
+  <doc-pin line="35" tone="info" title="After each calm decode step">In the traced run: 0.7, 0.699, 0.698, ...</doc-pin>
+  <doc-pin line="46" tone="info" title="After a retraction">Tokens made so far plus 20 per request, over all limits: (50 + 40) / 81, so 1.0.</doc-pin>
+</doc-code>
+<div class="why"><ul>
+  <li><b>Why does it come down?</b> Each decode step without trouble is a sign that the estimate was high enough, so the next one may be bolder. When the server is idle, the ratio goes back to its start value. <a href="https://github.com/sgl-project/sglang/pull/708">PR #708</a> (July 2024) introduced this and gives the reason in few words: "Retract decode is bad".</li>
+  <li><b>Tuning.</b> SGLang's <a href="https://docs.sglang.io/docs/advanced_features/hyperparameter_tuning">tuning guide</a> suggests about 0.3 when the pool is under 90% used while requests queue, and about 1.3 when retractions are frequent. One retraction a minute is fine.</li>
+</ul></div>
+
+<h2 id="decode-turn">A decode step: <code>update_running_batch()</code></h2>
+<p class="lead">When there is no prompt to compute, each running request gets one token, and so needs one slot. This function checks that the slots exist.</p>
+<doc-anim id="decwalk" bubble caption="Step 7, then the small-pool run before step 30.">
+<doc-code src="python/sglang/srt/managers/scheduler.py" lines="6387-6414"></doc-code>
+  <div data-line="6392" data-step="Step 7. Which requests get their last token from the step that still runs? C has 2 outputs, 1 in flight, and a limit of 3.">
+    <div class="walk-vars"><span class="tok">batch A, B, C</span><span class="tok acc">finishing_reqs: C</span></div></div>
+  <div data-line="6393" data-step="C is left out. Another step for C would compute a token that nobody asked for.">
+    <div class="walk-vars"><span class="tok acc">batch A, B</span></div></div>
+  <div data-line="6401" data-step="Two requests need two slots. 28,978 are free.">
+    <div class="walk-vars"><span class="tok">needed 2</span><span class="tok acc">kv_full: False</span></div></div>
+  <div data-line="6414" data-step="Take the slots, lower the ratio a little, and return the batch.">
+    <div class="walk-vars"><span class="tok acc">slots 31, 32</span></div></div>
+  <div data-line="6401" data-step="Small pool, before step 30: three requests need three slots, one is free, and the cache has nothing to evict.">
+    <div class="walk-vars"><span class="tok">needed 3</span><span class="tok">free 1</span><span class="tok acc">kv_full: True</span></div></div>
+  <div data-line="6402-6406" data-step="If a request were about to finish, the scheduler would skip decoding once and use its slots. None is.">
+    <div class="walk-vars"><span class="tok">finishing_reqs: none</span></div></div>
+  <div data-line="6410-6412" data-step="So it reports pressure. The caller answers with a retraction.">
+    <div class="walk-vars"><span class="tok acc">DecodePressure</span></div></div>
+</doc-anim>
+<p>The slot check does more than count. <code>check_decode_mem()</code> first evicts cached prefixes that no running request uses, and only then says no (<code>srt/mem_cache/capacity.py:191</code>). So cached text is given up before running work.</p>
+<p>The rule at line 6392 is young. Until <a href="https://github.com/sgl-project/sglang/pull/42720">PR #42720</a> (October 2026) every request that ended by length paid for one extra decode. A request that ends at a <b>stop token</b> still does: the scheduler cannot know that before it sees the token.</p>
+
+<h2 id="retraction">Retraction: when the pool is full</h2>
+<p class="lead">SGLang takes back a running request: its slots are freed, its output so far is kept as text, and it joins the end of the waiting queue. Later its prompt and its output are computed again.</p>
+<div class="example" id="retraction-example" data-label="Worked example · the small pool, steps 29 to 62">
+  <table>
+    <tr><th>moment</th><th>what happens</th><th>free slots</th></tr>
+    <tr><td>step 29</td><td>A, B and C decode. When the result of step 28 has been handled, each has 25 output tokens.</td><td>4 → 1</td></tr>
+    <tr><td>before step 30</td><td>3 slots needed, 1 free, 0 to evict. <b>A is taken back</b>: 12 prompt + 25 output tokens = 37 slots freed.</td><td>38</td></tr>
+    <tr><td>step 30</td><td>B and C decode. A's token from step 29 arrives and is dropped.</td><td>36</td></tr>
+    <tr><td>steps 31–43</td><td>Before step 31 A is tried and refused: it needs 37 + 15 + 1 = 53, and 8 are left after the promises to B and C. The batch is then marked full, so A is not tried again until a request leaves.</td><td>34 → 10</td></tr>
+    <tr><td>steps 44–48</td><td>B and C are finished. A's 37 tokens are computed again: 8, 8, 8, 8, 5. None is found in the cache.</td><td></td></tr>
+    <tr><td>steps 49–62</td><td>A decodes its remaining tokens and ends with 40.</td><td>1 at the end</td></tr>
+  </table>
+  <p>The log line of the run: <code>KV cache pool is full. Retract requests. #retracted_reqs: 1, #new_tokens_gained: 37, #new_token_ratio: 0.2025 -> 1.0000</code></p>
+</div>
+<h3 id="victim">Who is taken back?</h3>
+<doc-code src="python/sglang/srt/managers/schedule_batch.py" lines="275-276" caption="The key by which requests are kept. The highest key is kept longest; the lowest goes first."></doc-code>
+<p>The request with the <b>fewest output tokens</b> goes first, because the least work is lost. On a tie, the <b>longest prompt</b> goes first, because it frees the most slots. Here all three have 25 outputs; the prompts are 12, 3 and 9 long, so A goes. With <code>--retraction-policy priority</code> (<a href="https://github.com/sgl-project/sglang/pull/30573">PR #30573</a>, July 2026) low priority goes first.</p>
+<doc-code src="python/sglang/srt/managers/schedule_batch.py" lines="309-330" caption="retract_decode(): take back one at a time until the next decode step fits.">
+  <doc-pin line="315" tone="info" title="At least one">Then test again. After A, 38 slots are free for 2 requests.</doc-pin>
+  <doc-pin line="316" tone="info" title="Never the last one">If one request alone does not fit, it is ended with an error further down.</doc-pin>
+  <doc-pin line="321" tone="info" title="The end of the list">The lowest key: (25 outputs, −12) is A.</doc-pin>
+  <doc-pin line="326" tone="info" title="Room for later">Also evicts cached prefixes: up to 20 slots for each request that stays.</doc-pin>
+</doc-code>
+<h3 id="what-is-lost">What is lost, and what is kept</h3>
+<doc-code src="python/sglang/srt/managers/scheduler_components/request_retirer.py" lines="212-220" caption="The slots are released without storing them in the prefix cache.">
+  <doc-pin line="215" tone="warn" title="An open TODO">The authors note that the KV could go into the tree.</doc-pin>
+  <doc-pin line="217" tone="warn" title="checkpoint=False">The KV of the output is dropped, not cached.</doc-pin>
+  <doc-pin line="219" tone="info" title="20 × 2 = 40 slots">Asked for. The cache held only A's 12 prompt slots.</doc-pin>
+</doc-code>
+<ul>
+  <li><b>Kept:</b> the output token ids. When A comes back, its "prompt" is the 12 prompt tokens plus the 25 outputs (<a href="https://github.com/sgl-project/sglang/pull/440">PR #440</a>, May 2024). The user sees a pause, not a new answer.</li>
+  <li><b>Kept for a while:</b> the KV of the prompt. It was put in the prefix cache when the prompt was done. But the eviction right after the release may take it, and in our run it did: A came back with 0 cached tokens.</li>
+  <li><b>Lost:</b> the KV of the output, and the one token that was in flight.</li>
+</ul>
+
+<h2 id="mixed">Mixed chunks: <code>--enable-mixed-chunk</code></h2>
+<p class="lead">With this flag the running requests ride along in the prefill step. A and B no longer wait, and steps 1 to 5 become the same as vLLM's.</p>
+<div id="grid-mixed">
+<!-- gen:GRID_MX -->
+<table class="grid"><tr><th>SGLang mixed, step</th><th>1</th><th>2</th><th>3</th><th>4</th><th>5</th><th>6</th><th>7</th><th>8</th><th>9</th><th>10</th><th>11</th><th>12</th></tr><tr><td>A</td><td class="g-p">8</td><td class="g-p">4</td><td class="g-d">1</td><td class="g-d">1</td><td class="g-d">1</td><td class="g-d">1</td><td></td><td></td><td></td><td></td><td></td><td></td></tr><tr><td>B</td><td class="g-w">waits</td><td class="g-p">3</td><td class="g-d">1</td><td class="g-d">1</td><td class="g-d">1</td><td class="g-d">1</td><td class="g-d">1</td><td class="g-d">1</td><td class="g-d">1</td><td></td><td></td><td></td></tr><tr><td>C</td><td></td><td></td><td class="g-p">6</td><td class="g-p">3</td><td class="g-d">1</td><td class="g-d">1</td><td></td><td></td><td></td><td></td><td></td><td></td></tr><tr><td>D</td><td></td><td></td><td></td><td></td><td></td><td></td><td></td><td class="g-p">2</td><td class="g-d">1</td><td class="g-d">1</td><td></td><td></td></tr></table>
+<!-- /gen:GRID_MX -->
+</div>
+<p>The same four requests, traced again with the flag: 10 steps in place of 12, and no "waits" for A or B after step 1. At step 3 the two decodes take 2 of the 8 places, so C gets 6.</p>
+<doc-code src="python/sglang/srt/managers/scheduler.py" lines="6172-6193" caption="After the prefill batch is built, the running batch is appended to it.">
+  <doc-pin line="6173" tone="info" title="The flag">Without it, everything here is skipped.</doc-pin>
+  <doc-pin line="6183" tone="info" title="Same rule as in a decode step">Requests whose last token is in flight stay out.</doc-pin>
+  <doc-pin line="6190" tone="warn" title="No retraction here">If the slots are short, the decodes sit this step out.</doc-pin>
+  <doc-pin line="6192" tone="info" title="One batch">Step 3: rows C (6 tokens), A (1), B (1). Forward mode MIXED.</doc-pin>
+</doc-code>
+<p><a href="https://github.com/sgl-project/sglang/pull/1013">PR #1013</a> (August 2024) added it "to reduce the first token latency". It is still off by default.</p>
+<doc-note tone="warn">B's text changed. Without the flag B answers " I'm a new user. I'm", with it " I'm a bit confused about the process", both at temperature 0. Another batch shape can mean another order of additions, so slightly different rounding, and then two nearly equal candidates can swap places. We did not look at the scores in this run; SGLang's <a href="https://docs.sglang.io/docs/advanced_features/deterministic_inference">page on deterministic inference</a> explains the effect and the flag against it.</doc-note>
+
+<h2 id="policies">The order of the waiting queue</h2>
+<p class="lead">The default is first come, first served. Longest-prefix-first, the order SGLang became known for, is now a choice.</p>
+<table>
+  <tr><th><code>--schedule-policy</code></th><th>Who goes first</th></tr>
+  <tr><td><code>fcfs</code> (default)</td><td>The earliest arrival.</td></tr>
+  <tr><td><code>lpm</code></td><td>The request with the most prompt tokens in the cache. With more than 128 requests waiting, it falls back to <code>fcfs</code> (<code>srt/managers/schedule_policies/planner.py:387</code>).</td></tr>
+  <tr><td><code>dfs-weight</code></td><td>Branches of the cache tree that many waiting requests share.</td></tr>
+  <tr><td><code>shortest-prefill-first</code></td><td>The fewest uncached prompt tokens. An aging factor can bound the wait.</td></tr>
+  <tr><td><code>lof</code>, <code>hrrn</code>, <code>uniboost</code>, <code>routing-key</code>, <code>random</code></td><td>Longest output first; waiting time relative to size; a boost that decays with time; requests like those already running; no order.</td></tr>
+</table>
+<p>The list is at <code>srt/arg_groups/fields/schedule.py:117</code>, and the class for each at <code>srt/managers/schedule_policies/planner.py:151</code>. The default changed from <code>lpm</code> to <code>fcfs</code> in <a href="https://github.com/sgl-project/sglang/pull/3988">PR #3988</a> (March 2025), a pull request about other things that gives no reason. What <code>lpm</code> does, and why it can help, is worked out in <a href="../attention-tutorial/11-radixattention-explained.html#ra-sched">RadixAttention explained</a>. With <code>fcfs</code> a cached prefix still saves work; it does not change the order.</p>
+
+<h2 id="sglang-vs-vllm">SGLang vs vLLM</h2>
+<p class="lead">Both schedulers batch at every step, cut long prompts, and take requests back when memory is full. They differ in who goes first, and in how careful they are at the door.</p>
+<h3 id="vs-example">The same example, side by side</h3>
+<div id="grid-both">
+<!-- gen:GRID_SG -->
+<table class="grid"><tr><th>SGLang, step</th><th>1</th><th>2</th><th>3</th><th>4</th><th>5</th><th>6</th><th>7</th><th>8</th><th>9</th><th>10</th><th>11</th><th>12</th></tr><tr><td>A</td><td class="g-p">8</td><td class="g-p">4</td><td class="g-w">waits</td><td class="g-w">waits</td><td class="g-d">1</td><td class="g-d">1</td><td class="g-d">1</td><td class="g-w">waits</td><td class="g-d">1</td><td></td><td></td><td></td></tr><tr><td>B</td><td class="g-w">waits</td><td class="g-p">3</td><td class="g-w">waits</td><td class="g-w">waits</td><td class="g-d">1</td><td class="g-d">1</td><td class="g-d">1</td><td class="g-w">waits</td><td class="g-d">1</td><td class="g-d">1</td><td class="g-d">1</td><td class="g-d">1</td></tr><tr><td>C</td><td></td><td></td><td class="g-p">8</td><td class="g-p">1</td><td class="g-d">1</td><td class="g-d">1</td><td></td><td></td><td></td><td></td><td></td><td></td></tr><tr><td>D</td><td></td><td></td><td></td><td></td><td></td><td></td><td></td><td class="g-p">2</td><td class="g-d">1</td><td class="g-d">1</td><td></td><td></td></tr></table>
+<!-- /gen:GRID_SG -->
+<!-- gen:GRID_VL -->
+<table class="grid"><tr><th>vLLM, step</th><th>1</th><th>2</th><th>3</th><th>4</th><th>5</th><th>6</th><th>7</th><th>8</th><th>9</th></tr><tr><td>A</td><td class="g-p">8</td><td class="g-p">4</td><td class="g-d">1</td><td class="g-d">1</td><td class="g-d">1</td><td class="g-d">1</td><td></td><td></td><td></td></tr><tr><td>B</td><td class="g-w">waits</td><td class="g-p">3</td><td class="g-d">1</td><td class="g-d">1</td><td class="g-d">1</td><td class="g-d">1</td><td class="g-d">1</td><td class="g-d">1</td><td class="g-d">1</td></tr><tr><td>C</td><td></td><td></td><td class="g-p">6</td><td class="g-p">3</td><td class="g-d">1</td><td class="g-d">1</td><td></td><td></td><td></td></tr></table>
+<!-- /gen:GRID_VL -->
+</div>
+<p class="key"><span class="g-p">prompt tokens</span><span class="g-d">one decode token</span><span class="g-w">waits</span></p>
+<p>The SGLang table is our trace. The vLLM table is <a href="../vllm-inference/01-continuous-batching.html#cbx">deep dive 1's run</a>, which has no request D. Compare steps 3 and 4: SGLang stops A and B, vLLM serves them first and gives C the 6 places left. C's first token comes out of step 4 in both.</p>
+<h3 id="vs-same">What is the same</h3>
+<ul>
+  <li>A new choice of requests at every step, chunked prefill on by default, first come first served by default.</li>
+  <li>The next step is planned while the current one runs, and a request that will end by length is not run once too often: <code>_reqs_finishing_inflight()</code> here (<code>srt/managers/scheduler.py:6366</code>), <code>_needs_no_more_steps()</code> there (<code>vllm/v1/core/sched/scheduler.py:3851</code>).</li>
+  <li>When memory runs out, a request is computed again later. Neither engine copies it to the CPU by default.</li>
+</ul>
+<h3 id="vs-differs">What differs, and why</h3>
+<table>
+  <tr><th></th><th>SGLang</th><th>vLLM</th><th>What it means</th></tr>
+  <tr><td>Who goes first</td><td>Prompts. Decodes run when there is no prompt to compute.</td><td>Running requests. Prompts get the rest of the token budget (<code>vllm/v1/core/sched/scheduler.py:878</code>).</td><td>vLLM's <a href="https://docs.vllm.ai/en/stable/configuration/optimization/">tuning guide</a> gives the reason for its order: shorter gaps between tokens, and heavy and light work in one batch.</td></tr>
+  <tr><td>Kinds of step</td><td>Prefill or decode. Both together only with <code>--enable-mixed-chunk</code>.</td><td>One kind. "There's no 'decoding phase' nor 'prefill phase'" (<code>vllm/v1/core/sched/scheduler.py:808</code>).</td><td>vLLM has one rule for all cases. SGLang has simpler batches.</td></tr>
+  <tr><td>Chunk size</td><td>A flag for prompts alone.</td><td>What is left of one budget for all tokens: <code>min(gap, budget)</code> (<code>vllm/v1/core/sched/scheduler.py:917</code>).</td><td>With 100 running requests and a size of 8,192: a full 8,192-token chunk in SGLang, 8,092 in vLLM.</td></tr>
+  <tr><td>Half-done prompts</td><td>One at a time.</td><td>Any number; each is an ordinary running request. In practice the budget keeps it low.</td><td>In SGLang a second long prompt waits for the first one to end.</td></tr>
+  <tr><td>At the door</td><td>Prompt + full output limit must fit beside an estimate for the running requests.</td><td>The whole prompt must fit (<code>--scheduler-reserve-full-isl</code>). Future output is not counted.</td><td>SGLang queues requests that vLLM would start. vLLM relies more on taking them back.</td></tr>
+  <tr><td>Who is taken back</td><td>Fewest outputs, then longest prompt.</td><td>The newest running request (<code>vllm/v1/core/sched/scheduler.py:1021</code>).</td><td>In our small-pool case SGLang takes A. vLLM's rule would take C.</td></tr>
+  <tr><td>Where it goes</td><td>To the end of the queue (<code>srt/managers/scheduler.py:4857</code>).</td><td>To the front (<code>vllm/v1/core/sched/scheduler.py:2143</code>).</td><td>In SGLang, later arrivals may overtake it.</td></tr>
+  <tr><td>Its KV</td><td>The output's KV is dropped. The prompt's KV may still be cached.</td><td>Full blocks keep their hash until they are reused, output included.</td><td>vLLM can sometimes <a href="../vllm-inference/01-continuous-batching.html#preemption-when-the-blocks-run-out">recompute less</a>.</td></tr>
+</table>
+<h3 id="vs-flags">Flags and defaults</h3>
+<table>
+  <tr><th>Purpose</th><th>SGLang</th><th>vLLM</th></tr>
+  <tr><td>Tokens per step</td><td><code>--chunked-prefill-size</code>: by GPU memory 2,048 (under 20 GB), 4,096 (under 60), 8,192 (under 160: H100, H200), 16,384 above. <code>srt/arg_groups/memory_hook.py:135</code></td><td><code>--max-num-batched-tokens</code>: for <code>vllm serve</code> 8,192 on an H100 or H200, 16,384 from 160 GB, 2,048 on smaller GPUs. <code>vllm/engine/arg_utils.py:3164</code></td></tr>
+  <tr><td>Running requests</td><td><code>--max-running-requests</code>: worked out from the pool, 2,048 to 4,096 before further limits. <code>srt/mem_cache/kv_cache_configurator.py:4113</code></td><td><code>--max-num-seqs</code>: 1,024 on an H100, 256 on smaller GPUs. <code>vllm/engine/arg_utils.py:3184</code></td></tr>
+  <tr><td>Prefill and decode in one step</td><td><code>--enable-mixed-chunk</code>: off</td><td>always (<code>--enable-chunked-prefill</code>: on)</td></tr>
+  <tr><td>Protect decodes from prompts</td><td><code>--prefill-decode-interval</code>: off for most models</td><td><code>--prefill-schedule-interval</code>: 1, meaning prompts are allowed in every step. <code>vllm/config/scheduler.py:251</code></td></tr>
+  <tr><td>Care at the door</td><td><code>--schedule-conservativeness</code>: 1.0</td><td><code>--scheduler-reserve-full-isl</code>: on; <code>--watermark</code>: 0</td></tr>
+  <tr><td>Order</td><td><code>--schedule-policy</code>: <code>fcfs</code>, and 8 others</td><td><code>--scheduling-policy</code>: <code>fcfs</code>, or <code>priority</code>; <code>--cache-aware-admission-window</code>: 0 (off)</td></tr>
+  <tr><td>Plan ahead</td><td><a href="09-overlap-scheduler.html">on</a>; <code>--disable-overlap-schedule</code> turns it off</td><td>on where supported; <code>--async-scheduling</code></td></tr>
+</table>
+<h3 id="vs-when">When it matters</h3>
+<ul>
+  <li><b>Long prompts arrive while others are reading their answers.</b> A 32,768-token prompt on an H100 is 4 chunks of 8,192. With SGLang's defaults all running requests get no token for those 4 steps. In vLLM they get one in each step, though each step is as long as a big chunk. (Worked out from the rules, not measured.) If your users notice pauses, try <code>--enable-mixed-chunk</code> or a smaller chunk.</li>
+  <li><b>Large <code>max_new_tokens</code>, short answers.</b> SGLang may queue requests although memory is free. Lower the conservativeness, or send realistic limits. vLLM does not look at the limit when it admits.</li>
+  <li><b>Batch jobs.</b> Nobody watches the gaps between tokens, so prefill first costs little.</li>
+  <li><b>Comparing the two engines.</b> Set the same chunk size, the same mixing and the same number of running requests, or you compare defaults.</li>
+</ul>
+
+<h2 id="pitfalls">Easy to get wrong</h2>
+<p class="lead">Six points where older articles, or common sense, lead astray.</p>
+<ul>
+  <li><b>"SGLang serves the longest cached prefix first."</b> Not by default since March 2025.</li>
+  <li><b>"Chunked prefill keeps decodes going."</b> In vLLM, yes. In SGLang only together with mixed chunks.</li>
+  <li><b>The chunk size is per step, not per request.</b> Step 2 holds 4 tokens of A and 3 of B.</li>
+  <li><b>With <code>--enable-dp-attention</code> the conservativeness is multiplied by 0.3</b> at start-up (<code>srt/arg_groups/parallel_hook.py:497</code>). The value in the start-up log is the one that counts.</li>
+  <li><b>A full pool is not a problem in itself.</b> Finished requests stay cached until their slots are needed. After step 12 our run held 41 slots of finished work, all free to evict.</li>
+  <li><b>A retraction is not an error.</b> The answer continues. An error comes only when the last remaining request does not fit alone.</li>
+</ul>
+
+<h2 id="glossary">Glossary</h2>
+<p class="lead">The words of this page, in the sense used here.</p>
+<dl class="glossary">
+  <dt>chunk</dt><dd>A piece of a prompt computed in one step, at most <code>--chunked-prefill-size</code> tokens.</dd>
+  <dt>decode</dt><dd>A step, or the part of one, that computes one new token per request.</dd>
+  <dt>evict</dt><dd>To give up cached slots that no running request uses.</dd>
+  <dt>in flight</dt><dd>Sent to the GPU, result not yet seen by the scheduler.</dd>
+  <dt>mixed chunk</dt><dd>A step that holds prompt tokens and decodes.</dd>
+  <dt>new-token ratio</dt><dd>The share of its remaining output limit that a running request is expected to use: 0.7 at the start, falling to 0.098.</dd>
+  <dt>prefill</dt><dd>Computing prompt tokens. The code calls such a batch <code>EXTEND</code>.</dd>
+  <dt>retraction</dt><dd>Taking back a running request because the pool is full. vLLM says preemption.</dd>
+  <dt>row</dt><dd>A request's line in the slot table; it lists the slot of each of its tokens.</dd>
+  <dt>slot</dt><dd>The place for one token's key and value in every layer.</dd>
+</dl>
+
+<h2 id="read-path">Read the code</h2>
+<p class="lead">Start with the loop, then follow one prefill turn and one decode turn.</p>
+<ol class="read-path">
+  <li><code>srt/managers/scheduler.py:2623</code>: <code>event_loop_overlap()</code>. Plan, launch, then handle the result of the step before.</li>
+  <li><code>srt/managers/scheduler.py:5280</code>: <code>get_next_batch_to_run()</code>. Merge, prefill, else decode.</li>
+  <li><code>srt/managers/scheduler.py:5615</code>: <code>_get_new_batch_prefill_raw()</code>, and the scan at <code>srt/managers/scheduler.py:5848</code>.</li>
+  <li><code>srt/managers/scheduler_components/prefill_admission.py:974</code>: <code>add_one_req()</code>. Much of it is about loading KV from the CPU; skip that on a first read.</li>
+  <li><code>srt/managers/scheduler.py:6387</code>: <code>_try_update_running_batch()</code>.</li>
+  <li><code>srt/managers/schedule_batch.py:305</code>: <code>retract_decode()</code>.</li>
+  <li>In vLLM: <code>vllm/v1/core/sched/scheduler.py:805</code>, <code>schedule()</code>, explained in <a href="../vllm-inference/01-continuous-batching.html#schedule-step-by-step">deep dive 1</a>.</li>
+</ol>
+
+<h2 id="references">References</h2>
+<p class="lead">The code at the two commits above wins where a text disagrees.</p>
+<ul>
+  <li>SGLang documentation, <a href="https://docs.sglang.io/docs/advanced_features/hyperparameter_tuning">hyperparameter tuning</a>: the conservativeness flag, the ratio, the retraction log line.</li>
+  <li>SGLang team, <a href="https://lmsys.org/blog/2024-12-04-sglang-v0-4/">SGLang v0.4</a> (LMSYS blog, December 2024): planning the next step while the GPU runs.</li>
+  <li>Zheng et al., <a href="https://arxiv.org/abs/2312.07104">SGLang: Efficient Execution of Structured Language Model Programs</a>: longest-prefix-first scheduling, the older default.</li>
+  <li>vLLM documentation, <a href="https://docs.vllm.ai/en/stable/configuration/optimization/">optimization and tuning</a>: chunked prefill, and why decodes go first.</li>
+  <li>Agrawal et al., <a href="https://arxiv.org/abs/2403.02310">Sarathi-Serve</a>: chunked prefill mixed with decodes, the idea behind vLLM's rule and SGLang's mixed chunks.</li>
+  <li>Pull requests in <code>sgl-project/sglang</code>: <a href="https://github.com/sgl-project/sglang/pull/440">#440</a>, <a href="https://github.com/sgl-project/sglang/pull/708">#708</a>, <a href="https://github.com/sgl-project/sglang/pull/800">#800</a>, <a href="https://github.com/sgl-project/sglang/pull/1013">#1013</a>, <a href="https://github.com/sgl-project/sglang/pull/1040">#1040</a>, <a href="https://github.com/sgl-project/sglang/pull/3988">#3988</a>, <a href="https://github.com/sgl-project/sglang/pull/30573">#30573</a>, <a href="https://github.com/sgl-project/sglang/pull/35017">#35017</a>, <a href="https://github.com/sgl-project/sglang/pull/42720">#42720</a>.</li>
+</ul>
+</main>
+</body>
+</html>

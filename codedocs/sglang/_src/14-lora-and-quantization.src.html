@@ -1,0 +1,430 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="code-base" content="https://github.com/sgl-project/sglang/blob/bd2e0edd7747395cd614e9f96d967e03fd2a42e9/">
+<meta name="code-base-vllm" content="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/">
+<title>SGLang: LoRA and quantization</title>
+<link rel="stylesheet" href="runtime/htmlplan.css">
+<link rel="stylesheet" href="runtime/htmldesign.css">
+<script src="runtime/htmlplan.js" defer></script>
+<script src="runtime/htmldesign.js" defer></script>
+<style>
+.num td:not(:first-child), .num th:not(:first-child) { text-align: right; }
+.nw td:first-child { white-space: nowrap; }
+figure svg text { font-family: var(--sans, sans-serif); }
+.f-p { fill: var(--blue-soft); stroke: var(--blue); } .f-g { fill: var(--green-soft); stroke: var(--green); } .f-n { fill: none; stroke: currentColor; }
+@media (max-width: 700px) { /* phone: wide drawings and tables scroll in their own frame */
+main figure:has(> svg), .an-show { overflow-x: auto; }
+main figure > svg, .an-show svg:not(.nw) { min-width: 620px; }
+.fig-frame > svg.nw:is([width^="5"], [width^="6"], [width^="7"]) { min-width: 480px; }
+.fig-frame > svg.nw[width^="4"] { min-width: 400px; }
+figcaption, .an-show > p { position: sticky; left: 0; }
+main table:is(:has(th:nth-child(4)), :has(td:nth-child(3) code), .nw:has(th:nth-child(3))):not(.grid, .num) { display: block; overflow-x: auto; }
+main table:is(:has(th:nth-child(4)), :has(td:nth-child(3) code), .nw:has(th:nth-child(3))):not(.grid, .num) > tbody { display: table; width: 560px; }
+main table:has(th:nth-child(4)):not(.grid, .num) > tbody { width: 700px; }
+}
+</style>
+<body class="design">
+<header>
+  <p class="kicker">SGLang · page 14</p>
+  <h1>LoRA and quantization</h1>
+  <p class="dek">Two ways to change what the weights are. LoRA adds a small correction that can differ per request. Quantization stores the weights, and if you like the KV cache, in fewer bits.</p>
+  <p class="meta">SGLang <code>bd2e0edd77</code> (2026-12-25) · vLLM <code>2cff16864d</code> (2026-12-22) · <a href="README.html">all pages</a> · previous: <a href="12-router-and-frontend.html">12, the router and the frontend language</a> · next: <a href="16-sglang-vs-vllm.html">16, the whole matrix</a></p>
+</header>
+<main>
+
+<div class="overview">
+  <h4>In one screen</h4>
+  <p>Both subjects hook into the same place, the linear layers of the model. LoRA wraps a layer and adds something to its output. Quantization replaces the way the layer stores its weights and multiplies.</p>
+  <ol>
+    <li><b>One batch can mix adapters.</b> A pool on the GPU has a few slots, and each request points to one (<a href="#lora-idea">§2</a>, <a href="#pool">§3</a>).</li>
+    <li><b>The kernel</b> works through the batch in segments, one adapter per segment (<a href="#kernel">§4</a>).</li>
+    <li><b>The slots limit the batch.</b> A request whose adapter finds no slot waits, and the <span class="tip">prefix cache<template><h5>Prefix cache</h5><p>Keeps the KV of earlier prompts, so that a new prompt with the same start does not compute it again.</p><p class="tip-more"><a href="02-prefix-cache.html#match">More ›</a></p></template></span> never mixes adapters (<a href="#limits">§5</a>, <a href="#cache">§6</a>).</li>
+    <li><b>Quantization starts with the checkpoint.</b> Its configuration names a method, and the method gives each layer its weights and its kernel (<a href="#detect">§7</a>, <a href="#fp8">§8</a>).</li>
+    <li><b>The KV cache has its own setting.</b> FP8 doubled the number of slots in our run (<a href="#kv">§9</a>).</li>
+  </ol>
+  <doc-flow id="map" stack caption="Where the two hook in. A box opens its section.">
+<script type="text/plain">
+legend: blue = decided on the CPU; green = on the GPU
+adm = scheduler / is there a slot? [blue href=#limits]
+cfg = checkpoint config / names the method [blue href=#detect]
+pool = LoRA pool / slots with A and B [green href=#pool]
+w = weights / FP8, FP4, INT4 [green href=#fp8]
+lora = LoRA kernel / adds x·A·B [green href=#kernel]
+lin = linear layer / x times W [green href=#fp8]
+| adm | cfg |
+| pool | w |
+| lora | lin |
+adm -> pool : load
+cfg -> w : format
+pool -> lora : A, B
+w -> lin : codes
+lin -> lora : base output
+</script>
+  </doc-flow>
+</div>
+
+<div class="example" data-label="Before you read">
+  <p>The basics are explained in the vLLM series: <a href="../vllm-inference/14-lora.html#low-rank">why a small correction is enough</a>, and <a href="../vllm-inference/15-quantization.html#formats">what the number formats look like</a>. This page shows what SGLang does with them.</p>
+</div>
+
+<h2 id="setup">What this page is based on</h2>
+<p class="lead">All numbers marked "our run" come from one laptop: RTX 5070 Ti Laptop GPU with 12 GB (generation SM120), model Qwen3-0.6B.</p>
+<ul>
+  <li><b>Three adapters</b> that we made ourselves, with fixed random values: <b>sql</b> (rank 8, scaling 2.0), <b>chat</b> (rank 4, scaling 1.0) and <b>legal</b> (rank 8, scaling 1.0). They change <code>q_proj</code> and <code>v_proj</code>. The names are only names; nobody trained them. The changes are small, so the texts stayed the same.</li>
+  <li><b>The prompt</b> is always "The capital of France is Paris. The capital of Japan is", 12 tokens.</li>
+  <li><b>Quantized weights:</b> the public checkpoint Qwen3-0.6B-FP8, and the ordinary Qwen3-0.6B with FP8 made while loading. For other formats we ran only the detection, on their configuration files.</li>
+  <li><b>Not run:</b> LoRA together with quantization, several GPUs, and other generations of GPUs. Those parts come from the code.</li>
+</ul>
+
+<h2 id="lora-idea">LoRA in one layer</h2>
+<p class="lead">A LoRA adapter does not change the big matrix W. It brings two thin matrices, A and B, and the layer adds their product: output = x·W + scaling × (x·A)·B.</p>
+<p>By hand, with one input of two numbers and rank 1:</p>
+<pre><code>x = [1, 2]     x·W = [10, 20]          from the base model
+A = [0.5, 1]   x·A = 1×0.5 + 2×1 = 2.5 one number, because the rank is 1
+B = [0.1, −0.2]       2.5 × B = [0.25, −0.5]
+scaling 2.0           2.0 × … = [0.5, −1.0]
+output = [10.5, 19.0]</code></pre>
+<p>The order matters: first down to <i>rank</i> numbers, then up again. For the layer that makes q, k and v in Qwen3-0.6B, W has 1,024 × 4,096 = 4.2 million numbers. An adapter of rank 8 needs 8 × 1,024 + 8 × 4,096 = 41 thousand, if q, k and v shared one A. SGLang keeps three, so 57 thousand.</p>
+<p>The same thing in our run, for the first token of the sql request in layer 0. We computed the correction by hand from the pool's tensors:</p>
+<table class="num">
+  <tr><th>First four outputs (part of q)</th><th></th><th></th><th></th><th></th></tr>
+  <tr><td>base output</td><td>0.1226</td><td>0.0420</td><td>0.0596</td><td>−0.0635</td></tr>
+  <tr><td>2.0 × (x·A)·B, by hand</td><td>−0.0140</td><td>−0.0095</td><td>−0.0019</td><td>−0.0030</td></tr>
+  <tr><td>after SGLang's kernel</td><td>0.1084</td><td>0.0325</td><td>0.0576</td><td>−0.0664</td></tr>
+</table>
+<p>Small differences in the last digit are bf16 rounding. The part for k did not change at all, since our adapters have nothing for <code>k_proj</code>.</p>
+
+<h2 id="pool">The adapter pool</h2>
+<p class="lead">All adapters on the GPU live in one pool with a fixed number of slots, <code>--max-device-loras</code>. Slots are filled and emptied; the memory is reserved once, at the start.</p>
+<ul>
+  <li><b>Shape.</b> With 3 slots and a largest rank of 8, our run had A with [3, 24, 1024] and B with [3, 4096, 8] for each layer. 24 is 3 × 8, for q, k and v. All 28 layers together: 9.2 MiB. A smaller adapter leaves a part of its slot unused.</li>
+  <li><b>The base model takes a slot too.</b> Requests without an adapter point to a slot of zeros. So <code>--max-device-loras 8</code>, the default, means 7 adapters and the base model in one batch.</li>
+  <li><b>Behind it is the host's memory.</b> Loaded adapters stay there. <code>--max-host-loras</code> limits them; without it there is no limit.</li>
+</ul>
+<h3 id="slots-run">Four requests, three slots</h3>
+<p>We sent four requests at once: sql, chat, one without adapter, and legal, for 6, 10, 8 and 4 new tokens. There were 3 slots.</p>
+<figure><svg viewBox="0 0 680 262" role="img" aria-label="Three adapter slots over eleven steps; the third slot changes from sql to legal at step 8" style="width:100%;max-width:680px;height:auto" fill="currentColor">
+<text x="10" y="24" font-size="12.5">step</text>
+<text x="136" y="24" text-anchor="middle" font-size="12.5">1</text>
+<text x="184" y="24" text-anchor="middle" font-size="12.5">2</text>
+<text x="232" y="24" text-anchor="middle" font-size="12.5">3</text>
+<text x="280" y="24" text-anchor="middle" font-size="12.5">4</text>
+<text x="328" y="24" text-anchor="middle" font-size="12.5">5</text>
+<text x="376" y="24" text-anchor="middle" font-size="12.5">6</text>
+<text x="424" y="24" text-anchor="middle" font-size="12.5">7</text>
+<text x="472" y="24" text-anchor="middle" font-size="12.5">8</text>
+<text x="520" y="24" text-anchor="middle" font-size="12.5">9</text>
+<text x="568" y="24" text-anchor="middle" font-size="12.5">10</text>
+<text x="616" y="24" text-anchor="middle" font-size="12.5">11</text>
+<text x="10" y="58" font-size="13" font-weight="600">slot 0</text>
+<text x="10" y="100" font-size="13" font-weight="600">slot 1</text>
+<text x="10" y="142" font-size="13" font-weight="600">slot 2</text>
+<rect x="114" y="36" width="524" height="34" rx="5" class="f-n"/>
+<text x="376" y="58" text-anchor="middle" font-size="12.5">zeros, for requests without an adapter</text>
+<rect x="114" y="78" width="524" height="34" rx="5" class="f-p"/>
+<text x="376" y="100" text-anchor="middle" font-size="12.5">chat</text>
+<rect x="114" y="120" width="332" height="34" rx="5" class="f-g"/>
+<text x="280" y="142" text-anchor="middle" font-size="12.5">sql</text>
+<rect x="450" y="120" width="188" height="34" rx="5" class="f-p"/>
+<text x="544" y="142" text-anchor="middle" font-size="12.5">legal</text>
+<path d="M10 168H670" stroke="currentColor" stroke-width="1" stroke-dasharray="3 3" fill="none"/>
+<text x="10" y="192" font-size="13" font-weight="600">rows</text>
+<text x="136" y="192" text-anchor="middle" font-size="13">3</text>
+<text x="184" y="192" text-anchor="middle" font-size="13">3</text>
+<text x="232" y="192" text-anchor="middle" font-size="13">3</text>
+<text x="280" y="192" text-anchor="middle" font-size="13">3</text>
+<text x="328" y="192" text-anchor="middle" font-size="13">3</text>
+<text x="376" y="192" text-anchor="middle" font-size="13">3</text>
+<text x="424" y="192" text-anchor="middle" font-size="13">2</text>
+<text x="472" y="192" text-anchor="middle" font-size="13">1</text>
+<text x="520" y="192" text-anchor="middle" font-size="13">3</text>
+<text x="568" y="192" text-anchor="middle" font-size="13">2</text>
+<text x="616" y="192" text-anchor="middle" font-size="13">2</text>
+<text x="136" y="210" text-anchor="middle" font-size="11.5">prefill</text>
+<text x="472" y="210" text-anchor="middle" font-size="11.5">prefill</text>
+<text x="10" y="236" font-size="12.5">sql ends after step 6. Its weights stay in slot 2 until legal needs the place.</text>
+<text x="10" y="254" font-size="12.5">Step 8 is a prefill for legal alone, so chat and the base request pause for one step.</text>
+</svg>
+<figcaption>Our run, <code>--max-device-loras 3</code>. A bar shows whose weights are in the slot. "Rows" is the number of requests in the step.</figcaption></figure>
+<ol>
+  <li><b>Step 1.</b> sql, chat and the base request are admitted. legal would be a fourth name in the batch, so it waits. chat goes to slot 1, sql to slot 2.</li>
+  <li><b>Steps 2–6.</b> All three make a token per step, in one batch, with three different sets of weights.</li>
+  <li><b>Before step 8.</b> sql has finished. legal is admitted. All slots are full, so one must go: chat and the base are still in use, which leaves sql.</li>
+  <li><b>Later</b> we asked for sql again. It was loaded again, this time into slot 1. chat stood before legal in the LRU list, so chat went.</li>
+</ol>
+<doc-code src="python/sglang/srt/lora/mem_pool.py" lines="814-842" hl="817,823,836,842" caption="Who has to leave the pool.">
+  <doc-pin line="817" tone="info" title="Not if in use">Adapters of the batch that is being built, or that is running, stay.</doc-pin>
+  <doc-pin line="823" tone="info" title="Not if pinned">You can load an adapter as pinned. It then keeps its slot. At least one slot must stay free of pinned adapters.</doc-pin>
+  <doc-pin line="836" tone="info" title="The base slot goes last">Only if no adapter can go.</doc-pin>
+  <doc-pin line="842" tone="info" title="LRU or FIFO">By default the one that was not used for the longest time. <code>--device-lora-eviction-policy fifo</code> takes the oldest.</doc-pin>
+</doc-code>
+<div class="why"><ul>
+  <li><b>Why the ids are sorted before slots are given out.</b> With several GPUs, each process fills its own pool, and all must choose the same slots. The order of a Python set can differ between processes (<code>srt/lora/mem_pool.py:802</code>).</li>
+  <li><b>Why LRU?</b> Until <a href="https://github.com/sgl-project/sglang/pull/11041">#11041</a> (October 2025) there was only FIFO. It throws out a busy adapter just because it came first.</li>
+</ul></div>
+<h3 id="overlap-load">Loading while the GPU works</h3>
+<p>Normally a new adapter is copied to the GPU before the step, and everything waits. With <code>--enable-lora-overlap-loading</code> the copy runs next to the computation. The request joins the batch when its adapter has arrived.</p>
+<ul>
+  <li><b>Our run:</b> the base request started alone in step 1, sql joined in step 2 and chat in step 3. legal was copied in during steps 9 and 10, while the others went on, and started in step 11.</li>
+  <li><b>It asks for more host memory.</b> The adapters are pinned there. So <code>--max-host-loras</code> must be set, to at most twice <code>--max-device-loras</code> (<code>srt/arg_groups/lora_hook.py:69</code>).</li>
+  <li><b>It can load too much.</b> In our run legal took the slot of chat, which had just finished but was needed again. chat was then loaded twice.</li>
+</ul>
+
+<h2 id="kernel">One batch, many adapters</h2>
+<p class="lead">The big product x·W is the same for all rows, and is computed for all of them at once. Only the small correction differs. For it, the rows are sorted by slot and cut into segments.</p>
+<figure><svg viewBox="0 0 680 176" role="img" aria-label="36 rows of a prefill batch in three segments of twelve, each pointing to a slot" style="width:100%;max-width:680px;height:auto" fill="currentColor">
+<text x="10" y="22" font-size="13" font-weight="600">prefill, 36 rows</text>
+<rect x="10" y="32" width="216" height="36" rx="5" class="f-n"/><text x="118" y="55" text-anchor="middle" font-size="13">base request, 12 rows</text>
+<rect x="232" y="32" width="216" height="36" rx="5" class="f-p"/><text x="340" y="55" text-anchor="middle" font-size="13">chat, 12 rows</text>
+<rect x="454" y="32" width="216" height="36" rx="5" class="f-g"/><text x="562" y="55" text-anchor="middle" font-size="13">sql, 12 rows</text>
+<path d="M118 68V96M114 90L118 96L122 90M340 68V96M336 90L340 96L344 90M562 68V96M558 90L562 96L566 90" fill="none" stroke="currentColor" stroke-width="1.4"/>
+<text x="118" y="114" text-anchor="middle" font-size="13">slot 0, rank 0: skip</text><text x="340" y="114" text-anchor="middle" font-size="13">slot 1, rank 4, × 1.0</text><text x="562" y="114" text-anchor="middle" font-size="13">slot 2, rank 8, × 2.0</text>
+<text x="10" y="146" font-size="12.5">Boundaries [0, 12, 24, 36] and slots [0, 1, 2]. In decode, with one row each: [0, 1, 2, 3].</text>
+<text x="10" y="166" font-size="12.5">A segment has at most 16 rows here. 40 rows of one adapter would be 16 + 16 + 8.</text>
+</svg><figcaption>What SGLang prepared for steps 1 and 2 of our run. The rows themselves are not moved. A list says which row comes where.</figcaption></figure>
+<doc-code src="python/sglang/kernels/ops/lora/dense/chunked_sgmv_expand.py" lines="165-176" hl="166,175,176" caption="The end of the second kernel. partial_sum is (x·A)·B for a block of rows of one segment.">
+  <doc-pin line="166" tone="info" title="Scaling">Each slot has its own. It is alpha ÷ rank from the adapter's configuration.</doc-pin>
+  <doc-pin line="175" tone="info" title="Add">Reads the base output of these rows …</doc-pin>
+  <doc-pin line="176" tone="info" title="In place">… and writes the sum back. No second large tensor is needed.</doc-pin>
+</doc-code>
+<ul>
+  <li><b>Two kernels per layer.</b> The first goes down to rank numbers (<code>python/sglang/kernels/ops/lora/dense/chunked_sgmv_shrink.py:268</code>), the second up again. For a slot with rank 0, a kernel stops at once (<code>python/sglang/kernels/ops/lora/dense/chunked_sgmv_expand.py:92</code>).</li>
+  <li><b>The name <code>csgmv</code></b> stands for chunked, segmented matrix-vector products. It follows the Punica paper, with one change: segments have a largest size. The reason in <code>srt/lora/backend/chunked_backend.py:33</code>: fewer needless launches when one adapter has most of the rows.</li>
+  <li><b>CUDA graphs work.</b> Slots, ranks and boundaries are data in fixed buffers, so a recorded graph can be used for any mix of adapters. In our run all decode steps were replayed.</li>
+</ul>
+
+<h2 id="limits">What limits a batch</h2>
+<p class="lead">The number of different adapters in a batch, not the number of requests. A hundred requests for one adapter need one slot.</p>
+<p>When the scheduler looks at a waiting request, it asks: do the adapters now running, plus this one, still fit in the slots (<code>srt/managers/scheduler.py:6239</code>)? If not, it goes on to the next request in the queue. A later request can therefore overtake.</p>
+<table>
+  <tr><th>Situation, 3 slots, running: base, chat, sql</th><th>Result</th></tr>
+  <tr><td>Next in the queue: legal</td><td>waits, there is no fourth slot</td></tr>
+  <tr><td>After it: another sql</td><td>admitted at once, and overtakes legal</td></tr>
+  <tr><td>sql requests keep coming</td><td>slot 2 never becomes free, and legal waits on</td></tr>
+</table>
+<p>For the last case there is the <b>drainer</b>, off by default. Set <code>--lora-drain-wait-threshold</code> to a number of seconds. When an adapter has waited longer, one running adapter gets no more long requests. SGLang takes the one that will be finished first (<code>srt/lora/lora_drainer.py:158</code>). Short requests, which end before the slot becomes free anyway, may still join (<code>srt/lora/lora_drainer.py:102</code>). <a href="https://github.com/sgl-project/sglang/pull/17913">#17913</a> (May 2026) added this because a few requests waited extremely long for their first token.</p>
+<h3 id="lora-limits">Other limits</h3>
+<ul>
+  <li><b>Ranks and layers are fixed at the start.</b> Give <code>--max-lora-rank</code> and <code>--lora-target-modules</code>, or SGLang takes them from the adapters in <code>--lora-paths</code>. A later adapter with a higher rank is refused (<code>srt/lora/lora_manager.py:409</code>).</li>
+  <li><b>No DoRA</b>, and no adapters that add tokens to the vocabulary (<code>srt/lora/lora_manager.py:386</code>).</li>
+  <li><b>With attention DP,</b> each GPU needs its own group, adapters must be pinned, and the kernel must be <code>--lora-backend triton</code>. The slots count for all GPUs together.</li>
+  <li><b>Adapters on experts</b> of an MoE model have more conditions: another kernel family, no <span class="tip">all-to-all<template><h5>All-to-all</h5><p>An exchange in which each GPU may send different data to each other GPU.</p><p class="tip-more"><a href="05-moe.html#way2">More ›</a></p></template></span> backend and no moving of <span class="tip">experts<template><h5>Experts</h5><p>Many small feed-forward networks in one layer; each token uses only a few of them.</p><p class="tip-more"><a href="05-moe.html#layer">More ›</a></p></template></span> (<code>srt/arg_groups/lora_hook.py:309</code>). See <a href="05-moe.html">page 05</a> for these words.</li>
+</ul>
+
+<h2 id="cache">Adapters and the prefix cache <span class="eli5-tag">ELI5</span></h2>
+<p class="lead">Keys and values made with one adapter are wrong for another, although the text is the same. So the adapter becomes a part of the cache key.</p>
+<doc-code src="python/sglang/srt/managers/req.py" lines="511-515" hl="512,515" caption="Every request gets its key when it is created.">
+  <doc-pin line="512" tone="info" title="Only with an adapter">A base request has no such key in our run.</doc-pin>
+  <doc-pin line="515" tone="info" title="An id, not the name">A text of 32 characters. For sql it was <code>d17c3116…</code>.</doc-pin>
+</doc-code>
+<details class="eli5"><summary>Like the same essay, marked by different teachers.</summary>
+  <p>Two pupils hand in the same text. If the same teacher marks both, he can use his notes again. Another teacher cannot use those notes, although the text is the same word for word. So the notes are filed under the teacher first, and then under the text.</p>
+  <p><b>Where the picture stops being true:</b> in the cache, whole beginnings of a text are shared, not only complete texts.</p>
+</details>
+<p>In the tree of <a href="02-prefix-cache.html">page 02</a>, two requests with different keys never share a node. Our run shows it. All prompts were the same 12 tokens:</p>
+<table class="num">
+  <tr><th>Request</th><th>Tokens found in the cache</th></tr>
+  <tr><td>sql, chat, base, legal: first time each</td><td>0, 0, 0, 0</td></tr>
+  <tr><td>sql, second time</td><td>11</td></tr>
+  <tr><td>chat, second time</td><td>11</td></tr>
+</table>
+<p>The 12th token is always computed again, to have logits to draw from. For sql, the cached keys and values were still there although its weights had left the GPU. The two live and die separately.</p>
+<div class="why"><ul>
+  <li><b>Why an id?</b> Somebody can unload "sql" and load another adapter under the same name. With the name as key, the new adapter would find the old one's cache. Adapters loaded at run time get a random id, and those from <code>--lora-paths</code> one computed from name and path, so that all machines agree (<code>srt/lora/lora_registry.py:135</code>). <a href="https://github.com/sgl-project/sglang/pull/8261">#8261</a> introduced the ids.</li>
+  <li><b>Unloading waits.</b> The adapter takes no new requests, the running ones finish, and only then it is removed.</li>
+</ul></div>
+
+<h2 id="detect">Quantization: from checkpoint to layer</h2>
+<p class="lead">You seldom need a flag. The checkpoint says how it was quantized, and SGLang reads that before it builds the model.</p>
+<ol>
+  <li><b>Look for a description:</b> <code>quantization_config</code> in <code>config.json</code>, then <code>compression_config</code>, then a separate file <code>hf_quant_config.json</code> (<code>srt/configs/model_config.py:2391</code>).</li>
+  <li><b>Take the method's name</b> from it. A method can hand over to a faster one that reads the same files. <code>gptq</code> becomes <code>gptq_marlin</code>, for example.</li>
+  <li><b>Compare with <code>--quantization</code>,</b> if you gave it. If the two do not fit, the server stops with an error.</li>
+  <li><b>Each layer asks</b> the method what to do. This is where a name becomes tensors and kernels:</li>
+</ol>
+<doc-code src="python/sglang/srt/layers/linear.py" lines="270-275" hl="273,275" caption="Every linear layer, when it is built.">
+  <doc-pin line="273" tone="info" title="No quantization">Then the ordinary matrix product.</doc-pin>
+  <doc-pin line="275" tone="info" title="The method decides">It can also leave a layer alone: many checkpoints list layers that stay in 16 bits. For MoE experts and for the KV cache it gives different objects.</doc-pin>
+</doc-code>
+<p>We ran the detection on the configuration files of eleven public checkpoints. No weights were loaded for these:</p>
+<table>
+  <tr><th>Checkpoint</th><th>Detected as</th></tr>
+  <tr><td>Qwen/Qwen3-0.6B-FP8</td><td><code>fp8</code>, blocks of 128 × 128</td></tr>
+  <tr><td>nvidia/Qwen3-8B-FP8, nvidia/Qwen3-8B-NVFP4</td><td><code>modelopt_fp8</code>, <code>modelopt_fp4</code></td></tr>
+  <tr><td>RedHatAI/Qwen3-0.6B-FP8-dynamic, RedHatAI/Qwen3-8B-NVFP4</td><td><code>compressed-tensors</code>, both</td></tr>
+  <tr><td>Qwen/Qwen3-0.6B-GPTQ-Int8, Qwen/Qwen3-8B-AWQ</td><td><code>gptq_marlin</code>, <code>awq_marlin</code></td></tr>
+  <tr><td>openai/gpt-oss-20b</td><td><code>mxfp4</code></td></tr>
+  <tr><td>deepseek-ai/DeepSeek-V3.2-Exp, -V4-Flash, -V4.1-Flash</td><td><code>fp8</code>; blocks of 128 × 128, and 32 × 32 for V4.1</td></tr>
+</table>
+<p>The same format can thus have three names, depending on the tool that made the checkpoint. With <code>--quantization awq</code> for an FP8 checkpoint we got: "Quantization method specified in the model config (fp8) does not match the quantization method specified in the `quantization` argument (awq)."</p>
+<h3 id="formats">What is supported on NVIDIA GPUs</h3>
+<table>
+  <tr><th>Format</th><th>Names in SGLang</th><th>Weights / inputs</th><th>Notes</th></tr>
+  <tr><td>FP8</td><td><code>fp8</code>, <code>w8a8_fp8</code>, <code>modelopt_fp8</code></td><td>8 / 8 bits</td><td>Also made while loading, from a 16-bit checkpoint. On GPUs before Hopper, inputs stay in 16 bits.</td></tr>
+  <tr><td>MXFP8</td><td><code>mxfp8</code></td><td>8 / 8 bits</td><td>Blackwell with FlashInfer, or Hopper with DeepGEMM.</td></tr>
+  <tr><td>NVFP4</td><td><code>modelopt_fp4</code></td><td>4 / 4 bits</td><td>Directly on Blackwell. On older GPUs through Marlin, with 16-bit inputs.</td></tr>
+  <tr><td>NVFP4, made while loading</td><td><code>nvfp4_online</code></td><td>4 / 4 bits</td><td>Blackwell servers only (SM100, SM103), and only the experts of MoE models.</td></tr>
+  <tr><td>MXFP4</td><td><code>mxfp4</code></td><td>4 bits / varies</td><td>MoE experts, such as gpt-oss.</td></tr>
+  <tr><td>INT8</td><td><code>w8a8_int8</code>, <code>blockwise_int8</code></td><td>8 / 8 bits</td><td></td></tr>
+  <tr><td>INT4 and others</td><td><code>gptq_marlin</code>, <code>awq</code>, <code>awq_marlin</code></td><td>4 or 8 / 16 bits</td><td>Only the weights are small. The kernel unpacks them.</td></tr>
+  <tr><td>A container for many formats</td><td><code>compressed-tensors</code></td><td>per layer</td><td>The description says for each group of layers which format it has.</td></tr>
+  <tr><td>More</td><td><code>auto-round</code>, <code>gguf</code>, <code>bitsandbytes</code>, <code>quark</code></td><td></td><td>See <a href="https://docs.sglang.io/docs/advanced_features/quantization">the documentation</a>.</td></tr>
+</table>
+
+<h2 id="fp8">One linear layer in FP8</h2>
+<p class="lead">Both the weights and the input are divided by a scale and rounded to an FP8 number, a "code". The kernel multiplies codes and puts the scales back at the end.</p>
+<p>We started the ordinary Qwen3-0.6B with <code>--quantization fp8</code>. So SGLang made the codes itself, while loading. This is the layer for q, k and v again, layer 0:</p>
+<table class="num">
+  <tr><th>Weights, row 0</th><th></th><th></th><th></th><th></th><th></th><th></th></tr>
+  <tr><td>before (bf16)</td><td>0.0034</td><td>−0.0035</td><td>−0.0127</td><td>0.0204</td><td>0.0143</td><td>−0.0035</td></tr>
+  <tr><td>÷ scale 0.0001155, rounded</td><td>30</td><td>−30</td><td>−112</td><td>176</td><td>120</td><td>−30</td></tr>
+</table>
+<p><b>Where does the scale come from?</b> The largest number in this row is 0.05176, and the largest FP8 number is 448. So 0.05176 ÷ 448 = 0.0001155. Every row has its own scale, 4,096 in all. FP8 has only a few steps between 16 and 32 or between 128 and 256. That is why 29.4 becomes 30, and 176.5 becomes 176.</p>
+<table class="num">
+  <tr><th>Input, first token</th><th></th><th></th><th></th><th></th><th></th><th></th></tr>
+  <tr><td>before (bf16)</td><td>−0.0145</td><td>0.5117</td><td>−1.1406</td><td>0.4863</td><td>0.0596</td><td>0.2178</td></tr>
+  <tr><td>÷ scale 0.004377, rounded</td><td>−3.25</td><td>120</td><td>−256</td><td>112</td><td>14</td><td>48</td></tr>
+</table>
+<p>The input gets a new scale for every token and every step, since it is not known in advance. Then the kernel runs:</p>
+<doc-code src="python/sglang/srt/layers/quantization/fp8_utils.py" lines="3656-3664" hl="3657,3660" caption="The call that our run took.">
+  <doc-pin line="3657" tone="info" title="A CUTLASS kernel">Chosen because both sides of the matrix are multiples of 16. Otherwise it is a Triton kernel (<code>srt/layers/quantization/fp8_utils.py:3637</code>).</doc-pin>
+  <doc-pin line="3660" tone="info" title="Two kinds of scales">One per token here, one per output in the next line.</doc-pin>
+</doc-code>
+<table class="num">
+  <tr><th>Output, first four numbers</th><th></th><th></th><th></th><th></th></tr>
+  <tr><td>FP8</td><td>0.1182</td><td>0.0344</td><td>0.0605</td><td>−0.0623</td></tr>
+  <tr><td>exact</td><td>0.1226</td><td>0.0421</td><td>0.0596</td><td>−0.0637</td></tr>
+</table>
+<p>Over the whole layer the error was 2.1%. The generated text was the same as in 16 bits for our prompt. One prompt says nothing about the quality in general.</p>
+<table>
+  <tr><th>Our three runs</th><th>Scales of this layer</th><th>Kernel</th><th>Weights on the GPU</th></tr>
+  <tr><td>16 bits</td><td>none</td><td>PyTorch's matrix product</td><td>1,136.9 MiB</td></tr>
+  <tr><td><code>--quantization fp8</code></td><td>4,096, one per output</td><td><code>fp8_scaled_mm</code>, CUTLASS</td><td>718.2 MiB</td></tr>
+  <tr><td>checkpoint Qwen3-0.6B-FP8</td><td>32 × 8, one per block of 128 × 128</td><td><code>cutlass_w8a8_block_fp8_linear_with_fallback</code></td><td>717.0 MiB</td></tr>
+</table>
+<ul>
+  <li><b>Why not half?</b> The table with the vectors of all tokens stays in 16 bits. In this small model it is about a quarter of all weights.</li>
+  <li><b>For block-FP8 the kernel depends on the GPU:</b> DeepGEMM if installed, FlashInfer on Blackwell servers, CUTLASS on SM120, else Triton (<code>srt/layers/quantization/fp8_utils.py:1506</code>). <code>--fp8-gemm-backend</code> overrides it.</li>
+  <li><b>After loading</b> the method may rearrange the weights once, for its kernel (<code>srt/layers/quantization/fp8.py:1479</code>). In the run with <code>--quantization fp8</code> the matrix was also turned: [4096, 1024] became [1024, 4096].</li>
+  <li><b>A smaller example</b> with every number is in <a href="../vllm-inference/15-quantization.html#fwd-toy">the vLLM series</a>. We put its matrix through SGLang's functions and got the same codes and the same results.</li>
+</ul>
+
+<h2 id="kv">A smaller KV cache</h2>
+<p class="lead"><code>--kv-cache-dtype</code> sets the format of the stored keys and values. It is separate from the weights: a 16-bit model can have an FP8 cache.</p>
+<table class="num">
+  <tr><th>Our run, same memory share (0.4)</th><th>Slots in the pool</th><th>Against bf16</th></tr>
+  <tr><td><code>bf16</code> (what <code>auto</code> gave)</td><td>29,008</td><td>1.00</td></tr>
+  <tr><td><code>fp8_e4m3</code></td><td>58,016</td><td>2.00</td></tr>
+  <tr><td><code>nvfp4</code></td><td>96,960</td><td>3.34</td></tr>
+</table>
+<p>One slot holds the keys and values of one token (<a href="03-model-execution.html">page 03</a>). In NVFP4 a head of 128 numbers takes 72 bytes instead of 256, which would be 3.56 times. We did not look into where the rest went. The text was the same in all three runs.</p>
+<ul>
+  <li><b><code>auto</code></b> takes the model's own type, or FP8 if the checkpoint asks for it. Some DeepSeek models with sparse attention get FP8 on newer GPUs (<code>srt/arg_groups/fields/model.py:278</code>).</li>
+  <li><b>A scale is needed here too.</b> It comes from the checkpoint, or from a file you name with <code>--quantization-param-path</code>. Without one, SGLang uses 1.0 (<code>srt/layers/quantization/kv_cache.py:62</code>), and the help text warns about the accuracy.</li>
+  <li><b>The attention kernel must be able to read it.</b> See <a href="04-attention-backends.html">page 04</a> for the backends. If it cannot, the documentation warns that unpacking first can be extremely slow.</li>
+  <li><b><code>nvfp4</code> needs Blackwell</b> (<code>srt/arg_groups/kv_cache_hook.py:270</code>). Decode uses FlashInfer's TensorRT-LLM kernels only. On our GPU, prefill read the cache through an FP8 working copy. The documentation calls the 4-bit caches experimental.</li>
+  <li><b><code>mxfp8</code></b> also needs Blackwell, except for one model family (<code>srt/arg_groups/kv_cache_hook.py:142</code>).</li>
+</ul>
+
+<h2 id="sglang-vs-vllm">SGLang vs vLLM</h2>
+<p class="lead">The ideas are the same: slots for adapters, a method per checkpoint format, a kernel per GPU. The counting of slots and the defaults differ.</p>
+<h3 id="vs-example">The same example, side by side</h3>
+<p>Our four requests, and the FP8 layer. The vLLM column is read from its code and from <a href="../vllm-inference/14-lora.html#slots">its LoRA page</a>; we did not run it.</p>
+<table>
+  <tr><th></th><th>SGLang</th><th>vLLM</th></tr>
+  <tr><td>Flag for "two adapters and the base"</td><td><code>--max-device-loras 3</code></td><td><code>--max-loras 2</code>; base requests need no slot</td></tr>
+  <tr><td>legal, with sql and chat running</td><td>waits; later requests may overtake</td><td>the same (<code>vllm/v1/core/sched/scheduler.py:1269</code>)</td></tr>
+  <tr><td>Who is evicted for legal</td><td>sql, the only one not in use</td><td>the least recently used (<code>vllm/lora/model_manager.py:1523</code>)</td></tr>
+  <tr><td>Cache key for the adapter</td><td>its id</td><td>its name and path (<code>vllm/v1/core/kv_cache_utils.py:646</code>)</td></tr>
+  <tr><td>Small FP8 layer of the vLLM page</td><td>the same codes and results</td><td><a href="../vllm-inference/15-quantization.html#fwd-toy">worked out there</a></td></tr>
+</table>
+<h3 id="vs-same">What is the same</h3>
+<ul>
+  <li>The base product is computed for all rows together, and the corrections are added per adapter.</li>
+  <li>Adapters are kept on two levels, host and GPU, with LRU.</li>
+  <li>The checkpoint's description decides about the format, and a wrong flag is an error.</li>
+  <li>Both can make FP8 while loading, both can store the KV cache in FP8 or NVFP4, and they share many kernels.</li>
+</ul>
+<h3 id="vs-differs">What differs, and why</h3>
+<table>
+  <tr><th></th><th>SGLang</th><th>vLLM</th><th>What it means</th></tr>
+  <tr><td>LoRA kernel</td><td>segments with a largest size, <code>csgmv</code></td><td>Punica's kernels, a slot number per row (<code>vllm/lora/punica_wrapper/punica_gpu.py:214</code>)</td><td>SGLang sorts rows by adapter first. We have no measured comparison.</td></tr>
+  <tr><td>Loading next to the computation</td><td>yes, as an option</td><td>we found no such option</td><td>Helps when many adapters come and go.</td></tr>
+  <tr><td>An adapter that waits too long</td><td>the drainer, as an option</td><td>we found nothing alike</td><td>In vLLM, more slots are the way out.</td></tr>
+  <tr><td>Limit on the host</td><td>none by default</td><td>as many as GPU slots by default (<code>vllm/config/lora.py:60</code>)</td><td>SGLang can fill the host's memory. vLLM may read adapters from disk again.</td></tr>
+  <tr><td>Choosing a kernel for a format</td><td>rules in each method's file</td><td>a list of candidates that each say if they fit (<code>vllm/model_executor/kernels/linear/__init__.py:386</code>)</td><td>In vLLM one place shows all candidates.</td></tr>
+</table>
+<h3 id="vs-flags">Flags and defaults</h3>
+<table class="nw">
+  <tr><th>Purpose</th><th>SGLang</th><th>vLLM</th></tr>
+  <tr><td>Turn LoRA on</td><td><code>--enable-lora</code>, or give <code>--lora-paths</code></td><td><code>--enable-lora</code></td></tr>
+  <tr><td>GPU slots</td><td><code>--max-device-loras</code>, 8 with the base (<code>srt/arg_groups/fields/lora.py:97</code>)</td><td><code>--max-loras</code>, 1 without the base (<code>vllm/config/lora.py:44</code>)</td></tr>
+  <tr><td>Adapters on the host</td><td><code>--max-host-loras</code>, no limit</td><td><code>--max-cpu-loras</code>, same as <code>--max-loras</code></td></tr>
+  <tr><td>Largest rank</td><td><code>--max-lora-rank</code>, from the given adapters</td><td><code>--max-lora-rank</code>, 16</td></tr>
+  <tr><td>Load at run time</td><td><code>/load_lora_adapter</code></td><td><code>/v1/load_lora_adapter</code>, must be allowed by an environment variable</td></tr>
+  <tr><td>Weights</td><td><code>--quantization</code>, detected</td><td><code>--quantization</code>, detected</td></tr>
+  <tr><td>KV cache</td><td><code>--kv-cache-dtype</code>, <code>auto</code></td><td><code>--kv-cache-dtype</code>, <code>auto</code></td></tr>
+  <tr><td>Kernel by hand</td><td><code>--fp8-gemm-backend</code>, <code>--fp4-gemm-backend</code></td><td><code>--linear-backend</code></td></tr>
+</table>
+<h3 id="vs-when">When it matters</h3>
+<ul>
+  <li><b>Many adapters, few requests for each.</b> The number of slots decides how large a batch can become. Raise it first, in both engines.</li>
+  <li><b>Moving from vLLM.</b> Add one to the number of slots for the base model.</li>
+  <li><b>One adapter for everything.</b> Merge it into the weights before you start the server. Then there is no extra work per step, in either engine.</li>
+  <li><b>Memory for the KV cache is short.</b> Try an FP8 cache, and test the quality with your own data.</li>
+</ul>
+
+<h2 id="pitfalls">Easy to get wrong</h2>
+<p class="lead">Off-by-one slots, and settings that sound alike.</p>
+<ul>
+  <li><b>8 slots are 7 adapters</b> as soon as one request has no adapter.</li>
+  <li><b>Loaded is not the same as on the GPU.</b> "Loaded" means in the host's memory. The GPU gets the adapter when a request needs it.</li>
+  <li><b>Old flag names.</b> <code>--max-loaded-loras</code> and <code>--max-loras-per-batch</code> are now <code>--max-host-loras</code> and <code>--max-device-loras</code>.</li>
+  <li><b>No sharing between adapters.</b> A long system prompt is computed and stored once for each adapter.</li>
+  <li><b><code>--quantization fp8</code> does not touch the KV cache.</b> In our run it stayed in bf16. That needs <code>--kv-cache-dtype</code>.</li>
+  <li><b><code>fp8</code> is not one format.</b> It can have one scale per matrix, per row or per block. The kernels differ.</li>
+  <li><b>Weights that do not match are only a warning</b> when an adapter is loaded, unless you set <code>--lora-strict-loading</code>. Read the log.</li>
+</ul>
+
+<h2 id="glossary">Glossary</h2>
+<p class="lead">The words of this page, in the sense used here.</p>
+<dl class="glossary">
+  <dt>adapter</dt><dd>The A and B matrices of one LoRA training, for some layers of the model.</dd>
+  <dt>block FP8</dt><dd>FP8 with one scale for each block of the weight matrix, for example 128 × 128.</dd>
+  <dt>code</dt><dd>The number that is stored after dividing by the scale and rounding.</dd>
+  <dt>drainer</dt><dd>A rule that lets a running adapter run out, so that a waiting one gets its slot.</dd>
+  <dt>dynamic scale</dt><dd>A scale computed from the input in each step, not stored in the checkpoint.</dd>
+  <dt>online quantization</dt><dd>Making the codes while the server loads a 16-bit checkpoint.</dd>
+  <dt>pinned adapter</dt><dd>An adapter that keeps its slot in the pool.</dd>
+  <dt>pool, slot</dt><dd>The tensors for all adapters on the GPU; the place of one adapter in them.</dd>
+  <dt>rank</dt><dd>The number of values between A and B. On other pages: the number of a process.</dd>
+  <dt>scaling</dt><dd>A factor per adapter for its correction: alpha ÷ rank.</dd>
+  <dt>segment</dt><dd>Some rows of a batch that use the same adapter.</dd>
+</dl>
+
+<h2 id="read-path">Read the code</h2>
+<p class="lead">LoRA from the request to the kernel, then quantization from the file to the kernel.</p>
+<ol class="read-path">
+  <li><code>srt/managers/scheduler.py:6216</code>: <code>can_schedule_lora_req()</code>.</li>
+  <li><code>srt/lora/lora_manager.py:498</code>: <code>fetch_new_loras()</code>, then <code>prepare_lora_batch()</code> at line 541.</li>
+  <li><code>srt/lora/mem_pool.py:793</code>: slots and eviction.</li>
+  <li><code>srt/lora/backend/chunked_backend.py:508</code>: segments, with an example in the description.</li>
+  <li><code>srt/lora/layers.py:700</code>: the layer for q, k and v with its adapter.</li>
+  <li><code>srt/configs/model_config.py:2675</code>: <code>_verify_quantization()</code>.</li>
+  <li><code>srt/layers/quantization/fp8.py:458</code>: which layer gets which method. <code>Fp8LinearMethod</code> is at line 629.</li>
+  <li><code>srt/layers/quantization/fp8_utils.py:3458</code>: <code>apply_fp8_linear()</code>.</li>
+  <li>In vLLM: <code>vllm/lora/model_manager.py:355</code> and <code>vllm/model_executor/layers/quantization/fp8.py:92</code>.</li>
+</ol>
+
+<h2 id="references">References</h2>
+<p class="lead">The code at the two commits above wins where a text disagrees.</p>
+<ul>
+  <li>SGLang documentation: <a href="https://docs.sglang.io/docs/advanced_features/lora">LoRA Serving</a>, <a href="https://docs.sglang.io/docs/advanced_features/quantization">Quantization</a>, <a href="https://docs.sglang.io/docs/advanced_features/quantized_kv_cache">Quantized KV Cache</a>.</li>
+  <li>Papers: <a href="https://arxiv.org/abs/2106.09685">LoRA</a>, <a href="https://arxiv.org/abs/2310.18547">Punica</a> (many adapters in one batch).</li>
+  <li>codedocs: <a href="../vllm-inference/14-lora.html">LoRA in vLLM</a>, <a href="../vllm-inference/15-quantization.html">quantization in vLLM</a>.</li>
+  <li>Pull requests in <code>sgl-project/sglang</code>: <a href="https://github.com/sgl-project/sglang/pull/15512">#15512</a> (loading next to the computation), and those named above.</li>
+</ul>
+</main>
+</body>
+</html>

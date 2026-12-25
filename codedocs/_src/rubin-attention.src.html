@@ -1,0 +1,348 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="code-base" content="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/">
+<title>Attention on SM107 (Rubin)</title>
+<link rel="stylesheet" href="/home/wangh/.claude/skills/html-design/runtime/htmlplan.css">
+<link rel="stylesheet" href="/home/wangh/.claude/skills/html-design/runtime/htmldesign.css">
+<script src="/home/wangh/.claude/skills/html-design/runtime/htmlplan.js" defer></script>
+<script src="/home/wangh/.claude/skills/html-design/runtime/htmldesign.js" defer></script>
+<style>
+/* page-local styles, prefix rb- (Rubin series) */
+.pt-series { font: 13px/1.5 var(--mono); margin: 10px 0 0; padding: 6px 10px; border-left: 3px solid var(--accent); }
+.pt-series b { color: var(--accent); }
+.rb-first { border: 2px solid var(--accent); background: var(--accent-soft); border-radius: var(--r-sm); padding: 10px 14px; margin: 14px 0 18px; font-size: 15px; }
+.rb-fig { margin: 12px 0 18px; overflow-x: auto; }
+.rb-svg { width: 100%; min-width: 600px; height: auto; display: block; }
+.rb-svg text { font: 13px var(--sans); fill: var(--ink-2); }
+.rb-svg .h { font-weight: 600; fill: var(--ink); }
+.rb-svg .m { font: 12px var(--mono); fill: var(--ink); }
+.rb-svg .xs { font: 11px var(--mono); fill: var(--ink-3); }
+.rb-svg .c { text-anchor: middle; }
+.rb-svg .ln { stroke: var(--ink-3); fill: none; }
+.rb-svg .box { fill: var(--sunk); stroke: var(--line); }
+.rb-svg .pa { fill: var(--blue-soft); stroke: var(--blue); }
+.rb-svg .pb { fill: var(--amber-soft); stroke: var(--amber); }
+.rb-svg .pc { fill: var(--green-soft); stroke: var(--green); }
+.rb-svg .pd { fill: var(--purple-soft); stroke: var(--purple); }
+.rb-svg .px { fill: var(--sunk); stroke: var(--ink-3); stroke-dasharray: 4 3; }
+.rb-svg .cut { stroke: var(--red); stroke-width: 2; stroke-dasharray: 6 4; fill: none; }
+table.rb-t { font-size: 14px; }
+table.rb-t td.n { font-family: var(--mono); text-align: right; white-space: nowrap; }
+table.rb-t td.c { white-space: nowrap; }
+.rb-gw { overflow-x: auto; }
+.rb-wr { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 6px 0 14px; }
+.rb-wr > div { border-radius: var(--r-sm); padding: 6px 10px; font-size: 14px; }
+.rb-wr > .w { background: var(--red-soft); border: 1px solid var(--red); }
+.rb-wr > .r { background: var(--green-soft); border: 1px solid var(--green); }
+.rb-wr b.k { display: block; font-size: 12px; text-transform: uppercase; letter-spacing: .04em; }
+@media (max-width: 640px) { .rb-wr { grid-template-columns: 1fr; } }
+.rb-calc { font: 13px/1.6 var(--mono); color: var(--ink-2); background: var(--sunk); border-radius: 6px; padding: 8px 12px; margin: 8px 0; white-space: pre-wrap; }
+.rb-src { font-size: .92em; white-space: nowrap; }
+</style>
+
+<body class="design">
+<header>
+  <p class="kicker">Rubin (SM107) series · page 2 of 3</p>
+  <h1>Attention on SM107</h1>
+  <p class="dek">Which attention kernel vLLM runs on a Rubin GPU, what FlashAttention-4 changes there for ordinary BF16 calls (little), and what it changes for MXFP8 calls (a different schedule, more memory and wider instructions).</p>
+  <p class="meta">flash-attention (Dao-AILab main) at <code>928cdea0</code> · vLLM's fork of it at <code>b995998b</code> · vLLM at <code>2cff1686</code> · FlashInfer 0.7.7 · all configurations on this page come from running FlashAttention-4's selector on a CPU; nothing here was timed by us</p>
+  <nav class="pt-series" aria-label="Rubin SM107 series">Rubin (SM107) series: <a href="01-whats-new-in-sm107.html">1 What is new in SM107</a> · <b>2 Attention on SM107</b> · <a href="03-lut-b-moe-gemm.html">3 The LUT-B MoE GEMM</a></nav>
+</header>
+<main>
+
+<div class="rb-first"><b>What you should know first.</b> Page <a href="../attention-tutorial/08b-fa4-sm100-forward.html">8B</a> explains the <span class="tip">SM100<template><h5>SM100</h5><p>Compute capability 10.0: data-center Blackwell (B200, GB200).</p></template></span> kernel: <a href="../attention-tutorial/08b-fa4-sm100-forward.html#fa4b-roles">warp roles</a>, the <a href="../attention-tutorial/08b-fa4-sm100-forward.html#fa4b-budget">memory budget</a> and the <a href="../attention-tutorial/08b-fa4-sm100-forward.html#fa4b-softmax">softmax warps</a>. Page <a href="../attention-tutorial/08e-fa4-sm100-changes.html#fa4e-fp8">8E §4</a> explains <span class="tip">MXFP8<template><h5>MXFP8</h5><p>The Open Compute Project 8-bit float: FP8 values in blocks of 32, each block with a power-of-two scale.</p><p class="tip-more"><a href="../cuda-tutorial/10-tensor-cores.html#tc-mxfp8">More ›</a></p></template></span> attention. This page covers only what differs on Rubin.</div>
+
+<div class="overview">
+  <h4>In one screen</h4>
+  <p>Attention computes scores <code>S = Q × Kᵀ</code>, turns them into weights <code>P = softmax(S)</code>, and then the output <code>O = P × V</code>.</p>
+  <ol>
+    <li><b>vLLM's choice does not change</b> (<a href="#ra-select">§1</a>). It treats Rubin like SM100: <span class="tip">FlashInfer<template><h5>FlashInfer</h5><p>A library of attention and sampling kernels, and one of vLLM's attention backends (<code>--attention-backend FLASHINFER</code>).</p></template></span> first, <span class="tip">FlashAttention<template><h5>FlashAttention</h5><p>An exact attention algorithm that works on tiles held in shared memory (on-chip static RAM, SRAM) with an online softmax, so the score matrix never goes to high-bandwidth memory (HBM). vLLM's default attention kernel on most NVIDIA GPUs (FlashInfer first on B200).</p><p class="tip-more"><a href="../attention-tutorial/03-flash-attention-in-vllm.html#naive-attention-vs-flashattention-in-pytorch">More ›</a></p></template></span> second.</li>
+    <li><b><span class="tip">BF16<template><h5>BF16</h5><p>16-bit floating point with FP32's exponent range: 2 bytes per number. Most models are served in it.</p></template></span> calls keep the SM100 plan</b> (<a href="#ra-configs">§2</a>). FlashAttention-4 only stops emulating exponentials and uses the extra <span class="tip">SMs<template><h5>SM (streaming multiprocessor)</h5><p>One of the GPU's compute units: an H100 has 132. Each SM runs several thread blocks at once and has its own shared memory (on-chip static RAM, SRAM).</p><p class="tip-more"><a href="../attention-tutorial/03-flash-attention-in-vllm.html#the-gpu-words-you-need">More ›</a></p></template></span> to split long <span class="tip">decode<template><h5>Decode</h5><p>Generating one new token per request per step, attending to all the request's cached keys and values (K/V).</p><p class="tip-more"><a href="../vllm-inference/01-continuous-batching.html#prefill-decode">More ›</a></p></template></span> work further.</li>
+    <li><b>MXFP8 calls get a Rubin schedule</b> (<a href="#ra-pv">§3–§5</a>): K = 64 instructions, own tensor memory for scales, up to 288 KB of buffers, and three timing switches.</li>
+    <li><b>vLLM's fork has none of point 3</b> (<a href="#ra-fork">§6</a>), and nothing in vLLM asks for it yet.</li>
+  </ol>
+</div>
+
+<h2 id="ra-select">Which backend vLLM picks on Rubin</h2>
+<p class="lead">vLLM's priority list checks only the major version, 10. A Rubin GPU therefore gets the same order as an SM100: FlashInfer, then FlashAttention, then <span class="tip">Triton<template><h5>Triton</h5><p>A Python-like language for writing GPU kernels. Many of vLLM's small kernels are written in it: input preparation, sampling, the <code>TRITON_ATTN</code> attention backend.</p></template></span>.</p>
+<doc-flow id="ra-flow" stack="req maj list fi fa tri" dashed="the backend before refused" caption="Choosing the attention backend for a causal model without MLA on Rubin.">
+<script type="text/plain">
+legend: accent = decision; green = first choice; plain = tried next if the one before refuses
+req = Model asks for attention / causal, BF16 KV cache
+  note: Example: Qwen3-8B, no backend forced.
+maj = capability.major == 10? [accent href=#ra-select-why]
+  note: 10.0, 10.3 and 10.7 all answer yes.
+fi = 1. FLASHINFER [green href=#ra-fi]
+  note: Precompiled TRT-LLM kernels, own sm107a set
+fa = 2. FLASH_ATTN [href=#ra-configs]
+  note: FlashAttention-4, SM100 kernels compiled for SM107
+tri = 3. TRITON_ATTN [href=../attention-tutorial/03b-attention-backends.html#ab-select chip=3B]
+  note: Works everywhere, slower
+| req | maj | . |
+| fi | fa | tri |
+req -> maj
+maj -> fi : yes
+fi --> fa : refused
+fa --> tri : refused
+</script>
+</doc-flow>
+<div class="rb-gw"><table class="rb-t"><thead><tr><th>Case on <span class="tip">SM107<template><h5>SM107</h5><p>The compiler's name for NVIDIA Rubin GPUs: compute capability 10.7.</p><p class="tip-more"><a href="01-whats-new-in-sm107.html#rw-hw">More ›</a></p></template></span></th><th>Order</th><th>Lines in <code>vllm/platforms/cuda.py</code></th></tr></thead><tbody>
+<tr><td>causal, no <span class="tip">MLA<template><h5>MLA (multi-head latent attention)</h5><p>DeepSeek's attention: K and V are compressed into one small latent vector per token (512 + 64 numbers), so the key/value (KV) cache is far smaller. It has its own attention backends.</p></template></span></td><td>FlashInfer, FlashAttention, Triton, …</td><td><a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/platforms/cuda.py#L158-L166"><code>cuda.py:158-166</code></a></td></tr>
+<tr><td>prefix-LM masks (<code>use_mm_prefix</code>)</td><td>a Triton + FlashInfer pair first, then as above</td><td><a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/platforms/cuda.py#L160"><code>cuda.py:160</code></a></td></tr>
+<tr><td>non-causal</td><td><b>FlashAttention</b>, FlashInfer, …</td><td><a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/platforms/cuda.py#L167-L179"><code>cuda.py:167-179</code></a></td></tr>
+<tr><td>MLA (DeepSeek)</td><td>FlashInfer MLA, TokenSpeed, <span class="tip">CUTLASS<template><h5>CUTLASS</h5><p>NVIDIA's C++ template library for GEMM and attention kernels.</p></template></span>, FlashAttention, FlashMLA, Triton, then the sparse ones</td><td><a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/platforms/cuda.py#L94-L131"><code>cuda.py:94-131</code></a></td></tr>
+</tbody></table></div>
+<p id="ra-select-why">The code comments give reasons that were found on Blackwell: FlashInfer's non-causal path "is known to have problems", and the MLA order comes from benchmarks in an issue. We found no Rubin measurement behind the order. <a href="../attention-tutorial/03b-attention-backends.html#ab-select">Page 3B</a> explains how a backend can refuse a model.</p>
+<h3 id="ra-fi">What FlashInfer does differently there</h3>
+<ul>
+  <li><b>Kernel names.</b> Its precompiled <span class="tip">TRT<template><h5>TRT-LLM (TensorRT-LLM)</h5><p>NVIDIA's own inference engine. FlashInfer ships some of its compiled kernels.</p></template></span>-LLM kernels exist per architecture. On Rubin it loads the <code>sm107a</code> ones and rejects <code>sm100f</code> ones (<a href="https://github.com/vllm-project/vllm/pull/70867">PR #70867</a>).</li>
+  <li><b>Two Rubin-only variants.</b> <code>use_fp16_softmax=True</code> selects a softmax with <span class="tip">FP16<template><h5>FP16</h5><p>16-bit floating point with more precision but a smaller range than BF16.</p></template></span> accumulation, for BF16 calls only. <code>uses_spcompress=True</code> selects the sparse score path, for <span class="tip">FP8<template><h5>FP8</h5><p>8-bit floating point, 1 byte per number. Weights, activations or the key/value (KV) cache can be stored in it, with a scale factor that keeps values in range.</p><p class="tip-more"><a href="../vllm-inference/15-quantization.html#fmt-fp8">More ›</a></p></template></span> queries only. On any other GPU both raise an error (<a href="https://github.com/flashinfer-ai/flashinfer/blob/7ac8e6a88583dbb9ca027ba25e1787a8305cfd08/flashinfer/utils.py#L439-L453"><code>utils.py:439-453</code></a>).</li>
+  <li><b>vLLM leaves both off.</b> We searched <code>vllm/</code>: no <span class="tip">attention backend<template><h5>Attention backend</h5><p>The class that runs attention for a layer: FlashAttention, FlashInfer, <code>TRITON_ATTN</code>, the MLA (multi-head latent attention) backends and others. Picked per GPU and model, or with <code>--attention-backend</code>.</p><p class="tip-more"><a href="../attention-tutorial/03-flash-attention-in-vllm.html#is-it-only-paged-and-flash-attention">More ›</a></p></template></span> sets either one, so Rubin's sparse softmax is not used by default.</li>
+</ul>
+<p><a href="../attention-tutorial/03c-flashinfer-in-vllm.html">Page 3C</a> covers the FlashInfer backend itself.</p>
+
+<h2 id="ra-configs">BF16 calls: E8K and D3 on three GPUs <span class="eli5-tag">ELI5</span></h2>
+<p class="lead">For BF16, FlashAttention-4 has no Rubin-specific path. The plan for Rubin equals the <span class="tip">SM103<template><h5>SM103</h5><p>Compute capability 10.3: Blackwell Ultra (B300, GB300).</p></template></span> plan, plus more splits where more <span class="tip">SMs<template><h5>SM (streaming multiprocessor)</h5><p>One of the GPU's compute units: an H100 has 132. Each SM runs several thread blocks at once and has its own shared memory (on-chip static RAM, SRAM).</p><p class="tip-more"><a href="../attention-tutorial/03-flash-attention-in-vllm.html#the-gpu-words-you-need">More ›</a></p></template></span> help.</p>
+<details class="eli5"><summary>Same recipe, more cooks</summary><p>The restaurant hires more cooks but keeps the recipe. A large order still goes one dish per cook. For a small order with one huge dish, the dish can now be cut into 8 parts instead of 6, so that fewer cooks stand idle.</p></details>
+<p>The 8-series uses two examples, and we keep them:</p>
+<ul>
+  <li><b><span class="tip">E8K<template><h5>E8K (running example)</h5><p>The dense prefill example of the FlashAttention-4 pages: 4 requests of 8,192 tokens, 32 heads of size 128, BF16, causal.</p><p class="tip-more"><a href="../attention-tutorial/08b-fa4-sm100-forward.html#fa4b-example">More ›</a></p></template></span></b>, a <span class="tip">prefill<template><h5>Prefill</h5><p>Computing the keys and values (K/V) for the prompt's tokens, many in one step. Decode then adds one token per step. vLLM runs both in one batch.</p><p class="tip-more"><a href="../vllm-inference/01-continuous-batching.html#prefill-decode">More ›</a></p></template></span>: 4 requests, 32 heads, 8,192 tokens, head size 128, causal.</li>
+  <li><b>D3</b>, one decode step: 3 requests with 100, 1,000 and 8,000 cached tokens, 32 query heads that share 8 K/V heads, pages of 64 tokens.</li>
+</ul>
+<div class="rb-gw"><table class="rb-t" id="ra-cfg">
+<thead><tr><th>Field of <code>FwdConfig</code></th><th>SM100 (148 SMs)</th><th>SM103 (152)</th><th>SM107 (212)</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td colspan="5"><b>E8K, BF16</b></td></tr>
+<tr><td>tile, K/V stages</td><td class="n">128 × 128, 3</td><td class="n">128 × 128, 3</td><td class="n">128 × 128, 3</td><td>block shape; K/V tiles held in shared memory</td></tr>
+<tr><td><code>ex2_emu_freq</code></td><td class="n">16</td><td class="n">0</td><td class="n">0</td><td>one of every 16 exponentials is computed with ordinary arithmetic; 0 = never</td></tr>
+<tr><td>registers softmax / correction / other</td><td class="n">192 / 72 / 56</td><td class="n">176 / 64 / 96</td><td class="n">176 / 64 / 96</td><td>per thread</td></tr>
+<tr><td>shared memory</td><td class="n">232,448 B</td><td class="n">232,448 B</td><td class="n">232,448 B</td><td>227 KB, although Rubin has more</td></tr>
+<tr><td colspan="5"><b>D3, BF16</b></td></tr>
+<tr><td><code>num_splits</code></td><td class="n">6</td><td class="n">6</td><td class="n"><b>8</b></td><td>parts the keys of one request are cut into</td></tr>
+<tr><td><code>ex2_emu_freq</code></td><td class="n">16</td><td class="n">0</td><td class="n">0</td><td>as above</td></tr>
+<tr><td><code>sm_stats_cross_stage</code></td><td class="n">True</td><td class="n">False</td><td class="n">False</td><td>order in which the correction <span class="tip">warps<template><h5>Warp</h5><p>32 GPU threads that execute the same instruction together. Kernels often hand out work per warp, for example one warp per key/value (KV) head.</p></template></span> free a slot</td></tr>
+</tbody></table></div>
+<p>All values are the output of <code>select_fwd_config()</code> with <code>device_arch</code> 100, 103 and 107. vLLM's fork returns the same values for E8K and D3 for every field both versions have.</p>
+<div class="example" data-label="D3: where 8 splits come from">
+<div class="rb-calc"><span class="tip">work tiles<template><h5>Work tile</h5><p>The piece of output that one thread block computes before it takes the next piece.</p><p class="tip-more"><a href="../cuda-tutorial/11-warps-with-jobs.html#wj-tiles">More ›</a></p></template></span>  = 3 requests × 8 K/V heads = 24     (4 query heads × 1 token are packed into one tile)
+SM100       : 148 // 24 = 6 splits → 24 × 6 = 144 blocks for 148 SMs
+SM107       : 212 // 24 = 8 splits → 24 × 8 = 192 blocks for 212 SMs
+keys        : capacity 8,192 = 64 blocks of 128 keys
+per split   : ceil(64 / 6) = 11 blocks (1,408 keys)   vs   64 / 8 = 8 blocks (1,024 keys)</div>
+<p>The request with 8,000 tokens finishes sooner, because its keys are read by 8 blocks in parallel per head. The rule is in <a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/config.py#L262-L279"><code>config.py:262-279</code></a>.</p>
+</div>
+<div class="why"><ul><li><b>Why no emulated exponentials:</b> SM100's exponential unit limits the kernel, so part of the work moves to ordinary arithmetic. SM103 and SM107 have at least twice the rate (<a href="01-whats-new-in-sm107.html#rw-hw">page 1</a>), and the detour would only cost registers.</li><li><b>Why BF16 does not use the wide instructions:</b> the code asks for Rubin's K = 64 instruction only when the operands have block scales (<a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/flash_fwd_sm100.py#L678-L717"><code>flash_fwd_sm100.py:678-717</code></a>).</li></ul></div>
+
+<h2 id="ra-pv">MXFP8 calls: what moves on Rubin</h2>
+<p class="lead">"Native <span class="tip">PV<template><h5>PV</h5><p>The multiply P × V: the softmax weights times the values, which gives the attention output.</p><p class="tip-more"><a href="../attention-tutorial/01-attention-tutorial.html#online-softmax">More ›</a></p></template></span>" means that the second multiply, P × V, also runs in <span class="tip">MXFP8<template><h5>MXFP8</h5><p>The Open Compute Project 8-bit float: FP8 values in blocks of 32, each block with a power-of-two scale.</p><p class="tip-more"><a href="../cuda-tutorial/10-tensor-cores.html#tc-mxfp8">More ›</a></p></template></span>. On SM107 it gets its own memory for scales and row sums, so stages no longer wait for each other's columns.</p>
+<p>In an MXFP8 call Q, K and V hold FP8 values with one power-of-two scale per 32 numbers. The scales must sit in tensor memory when an instruction runs. In the rounded-P mode the kernel also needs the exact sum of each row of quantized P. The <span class="tip">tensor core<template><h5>Tensor cores</h5><p>Matrix-multiply units inside each streaming multiprocessor (SM). They do most of the math in linear layers and attention; Triton's <code>tl.dot</code> runs on them. Their instructions are MMAs (matrix multiply-accumulate).</p></template></span> computes that sum as <code>P × ones</code>, a multiply with a matrix of ones that produces 16 equal columns.</p>
+<figure class="rb-fig" id="ra-tmem">
+<svg class="rb-svg" viewBox="0 0 900 322" role="img" aria-label="Tensor memory map for native PV on SM100 and SM107">
+  <text class="h" x="20" y="22">Before: SM100 and SM103, 512 columns. Scales and sums borrow free columns of the scores</text>
+  <rect class="pa" x="20" y="34" width="190" height="42"/><rect class="pa" x="210" y="34" width="190" height="42"/><rect class="pc" x="400" y="34" width="190" height="42"/><rect class="pc" x="590" y="34" width="190" height="42"/>
+  <rect class="pb" x="20" y="34" width="14" height="42"/><rect class="pb" x="162" y="34" width="14" height="42"/><rect class="pd" x="186" y="34" width="24" height="42"/>
+  <rect class="pb" x="210" y="34" width="14" height="42"/><rect class="pb" x="352" y="34" width="14" height="42"/><rect class="pd" x="376" y="34" width="24" height="42"/>
+  <text class="m c" x="96" y="59">S0 / P0</text><text class="m c" x="286" y="59">S1 / P1</text><text class="m c" x="495" y="59">O0</text><text class="m c" x="685" y="59">O1</text>
+  <text class="xs" x="20" y="92">0</text><text class="xs c" x="210" y="92">128</text><text class="xs c" x="400" y="92">256</text><text class="xs c" x="590" y="92">384</text><text class="xs c" x="780" y="92">512</text>
+  <text x="20" y="114">Stage 0 may write its scales into S1 only after stage 1 has read its scores: four extra barriers.</text>
+  <text class="h" x="20" y="158">After: SM107, 560 of 576 columns. Scales and sums have their own place</text>
+  <rect class="pa" x="20" y="170" width="190" height="42"/><rect class="pa" x="210" y="170" width="190" height="42"/><rect class="pc" x="400" y="170" width="190" height="42"/><rect class="pc" x="590" y="170" width="190" height="42"/>
+  <rect class="pb" x="780" y="170" width="30" height="42"/><rect class="pd" x="810" y="170" width="50" height="42"/>
+  <text class="m c" x="115" y="195">S0 / P0</text><text class="m c" x="305" y="195">S1 / P1</text><text class="m c" x="495" y="195">O0</text><text class="m c" x="685" y="195">O1</text>
+  <text class="xs" x="20" y="228">0</text><text class="xs c" x="210" y="228">128</text><text class="xs c" x="400" y="228">256</text><text class="xs c" x="590" y="228">384</text><text class="xs c" x="780" y="228">512</text><text class="xs c" x="812" y="228">528</text><text class="xs c" x="862" y="228">560</text>
+  <text x="20" y="252">16 columns of scales (4 each for Q, K, P, V) and 2 × 16 columns of row sums. No stage borrows from another.</text>
+  <rect class="pa" x="20" y="284" width="16" height="14"/><text class="xs" x="42" y="295">scores S, then weights P</text><rect class="pc" x="230" y="284" width="16" height="14"/><text class="xs" x="252" y="295">output O</text><rect class="pb" x="340" y="284" width="16" height="14"/><text class="xs" x="362" y="295">scale factors</text><rect class="pd" x="490" y="284" width="16" height="14"/><text class="xs" x="512" y="295">P × ones row sums (rounded-P mode)</text>
+</svg>
+<figcaption>Tensor memory in rounded-P mode for head size 128 and two Q stages. Column numbers from <a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/flash_fwd_sm100.py#L519-L538">flash_fwd_sm100.py:519-538</a>. The narrow areas are drawn wider than to scale.</figcaption>
+</figure>
+<doc-code src="flash_attn/cute/flash_fwd_sm100.py" lines="284-301" lang="py" caption="One flag, is_sm107, turns the dedicated columns on.">
+<doc-pin line="285" tone="info" title="A minimum check">10.7 or a later 10.x, not exactly 10.7.</doc-pin>
+<doc-pin line="287" tone="ok" title="Only for native PV">BF16 calls and calls with only Q and K in MXFP8 keep the 512-column map.</doc-pin>
+<doc-pin line="301" tone="info" title="Split at 64 or not at all">On SM107 the split point must match the K = 64 instruction.</doc-pin>
+</doc-code>
+<div class="rb-gw"><table class="rb-t"><thead><tr><th>Native PV, per tile of 128 keys</th><th>SM100 / SM103</th><th>SM107</th></tr></thead><tbody>
+<tr><td>K of the <span class="tip">QK<template><h5>QK</h5><p>The multiply Q × Kᵀ that gives the attention scores.</p><p class="tip-more"><a href="../attention-tutorial/01-attention-tutorial.html#online-softmax">More ›</a></p></template></span> and PV instructions</td><td class="n">32 → 4 per tile</td><td class="n">64 → 2 per tile</td></tr>
+<tr><td>Tensor memory allocation</td><td class="n">512 columns</td><td class="n">576, exclusive</td></tr>
+<tr><td>Row sum of P (rounded-P mode)</td><td>one step late, in borrowed columns; some steps in software</td><td>right after each PV, collected next to O</td></tr>
+<tr><td>K/V slots for causal <span class="tip">E8K<template><h5>E8K (running example)</h5><p>The dense prefill example of the FlashAttention-4 pages: 4 requests of 8,192 tokens, 32 heads of size 128, BF16, causal.</p><p class="tip-more"><a href="../attention-tutorial/08b-fa4-sm100-forward.html#fa4b-example">More ›</a></p></template></span></td><td class="n">3</td><td class="n">5</td></tr>
+</tbody></table></div>
+<p>The row-sum change is <a href="https://github.com/Dao-AILab/flash-attention/pull/3024">flash-attention#3024</a>. It changes the order of <span class="tip">FP32<template><h5>FP32</h5><p>Ordinary 32-bit floating point, 4 bytes per number.</p></template></span> additions, so results agree numerically but not bit for bit with the older software sum.</p>
+
+<h2 id="ra-sched">The Rubin schedule: four settings</h2>
+<p class="lead">Each setting removes one wait between the softmax warps, the correction warps and the warp that issues matrix instructions. None of them changes the arithmetic.</p>
+<p>Three groups of warps work on one tile. <b>Softmax</b> warps turn S into P. When a new row maximum appears, the old output must be multiplied by a correction factor. The <b>correction</b> warps do that to O. The <b><span class="tip">MMA<template><h5>MMA (matrix multiply-accumulate)</h5><p>A tensor-core instruction: D = A × B + D on a small tile of numbers.</p><p class="tip-more"><a href="../cuda-tutorial/10-tensor-cores.html#tc-example">More ›</a></p></template></span></b> warp issues P × V, which adds to O.</p>
+<div class="rb-gw"><table class="rb-t">
+<thead><tr><th>Setting</th><th>What it does</th><th>Wait it removes</th></tr></thead>
+<tbody>
+<tr><td><code>split_p</code></td><td>P is announced in two halves, keys 0–63 and 64–127.</td><td>The MMA warp starts its first K = 64 instruction while the softmax warps still write the second half.</td></tr>
+<tr><td><code>stats_mbarrier</code></td><td>The correction factors are announced through one memory barrier with phases, not one <span class="tip">named barrier<template><h5>Named barrier</h5><p>One of 16 barriers of a thread block. A thread can arrive without waiting.</p><p class="tip-more"><a href="../cuda-tutorial/11-warps-with-jobs.html#wj-bar">More ›</a></p></template></span> per warp.</td><td>The two sides no longer have to meet warp by warp.</td></tr>
+<tr><td><code>early_stats</code></td><td>The exponentials are made to depend on the correction factor.</td><td>The compiler cannot move the exponentials before the announcement, so the correction warps start earlier.</td></tr>
+<tr><td><code>smem_budget_kib</code></td><td>Shared memory for tiles: 288 KB, not the usual 224 KB.</td><td>More K/V tiles wait in shared memory, so the MMA warp meets a finished load more often.</td></tr>
+</tbody></table></div>
+<doc-anim id="ra-anim" caption="One tile with split_p and early_stats on. The order is from the code; the picture says nothing about durations.">
+<doc-seq>
+<script type="text/plain">
+participants: sm "Softmax" co "Correction" mm "MMA"
+sm -> sm : read S, new row max
+sm -> co : correction factor ready
+sm -> sm : exponentials
+co -> co : rescale O
+sm -> mm : P keys 0-63 ready
+mm -> mm : PV on keys 0-63
+sm -> mm : P keys 64-127 ready
+mm -> mm : PV on keys 64-127
+</script>
+</doc-seq>
+<script type="text/plain">
+step The softmax warps read the tile's scores and update each row's maximum.
+  msg 1
+step `early_stats`: they publish the correction factor before computing any exponential.
+  go sm -> co : factor per row
+step Now the exponentials run, on the softmax warps.
+  msg 3
+step At the same time the correction warps rescale the old output.
+  msg 4
+step `split_p`: the first 64 keys of P are written and announced.
+  go sm -> mm : 64 keys
+step The MMA warp issues the first K = 64 instruction. The softmax warps are still storing P.
+  msg 6
+step The second half of P is ready.
+  msg 7
+step The MMA warp issues the second instruction. Without the split both would start here.
+  msg 8
+</script>
+</doc-anim>
+<h3 id="ra-code">The two switches in the code</h3>
+<doc-code src="flash_attn/cute/flash_fwd_sm100.py" lines="3346-3357" lang="py" caption="Publishing the factor, then tying the exponentials to it.">
+<doc-pin line="3348" tone="info" title="The factor">acc_scale goes to shared memory: one FP32 per row and stage.</doc-pin>
+<doc-pin line="3351" tone="info" title="Announce">Memory barrier or named barrier, depending on stats_mbarrier.</doc-pin>
+<doc-pin line="3354" tone="ok" title="An invisible zero">n_block &gt;&gt; 30 is always 0, but the compiler cannot know that. It must finish acc_scale before using row_max.</doc-pin>
+</doc-code>
+<doc-code src="flash_attn/cute/flash_fwd_sm100.py" lines="3385-3400" lang="py" caption="Writing P in slices, with an announcement in the middle.">
+<doc-pin line="3388" tone="info" title="Which slice is the middle">split_P_arrive = 64 of 128 keys, so halfway through the slices.</doc-pin>
+<doc-pin line="3391" tone="warn" title="Fence first">Tensor memory writes must be finished before anyone is told about them.</doc-pin>
+<doc-pin line="3398" tone="info" title="Last split">One thread per warp signals that the rest of P is ready.</doc-pin>
+</doc-code>
+<h3 id="ra-table">Which calls use which setting</h3>
+<p>The settings were tuned per case. A row is chosen by the way P is normalized, the head size and whether the call is causal (<a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/config.py#L556-L574"><code>config.py:556-574</code></a>). <b>rounded</b> divides by the sum of the quantized P. <b>FP32</b> divides by the sum before quantization. Registers are listed as softmax / correction / other. The last four columns are the settings from the table above.</p>
+<div class="rb-gw"><table class="rb-t">
+<thead><tr><th>Case</th><th>Registers</th><th>split P</th><th>stats barrier</th><th>early stats</th><th>Budget</th></tr></thead>
+<tbody>
+<tr><td>rounded, 128, not causal</td><td class="n">192 / 80 / 48</td><td>–</td><td>yes</td><td>yes</td><td class="n">224 KB</td></tr>
+<tr><td><b>rounded, 128, causal (<span class="tip">E8K<template><h5>E8K (running example)</h5><p>The dense prefill example of the FlashAttention-4 pages: 4 requests of 8,192 tokens, 32 heads of size 128, BF16, causal.</p><p class="tip-more"><a href="../attention-tutorial/08b-fa4-sm100-forward.html#fa4b-example">More ›</a></p></template></span>)</b></td><td class="n">184 / 80 / 64</td><td>–</td><td>yes</td><td>yes</td><td class="n"><b>288 KB</b></td></tr>
+<tr><td>rounded, 64, not causal</td><td class="n">176 / 96 / 64</td><td>–</td><td>–</td><td>–</td><td class="n">224 KB</td></tr>
+<tr><td>rounded, 64, causal</td><td class="n">184 / 72 / 72</td><td>–</td><td>–</td><td>–</td><td class="n">224 KB</td></tr>
+<tr><td>FP32, 128, not causal</td><td class="n">168 / 96 / 80</td><td>yes</td><td>–</td><td>–</td><td class="n">224 KB</td></tr>
+<tr><td><b>FP32, 128, causal (E8K)</b></td><td class="n">176 / 64 / 96</td><td>yes</td><td>yes</td><td>yes</td><td class="n"><b>288 KB</b></td></tr>
+<tr><td>FP32, 64, not causal</td><td class="n">168 / 96 / 80</td><td>–</td><td>yes</td><td>–</td><td class="n">224 KB</td></tr>
+<tr><td>FP32, 64, causal</td><td class="n">192 / 64 / 64</td><td>–</td><td>yes</td><td>–</td><td class="n">224 KB</td></tr>
+</tbody></table></div>
+<doc-note tone="info">Why these eight rows and not others? The authors do not say. <a href="https://github.com/Dao-AILab/flash-attention/pull/3032">flash-attention#3032</a> calls its <span class="tip">B200<template><h5>B200</h5><p>NVIDIA Blackwell data-center GPU, compute capability 10.0 (SM100).</p><p class="tip-more"><a href="../attention-tutorial/08-flashattention-4-explained.html#fa4-hw">More ›</a></p></template></span> and <span class="tip">B300<template><h5>B300</h5><p>NVIDIA Blackwell Ultra data-center GPU, compute capability 10.3 (SM103).</p></template></span> test runs "compatibility checks, not performance evidence for sm_107". No published SM107 timing of this schedule exists that we could find.</doc-note>
+
+<h2 id="ra-budget">The shared memory budget, worked for E8K</h2>
+<p class="lead">A causal <span class="tip">MXFP8<template><h5>MXFP8</h5><p>The Open Compute Project 8-bit float: FP8 values in blocks of 32, each block with a power-of-two scale.</p><p class="tip-more"><a href="../cuda-tutorial/10-tensor-cores.html#tc-mxfp8">More ›</a></p></template></span> call needs large K/V slots. With SM100's budget 3 of them fit. With Rubin's 288 KB, 5 fit.</p>
+<p>Each slot holds either a K tile or a V tile. K is FP8 (16,384 bytes for 128 × 128). V needs 32,768 bytes, because on tiles that cross the causal boundary the kernel uses the original BF16 V. Otherwise a scale shared by 32 keys could let a future token influence an earlier one (<a href="https://github.com/Dao-AILab/flash-attention/pull/3022">flash-attention#3022</a>). All slots must have the larger size.</p>
+<div class="example" data-label="E8K, MXFP8 with rounded P, batch 4 × 32 heads × 8,192 tokens">
+<div class="rb-gw"><table class="rb-t"><thead><tr><th>Item</th><th>SM100</th><th>SM107</th></tr></thead><tbody>
+<tr><td>Q, 2 stages of FP8</td><td class="n">32,768</td><td class="n">32,768</td></tr>
+<tr><td>Q scales</td><td class="n">1,024</td><td class="n">1,024</td></tr>
+<tr><td>O, 2 stages of BF16</td><td class="n">65,536</td><td class="n">65,536</td></tr>
+<tr><td>P's constant scale</td><td class="n">512</td><td class="n">512</td></tr>
+<tr><td>Tiles of ones, each with 1,024 for alignment</td><td class="n">3,072</td><td class="n">3,072 + 5,120</td></tr>
+<tr><td><b>Fixed part</b></td><td class="n"><b>102,912</b></td><td class="n"><b>108,032</b></td></tr>
+<tr><td>Budget</td><td class="n">224 × 1,024 = 229,376</td><td class="n">288 × 1,024 = 294,912</td></tr>
+<tr><td>Left for K/V slots</td><td class="n">126,464</td><td class="n">186,880</td></tr>
+<tr><td>One slot (32,768 + 512 for scales)</td><td class="n">33,280</td><td class="n">33,280</td></tr>
+<tr><td><b>Slots</b></td><td class="n"><b>3</b> (3.8)</td><td class="n"><b>5</b> (5.6)</td></tr>
+<tr><td>Shared memory of the block</td><td class="n">205,824</td><td class="n">276,480</td></tr>
+</tbody></table></div>
+</div>
+<p>The formula is one line: <code>kv_stage = (budget − fixed part) // slot</code> (<a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/config.py#L1457-L1465"><code>config.py:1457-1465</code></a>).</p>
+<figure class="rb-fig">
+<svg class="rb-svg" viewBox="0 0 900 196" role="img" aria-label="Shared memory of E8K on SM100 and SM107">
+  <text class="h" x="20" y="22">SM100: 205,824 bytes</text>
+  <rect class="box" x="20.0" y="32" width="12.7" height="34"/><rect class="pc" x="32.7" y="32" width="203.9" height="34"/><text class="m c" x="134.7" y="54">O</text><rect class="pa" x="236.6" y="32" width="101.9" height="34"/><text class="m c" x="287.6" y="54">Q</text><rect class="pb" x="338.5" y="32" width="101.9" height="34"/><text class="m c" x="389.5" y="54">K/V 0</text><rect class="pb" x="440.4" y="32" width="101.9" height="34"/><text class="m c" x="491.4" y="54">K/V 1</text><rect class="pb" x="542.4" y="32" width="101.9" height="34"/><text class="m c" x="593.3" y="54">K/V 2</text><rect class="pd" x="644.3" y="32" width="15.9" height="34"/>
+  <text class="h" x="20" y="102">SM107: 276,480 bytes</text>
+  <rect class="box" x="20.0" y="112" width="12.7" height="34"/><rect class="pc" x="32.7" y="112" width="203.9" height="34"/><text class="m c" x="134.7" y="134">O</text><rect class="pa" x="236.6" y="112" width="101.9" height="34"/><text class="m c" x="287.6" y="134">Q</text><rect class="pb" x="338.5" y="112" width="101.9" height="34"/><text class="m c" x="389.5" y="134">K/V 0</text><rect class="pb" x="440.4" y="112" width="101.9" height="34"/><text class="m c" x="491.4" y="134">K/V 1</text><rect class="pb" x="542.4" y="112" width="101.9" height="34"/><text class="m c" x="593.3" y="134">K/V 2</text><rect class="pb" x="644.3" y="112" width="101.9" height="34"/><text class="m c" x="695.3" y="134">K/V 3</text><rect class="pb" x="746.2" y="112" width="101.9" height="34"/><text class="m c" x="797.2" y="134">K/V 4</text><rect class="pd" x="848.1" y="112" width="31.9" height="34"/>
+  <path class="cut" d="M835.4 84 L835.4 156"/><text class="xs" x="824" y="76" text-anchor="end">256 KB: the 14-bit address field ends here</text>
+  <text class="xs" x="20" y="180">Widths are to scale. First box: barriers and row statistics. Purple: scales and tiles of ones.</text>
+</svg>
+<figcaption>Why the 15-bit address fix had to come first: the end of slot 4 and everything after it lie above 262,144 bytes.</figcaption>
+</figure>
+<div class="rb-wr"><div class="w"><b class="k">With the old 14-bit address</b>276,480 − 262,144 = 14,336 bytes lie past the limit: the last 4,096 bytes of slot 4, the scales and the ones. A descriptor that points there would wrap to the start of shared memory, without an error.</div><div class="r"><b class="k">The order of the pull requests</b><a href="https://github.com/Dao-AILab/flash-attention/pull/3029">flash-attention#3029</a> (15-bit address, 2026-11-06), then <a href="https://github.com/Dao-AILab/flash-attention/pull/3032">flash-attention#3032</a> (288 KB budget, 2026-12-04). <a href="01-whats-new-in-sm107.html#rw-smem">Page 1</a> works the wrap through.</div></div>
+<p>The non-causal case does not need more: V is then always FP8, a slot takes 16,896 bytes, and 7 slots fit on every GPU.</p>
+
+<h2 id="ra-fork">What vLLM's copy has</h2>
+<p class="lead">vLLM ships a fork of FlashAttention-4. Its last sync with Dao's main was at a commit from 2026-11-01, and the Rubin changes marked "no" below came later.</p>
+<div class="rb-gw"><table class="rb-t">
+<thead><tr><th>Change</th><th>Dao main <code>928cdea0</code></th><th>vLLM's fork <code>b995998b</code></th></tr></thead>
+<tbody>
+<tr><td>Runs on SM107, no emulated exponentials</td><td>yes</td><td>yes</td></tr>
+<tr><td>Table rows named <code>sm_107</code></td><td>tuned values</td><td>only on/off entries for dynamic scheduling, no Rubin values (<a href="https://github.com/vllm-project/flash-attention/blob/b995998b455d2490e7864671af5bec495d6f9739/flash_attn/cute/config.py#L840-L853"><code>config.py:840-853</code></a>)</td></tr>
+<tr><td>15-bit address, <a href="https://github.com/Dao-AILab/flash-attention/pull/3029">flash-attention#3029</a></td><td>yes</td><td>no: mask <code>0x3FFFF</code> (<a href="https://github.com/vllm-project/flash-attention/blob/b995998b455d2490e7864671af5bec495d6f9739/flash_attn/cute/mma_sm100_desc.py#L287"><code>mma_sm100_desc.py:287</code></a>)</td></tr>
+<tr><td>Shared memory limit on SM107</td><td class="n">327 KB</td><td class="n">227 KB (<a href="https://github.com/vllm-project/flash-attention/blob/b995998b455d2490e7864671af5bec495d6f9739/flash_attn/cute/config.py#L953"><code>config.py:953</code></a>)</td></tr>
+<tr><td><span class="tip">MXFP8<template><h5>MXFP8</h5><p>The Open Compute Project 8-bit float: FP8 values in blocks of 32, each block with a power-of-two scale.</p><p class="tip-more"><a href="../cuda-tutorial/10-tensor-cores.html#tc-mxfp8">More ›</a></p></template></span> attention, <a href="https://github.com/Dao-AILab/flash-attention/pull/3019">flash-attention#3019</a> and later</td><td>yes</td><td>no</td></tr>
+<tr><td>Rubin schedule, <a href="https://github.com/Dao-AILab/flash-attention/pull/3032">flash-attention#3032</a></td><td>yes</td><td>no</td></tr>
+<tr><td>Native kernels for head size 512, <a href="https://github.com/Dao-AILab/flash-attention/pull/3341">flash-attention#3341</a></td><td>yes, with <span class="tip">VR200<template><h5>VR200</h5><p>NVIDIA's announced data-center GPU of the Vera Rubin generation, after Blackwell.</p></template></span> timings</td><td>no: SM100 and later use the general kernel; only Hopper has <a href="../attention-tutorial/08-flashattention-4-explained.html#fa4-vllm-hd512">its own (page 8)</a></td></tr>
+</tbody></table></div>
+<p>So on Rubin, vLLM with FlashAttention runs the SM100 plan with SM103's register split and up to 8 splits for D3. Even after a new sync MXFP8 attention would stay unused, because no vLLM code builds the <code>BlockScales</code> argument that turns it on (<a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/interface.py#L470"><code>interface.py:470</code></a>). <a href="../attention-tutorial/08d-fa4-in-vllm.html#fa4d-fork">Page 8D</a> explains the fork.</p>
+<p>The only SM107 timings we found for FlashAttention-4 are in <a href="https://github.com/Dao-AILab/flash-attention/pull/3341">flash-attention#3341</a>, for head size 512 (Gemma 4's global layers), by its authors:</p>
+<div class="rb-gw"><table class="rb-t"><thead><tr><th>Prefill, 1 × 32/4 heads × 8,192 tokens, BF16, causal</th><th>Time</th><th>Rate</th><th>Against FlashInfer 0.7.6</th></tr></thead><tbody>
+<tr><td>B200 (SM100)</td><td class="n">1.468 ms</td><td class="n">1,498 <span class="tip">TFLOP<template><h5>FLOP</h5><p>A floating-point operation; a multiply-add counts as 2. TFLOP/s is 10¹² per second, PFLOP/s is 10¹⁵.</p></template></span>/s</td><td class="n">1.79×</td></tr>
+<tr><td><span class="tip">GB300<template><h5>GB300</h5><p>Grace Blackwell Ultra superchip: one Grace CPU and two B300 GPUs, joined by NVLink-C2C.</p></template></span> (SM103)</td><td class="n">1.194 ms</td><td class="n">1,842 TFLOP/s</td><td class="n">1.80×</td></tr>
+<tr><td>VR200 (SM107)</td><td class="n">0.634 ms</td><td class="n">3,467 TFLOP/s</td><td class="n">2.01×</td></tr>
+</tbody></table></div>
+
+<h2 id="ra-pitfalls">Easy to get wrong</h2>
+<p class="lead">Rubin support in a library does not mean that vLLM uses it.</p>
+<div class="rb-wr"><div class="w"><b class="k">Wrong</b>"FlashAttention-4 supports SM107, so vLLM on Rubin uses its Rubin schedule."</div><div class="r"><b class="k">Right</b>vLLM picks FlashInfer first. If you force FlashAttention you get the fork, which has no Rubin schedule.</div></div>
+<div class="rb-wr"><div class="w"><b class="k">Wrong</b>"Rubin has 327 KB, so BF16 calls buffer more tiles."</div><div class="r"><b class="k">Right</b><span class="tip">E8K<template><h5>E8K (running example)</h5><p>The dense prefill example of the FlashAttention-4 pages: 4 requests of 8,192 tokens, 32 heads of size 128, BF16, causal.</p><p class="tip-more"><a href="../attention-tutorial/08b-fa4-sm100-forward.html#fa4b-example">More ›</a></p></template></span> in BF16 has 3 slots and 232,448 bytes on all three GPUs. Only two causal <span class="tip">MXFP8<template><h5>MXFP8</h5><p>The Open Compute Project 8-bit float: FP8 values in blocks of 32, each block with a power-of-two scale.</p><p class="tip-more"><a href="../cuda-tutorial/10-tensor-cores.html#tc-mxfp8">More ›</a></p></template></span> rows raise the budget.</div></div>
+<div class="rb-wr"><div class="w"><b class="k">Wrong</b>Setting <code>split_p_k64=True</code> for a BF16 call or on B200.</div><div class="r"><b class="k">Right</b>The validation raises <code>ValueError</code>: these fields need native MXFP8 <span class="tip">PV<template><h5>PV</h5><p>The multiply P × V: the softmax weights times the values, which gives the attention output.</p><p class="tip-more"><a href="../attention-tutorial/01-attention-tutorial.html#online-softmax">More ›</a></p></template></span> on SM107 (<a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/config.py#L2653-L2657"><code>config.py:2653-2657</code></a>).</div></div>
+
+<h2 id="ra-gloss">Glossary</h2>
+<p class="lead">Terms from this page.</p>
+<dl class="glossary">
+<dt>Native PV</dt><dd>The multiply P × V runs in MXFP8, not in BF16.</dd>
+<dt>Rounded P, FP32 normalizer</dt><dd>Two choices for the number that O is divided by: the sum of P after quantization, or before.</dd>
+<dt>Correction factor, stats</dt><dd>When a row's maximum grows, earlier results must shrink by <code>exp(old max − new max)</code>. The softmax warps send this number per row.</dd>
+<dt>K/V stage or slot</dt><dd>One tile-sized buffer in shared memory for keys or values.</dd>
+<dt>Split-KV</dt><dd>Cutting one request's keys into parts that different blocks process. Their results are combined afterwards.</dd>
+<dt>Emulated exponential</dt><dd>Computing 2ˣ with multiplies and adds because the special unit is busy.</dd>
+<dt>mbarrier</dt><dd>A counter in shared memory with phases. Threads or hardware units arrive at it, and others wait for a phase.</dd>
+<dt>BF16</dt><dd>16-bit floating point with FP32's exponent range: 2 bytes per number. Most models are served in it.</dd>
+<dt>E8K (running example)</dt><dd>The dense prefill example of the FlashAttention-4 pages: 4 requests of 8,192 tokens, 32 heads of size 128, BF16, causal.</dd>
+<dt>FP8</dt><dd>8-bit floating point, 1 byte per number, with a scale factor that keeps the values in range.</dd>
+<dt>MLA (multi-head latent attention)</dt><dd>DeepSeek's attention: keys and values are compressed into one small latent vector per token, so the KV cache is far smaller.</dd>
+<dt>MMA (matrix multiply-accumulate)</dt><dd>A tensor-core instruction: D = A × B + D on a small tile of numbers.</dd>
+<dt>MXFP8</dt><dd>The Open Compute Project 8-bit float: FP8 values in blocks of 32, each block with a power-of-two scale.</dd>
+<dt>QK</dt><dd>The multiply Q × Kᵀ that gives the attention scores.</dd>
+<dt>SM (streaming multiprocessor)</dt><dd>One of the GPU's compute units: an H100 has 132. Each SM runs several thread blocks at once and has its own shared memory.</dd>
+<dt>TRT-LLM (TensorRT-LLM)</dt><dd>NVIDIA's own inference engine. FlashInfer ships some of its compiled kernels.</dd>
+<dt>VR200</dt><dd>NVIDIA's announced data-center GPU of the Vera Rubin generation, after Blackwell.</dd>
+<dt>Work tile</dt><dd>The piece of output that one thread block computes before it takes the next piece.</dd>
+</dl>
+
+<h2 id="ra-read">Read the code</h2>
+<p class="lead">Everything Rubin-specific in FlashAttention-4's forward path starts from two functions.</p>
+<ol class="read-path">
+<li><a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/platforms/cuda.py#L82-L179"><code>cuda.py:82-179</code></a>: vLLM's order of backends.</li>
+<li><a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/config.py#L637-L641"><code>config.py:637-641</code></a>: which architecture row a GPU uses.</li>
+<li><a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/config.py#L534-L574"><code>config.py:534-574</code></a>: the four settings and the eight rows.</li>
+<li><a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/config.py#L1422-L1470"><code>config.py:1422-1470</code></a>: from the budget to the number of slots.</li>
+<li><a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/flash_fwd_sm100.py#L302-L322"><code>flash_fwd_sm100.py:302-322</code></a>: the authors' note on the row sums.</li>
+<li><a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/flash_fwd_sm100.py#L4298-L4325"><code>flash_fwd_sm100.py:4298-4325</code></a>: both ways to announce the correction factor.</li>
+</ol>
+
+<h2 id="ra-refs">References</h2>
+<p class="lead">The pull requests in the order they build on each other, then the pages around this one.</p>
+<ul>
+<li>flash-attention: <a href="https://github.com/Dao-AILab/flash-attention/pull/3029">flash-attention#3029</a> (address), <a href="https://github.com/Dao-AILab/flash-attention/pull/3121">flash-attention#3121</a> (compile for <code>sm_107a</code> when tuning), <a href="https://github.com/Dao-AILab/flash-attention/pull/3019">flash-attention#3019</a> (MXFP8 Q × K), <a href="https://github.com/Dao-AILab/flash-attention/pull/3022">flash-attention#3022</a> (causal native PV), <a href="https://github.com/Dao-AILab/flash-attention/pull/3024">flash-attention#3024</a> (row sums), <a href="https://github.com/Dao-AILab/flash-attention/pull/3032">flash-attention#3032</a> (Rubin schedule), <a href="https://github.com/Dao-AILab/flash-attention/pull/3341">flash-attention#3341</a> (head size 512)</li>
+<li>vLLM docs: <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/design/attention_backends.md"><code>attention_backends.md</code></a>, rendered as <a href="https://docs.vllm.ai/en/latest/design/attention_backends.html">Attention backend feature support</a></li>
+<li>NVIDIA: <a href="https://developer.nvidia.com/blog/inside-nvidia-rubin-gpu-architecture-powering-the-era-of-agentic-ai/">Rubin architecture post</a> (sparse attention, exponential rates)</li>
+<li>This site: <a href="../attention-tutorial/08e-fa4-sm100-changes.html">8E, recent SM100 changes</a> · <a href="../attention-tutorial/03b-attention-backends.html">3B, backends compared</a> · <a href="01-whats-new-in-sm107.html">page 1</a></li>
+</ul>
+<nav class="chapters"><a href="01-whats-new-in-sm107.html">← What is new in SM107</a><a href="03-lut-b-moe-gemm.html">The LUT-B MoE GEMM →</a></nav>
+</main>
+</body>
+</html>

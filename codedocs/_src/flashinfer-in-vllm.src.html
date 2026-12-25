@@ -1,0 +1,764 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="code-base" content="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/">
+<title>FlashInfer in vLLM</title>
+<link rel="stylesheet" href="/home/wangh/.claude/skills/html-design/runtime/htmlplan.css">
+<link rel="stylesheet" href="/home/wangh/.claude/skills/html-design/runtime/htmldesign.css">
+<script src="/home/wangh/.claude/skills/html-design/runtime/htmlplan.js" defer></script>
+<script src="/home/wangh/.claude/skills/html-design/runtime/htmldesign.js" defer></script>
+<style>
+/* page-local styles, prefix fi- */
+.pt-series { font: 13px/1.5 var(--mono); margin: 10px 0 0; padding: 6px 10px; border-left: 3px solid var(--accent); }
+.pt-series b { color: var(--accent); }
+.fi-first { border: 2px solid var(--accent); background: var(--accent-soft); border-radius: var(--r-sm); padding: 10px 14px; margin: 14px 0 18px; font-size: 15px; }
+.fi-first b { color: var(--accent); }
+table.fi-t { width: 100%; table-layout: fixed; }
+table.fi-feat { width: 100%; table-layout: fixed; }
+table.fi-feat td { overflow-wrap: anywhere; }
+table.fi-t td { overflow-wrap: anywhere; }
+table.fi-t code, table.fi-feat code { white-space: normal; overflow-wrap: anywhere; }
+table.fi-t { font-size: 14px; }
+table.fi-t td:first-child { font-weight: 600; }
+table.fi-t td.n { font-family: var(--mono); white-space: nowrap; }
+a.fi-ref { font: 11.5px var(--mono); color: var(--ink-3); }
+a.fi-ref:hover { color: var(--accent); }
+.fi-feat { font-size: 13.5px; }
+.fi-feat td { vertical-align: top; }
+.fi-feat td:first-child { font-weight: 600; }
+.fi-feat th:first-child { width: 17%; }
+table.fi-t td:first-child, table.fi-feat td:first-child, table.fi-t th, table.fi-feat th { overflow-wrap: normal; }
+.fi-fig { margin: 12px 0 18px; overflow-x: auto; }
+.fi-fig .fi-svg { width: 100%; max-width: 100%; min-width: 560px; height: auto; display: block; }
+.fi-svg text { font: 12.5px var(--sans); fill: var(--ink-2); }
+.fi-svg .h { font-weight: 600; fill: var(--ink); }
+.fi-svg .m { font: 11.5px var(--mono); fill: var(--ink); }
+.fi-svg .xs { font: 11px var(--sans); fill: var(--ink-3); }
+.fi-svg .lane-fa { fill: var(--purple-soft); stroke: var(--purple); stroke-width: 1.2; }
+.fi-svg .lane-fi { fill: var(--green-soft); stroke: var(--green); stroke-width: 1.2; }
+.fi-svg .lt-fa { font-weight: 700; fill: var(--purple); }
+.fi-svg .lt-fi { font-weight: 700; fill: var(--green); }
+.fi-svg .box { fill: var(--card); stroke: var(--line); }
+.fi-svg .dec { fill: var(--amber-soft); stroke: var(--amber); }
+.fi-svg .pre { fill: var(--blue-soft); stroke: var(--blue); }
+.fi-svg .arr { fill: none; stroke: var(--ink-3); stroke-width: 1.6; }
+.fi-svg .head { fill: var(--ink-3); }
+.fi-svg g[data-tip] { cursor: help; }
+.fi-svg g[data-tip]:hover rect { stroke-width: 2.5; }
+.fi-calc { font: 12.5px/1.55 var(--mono); color: var(--ink-2); background: var(--sunk); border-radius: 6px; padding: 6px 10px; margin: 6px 0; white-space: pre-wrap; }
+.fi-wr { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 6px 0 14px; }
+.fi-wr > div { border-radius: var(--r-sm); padding: 6px 10px; font-size: 14px; }
+.fi-wr > .w { background: var(--red-soft); border: 1px solid var(--red); }
+.fi-wr > .r { background: var(--green-soft); border: 1px solid var(--green); }
+.fi-wr b:first-child { display: block; font: 600 11px/1.4 var(--mono); letter-spacing: .04em; }
+.fi-wr > .w > b:first-child { color: var(--red); } .fi-wr > .r > b:first-child { color: var(--green); }
+.fi-svg .hot { fill: var(--accent-soft); stroke: var(--accent); }
+.fi-svg .mut { fill: var(--sunk); stroke: var(--line); }
+.fi-svg .dash { stroke-dasharray: 4 3; }
+.fi-row { display: flex; flex-wrap: wrap; gap: 8px 28px; align-items: flex-start; }
+.fi-lab { font: 12px/1.4 var(--mono); color: var(--ink-3); margin: 4px 0 2px; }
+table.fi-arr { border-collapse: collapse; width: auto; margin: 4px 0 8px; font: 13px/1.4 var(--mono); }
+table.fi-arr th, table.fi-arr td { padding: 4px 10px; text-align: center; border: 1px solid var(--line); }
+table.fi-arr th { color: var(--ink-3); font-weight: 500; background: transparent; }
+table.fi-arr td.d { background: var(--amber-soft); } table.fi-arr td.p { background: var(--blue-soft); } table.fi-arr td.x { color: var(--ink-3); background: var(--sunk); }
+@media (max-width: 700px) { .fi-wr { grid-template-columns: 1fr; } }
+</style>
+
+<body class="design">
+
+<header>
+  <p class="kicker">vLLM · attention tutorial · 3C</p>
+  <h1>FlashInfer in vLLM</h1>
+  <p class="dek">FLASHINFER is vLLM's first-choice attention backend on data-center Blackwell GPUs and the fallback on the others. This page follows one small batch through it: how the block table becomes FlashInfer's page lists, what plan() decides on the CPU, which kernels run() starts, and how the TRT-LLM route skips most of that. Every step comes with the lines of code that do it.</p>
+  <p class="meta">vLLM <a href="https://github.com/vllm-project/vllm/tree/2cff16864dabd1e839f7a363e492ac28a5feebb7"><code>2cff16864d</code></a> (main, 2026-12-22) · FlashInfer <a href="https://github.com/flashinfer-ai/flashinfer/tree/7ac8e6a88583dbb9ca027ba25e1787a8305cfd08"><code>flashinfer-python 0.7.7</code></a>, the version vLLM pins (<a class="fi-ref" href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/requirements/cuda.txt#L14">cuda.txt:14</a>) · NVIDIA (CUDA) only · read from source; only §8 was run on hardware · <b>dotted text</b> = hover or tap for a card</p>
+  <nav class="pt-series" aria-label="Attention backends in vLLM">Attention backends: <a href="03-flash-attention-in-vllm.html">03 FlashAttention in vLLM</a> · <a href="03b-attention-backends.html">3B Backends compared</a> · <b>3C FlashInfer in vLLM</b> (the library itself: <a href="../flashinfer-tutorial/01-paper-to-code.html">FlashInfer series</a>) · <a href="03d-triton-attn-in-vllm.html">3D TRITON_ATTN in vLLM</a></nav>
+  <nav class="pt-series" aria-label="Paper tutorials">Paper tutorials: <a href="05-flashattention-1-explained.html">FlashAttention-1</a> · <a href="06-flashattention-2-explained.html">FlashAttention-2</a> · <a href="07-flashattention-3-explained.html">FlashAttention-3</a> · <a href="08-flashattention-4-explained.html">FlashAttention-4</a> (code series <a href="08a-fa4-cute-dsl.html">8A</a> · <a href="08b-fa4-sm100-forward.html">8B</a> · <a href="08c-fa4-inference-features.html">8C</a> · <a href="08d-fa4-in-vllm.html">8D</a> · <a href="08-code-1-overview.html">code walk</a>) · <a href="09-pagedattention-explained.html">PagedAttention</a> · <a href="10-vllm-blog-2023-explained.html">vLLM launch blog</a> · <a href="11-radixattention-explained.html">RadixAttention</a></nav>
+
+</header>
+
+<main>
+
+<div class="fi-first"><b>Before this page:</b> <a href="03-flash-attention-in-vllm.html#s5">page 03 §5</a> builds the batch used here, and <a href="03b-attention-backends.html#ab-walk">3B §5</a> gives the short comparison of the two backends. This page is the vLLM side: <code>build()</code> and <code>forward()</code> in <code>flashinfer.py</code>. What happens inside <span class="tip">FlashInfer<template><h5>FlashInfer</h5><p>A library of attention and sampling kernels, and one of vLLM's attention backends (<code>--attention-backend FLASHINFER</code>).</p></template></span>'s <code>plan()</code> and <code>run()</code>, down to the kernels, is <a href="../flashinfer-tutorial/03-kernels.html">FlashInfer: inside the kernels</a>.</div>
+
+<div class="overview">
+  <h4>In one screen</h4>
+  <ol>
+    <li><b>Two routes behind one backend name</b> (§1). The <b>own-kernel route</b> uses FlashInfer's open <span class="tip">CUDA kernels<template><h5>Kernel (GPU)</h5><p>A function that runs on the GPU across thousands of threads at once. One forward pass of Llama-3-8B launches several hundred of them.</p></template></span>: they need page lists in <span class="tip">CSR<template><h5>CSR</h5><p>Compressed sparse rows: one flat list of items plus an offsets list (indptr) saying where each row starts.</p></template></span> form and a <code>plan()</code> call on the CPU. The <b><span class="tip">TRT-LLM<template><h5>TRT-LLM kernels</h5><p>NVIDIA TensorRT-LLM attention kernels, shipped as prebuilt cubins and called through FlashInfer: "trtllm-gen" for prefill and decode on SM100, the XQA decode kernel on SM90 and SM12x.</p></template></span> route</b> calls NVIDIA's precompiled kernels with the <span class="tip">block table<template><h5>Block table</h5><p>Per request, the ids of the blocks that hold its key/value (KV) cache, in order. A's is [1, 3, 4, 2]; key position p sits in block <code>table[p // block_size]</code>. The PagedAttention paper's operating-system analogy calls it a page table, and FlashAttention's code calls it <code>page_table</code>.</p><p class="tip-more"><a href="../vllm-inference/00-vllm-inference.html#block-table-read">More ›</a></p></template></span> as it is.</li>
+    <li><b>The same toy batch as page 03</b>, one step at a time with real numbers (§2).</li>
+    <li><b><code>build()</code> line by line</b>, once per engine step: split, choose a route, make page lists, plan (§3).</li>
+    <li><b><code>forward()</code> line by line</b>, once per layer: one call for <span class="tip">prefill<template><h5>Prefill</h5><p>Computing the keys and values (K/V) for the prompt's tokens, many in one step. Decode then adds one token per step. vLLM runs both in one batch.</p><p class="tip-more"><a href="../vllm-inference/01-continuous-batching.html#prefill-decode">More ›</a></p></template></span> rows, one for <span class="tip">decode<template><h5>Decode</h5><p>Generating one new token per request per step, attending to all the request's cached keys and values (K/V).</p><p class="tip-more"><a href="../vllm-inference/01-continuous-batching.html#prefill-decode">More ›</a></p></template></span> rows (§4).</li>
+    <li><b>Side by side with FLASH_ATTN</b> on the same four rows (§5).</li>
+    <li><b>Which kernel really runs on your GPU.</b> On <span class="tip">SM100<template><h5>SM100</h5><p>Compute capability 10.0: data-center Blackwell (B200, GB200). The SM100 family also covers 10.3 (B300, GB300).</p></template></span> it is the TRT-LLM one, not FlashInfer's open SM100 kernel (§6).</li>
+    <li><b><span class="tip">CUDA graphs<template><h5>CUDA graph</h5><p>A recording of a fixed sequence of GPU kernel launches with fixed shapes and memory addresses. Replaying it costs one launch instead of hundreds, which matters for small decode steps.</p><p class="tip-more"><a href="../vllm-inference/03-model-execution.html#capture-once-replay-every-step">More ›</a></p></template></span>, layouts, quantized caches, <span class="tip">sinks<template><h5>Attention sinks</h5><p>Extra learned logits, one per head, that join the softmax without a value vector (gpt-oss).</p></template></span></b> (§7), and a bug: <b><span class="tip">ALiBi<template><h5>ALiBi</h5><p>Attention with linear biases: instead of rotary position embeddings, a per-head slope times the distance is added to each logit (BLOOM, MPT).</p></template></span> models</b> lose their position information here, measured on a laptop GPU (§8).</li>
+  </ol>
+  <doc-flow id="fi-map" stack="sched build split csr plan trt fwd own cub" caption="One engine step through the FLASHINFER backend. Hover a box; click it for its section.">
+<script type="text/plain">
+legend: muted = input from the scheduler; accent = vLLM code, once per step; purple = vLLM code, once per layer; amber = FlashInfer on the CPU; green = kernels on the GPU
+sched = This step's batch / block_table, seq_lens [muted href=#fi-toy]
+  note: 4 query rows: B decodes "on", A prefills 3 tokens.
+split = build(): split + route / decode rows · prefill rows [accent href=#fi-split]
+  note: Row 0 is decode, rows 1–3 are prefill. Pick a route for each.
+csr   = Page lists (CSR) / indptr, indices, last_page_len [accent href=#fi-csr]
+  note: Own kernels only: [0,2,4], [7,3,5,9], [2,1].
+plan  = plan() / choose tiles, split long keys [amber href=#fi-plan]
+  note: Own kernels only. Writes work lists for the GPU.
+trt   = TRT-LLM metadata / block tables + lengths [accent href=#fi-trt]
+  note: No page lists, no plan: slices of GPU tensors.
+fwd   = forward() / every attention layer [purple href=#fi-forward]
+  note: Reuses the step's metadata in all layers.
+own   = FlashInfer kernels / open CUDA source, JIT [green href=../flashinfer-tutorial/03-kernels.html]
+  note: A100, SM12x prefill, H100 prefill, fallbacks.
+cub   = TRT-LLM kernels / precompiled cubins [green href=#fi-sm100]
+  note: SM100 prefill and decode; decode on SM90 and SM12x.
+| sched | .    | .   |
+| split | csr  | plan |
+| trt   | fwd  | own |
+| .     | cub  | .   |
+sched -> split
+split -> csr : own kernels
+split -> trt : TRT-LLM
+csr -> plan
+plan -> fwd : FIPrefill, FIDecode
+trt -> fwd
+fwd -> own : run()
+fwd -> cub : one function call
+</script>
+  </doc-flow>
+</div>
+
+<!-- §1 -->
+<h2 id="fi-what">What FlashInfer is, and its two routes <span class="eli5-tag">ELI5</span></h2>
+<p class="lead"><span class="tip">FlashInfer<template><h5>FlashInfer</h5><p>A library of attention and sampling kernels, and one of vLLM's attention backends (<code>--attention-backend FLASHINFER</code>).</p></template></span> is a library of attention kernels for serving <span class="tip">LLMs<template><h5>LLM</h5><p>Large language model.</p></template></span>. It began with one idea: decide on the CPU how to share out the work of a step, once, then reuse that plan in every layer. vLLM uses it in two different ways.</p>
+<details class="eli5"><summary>Like a moving company with two crews</summary><p>The first crew (FlashInfer's own kernels) wants a plan before it starts: which boxes are in which rooms, and who carries what, so that nobody stands idle. Making the plan takes a moment, but the crew uses the same plan for all 32 floors. The second crew (the <span class="tip">TRT-LLM<template><h5>TRT-LLM kernels</h5><p>NVIDIA TensorRT-LLM attention kernels, shipped as prebuilt cubins and called through FlashInfer: "trtllm-gen" for prefill and decode on SM100, the XQA decode kernel on SM90 and SM12x.</p></template></span> kernels) brings its own rules. Hand over the address list and it starts at once. You cannot see how it works inside, because it arrives as a sealed team: compiled code without source.</p></details>
+
+<table class="fi-t">
+  <tr><th style="width:18%"></th><th>Own-kernel route ("native" in the code)</th><th>TRT-LLM route ("trtllm" in the code)</th></tr>
+  <tr><td>What runs</td><td>FlashInfer's CUDA templates, compiled on first use (<code>batch_prefill</code>). Source: <a href="../flashinfer-tutorial/03-kernels.html">FlashInfer: inside the kernels</a>.</td><td>NVIDIA's TensorRT-LLM kernels: <b><span class="tip">trtllm-gen<template><h5>trtllm-gen</h5><p>The TRT-LLM kernels for SM100, prefill and decode. Compiled files without source.</p><p class="tip-more"><a href="03c-flashinfer-in-vllm.html#fi-gen">More ›</a></p></template></span></b> on <span class="tip">SM100<template><h5>SM100</h5><p>Compute capability 10.0: data-center Blackwell (B200, GB200). The SM100 family also covers 10.3 (B300, GB300).</p></template></span>, <b><span class="tip">XQA<template><h5>XQA</h5><p>The TRT-LLM decode kernel that FlashInfer uses on SM90 and SM12x. Decode only; it also serves sinks and FP8 caches there.</p></template></span></b> for <span class="tip">decode<template><h5>Decode</h5><p>Generating one new token per request per step, attending to all the request's cached keys and values (K/V).</p><p class="tip-more"><a href="../vllm-inference/01-continuous-batching.html#prefill-decode">More ›</a></p></template></span> on <span class="tip">SM90<template><h5>SM90</h5><p>Compute capability 9.0: NVIDIA Hopper (H100, H200).</p></template></span> and <span class="tip">SM12x<template><h5>SM12x</h5><p>Compute capability 12.0 and 12.1: workstation and consumer Blackwell (RTX PRO 6000, RTX 50 series) and GB10 (12.1).</p></template></span>.</td></tr>
+  <tr><td>Input</td><td>page lists in <span class="tip">CSR<template><h5>CSR</h5><p>Compressed sparse rows: one flat list of items plus an offsets list (indptr) saying where each row starts.</p></template></span> form plus a plan</td><td>the block table and lengths, already on the GPU</td></tr>
+  <tr><td>Calls</td><td><code>wrapper.plan(…)</code> once per step, <code>wrapper.run(…)</code> per layer</td><td>one function per layer: <code>trtllm_batch_context_with_kv_cache</code>, <code>trtllm_batch_decode_with_kv_cache</code> or the XQA function</td></tr>
+  <tr><td>CPU work per step</td><td>needs the sequence lengths on the CPU, builds lists, copies them to the GPU</td><td>almost none; the lengths can stay on the GPU (<a class="fi-ref" href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/attention/backends/flashinfer.py#L2028-L2045">flashinfer.py:2028-2045</a>)</td></tr>
+  <tr><td>Why it exists</td><td>Runs on every GPU from <span class="tip">SM80<template><h5>SM80</h5><p>Compute capability 8.0: NVIDIA Ampere (A100).</p></template></span>. The plan can cut one very long request into pieces, so a small decode batch still fills the GPU.</td><td>Tuned by NVIDIA per GPU. vLLM added it for SM100, first decode (<a href="https://github.com/vllm-project/vllm/pull/19825">PR #19825</a>), then <span class="tip">prefill<template><h5>Prefill</h5><p>Computing the keys and values (K/V) for the prompt's tokens, many in one step. Decode then adds one token per step. vLLM runs both in one batch.</p><p class="tip-more"><a href="../vllm-inference/01-continuous-batching.html#prefill-decode">More ›</a></p></template></span> (<a href="https://github.com/vllm-project/vllm/pull/22095">PR #22095</a>). XQA for SM12x and SM90 followed (<a href="https://github.com/vllm-project/vllm/pull/49718">PR #49718</a>, <a href="https://github.com/vllm-project/vllm/pull/50439">PR #50439</a>).</td></tr>
+</table>
+
+<h3 id="fi-route-when">Which route, when</h3>
+<p>The builder picks a route separately for <span class="tip">decode<template><h5>Decode</h5><p>Generating one new token per request per step, attending to all the request's cached keys and values (K/V).</p><p class="tip-more"><a href="../vllm-inference/01-continuous-batching.html#prefill-decode">More ›</a></p></template></span> rows and <span class="tip">prefill<template><h5>Prefill</h5><p>Computing the keys and values (K/V) for the prompt's tokens, many in one step. Decode then adds one token per step. vLLM runs both in one batch.</p><p class="tip-more"><a href="../vllm-inference/01-continuous-batching.html#prefill-decode">More ›</a></p></template></span> rows. Decode is fixed when the engine starts, because a <span class="tip">CUDA graph<template><h5>CUDA graph</h5><p>A recording of a fixed sequence of GPU kernel launches with fixed shapes and memory addresses. Replaying it costs one launch instead of hundreds, which matters for small decode steps.</p><p class="tip-more"><a href="../vllm-inference/03-model-execution.html#capture-once-replay-every-step">More ›</a></p></template></span> needs one kernel (<a class="fi-ref" href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/attention/backends/flashinfer.py#L1203-L1221">flashinfer.py:1203-1221</a>). Prefill is checked every step by <code>use_trtllm_attention()</code> (<a class="fi-ref" href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/utils/flashinfer.py#L954-L1044">utils/flashinfer.py:954-1044</a>). With default settings and a normal, unquantized cache:</p>
+<table class="fi-t">
+  <tr><th style="width:24%">GPU</th><th>Prefill rows</th><th>Decode rows</th></tr>
+  <tr><td><span class="tip">SM80<template><h5>SM80</h5><p>Compute capability 8.0: NVIDIA Ampere (A100).</p></template></span>, <span class="tip">SM89<template><h5>SM89</h5><p>Compute capability 8.9: NVIDIA Ada (L40S, RTX 4090).</p></template></span> (<span class="tip">A100<template><h5>A100</h5><p>NVIDIA Ampere data-center GPU, compute capability 8.0.</p></template></span>, <span class="tip">L40S<template><h5>L40S</h5><p>NVIDIA Ada Lovelace data-center GPU, compute capability 8.9.</p></template></span>)</td><td>own kernels</td><td>own kernels</td></tr>
+  <tr><td><span class="tip">SM90<template><h5>SM90</h5><p>Compute capability 9.0: NVIDIA Hopper (H100, H200).</p></template></span> (<span class="tip">H100<template><h5>H100 · H200</h5><p>NVIDIA Hopper GPUs, compute capability 9.0; the H200 has 141 GB of faster memory.</p></template></span>, <span class="tip">H200<template><h5>H200</h5><p>NVIDIA Hopper GPU like the H100, with more and faster memory.</p></template></span>)</td><td>own kernels</td><td><span class="tip">TRT-LLM<template><h5>TRT-LLM kernels</h5><p>NVIDIA TensorRT-LLM attention kernels, shipped as prebuilt cubins and called through FlashInfer: "trtllm-gen" for prefill and decode on SM100, the XQA decode kernel on SM90 and SM12x.</p></template></span>: <span class="tip">XQA<template><h5>XQA</h5><p>The TRT-LLM decode kernel that FlashInfer uses on SM90 and SM12x. Decode only; it also serves sinks and FP8 caches there.</p></template></span></td></tr>
+  <tr><td><span class="tip">SM100<template><h5>SM100</h5><p>Compute capability 10.0: data-center Blackwell (B200, GB200). The SM100 family also covers 10.3 (B300, GB300).</p></template></span>, <span class="tip">SM103<template><h5>SM103</h5><p>Compute capability 10.3: Blackwell Ultra (B300, GB300).</p></template></span> (<span class="tip">B200<template><h5>B200</h5><p>NVIDIA data-center Blackwell GPU, compute capability 10.0 (SM100).</p></template></span>, <span class="tip">B300<template><h5>B300</h5><p>NVIDIA Blackwell Ultra GPU, compute capability 10.3, in the SM100 family.</p></template></span>)</td><td>TRT-LLM: <span class="tip">trtllm-gen<template><h5>trtllm-gen</h5><p>The TRT-LLM kernels for SM100, prefill and decode. Compiled files without source.</p><p class="tip-more"><a href="03c-flashinfer-in-vllm.html#fi-gen">More ›</a></p></template></span></td><td>TRT-LLM: trtllm-gen</td></tr>
+  <tr><td><span class="tip">SM12x<template><h5>SM12x</h5><p>Compute capability 12.0 and 12.1: workstation and consumer Blackwell (RTX PRO 6000, RTX 50 series) and GB10 (12.1).</p></template></span> (RTX 50, <span class="tip">RTX PRO 6000<template><h5>RTX PRO 6000</h5><p>NVIDIA Blackwell workstation and server GPU, compute capability 12.0 (SM120), 96 GB.</p></template></span>)</td><td>own kernels</td><td>TRT-LLM: XQA</td></tr>
+</table>
+<p>The TRT-LLM column has conditions. The kernels must be downloadable or already installed (<a class="fi-ref" href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/utils/flashinfer.py#L877-L901">utils/flashinfer.py:877-901</a>); otherwise the own kernels take over. <code>--attention-config.use_trtllm_attention=0</code> turns the route off. On SM90 and SM12x, XQA also needs a head size from 16 to 256 that divides by 16 (<a class="fi-ref" href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/attention/backends/flashinfer.py#L954-L955">flashinfer.py:954-955</a>) and a single GPU per <span class="tip">KV<template><h5>KV</h5><p>Key and value: the per-token attention tensors kept in the KV cache.</p></template></span> shard, that is, no <span class="tip">DCP<template><h5>DCP (decode context parallelism)</h5><p>Each request's key/value (KV) cache is spread over several GPUs. Each attends over its part, and the partial results are merged.</p><p class="tip-more"><a href="../vllm-inference/06-distributed-vllm.html#context-parallelism-dcp-and-pcp">More ›</a></p></template></span> (<a class="fi-ref" href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/attention/backends/flashinfer.py#L1239-L1249">flashinfer.py:1239-1249</a>).</p>
+<doc-note tone="info" title="Which of these is the default backend?"><span class="tip">FLASHINFER<template><h5>FLASHINFER</h5><p>The name of vLLM's attention backend that calls the FlashInfer library (--attention-backend FLASHINFER).</p></template></span> is tried first only on SM100. Elsewhere FLASH_ATTN is first and FLASHINFER is the next choice, for example when the cache is <span class="tip">FP8<template><h5>FP8</h5><p>8-bit floating point, 1 byte per number. Weights, activations or the key/value (KV) cache can be stored in it, with a scale factor that keeps values in range.</p><p class="tip-more"><a href="../vllm-inference/15-quantization.html#fmt-fp8">More ›</a></p></template></span>. The priority lists are in <a href="03b-attention-backends.html#ab-select">3B §2</a>.</doc-note>
+
+<!-- §2 -->
+<h2 id="fi-toy">The toy batch, end to end</h2>
+<p class="lead">Two requests, four query rows. First the inputs, then every value that changes on the way to the output.</p>
+<div class="example" data-label="The batch (same requests as page 03 §5)">
+  <p>Block size 2, one head, head size 2. <b>Block size 2 is a teaching size:</b> <span class="tip">FlashInfer<template><h5>FlashInfer</h5><p>A library of attention and sampling kernels, and one of vLLM's attention backends (<code>--attention-backend FLASHINFER</code>).</p></template></span> accepts 16, 32 or 64, and up to 1024 on <span class="tip">SM100<template><h5>SM100</h5><p>Compute capability 10.0: data-center Blackwell (B200, GB200). The SM100 family also covers 10.3 (B300, GB300).</p></template></span> with grouped query heads (<a class="fi-ref" href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/attention/backends/flashinfer.py#L686-L708">flashinfer.py:686-708</a>). vLLM puts <span class="tip">decode<template><h5>Decode</h5><p>Generating one new token per request per step, attending to all the request's cached keys and values (K/V).</p><p class="tip-more"><a href="../vllm-inference/01-continuous-batching.html#prefill-decode">More ›</a></p></template></span> requests first for every backend (<a class="fi-ref" href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/worker/gpu/model_runner.py#L2829-L2841">model_runner.py:2829-2841</a>), so request B comes before request A.</p>
+  <table>
+    <tr><th>Tensor</th><th>Value</th><th>Shape, dtype</th><th>Meaning</th></tr>
+    <tr><td><code>query</code></td><td>on_B [0,2] · The_A [1,1] · cat_A [1,3] · sat_A [2,1]</td><td><code>[4, 1, 2]</code> bf16</td><td>4 tokens, 1 head, head size 2</td></tr>
+    <tr><td><span class="tip"><code>query_start_loc</code><template><h5>query_start_loc (cu_seqlens_q)</h5><p>Cumulative row offsets per request in the ragged batch. [0, 1, 2, 8] means A is row 0, B row 1 and C rows 2–7.</p></template></span></td><td><code>[0, 1, 4]</code></td><td><code>[3]</code> int32</td><td>B has row 0; A has rows 1–3</td></tr>
+    <tr><td><span class="tip"><code>seq_lens</code><template><h5>seq_lens (seqused_k)</h5><p>Per request, how many tokens have keys and values (K/V) once this step's are written: [13, 4, 6]. Attention reads that many keys.</p></template></span></td><td><code>[4, 3]</code></td><td><code>[2]</code> int32</td><td>keys each request can see</td></tr>
+    <tr><td><code>block_table</code></td><td><code>[[7, 3], [5, 9]]</code></td><td><code>[2, 2]</code> int32</td><td>B's blocks, then A's</td></tr>
+  </table>
+  <p>Keys and values already in the cache for "The cat sat" (both requests have the same three tokens) and for B's new token "on":</p>
+  <table>
+    <tr><th></th><th>The</th><th>cat</th><th>sat</th><th>on (B only)</th></tr>
+    <tr><td>k</td><td><code>[2, 2]</code></td><td><code>[1, 2]</code></td><td><code>[2, 1]</code></td><td><code>[1, 2]</code></td></tr>
+    <tr><td>v</td><td><code>[2, 2]</code></td><td><code>[1, 2]</code></td><td><code>[3, 0]</code></td><td><code>[0, 3]</code></td></tr>
+  </table>
+  <p>These are the numbers of <a href="01-attention-tutorial.html">page 01</a>, so the outputs must be the same as there.</p>
+</div>
+
+<doc-anim id="fi-steps" caption="Press play or step with ›: the own-kernel route on the toy batch, from block table to output. Steps 1–5 happen once per engine step, steps 6–8 in every layer.">
+  <div data-step="Step 1, split: row 0 has one query token and is decode; rows 1–3 belong to A's prompt and are prefill.">
+    <p class="fi-lab">query rows</p>
+    <table class="fi-arr"><tr><th>row</th><th>0</th><th>1</th><th>2</th><th>3</th></tr><tr><th>token</th><td class="d">on</td><td class="p">The</td><td class="p">cat</td><td class="p">sat</td></tr></table>
+    <div class="fi-calc">num_decodes 1 · num_decode_tokens 1
+num_prefills 1 · num_prefill_tokens 3</div>
+  </div>
+  <div data-step="Step 2, count pages: divide each length by the page size and round up, then take running sums. That is `indptr`.">
+    <div class="fi-calc">pages   = ceil([4, 3] / 2)     = [2, 2]
+indptr  = [0, 2, 2+2]          = [0, 2, 4]</div>
+    <p>B's pages are entries 0–1 of the list, A's are entries 2–3.</p>
+  </div>
+  <div data-step="Step 3, copy page ids: a small GPU kernel writes the used part of each block-table row into one flat list, `indices`.">
+    <div class="fi-row">
+      <div><p class="fi-lab">block_table</p><table class="fi-arr"><tr><th>B</th><td class="d">7</td><td class="d">3</td></tr><tr><th>A</th><td class="p">5</td><td class="p">9</td></tr></table></div>
+      <div><p class="fi-lab">indices</p><table class="fi-arr"><tr><td class="d">7</td><td class="d">3</td><td class="p">5</td><td class="p">9</td></tr></table></div>
+      <div><p class="fi-lab">last_page_len</p><table class="fi-arr"><tr><td class="d">2</td><td class="p">1</td></tr></table></div>
+    </div>
+    <p>B's 4 keys fill both pages. A's 3 keys leave one key in the last page.</p>
+  </div>
+  <div data-step="Step 4, plan the prefill: A has 3 query rows and 2 pages, so one thread block is enough and nothing is split.">
+    <div class="fi-calc">plan(qo_indptr [0, 3], kv_indptr [2, 4], indices [7, 3, 5, 9], last_page_len [1])
+-> work items: 1 = (request 0, query tile 0, key chunk 0)</div>
+  </div>
+  <div data-step="Step 5, plan the decode: B has 1 query row and 2 pages. Again one work item.">
+    <div class="fi-calc">plan(indptr [0, 2], indices [7, 3, 5, 9], last_page_len [2])
+-> work items: 1 = (request 0, query tile 0, key chunk 0)</div>
+  </div>
+  <div data-step="Step 6, prefill run in each layer: A's three rows read pages 5 and 9, each row only up to its own token.">
+    <table class="fi-arr"><tr><th>row</th><th>The</th><th>cat</th><th>sat</th><th>output</th></tr>
+      <tr><th>The</th><td class="p">1.000</td><td class="x">masked</td><td class="x">masked</td><td>[2, 2]</td></tr>
+      <tr><th>cat</th><td class="p">0.670</td><td class="p">0.330</td><td class="x">masked</td><td>[1.670, 2]</td></tr>
+      <tr><th>sat</th><td class="p">0.576</td><td class="p">0.140</td><td class="p">0.284</td><td>[2.144, 1.432]</td></tr></table>
+  </div>
+  <div data-step="Step 7, decode run in each layer: B's row reads all four keys in pages 7 and 3. There is no key in its future.">
+    <table class="fi-arr"><tr><th>row</th><th>The</th><th>cat</th><th>sat</th><th>on</th><th>output</th></tr>
+      <tr><th>on</th><td class="d">0.308</td><td class="d">0.308</td><td class="d">0.075</td><td class="d">0.308</td><td>[1.150, 2.158]</td></tr></table>
+  </div>
+  <div data-step="Step 8, output: both calls wrote into their own rows of one output tensor, so the layer sees a normal batch.">
+    <table class="fi-arr"><tr><th>row 0 (decode call)</th><td class="d">[1.150, 2.158]</td></tr><tr><th>row 1 (prefill call)</th><td class="p">[2, 2]</td></tr><tr><th>row 2</th><td class="p">[1.670, 2]</td></tr><tr><th>row 3</th><td class="p">[2.144, 1.432]</td></tr></table>
+    <div class="fi-calc">output: shape [4, 1, 2], bf16</div>
+  </div>
+</doc-anim>
+
+<h3 id="fi-seq">The same step as a sequence chart</h3>
+<doc-seq caption="Who calls whom, own-kernel route. The plan is made once; every layer reuses it. On the TRT-LLM route the plan() arrows disappear.">
+<script type="text/plain">
+participants: mr "Runner" b "Builder" fi "FlashInfer" gpu "GPU"
+mr -> b : build(batch)
+b -> gpu : copy indptr, fill indices
+b -> fi : prefill_wrapper.plan(...)
+fi -> gpu : copy work lists (async)
+b -> fi : fast_plan_decode(...)
+fi -> gpu : copy work lists (async)
+b --> mr : FlashInferMetadata
+--- every attention layer ---
+mr -> fi : prefill_wrapper.run(rows 1-3)
+fi -> gpu : launch prefill kernel
+mr -> fi : decode_wrapper.run(row 0)
+fi -> gpu : launch decode kernel
+</script>
+</doc-seq>
+
+<!-- §3 -->
+<h2 id="fi-build"><code>build()</code>, line by line</h2>
+<p class="lead"><code>FlashInferMetadataBuilder.build()</code> runs once per engine step for each group of layers that share a block table. It turns the batch into the arguments its kernels want. The function is long (<a class="fi-ref" href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/attention/backends/flashinfer.py#L1866-L2438">flashinfer.py:1866-2438</a>); these are the parts a normal causal batch passes through, in order.</p>
+<doc-calls title="build() for the toy batch, own-kernel route" caption="Tap a row to see its code.">
+<script type="text/plain">
+  FlashInferMetadataBuilder.build()                @ vllm/v1/attention/backends/flashinfer.py:1866
+    split_decodes_and_prefills()                   @ vllm/v1/attention/backends/utils.py:961  -- row 0 | rows 1-3
+    use_trtllm_attention()                         @ vllm/utils/flashinfer.py:954  -- prefill route
+    _compute_flashinfer_kv_metadata()              @ vllm/v1/attention/backends/flashinfer.py:1824  -- CSR lists
+      _copy_page_indices_kernel()                  @ vllm/v1/attention/backends/flashinfer.py:3524  -- Triton
+    _get_prefill_wrapper()                         @ vllm/v1/attention/backends/flashinfer.py:1674
+    _get_decode_wrapper()                          @ vllm/v1/attention/backends/flashinfer.py:1772
+    fast_plan_decode()                             @ vllm/v1/attention/backends/flashinfer.py:3423
+</script>
+</doc-calls>
+
+<h3 id="fi-split">Split the batch and pick the routes</h3>
+<p><span class="tip">FlashInfer<template><h5>FlashInfer</h5><p>A library of attention and sampling kernels, and one of vLLM's attention backends (<code>--attention-backend FLASHINFER</code>).</p></template></span> has one kernel call for <span class="tip">prefill<template><h5>Prefill</h5><p>Computing the keys and values (K/V) for the prompt's tokens, many in one step. Decode then adds one token per step. vLLM runs both in one batch.</p><p class="tip-more"><a href="../vllm-inference/01-continuous-batching.html#prefill-decode">More ›</a></p></template></span> and one for <span class="tip">decode<template><h5>Decode</h5><p>Generating one new token per request per step, attending to all the request's cached keys and values (K/V).</p><p class="tip-more"><a href="../vllm-inference/01-continuous-batching.html#prefill-decode">More ›</a></p></template></span>, so the rows must be cut in two. That is why decodes must come first: each call then gets one contiguous slice.</p>
+<doc-code walk src="vllm/v1/attention/backends/flashinfer.py" lines="1916-1934" caption="Split. Toy result: 1 decode with 1 token, 1 prefill with 3 tokens.">
+  <doc-pin line="1916" tone="info" title="May decode be separate?">Only for causal attention, or when the decode kernel is XQA. Otherwise all rows go to prefill.</doc-pin>
+  <doc-pin line="1919" tone="info" title="Find the boundary">Counts leading requests whose query is short enough. Toy: B (1 token) yes, A (3 tokens) no.</doc-pin>
+  <doc-pin line="1921" tone="info" title="How short is decode?">1 token by default. Larger with speculative decoding if the decode kernel takes several tokens per request.</doc-pin>
+  <doc-pin line="1922" tone="info" title="Equal lengths needed">Most decode kernels want the same query length in every request. XQA and adaptive trtllm-gen do not.</doc-pin>
+  <doc-pin line="1931" tone="info" title="No split">Everything is prefill: 0 decodes. The prefill kernel can serve any row, only slower for single tokens.</doc-pin>
+</doc-code>
+<p>Why not send everything to the prefill call, as FLASH_ATTN does? vLLM once did. <a href="https://github.com/vllm-project/vllm/pull/16684">PR #16684</a> brought the split back because the prefill path was slow for one-token rows.</p>
+<doc-code walk src="vllm/v1/attention/backends/flashinfer.py" lines="1948-1987" caption="Choose the route for each half.">
+  <doc-pin line="1948" tone="info" title="Large pages">Pages of 128 tokens or more exist only in trtllm-gen, so that route is forced.</doc-pin>
+  <doc-pin line="1951" tone="info" title="Prefill: ask every step">Toy on A100: False (no TRT-LLM kernels). On B200 with an unquantized cache: True.</doc-pin>
+  <doc-pin line="1969" tone="info" title="Decode: fixed at start-up">Reads a flag set in __init__. A CUDA graph captured one kernel, so it may not change later.</doc-pin>
+  <doc-pin line="1984" tone="ok" title="Everything on TRT-LLM?">If true, the CPU never needs the sequence lengths, and the steps below are skipped.</doc-pin>
+</doc-code>
+<p>If any part stays on the own kernels, all layers must share one window size, soft cap and scale (<a class="fi-ref" href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/attention/backends/flashinfer.py#L1998-L2009">flashinfer.py:1998-2009</a>). The reason: those values are part of the plan, and one plan serves all layers.</p>
+
+<h3 id="fi-lens">Get the lengths on the CPU, without waiting for the GPU</h3>
+<p>The own-kernel route plans on the CPU, so it needs <code>seq_lens</code> there. With <span class="tip">async scheduling<template><h5>Async scheduling</h5><p>The CPU plans step N+1 while the GPU still runs step N, so the GPU never waits for the scheduler. On by default.</p><p class="tip-more"><a href="../vllm-inference/01-continuous-batching.html#two-steps-in-flight-async-scheduling">More ›</a></p></template></span> the GPU may still be computing the previous step, and a plain <code>.cpu()</code> would wait for it.</p>
+<doc-code walk src="vllm/v1/attention/backends/flashinfer.py" lines="2033-2045" caption="Toy: seq_lens_cpu = [4, 3].">
+  <doc-pin line="2033" tone="info" title="Who needs it">DCP, any own-kernel half, or image ranges. A pure TRT-LLM batch skips this.</doc-pin>
+  <doc-pin line="2040" tone="ok" title="No wait">Without speculative tokens the scheduler's upper bound is exact, and it is already on the CPU.</doc-pin>
+  <doc-pin line="2043" tone="warn" title="Blocking copy">With speculative decoding the real lengths depend on accepted tokens, so the CPU has to wait.</doc-pin>
+</doc-code>
+<p>The shortcut on line 2040 came with <a href="https://github.com/vllm-project/vllm/pull/57214">PR #57214</a>. It was written for pooling (embedding) models, where it removed a blocking copy; the condition also holds for any model without speculative tokens.</p>
+
+<h3 id="fi-csr">From block table to page lists (CSR)</h3>
+<p>A block table is a rectangle: one row per request, padded to the longest. <span class="tip">FlashInfer<template><h5>FlashInfer</h5><p>A library of attention and sampling kernels, and one of vLLM's attention backends (<code>--attention-backend FLASHINFER</code>).</p></template></span> wants <b><span class="tip">CSR<template><h5>CSR</h5><p>Compressed sparse rows: one flat list of items plus an offsets list (indptr) saying where each row starts.</p></template></span></b> form (compressed sparse row): one flat list with no padding, plus offsets that say where each request starts.</p>
+<p id="fi-csr-fig">The tables as a picture, with every number explained: <a href="../flashinfer-tutorial/02-concepts.html#fc-tables">FlashInfer key concepts §1</a>. Here is how vLLM fills them.</p>
+
+<doc-anim id="fi-csr-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): _compute_flashinfer_kv_metadata() on the toy batch.">
+<doc-code src="vllm/v1/attention/backends/flashinfer.py" lines="1839-1864"></doc-code>
+  <div data-line="1840-1842" data-step="Running sum of the page counts, written from index 1 on. Index 0 always stays 0.">
+    <div class="walk-vars"><span class="tok">num_blocks_np [2, 2]</span><span class="tok acc">indptr (CPU) [0, 2, 4]</span></div>
+  </div>
+  <div data-line="1843" data-step="Copy the 3 offsets to the GPU. The Triton kernel below reads them there.">
+    <div class="walk-vars"><span class="tok acc">indptr (GPU) [0, 2, 4] int32</span></div>
+  </div>
+  <div data-line="1846-1847" data-step="The last offset is the total page count. Take that many entries of a buffer that was allocated once.">
+    <div class="walk-vars"><span class="tok acc">num_actual_pages 4</span><span class="tok acc">indices [?, ?, ?, ?]</span></div>
+  </div>
+  <div data-line="1848-1854" data-step="Launch one program per request. The copy stays on the GPU because the block table is already there.">
+    <div class="walk-vars"><span class="tok">grid (2,)</span><span class="tok acc">indices [7, 3, 5, 9]</span></div>
+  </div>
+  <div data-line="1857" data-step="How many keys are in the last page? The remainder gives 0 for a full page, which is wrong and is fixed next.">
+    <div class="walk-vars"><span class="tok">[4, 3] % 2</span><span class="tok acc">[0, 1]</span></div>
+  </div>
+  <div data-line="1858-1862" data-step="Remainder 0 with a non-empty sequence means the last page is full, so write the page size instead.">
+    <div class="walk-vars"><span class="tok acc">last_page_len [2, 1]</span></div>
+  </div>
+  <div data-line="1863-1864" data-step="Copy that list too, and return the page ids. The CPU copies stay for plan().">
+    <div class="walk-vars"><span class="tok acc">returns indices, shape [4] int32</span></div>
+  </div>
+</doc-anim>
+
+<h4 id="fi-copy">The page-copy kernel</h4>
+<p>This is a 20-line <span class="tip">Triton<template><h5>Triton</h5><p>A Python-like language for writing GPU kernels. Many of vLLM's small kernels are written in it: input preparation, sampling, the <code>TRITON_ATTN</code> attention backend.</p></template></span> program and the only GPU kernel vLLM itself runs on this path.</p>
+<doc-anim id="fi-copy-w" bubble caption="Click the code or the bubble to step: _copy_page_indices_kernel, program 1 (request A).">
+<doc-code src="vllm/v1/attention/backends/flashinfer.py" lines="3523-3544"></doc-code>
+  <div data-line="3531" data-step="Each program handles one request. This is program 1: request A.">
+    <div class="walk-vars"><span class="tok acc">req_idx 1</span></div></div>
+  <div data-line="3532" data-step="Address of A's row in the block table: row number times row width.">
+    <div class="walk-vars"><span class="tok">stride 2</span><span class="tok acc">row_ptr → [5, 9]</span></div></div>
+  <div data-line="3533-3535" data-step="Where A's ids go in the flat list, and how many there are.">
+    <div class="walk-vars"><span class="tok acc">start 2</span><span class="tok acc">end 4</span><span class="tok acc">num_blocks 2</span></div></div>
+  <div data-line="3537-3538" data-step="Work on up to 1024 ids at a time. A request with more pages loops.">
+    <div class="walk-vars"><span class="tok">BLOCK_SIZE 1024</span><span class="tok">i 0</span></div></div>
+  <div data-line="3539" data-step="Load the ids. The mask turns off lanes past A's two real pages, so padding is never read.">
+    <div class="walk-vars"><span class="tok acc">block_ids [5, 9, –, …]</span></div></div>
+  <div data-line="3540-3544" data-step="Store them at positions 2 and 3 of the flat list.">
+    <div class="walk-vars"><span class="tok acc">indices [7, 3, 5, 9]</span></div></div>
+</doc-anim>
+
+<h3 id="fi-plan">Plan the prefill</h3>
+<p>Now A's half. The builder slices the lists, makes the copies safe to run in the background, and calls <span class="tip">FlashInfer<template><h5>FlashInfer</h5><p>A library of attention and sampling kernels, and one of vLLM's attention backends (<code>--attention-backend FLASHINFER</code>).</p></template></span>'s <code>plan()</code>.</p>
+<doc-code walk src="vllm/v1/attention/backends/flashinfer.py" lines="2196-2227" caption="Prepare plan()'s inputs for request A.">
+  <doc-pin line="2196" tone="info" title="One wrapper, kept">Created on first use and reused. It holds the workspace buffer and the compiled kernel.</doc-pin>
+  <doc-pin line="2198" tone="info" title="A's last page">CPU slice [1:2] → [1].</doc-pin>
+  <doc-pin line="2202" tone="warn" title="Offsets are not shifted">CPU slice [1:3] → [2, 4], not [0, 2]. The full indices list is passed, so 2 is still the right start.</doc-pin>
+  <doc-pin line="2209" tone="info" title="Pin the memory">The GPU can only copy in the background from page-locked memory. Normal memory would make the CPU wait.</doc-pin>
+  <doc-pin line="2221" tone="info" title="Lengths again">Recomputes [3] from pages and last page. Passed in, so plan() does not make an unpinned copy itself.</doc-pin>
+</doc-code>
+<doc-code walk src="vllm/v1/attention/backends/flashinfer.py" lines="2262-2282" caption="The plan call. Everything that all layers share is fixed here.">
+  <doc-pin line="2263" tone="info" title="Query offsets">[0, 3]: A's rows, counted from the first prefill row (rebased at lines 2108–2110).</doc-pin>
+  <doc-pin line="2264" tone="info" title="Page offsets">[2, 4], with all four page ids on the next line.</doc-pin>
+  <doc-pin line="2268" tone="info" title="Shape">1 query head, 1 KV head, head size 2, page size 2 in the toy.</doc-pin>
+  <doc-pin line="2272" tone="info" title="Causal">Row sat may read sat, row The may not.</doc-pin>
+  <doc-pin line="2273" tone="info" title="Scale">1/√2 = 0.707 for head size 2.</doc-pin>
+  <doc-pin line="2279" tone="info" title="How to split">−1: let the planner choose. Batch-invariant mode fixes 4096 and disables splitting (lines 1095–1102).</doc-pin>
+  <doc-pin line="2282" tone="ok" title="Result">The metadata only stores the wrapper. The plan is inside it.</doc-pin>
+</doc-code>
+<p>Notice what is missing: no <code>pos_encoding_mode</code>. FlashInfer can apply position encodings itself, but its default is <code>"NONE"</code> (<a class="fi-ref" href="https://github.com/flashinfer-ai/flashinfer/blob/7ac8e6a88583dbb9ca027ba25e1787a8305cfd08/flashinfer/prefill.py#L5155">prefill.py:5155</a>). vLLM applies <span class="tip">RoPE<template><h5>RoPE</h5><p>Rotary position embedding: position is put into Q and K by rotating them before attention.</p></template></span> before attention. That is right for RoPE models and matters for <span class="tip">ALiBi<template><h5>ALiBi</h5><p>Attention with linear biases: instead of rotary position embeddings, a per-head slope times the distance is added to each logit (BLOOM, MPT).</p></template></span> (<a href="#fi-alibi">§8</a>).</p>
+<p>What does <code>plan()</code> do? It picks the kernel, chooses a tile size, decides whether to split long key ranges, and writes one line of work per <span class="tip">thread block<template><h5>Thread block</h5><p>A group of up to 1,024 threads that runs on one streaming multiprocessor (SM) and shares a slice of its shared memory. A kernel launches a grid of them; the cache-write kernel launches one per new token. CUTLASS and the FlashAttention-3/4 papers call it a CTA (cooperative thread array); CUDA code often says just "block". Not a block of the key/value (KV) cache.</p></template></span>. The toy needs one. <a href="../flashinfer-tutorial/03-kernels.html#fk-plan">Part 2 §1</a> walks that code with a request that does get split.</p>
+
+<h3 id="fi-dplan">Plan the decode: <code>fast_plan_decode()</code></h3>
+<p>Decode plans the same way, through a function that has a short path for <span class="tip">CUDA graphs<template><h5>CUDA graph</h5><p>A recording of a fixed sequence of GPU kernel launches with fixed shapes and memory addresses. Replaying it costs one launch instead of hundreds, which matters for small decode steps.</p><p class="tip-more"><a href="../vllm-inference/03-model-execution.html#capture-once-replay-every-step">More ›</a></p></template></span>. Before it, the builder picks a wrapper.</p>
+<doc-code walk src="vllm/v1/attention/backends/flashinfer.py" lines="2371-2396" caption="Pick the decode wrapper and slice B's lists.">
+  <doc-pin line="2371" tone="info" title="Only decodes?">Toy: False, because A is prefilling.</doc-pin>
+  <doc-pin line="2372" tone="info" title="May a graph replay this?">Graphs hold decode only. A mixed batch runs without a full graph.</doc-pin>
+  <doc-pin line="2378" tone="info" title="Several tokens per request">Below SM90 the own kernel takes equal-length multi-token decodes (added by <a href="https://github.com/vllm-project/vllm/pull/60532">PR #60532</a>).</doc-pin>
+  <doc-pin line="2383" tone="info" title="One wrapper per size">With graphs, each (batch size, query length) pair has its own wrapper.</doc-pin>
+  <doc-pin line="2393" tone="info" title="B's offsets">[0, 2]. Decodes come first, so they always start at 0.</doc-pin>
+  <doc-pin line="2394" tone="info" title="B's last page">[2].</doc-pin>
+</doc-code>
+<doc-code walk src="vllm/v1/attention/backends/flashinfer.py" lines="3463-3500" caption="fast_plan_decode(): two ways to plan.">
+  <doc-pin line="3463" tone="info" title="Slow path, when?">No CUDA graph, or the first call for this wrapper. The first full plan also loads the kernel.</doc-pin>
+  <doc-pin line="3467" tone="info" title="Pin FlashInfer's own list">Inside, plan() uses a cached list 0, 1, 2, … as query offsets. Pinning keeps that copy in the background too.</doc-pin>
+  <doc-pin line="3468" tone="info" title="Full plan">Checks arguments, picks the backend, loads the kernel, builds the work lists.</doc-pin>
+  <doc-pin line="3493" tone="info" title="Remember">The next call with a graph takes the fast path.</doc-pin>
+  <doc-pin line="3498" tone="ok" title="Fast path">Only recomputes the work lists and copies them into the buffers the graph already reads.</doc-pin>
+</doc-code>
+<p>Inside <span class="tip">FlashInfer<template><h5>FlashInfer</h5><p>A library of attention and sampling kernels, and one of vLLM's attention backends (<code>--attention-backend FLASHINFER</code>).</p></template></span>, a <span class="tip">decode<template><h5>Decode</h5><p>Generating one new token per request per step, attending to all the request's cached keys and values (K/V).</p><p class="tip-more"><a href="../vllm-inference/01-continuous-batching.html#prefill-decode">More ›</a></p></template></span> is treated as a <span class="tip">prefill<template><h5>Prefill</h5><p>Computing the keys and values (K/V) for the prompt's tokens, many in one step. Decode then adds one token per step. vLLM runs both in one batch.</p><p class="tip-more"><a href="../vllm-inference/01-continuous-batching.html#prefill-decode">More ›</a></p></template></span> with one query row per request: <code>fast_decode_plan</code> builds query offsets <code>[0, 1, …]</code> and calls the same planner (<a class="fi-ref" href="https://github.com/flashinfer-ai/flashinfer/blob/7ac8e6a88583dbb9ca027ba25e1787a8305cfd08/flashinfer/decode.py#L6158-L6164">decode.py:6158-6164</a>, <a class="fi-ref" href="https://github.com/flashinfer-ai/flashinfer/blob/7ac8e6a88583dbb9ca027ba25e1787a8305cfd08/flashinfer/decode.py#L6229-L6257">decode.py:6229-6257</a>). With <span class="tip">tensor cores<template><h5>Tensor cores</h5><p>Matrix-multiply units inside each streaming multiprocessor (SM). They do most of the math in linear layers and attention; Triton's <code>tl.dot</code> runs on them. Their instructions are MMAs (matrix multiply-accumulate).</p></template></span> the kernel module is the batch-prefill one as well (<a class="fi-ref" href="https://github.com/flashinfer-ai/flashinfer/blob/7ac8e6a88583dbb9ca027ba25e1787a8305cfd08/flashinfer/decode.py#L3113-L3126">decode.py:3113-3126</a>).</p>
+
+<h4 id="fi-race">A race that the plan buffer had</h4>
+<p><code>plan()</code> writes its lists into one page-locked buffer per wrapper and starts a background copy to the GPU. If the CPU plans the next step before that copy has run, it overwrites data the GPU has not read yet. <a href="https://github.com/vllm-project/vllm/pull/64165">PR #64165</a> reports illegal memory accesses from this with <span class="tip">pipeline parallelism<template><h5>Pipeline parallelism</h5><p>The layers are spread over several GPUs; each GPU runs its part and passes the result on.</p><p class="tip-more"><a href="../vllm-inference/05-distributed.html">More ›</a></p></template></span>. The fix is one <span class="tip">CUDA event<template><h5>CUDA event</h5><p>A marker in a stream that fires when everything before it is done. Another stream, or the CPU, can wait for it.</p><p class="tip-more"><a href="../cuda-tutorial/09-moving-data.html#md-race">More ›</a></p></template></span>:</p>
+<table class="fi-t">
+  <tr><th style="width:30%">Line</th><th>What it does</th></tr>
+  <tr><td><a class="fi-ref" href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/attention/backends/flashinfer.py#L2099">flashinfer.py:2099</a></td><td>before planning: wait until the previous plan's copies have finished</td></tr>
+  <tr><td><a class="fi-ref" href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/attention/backends/flashinfer.py#L2436-L2437">flashinfer.py:2436-2437</a></td><td>after planning: record the event behind this plan's copies</td></tr>
+</table>
+<p>The wait costs nothing in the usual case. The PR measured 2,000 builds on one GPU with <span class="tip">async scheduling<template><h5>Async scheduling</h5><p>The CPU plans step N+1 while the GPU still runs step N, so the GPU never waits for the scheduler. On by default.</p><p class="tip-more"><a href="../vllm-inference/01-continuous-batching.html#two-steps-in-flight-async-scheduling">More ›</a></p></template></span>, and none of them blocked.</p>
+
+<h3 id="fi-trt">The TRT-LLM branch</h3>
+<p>On a <span class="tip">B200<template><h5>B200</h5><p>NVIDIA data-center Blackwell GPU, compute capability 10.0 (SM100).</p></template></span> the same batch takes this branch. No page lists and no plan: the metadata is slices of tensors that are already on the GPU.</p>
+<doc-code walk src="vllm/v1/attention/backends/flashinfer.py" lines="2113-2146" caption="TRT-LLM prefill metadata for request A.">
+  <doc-pin line="2118" tone="info" title="Write into a kept buffer">A captured graph remembers the address, so the memory must not be freed (<a href="https://github.com/vllm-project/vllm/pull/65598">PR #65598</a>).</doc-pin>
+  <doc-pin line="2121" tone="info" title="Shift query offsets">[1, 4] − 1 = [0, 3], computed on the GPU.</doc-pin>
+  <doc-pin line="2130" tone="info" title="Pages per request">ceil(3 / 2) = 2, also on the GPU: nothing waits for the CPU.</doc-pin>
+  <doc-pin line="2135" tone="info" title="Start at 0">Assigning through a slice avoids a GPU-to-CPU sync.</doc-pin>
+  <doc-pin line="2136" tone="info" title="Running sum">[0, 2]. Despite its name, cum_seq_lens_kv counts pages here, not tokens.</doc-pin>
+  <doc-pin line="2145" tone="info" title="Longest query">3, from CPU offsets that are known already.</doc-pin>
+  <doc-pin line="2146" tone="ok" title="Block table as it is">[[5, 9]]: the rows after the decodes.</doc-pin>
+</doc-code>
+<div class="example" data-label="The whole metadata on the TRT-LLM route">
+  <table>
+    <tr><th></th><th><span class="tip">prefill<template><h5>Prefill</h5><p>Computing the keys and values (K/V) for the prompt's tokens, many in one step. Decode then adds one token per step. vLLM runs both in one batch.</p><p class="tip-more"><a href="../vllm-inference/01-continuous-batching.html#prefill-decode">More ›</a></p></template></span> (<code>TRTLLMPrefill</code>)</th><th><span class="tip">decode<template><h5>Decode</h5><p>Generating one new token per request per step, attending to all the request's cached keys and values (K/V).</p><p class="tip-more"><a href="../vllm-inference/01-continuous-batching.html#prefill-decode">More ›</a></p></template></span> (<code>FlashInferTrtllmAPIDecode</code>)</th></tr>
+    <tr><td><code>block_tables</code></td><td><code>[[5, 9]]</code></td><td><code>[[7, 3]]</code></td></tr>
+    <tr><td><code>seq_lens</code></td><td><code>[3]</code></td><td><code>[4]</code></td></tr>
+    <tr><td>query offsets</td><td><code>cum_seq_lens_q [0, 3]</code></td><td>not needed: 1 token per request</td></tr>
+    <tr><td>page offsets</td><td><code>cum_seq_lens_kv [0, 2]</code></td><td>not needed</td></tr>
+    <tr><td><code>max_q_len</code></td><td>3</td><td><code>q_len_per_req</code> 1</td></tr>
+  </table>
+  <p>Built at <a class="fi-ref" href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/attention/backends/flashinfer.py#L2185-L2194">flashinfer.py:2185-2194</a> and <a class="fi-ref" href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/attention/backends/flashinfer.py#L2357-L2368">flashinfer.py:2357-2368</a>.</p>
+</div>
+
+<!-- §4 -->
+<h2 id="fi-forward"><code>forward()</code>, line by line</h2>
+<p class="lead"><code>FlashInferImpl.forward()</code> runs in every attention layer (<a class="fi-ref" href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/attention/backends/flashinfer.py#L2644-L3366">flashinfer.py:2644-3366</a>). The new keys and values are already in the cache: <code>do_kv_cache_update()</code> wrote them with the same copy op as FLASH_ATTN (<a class="fi-ref" href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/attention/backends/flashinfer.py#L3411-L3420">flashinfer.py:3411-3420</a>; the op itself is on <a href="03-flash-attention-in-vllm.html#fa-kv">page 03 §10</a>).</p>
+
+<h3 id="fi-fwd-prep">Prepare: scales, padding, views</h3>
+<table class="fi-t">
+  <tr><th style="width:26%">Lines</th><th>What</th><th>Why</th></tr>
+  <tr><td><a class="fi-ref" href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/attention/backends/flashinfer.py#L2684-L2695">flashinfer.py:2684-2695</a></td><td>Compute <code>bmm1_scale</code> (Q·K) and <code>bmm2_scale</code> (weights·V) on the first call.</td><td><span class="tip">TRT-LLM<template><h5>TRT-LLM kernels</h5><p>NVIDIA TensorRT-LLM attention kernels, shipped as prebuilt cubins and called through FlashInfer: "trtllm-gen" for prefill and decode on SM100, the XQA decode kernel on SM90 and SM12x.</p></template></span> takes both as plain numbers. Toy: 0.707 and 1.0. A quantized cache multiplies its scales in.</td></tr>
+  <tr><td><a class="fi-ref" href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/attention/backends/flashinfer.py#L2697-L2705">flashinfer.py:2697-2705</a></td><td>Look at the metadata type to see which route the builder chose.</td><td>The decision was made once for the step; layers only follow it.</td></tr>
+  <tr><td><a class="fi-ref" href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/attention/backends/flashinfer.py#L2758-L2765">flashinfer.py:2758-2765</a></td><td>View an <span class="tip">FP8<template><h5>FP8</h5><p>8-bit floating point, 1 byte per number. Weights, activations or the key/value (KV) cache can be stored in it, with a scale factor that keeps values in range.</p><p class="tip-more"><a href="../vllm-inference/15-quantization.html#fmt-fp8">More ›</a></p></template></span> cache as FP8 instead of raw bytes.</td><td><span class="tip">FlashInfer<template><h5>FlashInfer</h5><p>A library of attention and sampling kernels, and one of vLLM's attention backends (<code>--attention-backend FLASHINFER</code>).</p></template></span> would read raw <code>uint8</code> as an <span class="tip">NVFP4<template><h5>NVFP4</h5><p>NVIDIA's 4-bit float: E2M1 values (2 exponent bits, 1 mantissa bit: 0, 0.5, 1, 1.5, 2, 3, 4, 6) in blocks of 16, each block with an E4M3 scale (8-bit float: 4 exponent, 3 mantissa bits), plus one FP32 (32-bit float) scale per tensor. About 4.5 bits per value; FP4 (4-bit floating point) tensor cores on Blackwell.</p><p class="tip-more"><a href="../vllm-inference/15-quantization.html#fmt-fp4">More ›</a></p></template></span> cache.</td></tr>
+  <tr><td><a class="fi-ref" href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/attention/backends/flashinfer.py#L2770-L2773">flashinfer.py:2770-2773</a></td><td>Cut padding rows off query and output.</td><td><span class="tip">CUDA graphs<template><h5>CUDA graph</h5><p>A recording of a fixed sequence of GPU kernel launches with fixed shapes and memory addresses. Replaying it costs one launch instead of hundreds, which matters for small decode steps.</p><p class="tip-more"><a href="../vllm-inference/03-model-execution.html#capture-once-replay-every-step">More ›</a></p></template></span> run fixed sizes; the batch may be smaller.</td></tr>
+  <tr><td><a class="fi-ref" href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/attention/backends/flashinfer.py#L2780-L2796">flashinfer.py:2780-2796</a></td><td>Permute the cache view and fix the strides of size-1 dimensions.</td><td><span class="tip">TMA<template><h5>TMA (Tensor Memory Accelerator)</h5><p>A Hopper hardware unit that copies a whole tile between high-bandwidth memory (HBM) and shared memory from one instruction, freeing threads for math.</p></template></span> hardware copies need strides aligned to 16 bytes, even where the dimension has size 1.</td></tr>
+  <tr><td><a class="fi-ref" href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/attention/backends/flashinfer.py#L2798-L2813">flashinfer.py:2798-2813</a></td><td>Split the cache into a K view and a V view.</td><td>No copy: K and V sit next to each other in the last dimension.</td></tr>
+</table>
+<doc-note tone="warn" title="This function is hot">A comment in the code asks editors to add as few PyTorch operations as possible here (<a class="fi-ref" href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/attention/backends/flashinfer.py#L2744-L2751">flashinfer.py:2744-2751</a>). Even a slice costs CPU time, once per layer per step.</doc-note>
+
+<h3 id="fi-fwd-pre">Prefill rows</h3>
+<p>Rows 1–3 go to one of two calls. The own-kernel call is short because the plan already holds everything else. Just before it, asserts check that this layer's window, soft cap, scale and causality are the ones the plan was made for (<a class="fi-ref" href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/attention/backends/flashinfer.py#L2921-L2926">flashinfer.py:2921-2926</a>).</p>
+<p>SGLang handles a prefill behind a cached start in <a href="../sglang/04-attention-backends.html#two-passes">two passes</a>.</p>
+<doc-code walk src="vllm/v1/attention/backends/flashinfer.py" lines="2931-2970" caption="Own-kernel prefill. Toy: rows 1–3, pages 5 and 9.">
+  <doc-pin line="2931" tone="info" title="The cache">K view and V view of this layer, each [blocks, 2, 1, 2] in the toy with token-major pages.</doc-pin>
+  <doc-pin line="2945" tone="info" title="Where to write">output rows 1–3, in place: no copy afterwards.</doc-pin>
+  <doc-pin line="2962" tone="info" title="Launch">Query [3, 1, 2]. Starts the kernel with the stored work lists.</doc-pin>
+  <doc-pin line="2965" tone="info" title="Scales">1.0 unless the cache is FP8. The query scale counts only if the query was quantized too (<a href="https://github.com/vllm-project/vllm/pull/64329">PR #64329</a>).</doc-pin>
+</doc-code>
+<p>The <span class="tip">TRT-LLM<template><h5>TRT-LLM kernels</h5><p>NVIDIA TensorRT-LLM attention kernels, shipped as prebuilt cubins and called through FlashInfer: "trtllm-gen" for prefill and decode on SM100, the XQA decode kernel on SM90 and SM12x.</p></template></span> call takes the metadata directly. In this listing <code>mock_kv_cache</code> and <code>mock_block_table</code> are the real cache and block table. They are a temporary, converted copy only when an <span class="tip">FP8<template><h5>FP8</h5><p>8-bit floating point, 1 byte per number. Weights, activations or the key/value (KV) cache can be stored in it, with a scale factor that keeps values in range.</p><p class="tip-more"><a href="../vllm-inference/15-quantization.html#fmt-fp8">More ›</a></p></template></span> cache meets a <span class="tip">BF16<template><h5>BF16 · FP16</h5><p>16-bit floats. BF16 keeps FP32's exponent range with less precision; FP16 has more precision and less range.</p></template></span> query (<a class="fi-ref" href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/attention/backends/flashinfer.py#L3028-L3062">flashinfer.py:3028-3062</a>).</p>
+<doc-code walk src="vllm/v1/attention/backends/flashinfer.py" lines="3088-3114" caption="TRT-LLM prefill, the default on SM100.">
+  <doc-pin line="3089" tone="info" title="One function">partial() fixes the arguments; the call comes at line 3109.</doc-pin>
+  <doc-pin line="3092" tone="info" title="Scratch memory">Shared by all layers.</doc-pin>
+  <doc-pin line="3093" tone="info" title="Pages">[[5, 9]], straight from the block table.</doc-pin>
+  <doc-pin line="3095" tone="info" title="Upper bounds">Longest query 3; longest sequence in the batch.</doc-pin>
+  <doc-pin line="3097" tone="info" title="Scales">0.707 for Q·K, 1.0 for V.</doc-pin>
+  <doc-pin line="3100" tone="info" title="Offsets">Queries [0, 3], pages [0, 2].</doc-pin>
+  <doc-pin line="3103" tone="info" title="Sinks">One learned logit per head, or None.</doc-pin>
+  <doc-pin line="3107" tone="info" title="Which cubins">"trtllm-gen", or "cake" with --attention-backend CAKE.</doc-pin>
+</doc-code>
+
+<h3 id="fi-fwd-dec">Decode rows</h3>
+<p>Row 0 follows the same pattern: <code>decode_wrapper.run()</code> on the own kernels (<a class="fi-ref" href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/attention/backends/flashinfer.py#L3199-L3208">flashinfer.py:3199-3208</a>), the <span class="tip">XQA<template><h5>XQA</h5><p>The TRT-LLM decode kernel that FlashInfer uses on SM90 and SM12x. Decode only; it also serves sinks and FP8 caches there.</p></template></span> function on <span class="tip">SM90<template><h5>SM90</h5><p>Compute capability 9.0: NVIDIA Hopper (H100, H200).</p></template></span> and <span class="tip">SM12x<template><h5>SM12x</h5><p>Compute capability 12.0 and 12.1: workstation and consumer Blackwell (RTX PRO 6000, RTX 50 series) and GB10 (12.1).</p></template></span> (<a class="fi-ref" href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/attention/backends/flashinfer.py#L3259-L3279">flashinfer.py:3259-3279</a>), and <span class="tip">trtllm-gen<template><h5>trtllm-gen</h5><p>The TRT-LLM kernels for SM100, prefill and decode. Compiled files without source.</p><p class="tip-more"><a href="03c-flashinfer-in-vllm.html#fi-gen">More ›</a></p></template></span> on <span class="tip">SM100<template><h5>SM100</h5><p>Compute capability 10.0: data-center Blackwell (B200, GB200). The SM100 family also covers 10.3 (B300, GB300).</p></template></span>:</p>
+<doc-code walk src="vllm/v1/attention/backends/flashinfer.py" lines="3326-3352" caption="trtllm-gen decode. Toy: row 0, pages 7 and 3.">
+  <doc-pin line="3327" tone="info" title="Query">[1, 1, 2]: B's one row.</doc-pin>
+  <doc-pin line="3332" tone="info" title="Pages">[[7, 3]], with seq_lens [4].</doc-pin>
+  <doc-pin line="3337" tone="info" title="Window">−1: no sliding window.</doc-pin>
+  <doc-pin line="3343" tone="info" title="Tokens per request">1, or more when checking speculative tokens.</doc-pin>
+  <doc-pin line="3349" tone="info" title="LSE">Only wanted with DCP, to merge the partial results of several GPUs.</doc-pin>
+  <doc-pin line="3351" tone="info" title="Counter buffer">Lets several thread blocks share one long request. Allocated in __init__ so that a graph never allocates it.</doc-pin>
+</doc-code>
+<div class="fi-wr"><div class="w"><b>Wrong</b>"<code>plan()</code> runs in every layer, so <span class="tip">FlashInfer<template><h5>FlashInfer</h5><p>A library of attention and sampling kernels, and one of vLLM's attention backends (<code>--attention-backend FLASHINFER</code>).</p></template></span> pays CPU time 32 times."</div><div class="r"><b>Right</b>It runs once per step and per group of layers with one block table. The 32 layers call only <code>run()</code>.</div></div>
+
+<!-- §5 -->
+<h2 id="fi-vs">Side by side with FLASH_ATTN</h2>
+<p class="lead">The same four rows through both backends. The results are equal; the work before the kernels is not. <a href="03b-attention-backends.html#ab-walk-fig">3B's figure</a> shows the data structures. This one shows who decides how the work is split, and where.</p>
+<figure class="fi-fig" id="fi-vs-fig">
+<svg class="fi-svg" viewBox="0 0 960 430" role="img" aria-label="Timeline of one engine step. FLASH_ATTN: builder copies metadata, one kernel launch covers all rows. FLASHINFER own kernels: page lists, two plans on the CPU, two launches. FLASHINFER with TRT-LLM: slices on the GPU, two launches.">
+  <defs><marker id="fi-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" class="head"/></marker></defs>
+  <text x="190" y="24" class="h">once per engine step (builder)</text><text x="640" y="24" class="h">in every layer (forward)</text>
+  <path d="M610,10 L610,420" class="arr dash"/>
+  <rect x="10" y="38" width="940" height="112" rx="10" class="lane-fa"/><text x="22" y="62" class="lt-fa">FLASH_ATTN</text><text x="22" y="80" class="xs">FA3 on H100</text>
+  <g data-tip="flash_attn.py:823 get_scheduler_metadata()&#10;A GPU kernel sorts the tiles and picks splits."><rect x="180" y="60" width="400" height="72" rx="8" class="box"/><text x="192" y="82" class="h">work list made by a GPU kernel</text><text x="192" y="102" class="m">get_scheduler_metadata(seq lens, query lens)</text><text x="192" y="121">block table used as it is</text></g>
+  <g data-tip="flash_attn_varlen_func: one call for both requests."><rect x="640" y="60" width="290" height="72" rx="8" class="hot"/><text x="652" y="82" class="h">1 launch: rows 0–3</text><text x="652" y="102" class="m">flash_attn_varlen_func(q[0:4])</text><text x="652" y="121">B: 4 keys · A: 1, 2, 3 keys</text></g>
+  <path d="M580,96 L636,96" class="arr" marker-end="url(#fi-ah)"/>
+
+  <rect x="10" y="164" width="940" height="140" rx="10" class="lane-fi"/><text x="22" y="188" class="lt-fi">FLASHINFER</text><text x="22" y="206" class="xs">own kernels</text><text x="22" y="222" class="xs">(A100; prefill on</text><text x="22" y="238" class="xs">H100 and SM12x)</text>
+  <g data-tip="_compute_flashinfer_kv_metadata()&#10;flashinfer.py:1824-1864"><rect x="180" y="186" width="180" height="104" rx="8" class="box"/><text x="192" y="208" class="h">page lists</text><text x="192" y="230" class="m">indptr [0, 2, 4]</text><text x="192" y="248" class="m">indices [7, 3, 5, 9]</text><text x="192" y="266" class="m">last_page_len [2, 1]</text><text x="192" y="282" class="xs">needs lengths on the CPU</text></g>
+  <path d="M360,214 L388,214" class="arr" marker-end="url(#fi-ah)"/><path d="M360,262 L388,262" class="arr" marker-end="url(#fi-ah)"/>
+  <g data-tip="Work lists computed by C++ code on the CPU,&#10;then copied to the GPU in the background."><rect x="390" y="190" width="190" height="44" rx="8" class="dec"/><text x="402" y="209" class="h">plan() for decode, CPU</text><text x="402" y="226" class="xs">B: 1 work item</text>
+  <rect x="390" y="242" width="190" height="44" rx="8" class="pre"/><text x="402" y="261" class="h">plan() for prefill, CPU</text><text x="402" y="278" class="xs">A: 1 work item</text></g>
+  <path d="M580,212 L636,212" class="arr" marker-end="url(#fi-ah)"/><path d="M580,264 L636,264" class="arr" marker-end="url(#fi-ah)"/>
+  <rect x="640" y="190" width="290" height="44" rx="8" class="dec"/><text x="652" y="209" class="h">decode launch: row 0</text><text x="652" y="226" class="m">decode_wrapper.run(q[0:1])</text>
+  <rect x="640" y="242" width="290" height="44" rx="8" class="pre"/><text x="652" y="261" class="h">prefill launch: rows 1–3 (goes first)</text><text x="652" y="278" class="m">prefill_wrapper.run(q[1:4])</text>
+
+  <rect x="10" y="318" width="940" height="104" rx="10" class="lane-fi"/><text x="22" y="342" class="lt-fi">FLASHINFER</text><text x="22" y="360" class="xs">TRT-LLM kernels</text><text x="22" y="376" class="xs">(SM100)</text>
+  <rect x="180" y="334" width="400" height="74" rx="8" class="box"/><text x="192" y="356" class="h">slices of GPU tensors</text><text x="192" y="376" class="m">decode [[7, 3]], [4] · prefill [[5, 9]], [3]</text><text x="192" y="396">no page lists, no plan, no lengths on the CPU</text>
+  <path d="M580,371 L636,371" class="arr" marker-end="url(#fi-ah)"/>
+  <rect x="640" y="334" width="290" height="34" rx="8" class="dec"/><text x="652" y="356" class="m">trtllm_batch_decode…(q[0:1])</text>
+  <rect x="640" y="374" width="290" height="34" rx="8" class="pre"/><text x="652" y="396" class="m">trtllm_batch_context…(q[1:4])</text>
+</svg>
+<figcaption>Left of the dashed line runs once, right of it in every layer. Purple lane: FlashAttention. Green lanes: FlashInfer. Yellow boxes are decode, blue ones prefill.</figcaption>
+</figure>
+<table class="fi-t">
+  <tr><th style="width:20%">Question</th><th>FLASH_ATTN</th><th><span class="tip">FLASHINFER<template><h5>FLASHINFER</h5><p>The name of vLLM's attention backend that calls the FlashInfer library (--attention-backend FLASHINFER).</p></template></span>, own kernels</th><th>FLASHINFER, <span class="tip">TRT-LLM<template><h5>TRT-LLM kernels</h5><p>NVIDIA TensorRT-LLM attention kernels, shipped as prebuilt cubins and called through FlashInfer: "trtllm-gen" for prefill and decode on SM100, the XQA decode kernel on SM90 and SM12x.</p></template></span></th></tr>
+  <tr><td>Kernel calls per layer</td><td>1</td><td>up to 2</td><td>up to 2</td></tr>
+  <tr><td>How pages are found</td><td><code>block_table[request][page]</code></td><td><code>indices[indptr[request] + page]</code></td><td><code>block_tables[request][page]</code></td></tr>
+  <tr><td>Who balances the load</td><td><span class="tip">FA3<template><h5>FA3 (FlashAttention-3)</h5><p>The Hopper version of FlashAttention, the default on an H100. vLLM calls it through <code>flash_attn_varlen_func</code>.</p><p class="tip-more"><a href="07-flashattention-3-explained.html#fa3-problem">More ›</a></p></template></span>: a GPU kernel at build time (<a href="03-flash-attention-in-vllm.html#fa-kv-split">page 03 §10</a>)</td><td>C++ planner on the CPU</td><td>inside the kernel, no source</td></tr>
+  <tr><td>Long <span class="tip">decode<template><h5>Decode</h5><p>Generating one new token per request per step, attending to all the request's cached keys and values (K/V).</p><p class="tip-more"><a href="../vllm-inference/01-continuous-batching.html#prefill-decode">More ›</a></p></template></span></td><td><span class="tip">split-KV<template><h5>Split-KV</h5><p>Several thread blocks share one query (Q) tile's keys, each taking a range of key/value (K/V) tiles. Each writes a partial output and its log-sum-exp, and a combine kernel merges them. It helps long decodes use all streaming multiprocessors (SMs). Also called flash-decoding.</p><p class="tip-more"><a href="03-flash-attention-in-vllm.html#fa-kv-split">More ›</a></p></template></span>, then a combine kernel</td><td>the same idea: chunks, then a merge kernel (<a href="../flashinfer-tutorial/03-kernels.html#fk-merge">FlashInfer kernels §4</a>)</td><td>several <span class="tip">thread blocks<template><h5>Thread block</h5><p>A group of up to 1,024 threads that runs on one streaming multiprocessor (SM) and shares a slice of its shared memory. A kernel launches a grid of them; the cache-write kernel launches one per new token. CUTLASS and the FlashAttention-3/4 papers call it a CTA (cooperative thread array); CUDA code often says just "block". Not a block of the key/value (KV) cache.</p></template></span> with a counter buffer</td></tr>
+  <tr><td>Mixed batch in a full <span class="tip">CUDA graph<template><h5>CUDA graph</h5><p>A recording of a fixed sequence of GPU kernel launches with fixed shapes and memory addresses. Replaying it costs one launch instead of hundreds, which matters for small decode steps.</p><p class="tip-more"><a href="../vllm-inference/03-model-execution.html#capture-once-replay-every-step">More ›</a></p></template></span></td><td>yes with FA3</td><td>no, decode only</td><td>no, decode only</td></tr>
+  <tr><td>Compiled when</td><td><span class="tip">FA2<template><h5>FA2 (FlashAttention-2)</h5><p>FlashAttention-2: C++/CUDA kernels on CUTLASS for compute capability 8.0 and up. vLLM's default FlashAttention version on Ampere, Ada and SM12x.</p><p class="tip-more"><a href="06-flashattention-2-explained.html">More ›</a></p></template></span>, FA3: with the vLLM wheel; <span class="tip">FA4<template><h5>FA4 (FlashAttention-4)</h5><p>FlashAttention-4: kernels written in the CuTe DSL and compiled at first use. Default on SM100; on Hopper for head size 512, FP8 caches and a few other cases.</p><p class="tip-more"><a href="08-flashattention-4-explained.html">More ›</a></p></template></span>: at first use</td><td>at first use, or from a prebuilt package</td><td>by NVIDIA; downloaded</td></tr>
+</table>
+
+<!-- §6 -->
+<h2 id="fi-sm100">Which kernel runs on SM100</h2>
+<p class="lead">"<span class="tip">FlashInfer<template><h5>FlashInfer</h5><p>A library of attention and sampling kernels, and one of vLLM's attention backends (<code>--attention-backend FLASHINFER</code>).</p></template></span> on Blackwell" can mean four different kernels. By default, vLLM uses only one of them: <b><span class="tip">trtllm-gen<template><h5>trtllm-gen</h5><p>The TRT-LLM kernels for SM100, prefill and decode. Compiled files without source.</p><p class="tip-more"><a href="03c-flashinfer-in-vllm.html#fi-gen">More ›</a></p></template></span>, for <span class="tip">prefill<template><h5>Prefill</h5><p>Computing the keys and values (K/V) for the prompt's tokens, many in one step. Decode then adds one token per step. vLLM runs both in one batch.</p><p class="tip-more"><a href="../vllm-inference/01-continuous-batching.html#prefill-decode">More ›</a></p></template></span> and for <span class="tip">decode<template><h5>Decode</h5><p>Generating one new token per request per step, attending to all the request's cached keys and values (K/V).</p><p class="tip-more"><a href="../vllm-inference/01-continuous-batching.html#prefill-decode">More ›</a></p></template></span></b>.</p>
+<doc-flow id="fi-disp" stack="q cub gen own ragged cud cut" caption="Dispatch for the FLASHINFER backend on SM100 and SM103 (B200, B300). The thick path is the default.">
+<script type="text/plain">
+legend: accent = the rows; green = the default; amber = fallback for paged keys; muted = DCP only; diamond = a question the code asks; => = the default path
+q      = Rows to run on SM100 [accent href=#fi-route-when]
+  note: Prefill and decode rows ask separately.
+cub    = TRT-LLM route on? [diamond]
+gen    = trtllm-gen / cubins, no source [green href=#fi-gen]
+  note: Decode, and prefill with a normal or FP8 cache.
+own    = Paged kernels, "auto" / FA2-style or cuDNN [amber href=../flashinfer-tutorial/03-kernels.html#fk-auto]
+  note: Large bf16 prefills may go to cuDNN, the rest to FA2-style.
+ragged = Contiguous-key kernels / the new tokens of a DCP prefill [muted href=#fi-dcp]
+  note: K and V of new tokens are not paged.
+cud    = cuDNN / asked first [muted]
+  note: Takes head sizes 128 and 256.
+cut    = fmha_cutlass_sm100 / open SM100 source [muted href=../flashinfer-tutorial/03-kernels.html#fk-sm100]
+  note: Asked second. Cannot read paged keys.
+| q      | cub | gen |
+| ragged | own | .   |
+| cud    | cut | .   |
+q => cub
+cub => gen : yes
+cub -> own : no
+q -> ragged : DCP new tokens
+ragged -> cud
+ragged -> cut : cuDNN declines
+</script>
+  </doc-flow>
+<table class="fi-t">
+  <tr><th style="width:26%">Kernel</th><th style="width:16%">Source?</th><th>Used by vLLM on <span class="tip">SM100<template><h5>SM100</h5><p>Compute capability 10.0: data-center Blackwell (B200, GB200). The SM100 family also covers 10.3 (B300, GB300).</p></template></span> when</th></tr>
+  <tr><td>trtllm-gen</td><td>no, <span class="tip">cubins<template><h5>cubin</h5><p>A compiled GPU binary for one architecture. FlashInfer downloads the TRT-LLM cubins from NVIDIA's artifactory; without network access those kernels are off.</p></template></span></td><td>default for decode and prefill (<a class="fi-ref" href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/attention/backends/flashinfer.py#L1599-L1605">flashinfer.py:1599-1605</a>, <a class="fi-ref" href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/utils/flashinfer.py#L1019-L1023">utils/flashinfer.py:1019-1023</a>)</td></tr>
+  <tr><td><span class="tip">FA2-style<template><h5>FA2-style kernel</h5><p>FlashInfer's own kernel written after the FlashAttention-2 paper: every warp does the same work, copies run in the background.</p><p class="tip-more"><a href="06-flashattention-2-explained.html">More ›</a></p></template></span> paged kernel</td><td>yes</td><td>cubins missing, or <code>use_trtllm_attention=0</code></td></tr>
+  <tr><td><span class="tip">cuDNN<template><h5>cuDNN</h5><p>NVIDIA's deep-learning library. One of the kernels that FlashInfer's "auto" can choose.</p></template></span></td><td>no</td><td>same case, for large prefills: FlashInfer switches "auto" to it from about 4 million query-key pairs, counted over all heads (<a class="fi-ref" href="https://github.com/flashinfer-ai/flashinfer/blob/7ac8e6a88583dbb9ca027ba25e1787a8305cfd08/flashinfer/prefill.py#L3755-L3839">prefill.py:3755-3839</a>)</td></tr>
+  <tr><td><code>fmha_cutlass_sm100</code></td><td>yes</td><td>only for the new tokens of a <span class="tip">DCP<template><h5>DCP (decode context parallelism)</h5><p>Each request's key/value (KV) cache is spread over several GPUs. Each attends over its part, and the partial results are merged.</p><p class="tip-more"><a href="../vllm-inference/06-distributed-vllm.html#context-parallelism-dcp-and-pcp">More ›</a></p></template></span> prefill, and only if cuDNN cannot take them</td></tr>
+</table>
+<div class="fi-wr"><div class="w"><b>Wrong</b>"FlashInfer's repository has an SM100 kernel, so that is what my <span class="tip">B200<template><h5>B200</h5><p>NVIDIA data-center Blackwell GPU, compute capability 10.0 (SM100).</p></template></span> runs."</div><div class="r"><b>Right</b>That kernel reads contiguous keys. vLLM's cache is paged, so the paged calls never choose it. Your B200 runs NVIDIA's cubins. The open kernel is still the best way to see how an SM100 attention kernel works: <a href="../flashinfer-tutorial/03-kernels.html#fk-sm100">FlashInfer kernels §6</a>.</div></div>
+
+<h3 id="fi-gen">What can be said about trtllm-gen</h3>
+<p>Its GPU code ships as compiled files, so this page cannot walk it. <span class="tip">FlashInfer<template><h5>FlashInfer</h5><p>A library of attention and sampling kernels, and one of vLLM's attention backends (<code>--attention-backend FLASHINFER</code>).</p></template></span> downloads them from NVIDIA's server (<a class="fi-ref" href="https://github.com/flashinfer-ai/flashinfer/blob/7ac8e6a88583dbb9ca027ba25e1787a8305cfd08/flashinfer/artifacts.py#L141-L143">artifacts.py:141-143</a>). What is open is the C++ code that picks one (<a class="fi-ref" href="https://github.com/flashinfer-ai/flashinfer/blob/7ac8e6a88583dbb9ca027ba25e1787a8305cfd08/csrc/trtllm_fmha_kernel_launcher.cu#L192-L213">trtllm_fmha_kernel_launcher.cu:192-213</a>). From it we can read:</p>
+<table class="fi-t">
+  <tr><th style="width:24%">Choice</th><th>Prefill ("context")</th><th>Decode ("generation")</th></tr>
+  <tr><td>Scheduler</td><td>persistent: a <span class="tip">thread block<template><h5>Thread block</h5><p>A group of up to 1,024 threads that runs on one streaming multiprocessor (SM) and shares a slice of its shared memory. A kernel launches a grid of them; the cache-write kernel launches one per new token. CUTLASS and the FlashAttention-3/4 papers call it a CTA (cooperative thread array); CUDA code often says just "block". Not a block of the key/value (KV) cache.</p></template></span> takes tile after tile. On <span class="tip">SM103<template><h5>SM103</h5><p>Compute capability 10.3: Blackwell Ultra (B300, GB300).</p></template></span> it is static, to avoid a deadlock (<a href="https://github.com/flashinfer-ai/flashinfer/issues/9700">flashinfer#9700</a>; <a class="fi-ref" href="https://github.com/flashinfer-ai/flashinfer/blob/7ac8e6a88583dbb9ca027ba25e1787a8305cfd08/csrc/trtllm_fmha_kernel_launcher.cu#L365-L368">trtllm_fmha_kernel_launcher.cu:365-368</a>)</td><td>static, with several thread blocks sharing one request (<a class="fi-ref" href="https://github.com/flashinfer-ai/flashinfer/blob/7ac8e6a88583dbb9ca027ba25e1787a8305cfd08/csrc/trtllm_fmha_kernel_launcher.cu#L412-L416">trtllm_fmha_kernel_launcher.cu:412-416</a>)</td></tr>
+  <tr><td>Pages</td><td colspan="2">read from the block table; head-major pages ("<span class="tip">HND<template><h5>HND</h5><p>Head-major page layout: all tokens of head 0, then all tokens of head 1.</p></template></span>") are required</td></tr>
+  <tr><td>No match</td><td colspan="2">the call stops with <code>Missing TRTLLM-GEN kernel</code> and lists the parameters (<a class="fi-ref" href="https://github.com/flashinfer-ai/flashinfer/blob/7ac8e6a88583dbb9ca027ba25e1787a8305cfd08/csrc/trtllm_fmha_kernel_launcher.cu#L475-L480">trtllm_fmha_kernel_launcher.cu:475-480</a>)</td></tr>
+</table>
+<p>A second set of kernels, <b><span class="tip">CAKE<template><h5>CAKE</h5><p>A second set of FlashInfer attention kernels for SM100, used with --attention-backend CAKE.</p></template></span></b>, can replace <span class="tip">trtllm-gen<template><h5>trtllm-gen</h5><p>The TRT-LLM kernels for SM100, prefill and decode. Compiled files without source.</p><p class="tip-more"><a href="03c-flashinfer-in-vllm.html#fi-gen">More ›</a></p></template></span> behind the same calls: <code>--attention-backend CAKE</code> (<a href="https://github.com/vllm-project/vllm/pull/71023">PR #71023</a>, <a class="fi-ref" href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/attention/backends/flashinfer.py#L2522-L2535">flashinfer.py:2522-2535</a>).</p>
+
+<!-- §7 -->
+<h2 id="fi-feat">CUDA graphs, layouts, quantized caches, sinks</h2>
+<p class="lead">Four features where <span class="tip">FlashInfer<template><h5>FlashInfer</h5><p>A library of attention and sampling kernels, and one of vLLM's attention backends (<code>--attention-backend FLASHINFER</code>).</p></template></span> behaves differently from FLASH_ATTN. The full feature table is <a href="03b-attention-backends.html#ab-features">3B §3</a>.</p>
+
+<h3 id="fi-cg">CUDA graphs</h3>
+<p>A <span class="tip">CUDA graph<template><h5>CUDA graph</h5><p>A recording of a fixed sequence of GPU kernel launches with fixed shapes and memory addresses. Replaying it costs one launch instead of hundreds, which matters for small decode steps.</p><p class="tip-more"><a href="../vllm-inference/03-model-execution.html#capture-once-replay-every-step">More ›</a></p></template></span> records GPU work once and replays it with the same addresses and sizes. <code>plan()</code> is CPU code, so it cannot be inside a graph. vLLM therefore keeps the plan outside and makes its results land in fixed memory:</p>
+<ul>
+  <li><b>One <span class="tip">decode<template><h5>Decode</h5><p>Generating one new token per request per step, attending to all the request's cached keys and values (K/V).</p><p class="tip-more"><a href="../vllm-inference/01-continuous-batching.html#prefill-decode">More ›</a></p></template></span> wrapper per size.</b> Each (batch size, query length) pair has its own (<a class="fi-ref" href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/attention/backends/flashinfer.py#L1125-L1136">flashinfer.py:1125-1136</a>), and it reads vLLM's persistent list buffers (<a class="fi-ref" href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/attention/backends/flashinfer.py#L1783-L1786">flashinfer.py:1783-1786</a>).</li>
+  <li><b>Before each replay</b>, <code>fast_plan_decode()</code> refreshes the lists at the same addresses. Then the graph runs.</li>
+  <li><b>Decode only.</b> A batch with a <span class="tip">prefill<template><h5>Prefill</h5><p>Computing the keys and values (K/V) for the prompt's tokens, many in one step. Decode then adds one token per step. vLLM runs both in one batch.</p><p class="tip-more"><a href="../vllm-inference/01-continuous-batching.html#prefill-decode">More ›</a></p></template></span> never replays a full graph with <span class="tip">FlashInfer<template><h5>FlashInfer</h5><p>A library of attention and sampling kernels, and one of vLLM's attention backends (<code>--attention-backend FLASHINFER</code>).</p></template></span>. The levels are defined in the <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/design/cuda_graphs.md">CUDA graphs design doc</a> (<a href="https://docs.vllm.ai/en/latest/design/cuda_graphs">docs.vllm.ai</a>).</li>
+</ul>
+<table class="fi-t">
+  <tr><th style="width:44%">Case (checked in this order)</th><th>Support level</th></tr>
+  <tr><td><span class="tip">DCP<template><h5>DCP (decode context parallelism)</h5><p>Each request's key/value (KV) cache is spread over several GPUs. Each attends over its part, and the partial results are merged.</p><p class="tip-more"><a href="../vllm-inference/06-distributed-vllm.html#context-parallelism-dcp-and-pcp">More ›</a></p></template></span></td><td>one token per request (<a class="fi-ref" href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/attention/backends/flashinfer.py#L1487-L1488">flashinfer.py:1487-1488</a>)</td></tr>
+  <tr><td>below <span class="tip">SM90<template><h5>SM90</h5><p>Compute capability 9.0: NVIDIA Hopper (H100, H200).</p></template></span>, causal</td><td>equal query lengths (<a class="fi-ref" href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/attention/backends/flashinfer.py#L1491-L1495">flashinfer.py:1491-1495</a>)</td></tr>
+  <tr><td><span class="tip">TRT-LLM<template><h5>TRT-LLM kernels</h5><p>NVIDIA TensorRT-LLM attention kernels, shipped as prebuilt cubins and called through FlashInfer: "trtllm-gen" for prefill and decode on SM100, the XQA decode kernel on SM90 and SM12x.</p></template></span> decode usable (SM90, <span class="tip">SM100<template><h5>SM100</h5><p>Compute capability 10.0: data-center Blackwell (B200, GB200). The SM100 family also covers 10.3 (B300, GB300).</p></template></span>, <span class="tip">SM12x<template><h5>SM12x</h5><p>Compute capability 12.0 and 12.1: workstation and consumer Blackwell (RTX PRO 6000, RTX 50 series) and GB10 (12.1).</p></template></span>)</td><td>equal query lengths (<a class="fi-ref" href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/attention/backends/flashinfer.py#L1505-L1521">flashinfer.py:1505-1521</a>)</td></tr>
+  <tr><td>otherwise</td><td>one token per request</td></tr>
+</table>
+<doc-note tone="info" title="The design doc is behind the code">Its table says FlashInfer supports equal query lengths only with <span class="tip">TRT-LLM kernels<template><h5>TRT-LLM kernels</h5><p>NVIDIA TensorRT-LLM attention kernels, shipped compiled and called through FlashInfer.</p></template></span> on Blackwell. The code at this commit also returns that level below SM90 and for <span class="tip">XQA<template><h5>XQA</h5><p>The TRT-LLM decode kernel that FlashInfer uses on SM90 and SM12x. Decode only; it also serves sinks and FP8 caches there.</p></template></span>. The code is right.</doc-note>
+
+<h3 id="fi-layout">KV layouts: NHD and HND</h3>
+<p>Inside a page, keys can lie token by token (<span class="tip">NHD<template><h5>NHD</h5><p>A layout inside one KV block: token by token, then head by head. HND is the other order.</p></template></span>) or head by head (<span class="tip">HND<template><h5>HND</h5><p>Head-major page layout: all tokens of head 0, then all tokens of head 1.</p></template></span>). <a href="../flashinfer-tutorial/02-concepts.html#fc-layout">Key concepts §1</a> shows both. <span class="tip">trtllm-gen<template><h5>trtllm-gen</h5><p>The TRT-LLM kernels for SM100, prefill and decode. Compiled files without source.</p><p class="tip-more"><a href="03c-flashinfer-in-vllm.html#fi-gen">More ›</a></p></template></span> requires HND, and <code>forward()</code> asserts it (<a class="fi-ref" href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/attention/backends/flashinfer.py#L2988-L2989">flashinfer.py:2988-2989</a>). So on major version 10 the backend offers only head-major layouts (<a class="fi-ref" href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/attention/backends/flashinfer.py#L911-L920">flashinfer.py:911-920</a>).</p>
+
+<h3 id="fi-quant">Quantized KV cache</h3>
+<p>What the formats are, and the scales that go with them, is on <a href="../vllm-inference/15-quantization.html#kv-fp8">page 15</a>. For <span class="tip">FlashInfer<template><h5>FlashInfer</h5><p>A library of attention and sampling kernels, and one of vLLM's attention backends (<code>--attention-backend FLASHINFER</code>).</p></template></span> the question is which type the query must have:</p>
+<table class="fi-t">
+  <tr><th style="width:18%">Cache</th><th><span class="tip">SM90<template><h5>SM90</h5><p>Compute capability 9.0: NVIDIA Hopper (H100, H200).</p></template></span></th><th><span class="tip">SM100<template><h5>SM100</h5><p>Compute capability 10.0: data-center Blackwell (B200, GB200). The SM100 family also covers 10.3 (B300, GB300).</p></template></span></th><th><span class="tip">SM12x<template><h5>SM12x</h5><p>Compute capability 12.0 and 12.1: workstation and consumer Blackwell (RTX PRO 6000, RTX 50 series) and GB10 (12.1).</p></template></span>, <span class="tip">SM89<template><h5>SM89</h5><p>Compute capability 8.9: NVIDIA Ada (L40S, RTX 4090).</p></template></span></th></tr>
+  <tr><td><span class="tip">FP8<template><h5>FP8</h5><p>8-bit floating point, 1 byte per number. Weights, activations or the key/value (KV) cache can be stored in it, with a scale factor that keeps values in range.</p><p class="tip-more"><a href="../vllm-inference/15-quantization.html#fmt-fp8">More ›</a></p></template></span></td><td><span class="tip">prefill<template><h5>Prefill</h5><p>Computing the keys and values (K/V) for the prompt's tokens, many in one step. Decode then adds one token per step. vLLM runs both in one batch.</p><p class="tip-more"><a href="../vllm-inference/01-continuous-batching.html#prefill-decode">More ›</a></p></template></span>: FP8 query; <span class="tip">XQA<template><h5>XQA</h5><p>The TRT-LLM decode kernel that FlashInfer uses on SM90 and SM12x. Decode only; it also serves sinks and FP8 caches there.</p></template></span> <span class="tip">decode<template><h5>Decode</h5><p>Generating one new token per request per step, attending to all the request's cached keys and values (K/V).</p><p class="tip-more"><a href="../vllm-inference/01-continuous-batching.html#prefill-decode">More ›</a></p></template></span>: <span class="tip">BF16<template><h5>BF16 · FP16</h5><p>16-bit floats. BF16 keeps FP32's exponent range with less precision; FP16 has more precision and less range.</p></template></span> query</td><td>FP8 query for both</td><td>BF16 query</td></tr>
+  <tr><td><span class="tip">NVFP4<template><h5>NVFP4</h5><p>NVIDIA's 4-bit float: E2M1 values (2 exponent bits, 1 mantissa bit: 0, 0.5, 1, 1.5, 2, 3, 4, 6) in blocks of 16, each block with an E4M3 scale (8-bit float: 4 exponent, 3 mantissa bits), plus one FP32 (32-bit float) scale per tensor. About 4.5 bits per value; FP4 (4-bit floating point) tensor cores on Blackwell.</p><p class="tip-more"><a href="../vllm-inference/15-quantization.html#fmt-fp4">More ›</a></p></template></span></td><td>BF16 query, own kernels</td><td>FP8 query, <span class="tip">trtllm-gen<template><h5>trtllm-gen</h5><p>The TRT-LLM kernels for SM100, prefill and decode. Compiled files without source.</p><p class="tip-more"><a href="03c-flashinfer-in-vllm.html#fi-gen">More ›</a></p></template></span> only</td><td>BF16 query</td></tr>
+</table>
+<p>The rules are in <code>get_q_data_type()</code> (<a class="fi-ref" href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/attention/backends/flashinfer.py#L1417-L1476">flashinfer.py:1417-1476</a>); SM89 FP8 decode runs on the own kernels. This is why the builder keeps two query types, one per phase. An FP8 query also decides the route on SM100: only trtllm-gen can read it, so <code>use_trtllm_attention()</code> returns True (<a class="fi-ref" href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/utils/flashinfer.py#L1008-L1011">utils/flashinfer.py:1008-1011</a>). <code>maybe_quant_query()</code> converts the rows just before the call (<a class="fi-ref" href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/attention/backends/flashinfer.py#L2623-L2642">flashinfer.py:2623-2642</a>).</p>
+<p>FP8 K and V were divided by a scale when they were stored, so the product must be multiplied back. The query scale joins in only if the query was quantized as well (<a class="fi-ref" href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/attention/backends/flashinfer.py#L2608-L2619">flashinfer.py:2608-2619</a>).</p>
+
+<h3 id="fi-sinks">Attention sinks</h3>
+<p>A <span class="tip">sink<template><h5>Attention sinks</h5><p>Extra learned logits, one per head, that join the softmax without a value vector (gpt-oss).</p></template></span> is one extra learned logit per head that takes part in the softmax but has no value vector (gpt-oss uses them). It needs kernel support:</p>
+<ul>
+  <li><b><span class="tip">SM100<template><h5>SM100</h5><p>Compute capability 10.0: data-center Blackwell (B200, GB200). The SM100 family also covers 10.3 (B300, GB300).</p></template></span>:</b> <span class="tip">trtllm-gen<template><h5>trtllm-gen</h5><p>The TRT-LLM kernels for SM100, prefill and decode. Compiled files without source.</p><p class="tip-more"><a href="03c-flashinfer-in-vllm.html#fi-gen">More ›</a></p></template></span> takes a <code>sinks</code> argument, for <span class="tip">prefill<template><h5>Prefill</h5><p>Computing the keys and values (K/V) for the prompt's tokens, many in one step. Decode then adds one token per step. vLLM runs both in one batch.</p><p class="tip-more"><a href="../vllm-inference/01-continuous-batching.html#prefill-decode">More ›</a></p></template></span> and <span class="tip">decode<template><h5>Decode</h5><p>Generating one new token per request per step, attending to all the request's cached keys and values (K/V).</p><p class="tip-more"><a href="../vllm-inference/01-continuous-batching.html#prefill-decode">More ›</a></p></template></span>. The route is forced on (<a class="fi-ref" href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/utils/flashinfer.py#L1013-L1017">utils/flashinfer.py:1013-1017</a>).</li>
+  <li><b><span class="tip">SM90<template><h5>SM90</h5><p>Compute capability 9.0: NVIDIA Hopper (H100, H200).</p></template></span>, <span class="tip">SM12x<template><h5>SM12x</h5><p>Compute capability 12.0 and 12.1: workstation and consumer Blackwell (RTX PRO 6000, RTX 50 series) and GB10 (12.1).</p></template></span>:</b> <span class="tip">XQA<template><h5>XQA</h5><p>The TRT-LLM decode kernel that FlashInfer uses on SM90 and SM12x. Decode only; it also serves sinks and FP8 caches there.</p></template></span> takes them for decode. Prefill uses a special own-kernel wrapper, <code>BatchAttentionWithAttentionSinkWrapper</code> (<a class="fi-ref" href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/attention/backends/flashinfer.py#L1725-L1739">flashinfer.py:1725-1739</a>).</li>
+  <li><b>Other GPUs, or <span class="tip">TRT-LLM<template><h5>TRT-LLM kernels</h5><p>NVIDIA TensorRT-LLM attention kernels, shipped as prebuilt cubins and called through FlashInfer: "trtllm-gen" for prefill and decode on SM100, the XQA decode kernel on SM90 and SM12x.</p></template></span> turned off:</b> <code>supports_sink()</code> says no, and vLLM picks another backend (<a class="fi-ref" href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/attention/backends/flashinfer.py#L890-L909">flashinfer.py:890-909</a>).</li>
+</ul>
+
+<h3 id="fi-dcp">DCP in one paragraph</h3>
+<p>With <span class="tip">decode<template><h5>Decode</h5><p>Generating one new token per request per step, attending to all the request's cached keys and values (K/V).</p><p class="tip-more"><a href="../vllm-inference/01-continuous-batching.html#prefill-decode">More ›</a></p></template></span> <span class="tip">context parallelism<template><h5>CP (context parallelism)</h5><p>One long sequence's tokens or key/value (KV) cache are split across GPUs.</p><p class="tip-more"><a href="../vllm-inference/05-distributed.html#context-parallelism-splitting-one-long-sequence">More ›</a></p></template></span> the cache of one request is spread over several GPUs. Prefill then takes two passes: one over the cached context, whose partial results are merged across GPUs, and one over the new tokens, whose K and V are still contiguous on every GPU (<a class="fi-ref" href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/attention/backends/flashinfer.py#L550-L683">flashinfer.py:550-683</a>). The context pass uses <span class="tip">trtllm-gen<template><h5>trtllm-gen</h5><p>The TRT-LLM kernels for SM100, prefill and decode. Compiled files without source.</p><p class="tip-more"><a href="03c-flashinfer-in-vllm.html#fi-gen">More ›</a></p></template></span> where it can (<a href="https://github.com/vllm-project/vllm/pull/62029">PR #62029</a>). The design is in the <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/design/context_parallel.md">context parallel design doc</a> and on <a href="../vllm-inference/06-distributed-vllm.html">page 06</a>.</p>
+
+<!-- §8 -->
+<h2 id="fi-alibi">ALiBi models: the slopes stop at <code>__init__</code></h2>
+<p class="lead">On the <span class="tip">FLASHINFER<template><h5>FLASHINFER</h5><p>The name of vLLM's attention backend that calls the FlashInfer library (--attention-backend FLASHINFER).</p></template></span> backend, vLLM drops the position information of <span class="tip">ALiBi<template><h5>ALiBi</h5><p>Attention with linear biases: instead of rotary position embeddings, a per-head slope times the distance is added to each logit (BLOOM, MPT).</p></template></span> models such as BLOOM. There is no error and no warning, only worse output. We reproduced it on 25 December 2026. Others had reported it first (<a href="#fi-alibi-status">status</a>).</p>
+
+<h3 id="fi-alibi-what">What ALiBi is</h3>
+<p>Attention must know how far apart two tokens are. <span class="tip">RoPE<template><h5>RoPE</h5><p>Rotary position embedding: position is put into Q and K by rotating them before attention.</p></template></span> models rotate Q and K before the kernel, so the kernel needs to do nothing. ALiBi models leave Q and K alone. They subtract a penalty from each score, and only the kernel can do that, because the scores exist only there:</p>
+<div class="fi-calc">score = (q · k) × scale − slope × distance</div>
+<p>Each head has its own fixed slope. BLOOM-560m has 16 heads, with slopes from 0.707 down to 0.0039.</p>
+<div class="example" data-label="Four keys, with slope 0.5 (head 2 of BLOOM-560m) and toy scores">
+  <p>Row "on" (position 3) looks at the keys The, cat, sat, on.</p>
+  <table>
+    <tr><th></th><th>The</th><th>cat</th><th>sat</th><th>on</th></tr>
+    <tr><td>distance</td><td>3</td><td>2</td><td>1</td><td>0</td></tr>
+    <tr><td>score without bias</td><td>2.828</td><td>2.828</td><td>1.414</td><td>2.828</td></tr>
+    <tr><td>bias: −0.5 × distance</td><td>−1.5</td><td>−1.0</td><td>−0.5</td><td>0</td></tr>
+    <tr><td>score with bias</td><td>1.328</td><td>1.828</td><td>0.914</td><td>2.828</td></tr>
+    <tr><td>softmax weights without bias</td><td>0.308</td><td>0.308</td><td>0.075</td><td>0.308</td></tr>
+    <tr><td>softmax weights with bias</td><td>0.128</td><td>0.212</td><td>0.085</td><td>0.575</td></tr>
+  </table>
+  <p>Without the bias, "The" and "cat" count as much as "on". The model has lost the distances it was trained with.</p>
+</div>
+
+<h3 id="fi-alibi-cause">Root cause: two gaps</h3>
+<figure class="fi-fig" id="fi-alibi-fig">
+<svg class="fi-svg" viewBox="0 0 960 250" role="img" aria-label="Where the ALiBi slopes travel. bloom.py passes them to each backend. FLASH_ATTN and TRITON_ATTN pass them to their kernels. FLASHINFER stores them in __init__ and its kernels never receive them.">
+  <defs><marker id="fi-al-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" class="head"/></marker></defs>
+  <text x="20" y="24" class="h">model</text><text x="270" y="24" class="h">backend, __init__</text><text x="640" y="24" class="h">kernel call, every layer</text>
+  <rect x="20" y="104" width="170" height="60" rx="8" class="box"/><text x="32" y="128" class="h">bloom.py</text><text x="32" y="148" class="m">alibi_slopes</text>
+  <path d="M190,126 L266,68" class="arr" marker-end="url(#fi-al-ah)"/><path d="M190,134 L266,134" class="arr" marker-end="url(#fi-al-ah)"/><path d="M190,142 L266,200" class="arr" marker-end="url(#fi-al-ah)"/>
+  <rect x="270" y="40" width="250" height="52" rx="8" class="lane-fa"/><text x="282" y="62" class="lt-fa">FLASH_ATTN</text><text x="282" y="80">stores the slopes</text>
+  <rect x="270" y="108" width="250" height="52" rx="8" class="lane-fa"/><text x="282" y="130" class="lt-fa">TRITON_ATTN</text><text x="282" y="148">stores the slopes</text>
+  <rect x="270" y="176" width="250" height="52" rx="8" class="hot"/><text x="282" y="198" class="h">FLASHINFER</text><text x="282" y="216">stores the slopes</text>
+  <path d="M520,66 L636,66" class="arr" marker-end="url(#fi-al-ah)"/><path d="M520,134 L636,134" class="arr" marker-end="url(#fi-al-ah)"/>
+  <path d="M520,202 L566,202" class="arr dash"/><path d="M572,193 L590,211 M590,193 L572,211" class="arr" style="stroke:var(--red);stroke-width:3"/>
+  <rect x="640" y="40" width="300" height="52" rx="8" class="box"/><text x="652" y="62" class="h">bias added</text><text x="652" y="80" class="m">alibi_slopes=self.alibi_slopes</text>
+  <rect x="640" y="108" width="300" height="52" rx="8" class="box"/><text x="652" y="130" class="h">bias added</text><text x="652" y="148" class="m">alibi_slopes=self.alibi_slopes</text>
+  <rect x="640" y="176" width="300" height="52" rx="8" class="mut"/><text x="652" y="198" class="h">no bias</text><text x="652" y="216">the kernels never see the slopes</text>
+</svg>
+<figcaption>All three backends receive the slopes. Only FLASHINFER does not pass them on.</figcaption>
+</figure>
+<p><b>Gap 1: the slopes are stored and never read.</b> The model computes them and hands them over (<a class="fi-ref" href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/model_executor/models/bloom.py#L119-L131">bloom.py:119-131</a>). <code>FlashInferImpl</code> keeps them, and no other line of the file uses them:</p>
+<doc-code src="vllm/v1/attention/backends/flashinfer.py" lines="2466-2468" caption="FlashInferImpl.__init__(): the last time the slopes are touched."></doc-code>
+<p>No kernel call makes up for it:</p>
+<ul>
+  <li><b><span class="tip">Prefill<template><h5>Prefill</h5><p>Computing the keys and values (K/V) for the prompt's tokens, many in one step. Decode then adds one token per step. vLLM runs both in one batch.</p><p class="tip-more"><a href="../vllm-inference/01-continuous-batching.html#prefill-decode">More ›</a></p></template></span>, own kernels:</b> the plan does not set <code>pos_encoding_mode</code>, so it stays <code>"NONE"</code> (<a class="fi-ref" href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/attention/backends/flashinfer.py#L2262-L2282">flashinfer.py:2262-2282</a>).</li>
+  <li><b><span class="tip">Decode<template><h5>Decode</h5><p>Generating one new token per request per step, attending to all the request's cached keys and values (K/V).</p><p class="tip-more"><a href="../vllm-inference/01-continuous-batching.html#prefill-decode">More ›</a></p></template></span>, own kernels:</b> the plan sets it to <code>"NONE"</code>, see below.</li>
+  <li><b><span class="tip">TRT-LLM kernels<template><h5>TRT-LLM kernels</h5><p>NVIDIA TensorRT-LLM attention kernels, shipped compiled and called through FlashInfer.</p></template></span>:</b> the calls have no slope argument, neither <span class="tip">XQA<template><h5>XQA</h5><p>The TRT-LLM decode kernel that FlashInfer uses on SM90 and SM12x. Decode only; it also serves sinks and FP8 caches there.</p></template></span> (<a class="fi-ref" href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/attention/backends/flashinfer.py#L3259-L3277">flashinfer.py:3259-3277</a>) nor <span class="tip">trtllm-gen<template><h5>trtllm-gen</h5><p>The TRT-LLM kernels for SM100, prefill and decode. Compiled files without source.</p><p class="tip-more"><a href="03c-flashinfer-in-vllm.html#fi-gen">More ›</a></p></template></span> (<a class="fi-ref" href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/attention/backends/flashinfer.py#L3326-L3352">flashinfer.py:3326-3352</a>).</li>
+</ul>
+<doc-code src="vllm/v1/attention/backends/flashinfer.py" lines="2423-2424" caption="The decode plan. Right for RoPE, which vLLM applies earlier. Wrong for ALiBi."></doc-code>
+<p><span class="tip">FlashInfer<template><h5>FlashInfer</h5><p>A library of attention and sampling kernels, and one of vLLM's attention backends (<code>--attention-backend FLASHINFER</code>).</p></template></span>'s own <code>plan()</code> does offer an ALiBi mode. So the gap is in what vLLM passes.</p>
+<p><b>Gap 2: nothing rejects the pair.</b> When vLLM picks a backend, <code>validate_configuration()</code> lists the reasons against each candidate. It is asked about sinks, sliding windows and more, but not about ALiBi:</p>
+<doc-code src="vllm/v1/attention/backend.py" lines="296-318" caption="The questions asked of every backend. ALiBi is not among them."></doc-code>
+<p>Some backends protect themselves. FLASHINFER_TS raises an error (<a class="fi-ref" href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/attention/backends/flashinfer_ts.py#L344-L345">flashinfer_ts.py:344-345</a>), and so does b12x (<a class="fi-ref" href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/attention/backends/b12x.py#L348">b12x.py:348</a>). FLASH_ATTN (<a class="fi-ref" href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/attention/backends/flash_attn.py#L1610">flash_attn.py:1610</a>) and TRITON_ATTN (<a class="fi-ref" href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/attention/backends/triton_attn.py#L731">triton_attn.py:731</a>) pass the slopes on. One variant is stopped everywhere it is unsupported: Step-1's square-root ALiBi (<a class="fi-ref" href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/model_executor/layers/attention/attention.py#L412-L421">attention.py:412-421</a>).</p>
+
+<h3 id="fi-alibi-test">How we tested it</h3>
+<p><b>The score.</b> We give the model a fixed text and ask how likely it found each next token. The mean of −log(probability) is the <i>mean negative log-likelihood</i> (<span class="tip">NLL<template><h5>NLL (negative log-likelihood)</h5><p>−log of the probability the model gave to the token that really came next, averaged over a text. Lower is better.</p></template></span>). Lower is better. A rise of 1 means that each token became about 2.7 times less likely on average.</p>
+<p><b>Why not compare generated text?</b> It can hide the bug. After "One, two, three, four, five," BLOOM wrote the same 16 tokens with and without the bias. The score looks at every token of the text.</p>
+<p><b>Two references.</b> Hugging Face Transformers ran the same tokens twice: as it is, and with all slopes set to zero. If vLLM loses the bias, its score must match the second run.</p>
+<doc-note tone="warn" title="A control that changes nothing is not a control"><b>A control that changes nothing is not a control.</b> Our first idea was to zero the result of <code>build_alibi_tensor()</code>. The score stayed at 3.411, exactly as before (first 128 tokens). For text without padding, Transformers takes another path and calls <code>_get_alibi_slopes()</code> directly (<a class="fi-ref" href="https://github.com/huggingface/transformers/blob/v5.24.1/src/transformers/models/bloom/modeling_bloom.py#L507-L511">modeling_bloom.py:507-511</a>). Zeroing that one gave 4.943.</doc-note>
+
+<h3 id="fi-alibi-results">Results</h3>
+<p>BLOOM-560m in float16. "Repeated" is the two-sentence text of <a href="https://github.com/vllm-project/vllm/issues/67772">issue #67772</a>, 20 times (460 tokens). "Story" is a passage without repetition (509 tokens). The backend is the one named in vLLM's start-up log.</p>
+<table class="fi-t">
+  <tr><th style="width:38%">Run</th><th style="width:26%">Backend used</th><th>NLL, repeated</th><th>NLL, story</th></tr>
+  <tr><td>Transformers</td><td>–</td><td class="n">0.209</td><td class="n">3.448</td></tr>
+  <tr><td>Transformers, slopes zeroed</td><td>–</td><td class="n">3.358</td><td class="n">5.303</td></tr>
+  <tr><td>vLLM, default</td><td>FLASH_ATTN</td><td class="n">0.209</td><td class="n">3.447</td></tr>
+  <tr><td>vLLM, TRITON_ATTN</td><td>TRITON_ATTN</td><td class="n">0.209</td><td class="n">3.444</td></tr>
+  <tr><td>vLLM, FLASHINFER</td><td>FLASHINFER</td><td class="n"><b>3.360</b></td><td class="n"><b>5.303</b></td></tr>
+  <tr><td>vLLM, default, <span class="tip">FP8<template><h5>FP8</h5><p>8-bit floating point, 1 byte per number. Weights, activations or the key/value (KV) cache can be stored in it, with a scale factor that keeps values in range.</p><p class="tip-more"><a href="../vllm-inference/15-quantization.html#fmt-fp8">More ›</a></p></template></span> cache</td><td>FLASHINFER</td><td class="n"><b>3.668</b></td><td class="n"><b>5.525</b></td></tr>
+  <tr><td>vLLM, TRITON_ATTN, FP8 cache</td><td>TRITON_ATTN</td><td class="n">0.217</td><td class="n">3.496</td></tr>
+</table>
+<p class="fi-lab">vLLM main 2cff16864d · flashinfer-python 0.7.7 · PyTorch 2.14.0+cu132 · Transformers 5.24.1 · RTX 5070 Ti Laptop (<span class="tip">SM120<template><h5>SM12x</h5><p>Compute capability 12.0 and 12.1: workstation and consumer Blackwell (RTX PRO 6000, RTX 50 series) and GB10 (12.1).</p></template></span>) · eager mode · 25 December 2026</p>
+<ul>
+  <li><b>FLASHINFER behaves like a model without ALiBi.</b> On the story its log-probabilities differ from zeroed Transformers by 0.06 per token on average, and from normal Transformers by 2.06. Float16 against float32 inside Transformers also gives 0.06.</li>
+  <li><b>The FP8 cache is not the cause.</b> It changes which backend is chosen: FLASH_ATTN does not take an FP8 cache on this GPU, so vLLM moves on to FLASHINFER. TRITON_ATTN with the same cache stays close to normal; FP8 rounding costs it about 0.05 on the story.</li>
+  <li><b>Same cause, shown inside vLLM.</b> FLASH_ATTN with BLOOM's slopes set to zero scores 5.302, like FLASHINFER.</li>
+  <li><b>No message.</b> None of our logs mentions ALiBi.</li>
+</ul>
+<p><b>Decode loses the bias too.</b> We started from one token, where distance is always 0, and forced the next 255 tokens of the story one at a time. So every loss here comes from decode. vLLM ran XQA for all 255 steps:</p>
+<table class="fi-t">
+  <tr><th style="width:38%">255 decode steps</th><th>NLL</th></tr>
+  <tr><td>FLASH_ATTN</td><td class="n">3.429</td></tr>
+  <tr><td>FLASHINFER</td><td class="n"><b>5.152</b></td></tr>
+  <tr><td>FLASH_ATTN, slopes zeroed</td><td class="n">5.149</td></tr>
+</table>
+<p><b>Longer text suffers more.</b> The bias grows with distance, and so does the damage:</p>
+<table class="fi-t">
+  <tr><th style="width:38%">First tokens of the story</th><th>32</th><th>128</th><th>509</th></tr>
+  <tr><td>FLASH_ATTN</td><td class="n">3.543</td><td class="n">3.414</td><td class="n">3.447</td></tr>
+  <tr><td>FLASHINFER</td><td class="n">4.555</td><td class="n">4.947</td><td class="n">5.303</td></tr>
+  <tr><td>Difference</td><td class="n">1.01</td><td class="n">1.53</td><td class="n">1.86</td></tr>
+</table>
+<p><b>The backend itself is fine.</b> Qwen3-0.6B, a RoPE model, scores 3.549 on both FLASH_ATTN and FLASHINFER, and both generated the same 96 tokens.</p>
+
+<h3 id="fi-alibi-who">Who hits it</h3>
+<table class="fi-t">
+  <tr><th style="width:44%">Case</th><th>How we know</th></tr>
+  <tr><td>BLOOM with <code>--attention-backend FLASHINFER</code></td><td>Measured on <span class="tip">SM120<template><h5>SM12x</h5><p>Compute capability 12.0 and 12.1: workstation and consumer Blackwell (RTX PRO 6000, RTX 50 series) and GB10 (12.1).</p></template></span>. From the code, other GPUs lose the bias too.</td></tr>
+  <tr><td>BLOOM with an FP8 cache and the default backend</td><td>Measured on SM120. The issue measured it on <span class="tip">SM89<template><h5>SM89</h5><p>Compute capability 8.9: NVIDIA Ada (L40S, RTX 4090).</p></template></span>.</td></tr>
+  <tr><td>BLOOM with the default backend on <span class="tip">SM100<template><h5>SM100</h5><p>Compute capability 10.0: data-center Blackwell (B200, GB200). The SM100 family also covers 10.3 (B300, GB300).</p></template></span></td><td>From the code, <b>not run</b>: FLASHINFER comes first there (<a class="fi-ref" href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/platforms/cuda.py#L155-L164">cuda.py:155-164</a>), and trtllm-gen gets no slopes.</td></tr>
+  <tr><td>Falcon with <code>alibi=true</code> on FLASHINFER</td><td>From the code, <b>not run</b> (<a class="fi-ref" href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/model_executor/models/falcon.py#L177-L190">falcon.py:177-190</a>).</td></tr>
+</table>
+<p><b>Workaround:</b> <code>--attention-backend TRITON_ATTN</code>. Without an FP8 cache, <code>FLASH_ATTN</code> works too.</p>
+
+<h3 id="fi-alibi-status">Status on 25 December 2026</h3>
+<p>All four are open. We read both fixes and ran neither.</p>
+<ul>
+  <li><a href="https://github.com/vllm-project/vllm/issues/67772">issue #67772</a>, 15 November 2026, by hokwangchoi: the original issue, found before us and independently. On an RTX 4070 laptop the repeated text scored 0.207 normally and 3.648 with an FP8 cache. <a href="https://github.com/vllm-project/vllm/issues/68002">issue #68002</a> is a duplicate.</li>
+  <li><a href="https://github.com/vllm-project/vllm/pull/66950">PR #66950</a>, by bzsuni, opened four days before the issue: FLASHINFER raises <code>NotImplementedError</code> at start-up. Selection does not change, so BLOOM on SM100 would stop at start until you choose another backend.</li>
+  <li><a href="https://github.com/vllm-project/vllm/pull/67773">PR #67773</a>, by hokwangchoi: adds <code>supports_alibi()</code> and checks it during selection. vLLM then picks another backend by itself. Asking for FLASHINFER by name gives an error.</li>
+</ul>
+
+<!-- pitfalls -->
+<h2 id="fi-pit">Easy to get wrong</h2>
+<p class="lead">Mistakes that are easy to make when reading this code or its logs.</p>
+<div class="fi-wr"><div class="w"><b>Wrong</b>"A's page offsets should start at 0: <code>[0, 2]</code>."</div><div class="r"><b>Right</b>On the own-kernel route they are <code>[2, 4]</code>, because the full list of page ids is passed. Query offsets are shifted to 0; page offsets are not. On the <span class="tip">TRT-LLM<template><h5>TRT-LLM kernels</h5><p>NVIDIA TensorRT-LLM attention kernels, shipped as prebuilt cubins and called through FlashInfer: "trtllm-gen" for prefill and decode on SM100, the XQA decode kernel on SM90 and SM12x.</p></template></span> route both start at 0.</div></div>
+<div class="fi-wr"><div class="w"><b>Wrong</b>"A last page with remainder 0 holds 0 keys."</div><div class="r"><b>Right</b>Remainder 0 means it is full. That is what the <code>np.where</code> at line 1858 fixes.</div></div>
+<div class="fi-wr"><div class="w"><b>Wrong</b>"<span class="tip">FLASHINFER<template><h5>FLASHINFER</h5><p>The name of vLLM's attention backend that calls the FlashInfer library (--attention-backend FLASHINFER).</p></template></span> on an <span class="tip">H100<template><h5>H100 · H200</h5><p>NVIDIA Hopper GPUs, compute capability 9.0; the H200 has 141 GB of faster memory.</p></template></span> means <span class="tip">FlashInfer<template><h5>FlashInfer</h5><p>A library of attention and sampling kernels, and one of vLLM's attention backends (<code>--attention-backend FLASHINFER</code>).</p></template></span> kernels."</div><div class="r"><b>Right</b>Prefill yes. Decode uses TRT-LLM's <span class="tip">XQA<template><h5>XQA</h5><p>The TRT-LLM decode kernel that FlashInfer uses on SM90 and SM12x. Decode only; it also serves sinks and FP8 caches there.</p></template></span> kernel if the <span class="tip">cubins<template><h5>cubin</h5><p>A compiled GPU binary for one architecture. FlashInfer downloads the TRT-LLM cubins from NVIDIA's artifactory; without network access those kernels are off.</p></template></span> are available.</div></div>
+<div class="fi-wr"><div class="w"><b>Wrong</b>"An offline machine only loses speed on start-up."</div><div class="r"><b>Right</b>Without the downloaded cubins the route changes. On a <span class="tip">B200<template><h5>B200</h5><p>NVIDIA data-center Blackwell GPU, compute capability 10.0 (SM100).</p></template></span> all rows then fall back to the own-kernel route, and <span class="tip">sinks<template><h5>Attention sinks</h5><p>Extra learned logits, one per head, that join the softmax without a value vector (gpt-oss).</p></template></span> and page sizes from 128 are not offered. Run <code>vllm download-kernels</code> first (<a class="fi-ref" href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/requirements/cuda.txt#L13">cuda.txt:13</a>).</div></div>
+<div class="fi-wr"><div class="w"><b>Wrong</b>"The plan depends on the layer."</div><div class="r"><b>Right</b>One plan serves all layers of a group. That is why they must share window, soft cap and scale.</div></div>
+<div class="fi-wr"><div class="w"><b>Wrong</b>"<code>cum_seq_lens_kv</code> counts tokens."</div><div class="r"><b>Right</b>For the paged TRT-LLM call it counts pages: <code>[0, 2]</code> for A's 3 keys.</div></div>
+
+<div class="fi-wr"><div class="w"><b>Wrong</b>"The model starts without a warning, so the backend supports it."</div><div class="r"><b>Right</b>BLOOM starts on FLASHINFER, writes fluent-looking text and has lost its position information (<a href="#fi-alibi">§8</a>). Compare a score on a fixed text.</div></div>
+<details class="quiz"><summary>A third request C joins: 5 cached keys in blocks [4, 8, 1], decoding. It sorts between B and A. What are the page lists?</summary><p>Lengths [4, 5, 3] need [2, 3, 2] pages. <code>indptr [0, 2, 5, 7]</code>, <code>indices [7, 3, 4, 8, 1, 5, 9]</code>, <code>last_page_len [2, 1, 1]</code>. A's page offsets become [5, 7].</p></details>
+<details class="quiz"><summary>On a B200, does this batch wait for the sequence lengths to reach the CPU?</summary><p>No. Both halves use <span class="tip">trtllm-gen<template><h5>trtllm-gen</h5><p>The TRT-LLM kernels for SM100, prefill and decode. Compiled files without source.</p><p class="tip-more"><a href="03c-flashinfer-in-vllm.html#fi-gen">More ›</a></p></template></span>, so <code>all_uses_trtllm</code> is true and <code>seq_lens_cpu</code> stays None.</p></details>
+<details class="quiz"><summary>Why can the <span class="tip">decode<template><h5>Decode</h5><p>Generating one new token per request per step, attending to all the request's cached keys and values (K/V).</p><p class="tip-more"><a href="../vllm-inference/01-continuous-batching.html#prefill-decode">More ›</a></p></template></span> route not be chosen per step, like the <span class="tip">prefill<template><h5>Prefill</h5><p>Computing the keys and values (K/V) for the prompt's tokens, many in one step. Decode then adds one token per step. vLLM runs both in one batch.</p><p class="tip-more"><a href="../vllm-inference/01-continuous-batching.html#prefill-decode">More ›</a></p></template></span> route?</summary><p>Full <span class="tip">CUDA graphs<template><h5>CUDA graph</h5><p>A recording of a fixed sequence of GPU kernel launches with fixed shapes and memory addresses. Replaying it costs one launch instead of hundreds, which matters for small decode steps.</p><p class="tip-more"><a href="../vllm-inference/03-model-execution.html#capture-once-replay-every-step">More ›</a></p></template></span> capture the decode kernel once. If the kernel could change with the batch, the captured graph would be wrong.</p></details>
+
+<h2 id="fi-gloss">Glossary</h2>
+<p class="lead">Terms of this page.</p>
+<dl class="glossary">
+<dt>FlashInfer</dt><dd>A library of LLM-serving kernels (<code>flashinfer-python</code>). In vLLM: the backend FLASHINFER.</dd>
+<dt>Own-kernel route</dt><dd>This page's name for what vLLM's code calls "native": FlashInfer's open kernels with <code>plan()</code> and <code>run()</code>.</dd>
+<dt>TRT-LLM kernels</dt><dd>NVIDIA TensorRT-LLM attention kernels, shipped compiled and called through FlashInfer.</dd>
+<dt>trtllm-gen</dt><dd>The TRT-LLM kernels for SM100 and SM103, prefill and decode.</dd>
+<dt>XQA</dt><dd>The TRT-LLM decode kernel for SM90 and SM12x.</dd>
+<dt>cubin</dt><dd>A compiled GPU program for one architecture.</dd>
+<dt>CSR</dt><dd>Compressed sparse row: one flat list plus offsets, instead of a padded table.</dd>
+<dt>indptr · indices · last_page_len</dt><dd>Offsets per request, page ids, and keys in each request's last page.</dd>
+<dt>qo_indptr</dt><dd>Offsets of each request's query (and output) rows.</dd>
+<dt>plan() · run()</dt><dd>plan: once per step on the CPU, makes the work lists. run: once per layer, starts the kernel.</dd>
+<dt>Wrapper</dt><dd>The FlashInfer object that holds the plan, the workspace buffer and the compiled kernel.</dd>
+<dt>Page-locked (pinned) memory</dt><dd>CPU memory that cannot be swapped out. The GPU can copy from it in the background.</dd>
+<dt>NHD · HND</dt><dd>Page layouts: token-major or head-major.</dd>
+<dt>LSE</dt><dd>Log of the sum of exponentials: the softmax denominator, needed to merge partial results.</dd>
+<dt>Sink</dt><dd>A learned extra logit per head without a value vector.</dd>
+<dt>ALiBi</dt><dd>Position information as a penalty on the scores: slope × distance. The kernel must apply it; vLLM's FLASHINFER does not (<a href="#fi-alibi">§8</a>).</dd>
+<dt>NLL (negative log-likelihood)</dt><dd>−log of the probability the model gave to the token that really came next. Averaged over a text; lower is better.</dd>
+<dt>DCP</dt><dd>Decode context parallelism: one request's KV cache is spread over several GPUs.</dd>
+<dt>SM80 … SM120</dt><dd>Compute capability, NVIDIA's version of the GPU instruction set.</dd>
+<dt>CAKE</dt><dd>Another set of FlashInfer attention kernels for SM100, selected with <code>--attention-backend CAKE</code>.</dd>
+<dt>BF16</dt><dd>16-bit floating point with FP32's exponent range: 2 bytes per number. Most models are served in it.</dd>
+<dt>FP8</dt><dd>8-bit floating point, 1 byte per number, with a scale factor that keeps the values in range.</dd>
+<dt>KV (keys and values)</dt><dd>The key and value vectors of attention. The KV cache keeps them, so earlier tokens are not computed again.</dd>
+<dt>NVFP4</dt><dd>NVIDIA's 4-bit float: blocks of 16 values, each block with an FP8 scale, plus one FP32 scale per tensor.</dd>
+<dt>Split-KV</dt><dd>Several thread blocks share one query tile's keys. Each writes a partial result, and a second kernel merges them.</dd>
+<dt>TMA (Tensor Memory Accelerator)</dt><dd>A hardware unit, since Hopper, that copies a whole tile between HBM and shared memory from one instruction.</dd>
+</dl>
+
+<h2 id="fi-read">Read the code</h2>
+<p class="lead">In this order.</p>
+<ol class="read-path">
+  <li><a class="fi-ref" href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/utils/flashinfer.py#L904-L1044">utils/flashinfer.py:904-1044</a>: when the TRT-LLM route is used.</li>
+  <li><a class="fi-ref" href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/attention/backends/flashinfer.py#L1824-L1864">flashinfer.py:1824-1864</a>: page lists, with the Triton kernel at <a class="fi-ref" href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/attention/backends/flashinfer.py#L3523-L3544">flashinfer.py:3523-3544</a>.</li>
+  <li><a class="fi-ref" href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/attention/backends/flashinfer.py#L1916-L2282">flashinfer.py:1916-2282</a>: split, routes, prefill plan.</li>
+  <li><a class="fi-ref" href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/attention/backends/flashinfer.py#L2326-L2438">flashinfer.py:2326-2438</a>: decode, then <a class="fi-ref" href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/attention/backends/flashinfer.py#L3423-L3520">flashinfer.py:3423-3520</a>.</li>
+  <li><a class="fi-ref" href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/attention/backends/flashinfer.py#L2823-L3366">flashinfer.py:2823-3366</a>: the kernel calls.</li>
+  <li>Then <a href="../flashinfer-tutorial/03-kernels.html">FlashInfer: inside the kernels</a> for the FlashInfer side.</li>
+</ol>
+
+<h2 id="fi-refs">References</h2>
+<p class="lead">Primary sources; every PR or issue links to its repository.</p>
+<ul>
+  <li>FlashInfer: <a href="https://arxiv.org/abs/2501.01005">FlashInfer: Efficient and Customizable Attention Engine for LLM Inference Serving</a> (Ye et al., 2025); <a href="https://docs.flashinfer.ai/">documentation</a>, with the <a href="https://docs.flashinfer.ai/tutorials/kv_layout.html">KV layout tutorial</a>; <a href="https://github.com/flashinfer-ai/flashinfer/tree/7ac8e6a88583dbb9ca027ba25e1787a8305cfd08">source at v0.7.7</a>.</li>
+  <li>vLLM docs at the pin: <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/design/attention_backends.md">attention_backends.md</a> (<a href="https://docs.vllm.ai/en/latest/design/attention_backends">docs.vllm.ai</a>), <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/design/cuda_graphs.md">cuda_graphs.md</a> (<a href="https://docs.vllm.ai/en/latest/design/cuda_graphs">docs.vllm.ai</a>).</li>
+  <li>vLLM PRs: <a href="https://github.com/vllm-project/vllm/pull/16684">PR #16684</a> (split decode and prefill), <a href="https://github.com/vllm-project/vllm/pull/19118">PR #19118</a> (FlashInfer first on SM100), <a href="https://github.com/vllm-project/vllm/pull/19825">PR #19825</a> and <a href="https://github.com/vllm-project/vllm/pull/22095">PR #22095</a> (TRT-LLM decode and prefill), <a href="https://github.com/vllm-project/vllm/pull/49718">PR #49718</a> and <a href="https://github.com/vllm-project/vllm/pull/50439">PR #50439</a> (XQA), <a href="https://github.com/vllm-project/vllm/pull/57214">PR #57214</a> (no blocking length copy), <a href="https://github.com/vllm-project/vllm/pull/60532">PR #60532</a> (multi-token decode below SM90), <a href="https://github.com/vllm-project/vllm/pull/62029">PR #62029</a> (DCP context pass), <a href="https://github.com/vllm-project/vllm/pull/64165">PR #64165</a> (plan-buffer race), <a href="https://github.com/vllm-project/vllm/pull/64329">PR #64329</a> (query scale), <a href="https://github.com/vllm-project/vllm/pull/65598">PR #65598</a> (persistent offsets), <a href="https://github.com/vllm-project/vllm/pull/71023">PR #71023</a> (CAKE).</li>
+  <li>vLLM and ALiBi: <a href="https://github.com/vllm-project/vllm/issues/67772">issue #67772</a>, <a href="https://github.com/vllm-project/vllm/issues/68002">issue #68002</a>, <a href="https://github.com/vllm-project/vllm/pull/66950">PR #66950</a>, <a href="https://github.com/vllm-project/vllm/pull/67773">PR #67773</a>. Method: Press et al., <a href="https://arxiv.org/abs/2108.12409">ALiBi</a>, 2021.</li>
+  <li>FlashInfer issue: <a href="https://github.com/flashinfer-ai/flashinfer/issues/9700">flashinfer#9700</a> (persistent scheduler on SM103).</li>
+  <li>This site: <a href="03-flash-attention-in-vllm.html">03</a>, <a href="03b-attention-backends.html">3B</a>, <a href="../flashinfer-tutorial/03-kernels.html">FlashInfer's kernels</a>, <a href="08d-fa4-in-vllm.html">8D</a> (the FLASH_ATTN route on SM100), <a href="../vllm-inference/03-model-execution.html">model execution</a>.</li>
+</ul>
+
+</main>

@@ -4223,7 +4223,7 @@ disp --> torch : no Triton
 
 <!-- ═════════════════════ 5 ═════════════════════ -->
 <h2 id="l8-split">The split top-p pipeline for small batches</h2>
-<p class="lead">With one program per row, 8 rows keep only 8 <span class="tip">SMs<template><h5>SM (streaming multiprocessor)</h5><p>One of the GPU's compute units: an H100 has 132. Each SM runs several thread blocks at once and has its own shared memory (on-chip static RAM, SRAM).</p><p class="tip-more"><a href="../attention-tutorial/03-flash-attention-in-vllm.html#the-gpu-words-you-need">More ›</a></p></template></span> busy, and each full-row pass is latency-bound (the code comment says about 25 µs each on SM100). For batches of at most 64 rows on CUDA, rows with top-p but no top-k therefore went to a separate pipeline that splits each row over many programs.</p>
+<p class="lead">With one program per row, 8 rows keep only 8 <span class="tip">SMs<template><h5>SM (streaming multiprocessor)</h5><p>One of the GPU's compute units: an H100 has 132. Each SM runs several thread blocks at once and has its own shared memory (on-chip static RAM, SRAM).</p><p class="tip-more"><a href="../attention-tutorial/03-flash-attention-in-vllm.html#the-gpu-words-you-need">More ›</a></p></template></span> busy, and each full-row pass is latency-bound (the code comment says about 25 µs each on <span class="tip">SM100<template><h5>SM100</h5><p>Compute capability 10.0: data-center Blackwell (B200, GB200).</p></template></span>). For batches of at most 64 rows on CUDA, rows with top-p but no top-k therefore went to a separate pipeline that splits each row over many programs.</p>
 <ul>
   <li><b>Stats kernel.</b> Each of S slices of a row writes (max, sum of exp, min, finite count) (lines 1007-1051).</li>
   <li><b>Five step kernels.</b> Each round, every slice evaluates a geometric ladder of 8 pivots between the current bounds and writes its partial masses. Every program then replays the combine of all rounds from the stored partials, so no search state is stored and no host sync is needed (lines 1114-1118, 1237-1340).</li>
@@ -4234,7 +4234,7 @@ disp --> torch : no Triton
 
 <!-- ═════════════════════ 6 ═════════════════════ -->
 <h2 id="l8-cost">What it cost</h2>
-<p class="lead">The pivot kernel reads each row at least three times (stats block, first pass, mask pass) plus once per search iteration whenever the guess fails, and writes it once. One program per row leaves most SMs idle at small batches.</p>
+<p class="lead">The pivot kernel reads each row at least three times (stats block, first pass, mask pass) plus once per search iteration whenever the guess fails, and writes it once. One program per row leaves most <span class="tip">SMs<template><h5>SM (streaming multiprocessor)</h5><p>One of the GPU's compute units: an H100 has 132. Each SM runs several thread blocks at once and has its own shared memory (on-chip static RAM, SRAM).</p><p class="tip-more"><a href="../attention-tutorial/03-flash-attention-in-vllm.html#the-gpu-words-you-need">More ›</a></p></template></span> idle at small batches.</p>
 <table class="l8-tab">
   <tr><th>case</th><th>passes over the full row</th><th>programs per row</th><th>launches</th></tr>
   <tr><td>top-k, guess holds &gt; k</td><td>read: stats block + 1 + mask; write: 1</td><td>1</td><td>1</td></tr>
@@ -4242,7 +4242,7 @@ disp --> torch : no Triton
   <tr><td>top-p alone, guess fails</td><td>read: 2 + up to 18 + mask; write: buffer + row</td><td>1</td><td>1</td></tr>
   <tr><td>top-p alone, ≤ 64 rows</td><td>stats + 5 rounds + mask, each over a slice</td><td>S slices</td><td>7</td></tr>
 </table>
-<p>PR <a href="https://github.com/vllm-project/vllm/pull/66792">#66792</a> measured this kernel against <span class="tip">SOL<template><h5>SOL (speed of light)</h5><p>The fastest a memory-bound kernel can run: one read and one write of every FP32 row at the GPU's peak memory bandwidth. 8 rows × 248,320 × 4 B × 2 at 8 TB/s ≈ 2.0 µs on B300.</p></template></span>, one read and one write of every row at peak bandwidth. On B300 with 8 real Qwen3.6 verify rows (top-k 20, top-p 0.95, V = 248,320) it took 214.2 µs where SOL is 2.0 µs: 1% of the memory bandwidth. At 2,048 rows it reached 15% (3,321.4 µs). Main page §5 compares these numbers with the new kernel.</p>
+<p>PR <a href="https://github.com/vllm-project/vllm/pull/66792">#66792</a> measured this kernel against <span class="tip">SOL<template><h5>SOL (speed of light)</h5><p>The fastest a memory-bound kernel can run: one read and one write of every FP32 row at the GPU's peak memory bandwidth. 8 rows × 248,320 × 4 B × 2 at 8 TB/s ≈ 2.0 µs on B300.</p></template></span>, one read and one write of every row at peak bandwidth. On <span class="tip">B300<template><h5>B300</h5><p>NVIDIA Blackwell Ultra data-center GPU, compute capability 10.3 (SM103).</p></template></span> with 8 real Qwen3.6 verify rows (top-k 20, top-p 0.95, V = 248,320) it took 214.2 µs where SOL is 2.0 µs: 1% of the memory bandwidth. At 2,048 rows it reached 15% (3,321.4 µs). Main page §5 compares these numbers with the new kernel.</p>
 
 <!-- ═════════════════════ 7 ═════════════════════ -->
 <h2 id="l8-changed">What changed, and where to read on</h2>
@@ -4279,6 +4279,7 @@ disp --> torch : no Triton
   <dt>split top-p pipeline</dt><dd>The 7-launch path for p-only rows in batches of at most 64 rows.</dd>
   <dt><code>has_topp_only_rows</code></dt><dd>Host-side flag: some row has top-p but no top-k.</dd>
   <dt>SOL</dt><dd>Speed of light: one read and one write of every row at peak memory bandwidth.</dd>
+<dt>SM (streaming multiprocessor)</dt><dd>One of the GPU's compute units: an H100 has 132. Each SM runs several thread blocks at once and has its own shared memory.</dd>
 </dl>
 
 <!-- ═════════════════════ read the code ═════════════════════ -->

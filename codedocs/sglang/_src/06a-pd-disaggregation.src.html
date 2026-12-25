@@ -1,0 +1,430 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="code-base" content="https://github.com/sgl-project/sglang/blob/bd2e0edd7747395cd614e9f96d967e03fd2a42e9/">
+<meta name="code-base-vllm" content="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/">
+<title>SGLang: Prefill and Decode on Separate Servers</title>
+<link rel="stylesheet" href="runtime/htmlplan.css">
+<link rel="stylesheet" href="runtime/htmldesign.css">
+<script src="runtime/htmlplan.js" defer></script>
+<script src="runtime/htmldesign.js" defer></script>
+<style>
+.nw td:first-child { white-space: nowrap; }
+.num td:not(:first-child), .num th:not(:first-child) { text-align: right; }
+figure svg text { font-family: var(--sans, sans-serif); }
+.f-p { fill: var(--blue-soft); stroke: var(--blue); } .f-g { fill: var(--green-soft); stroke: var(--green); }
+@media (max-width: 700px) { /* phone: wide drawings and tables scroll in their own frame */
+main figure:has(> svg), .an-show { overflow-x: auto; }
+main figure > svg, .an-show svg:not(.nw) { min-width: 620px; }
+.fig-frame > svg.nw:is([width^="5"], [width^="6"], [width^="7"]) { min-width: 480px; }
+.fig-frame > svg.nw[width^="4"] { min-width: 400px; }
+figcaption, .an-show > p { position: sticky; left: 0; }
+main table:is(:has(th:nth-child(4)), :has(td:nth-child(3) code), .nw:has(th:nth-child(3))):not(.grid, .num) { display: block; overflow-x: auto; }
+main table:is(:has(th:nth-child(4)), :has(td:nth-child(3) code), .nw:has(th:nth-child(3))):not(.grid, .num) > tbody { display: table; width: 560px; }
+main table:has(th:nth-child(4)):not(.grid, .num) > tbody { width: 700px; }
+}
+</style>
+<body class="design">
+<header>
+  <p class="kicker">SGLang · page 06a</p>
+  <h1>Prefill and Decode on Separate Servers</h1>
+  <p class="dek">One server reads the prompt, another writes the answer. How they find each other, how the KV cache gets across, and what happens when something goes wrong.</p>
+  <p class="meta">SGLang <code>bd2e0edd77</code> (2026-12-25) · vLLM <code>2cff16864d</code> (2026-12-22) · <a href="README.html">all pages</a> · previous: <a href="06-distributed.html">06, many GPUs</a> · next: <a href="07-speculative-decoding.html">07, speculative decoding</a></p>
+</header>
+<main>
+
+<div class="overview">
+  <h4>In one screen</h4>
+  <p>A <b>router</b> sends every request to two servers at the same time. The <b>prefill server</b>, P for short, computes the prompt's KV and the first token. The <b>decode server</b>, D, reserves memory for that KV and tells P where it is. P writes the KV straight into D's GPU memory, and D goes on from the second token.</p>
+  <ol>
+    <li><b>Why split:</b> a long prompt no longer interrupts running answers (<a href="#why">§2</a>).</li>
+    <li><b>A number called the room</b> connects the two halves of a request (<a href="#handshake">§4</a>).</li>
+    <li><b>P pushes, D waits.</b> The KV is sent <span class="tip">chunk<template><h5>Chunk</h5><p>A piece of a prompt computed in one step, at most <code>--chunked-prefill-size</code> tokens.</p><p class="tip-more"><a href="01-scheduler-and-batching.html#cut">More ›</a></p></template></span> by chunk, while P still computes (<a href="#transfer">§5</a>).</li>
+    <li><b>Each server has extra queues</b> before and after its normal ones (<a href="#queues">§6</a>).</li>
+    <li><b>Failures</b> end in time-outs of 300 seconds, or much earlier if a server is found dead (<a href="#failures">§7</a>).</li>
+  </ol>
+  <doc-flow id="map" stack caption="One request, two servers. A box opens its section.">
+<script type="text/plain">
+legend: blue = control messages; green = work on a GPU; muted = passes requests on
+rt = router / sgl-router [muted href=#request]
+  note: Sends the request to both.
+bs = bootstrap server / inside P [blue href=#handshake]
+  note: Tells D where P's ranks are.
+p = prefill server / prompt + first token [green href=#queues]
+d = decode server / all other tokens [green href=#queues]
+kp = KV pool of P / free again soon [muted href=#cache]
+kd = KV pool of D / reserved early [muted href=#transfer]
+| rt | bs |
+| p | d |
+| kp | kd |
+rt -> p : request, room
+rt -> d : same, same room
+d -> bs : who are you?
+d -> p : my slots
+p -> kp : KV
+kp -> kd : RDMA write
+</script>
+  </doc-flow>
+</div>
+
+<div class="example" data-label="Before you read">
+  <p>You should know the <a href="01-scheduler-and-batching.html#lists">queues of the normal scheduler</a> and what a <a href="03-model-execution.html#slots">KV slot</a> is. <a href="../vllm-inference/06a-pd-disaggregation.html">vLLM's page on the same subject</a> follows the same example: a prompt of 8,192 tokens for Llama-3.1-8B.</p>
+</div>
+
+<h2 id="setup">What this page is based on</h2>
+<p class="lead">The transfer itself is explained from the code. We ran only the queues of each server, without a real transfer.</p>
+<ul>
+  <li><b>Not possible here:</b> a real pair of servers. The libraries that move the KV, Mooncake and NIXL, are not installed on our machine, and it has one GPU.</li>
+  <li><b>What we ran:</b> first a prefill server, then a decode server, each alone, with Qwen3-0.6B and <code>--disaggregation-transfer-backend fake</code>. This backend says "done" at once and moves <b>no data</b>. The queue states are real. The text is not: D's cache held whatever was there before.</li>
+  <li><b>One line had to be patched</b> in our script. With the fake backend a prefill server stops at the first request, because <code>FakeKVManager</code> has no <code>deferred_bootstrap</code> (<code>srt/disaggregation/prefill.py:975</code>). We set it to <code>None</code> from outside. The fake backend is made for decode servers.</li>
+  <li><b>No speed numbers</b> of our own. Sizes are worked out, and times are a size divided by a link speed.</li>
+</ul>
+
+<h2 id="why">Why split at all</h2>
+<p class="lead">Prefill and decode disturb each other when they share a GPU. The split removes this, and costs a copy of the KV cache.</p>
+<p>SGLang runs a prefill step before any decode step, as <a href="01-scheduler-and-batching.html">page 01</a> shows. So whenever a new prompt arrives, all running answers pause. The documentation names two problems:</p>
+<div class="why"><ul>
+  <li><b>Prefill interruption.</b> "Incoming prefill batches frequently interrupt ongoing decode batches, causing substantial delays in token generation."</li>
+  <li><b>DP attention imbalance.</b> With <a href="06-distributed.html#attn-dp">attention DP</a> all groups step together. If one group has a prefill and the others decode, the others wait for it.</li>
+  <li><b>Where this is from:</b> <a href="https://docs.sglang.io/docs/advanced_features/pd_disaggregation">PD Disaggregation</a> in SGLang's documentation. The first code came in March 2025 with a mock transfer (<a href="https://github.com/sgl-project/sglang/pull/4654">#4654</a>), and Mooncake followed in April (<a href="https://github.com/sgl-project/sglang/pull/4880">#4880</a>).</li>
+</ul></div>
+<p>The price is easy to compute. One token of Llama-3.1-8B has 128 KiB of KV (<a href="06-distributed.html#tp">page 06</a>). A prompt of 8,192 tokens has 1 GiB. Over a network link of 400 Gbit/s, 50 GB/s, that takes at least 1.074 GB ÷ 50 GB/s = 21.5 ms.</p>
+<details class="eli5"><summary>Like a kitchen with a separate prep room</summary>
+  <p>If one cook both chops vegetables and stirs the pots, the pots burn while a big box of carrots is chopped. With a prep room, somebody else chops and brings the bowls over. The pots are never left alone. But now the bowls must be carried, and there must be a free place on the table before they come.</p>
+  <p><b>Where the picture stops being true:</b> here the prep room does not wait until everything is chopped. It brings the first bowls while it works on the next.</p>
+</details>
+
+<h2 id="request">One request, from start to end</h2>
+<p class="lead">The router sends the same request to both servers. Neither waits for the other's HTTP answer. They meet through the room number.</p>
+<doc-anim id="request-seq" caption="A prompt of 8,192 tokens, chunk size 2,048, one GPU per server, the default policy.">
+<doc-seq>
+<script type="text/plain">
+participants: r "Router" p "Prefill server P" d "Decode server D"
+r -> p : request + room 42
+r -> d : request + room 42
+d -> p : GET /route
+d -> d : reserve 8,192 slots
+d -> p : room 42: my slots
+p -> p : chunk 1 of 4
+p -> d : write 256 MiB
+p -> p : chunks 2, 3, 4
+p -> d : write the rest
+p -> d : first token
+p -> d : Success
+d -> d : decode token 2
+d --> r : tokens 1, 2, ...
+</script>
+</doc-seq>
+<script type="text/plain">
+step The router picks a P and a D. It adds P's address and a random number, the room, and sends the request to P.
+  msg 1
+step The same body goes to D at the same time.
+  msg 2
+step The first time D meets this P, it asks P's bootstrap server for its layout: how many ranks, page size, data type, addresses. Later it remembers the answer.
+  msg 3
+step D takes 8,192 slots from its own pool. They are empty, and nobody else can use them now.
+  msg 4
+step D sends the list of slots to P. Before this message P does not start on the prompt.
+  msg 5
+step P's scheduler runs the first 2,048 tokens like any prefill.
+  msg 6
+step The KV of the chunk goes out: 2,048 × 128 KiB = 256 MiB. P writes into D's memory. D's processor is not involved.
+  msg 7
+step P computes the other three chunks. The sending goes on in threads beside it.
+  msg 8
+step The last three pieces follow in the same way.
+  msg 9
+step With the last piece go P's first token and its logprobs, into a small buffer that D also reserved.
+  msg 10
+step A short message says that everything has arrived. P gives its own slots to the prefix cache.
+  msg 11
+step D puts the request into its running batch, without a prefill. The first token is the input of the next step.
+  msg 12
+step D streams the answer through the router. P's own HTTP answer is not used.
+  msg 13
+</script>
+</doc-anim>
+<h3 id="router">What the router adds</h3>
+<doc-code src="sgl-router/src/server/routes/chat/preparation.rs" lines="1384-1389" hl="1385,1388" caption="The router (written in Rust) puts three fields into the request.">
+  <doc-pin line="1385" tone="info" title="P's address">D uses it to find P. For P it is a sign that a decode server will come.</doc-pin>
+  <doc-pin line="1387" tone="info" title="P's bootstrap port">8998 by default. The router learned it from P itself.</doc-pin>
+  <doc-pin line="1388" tone="info" title="The room">A random number of 63 bits. It fits into the signed 64-bit integers that the servers use.</doc-pin>
+</doc-code>
+<ul>
+  <li><b>P's request runs beside D's.</b> If P fails before D has sent a first token, the router stops D's half too (<code>sgl-router/src/server/routes/chat/forward.rs:1047</code>).</li>
+  <li><b>What P answers:</b> its one token and the finish reason <code>length: 0</code>, which marks a hand-over (<code>srt/disaggregation/prefill.py:2166</code>). Our run shows the same.</li>
+  <li><b>When the user sees the first token.</b> D has it when it takes the request in, but by default it holds it until its own first token is ready. <code>--disaggregation-decode-first-token-stream admission</code> sends it at once. <a href="https://github.com/sgl-project/sglang/pull/50895">#50895</a> made the change so that this gap no longer counts as time between tokens, and <a href="https://github.com/sgl-project/sglang/pull/53293">#53293</a> made it a choice.</li>
+  <li><b>A request for one token needs no D.</b> Sent to P without the three fields, P answers it alone. Asking for more tokens in this way gives an HTTP error 400 (<a href="https://github.com/sgl-project/sglang/pull/53153">#53153</a>).</li>
+</ul>
+
+<h2 id="handshake">Bootstrap: how the two halves meet</h2>
+<p class="lead">The slow part, getting to know a server, happens once. The part per request is one message.</p>
+<ol>
+  <li><b>When P starts,</b> each of its <span class="tip">ranks<template><h5>Rank</h5><p>The number of a process in its group; here one process has one GPU. Often the process itself is meant.</p><p class="tip-more"><a href="06-distributed.html#setup">More ›</a></p></template></span> registers at P's <b>bootstrap server</b>, a small HTTP server on port 8998. It gives its address, its place in the TP, PP and DP layout, the <span class="tip">page size<template><h5>Page</h5><p>The smallest run of tokens the prefix tree stores; 1 token unless the attention backend needs more.</p><p class="tip-more"><a href="02-prefix-cache.html#page-size">More ›</a></p></template></span>, the data type of the KV and the transfer backend (<code>srt/disaggregation/common/conn.py:2456</code>).</li>
+  <li><b>When D meets P for the first time,</b> it reads this data (<code>srt/disaggregation/common/conn.py:2126</code>) and compares it with its own. Then it knows which ranks of P it has to talk to. If nobody answers, a request tries up to 15 times, one second apart (<code>srt/disaggregation/decode.py:697</code>).</li>
+  <li><b>D registers its memory with P,</b> also once: where its <span class="tip">KV pool<template><h5>KV pool</h5><p>GPU memory for the keys and values of all tokens, set aside at start-up.</p><p class="tip-more"><a href="00-sglang-inference.html#glossary">More ›</a></p></template></span> begins for each layer, and how large a slot is. From then on a slot number is enough to know an address.</li>
+  <li><b>For each request</b> D sends one message: the room, the <span class="tip">slots<template><h5>Slot</h5><p>The place in the KV pool for one token's key and value, in every layer.</p><p class="tip-more"><a href="00-sglang-inference.html#step-2-tensors">More ›</a></p></template></span> for the KV, the place for the first token, and how many tokens of the prompt it already has.</li>
+</ol>
+<doc-code src="python/sglang/srt/disaggregation/common/conn.py" lines="907-920" hl="907,909,918" caption="On P: the message of D has arrived for this room.">
+  <doc-pin line="907" tone="info" title="By room">If D has more ranks than P, several messages belong to one room. The code goes on when all are there.</doc-pin>
+  <doc-pin line="909" tone="info" title="What D has already">0 by default. See <a href="#cache">§8</a>.</doc-pin>
+  <doc-pin line="918" tone="info" title="The next state">The request may now enter P's waiting queue.</doc-pin>
+</doc-code>
+<p>Both sides follow a request through the same five states:</p>
+<table class="nw">
+  <tr><th>State</th><th>On P (the sender)</th><th>On D (the receiver)</th></tr>
+  <tr><td><code>Bootstrapping</code> 1</td><td>D's slots are not known yet</td><td>P's layout is not known yet</td></tr>
+  <tr><td><code>WaitingForInput</code> 2</td><td>slots known; computing or sending</td><td>ready to reserve, or waiting for the KV</td></tr>
+  <tr><td><code>Transferring</code> 3</td><td colspan="2">some data is still on its way; a comment says that the backends do not set it properly yet (<code>srt/disaggregation/prefill.py:2151</code>)</td></tr>
+  <tr><td><code>Success</code> 4</td><td>all written</td><td>every rank of P has said so</td></tr>
+  <tr><td><code>Failed</code> 0</td><td colspan="2">final; it is the smallest number, which matters in the next paragraph</td></tr>
+</table>
+<p>With several GPUs per server, each rank asks for its own state, and the ranks take the <b>minimum</b>. So a request goes on only when it is ready on all ranks, and fails on all if it fails on one (<code>srt/disaggregation/base/conn.py:174</code>). This is the rule from <a href="06-distributed.html#agree">page 06</a> again: the schedulers must agree.</p>
+<h3 id="room-dp">The room also picks a copy</h3>
+<p>If P has several <a href="06-distributed.html#dp">data-parallel</a> copies, D must know which one has the request. The controller of a prefill server therefore uses the rule <code>follow_bootstrap_room</code>: copy = room % number of copies. D does the same sum and needs no question. Room 42 with 4 copies is copy 2.</p>
+<doc-code src="python/sglang/srt/disaggregation/decode.py" lines="1120-1132" hl="1120,1123,1130" caption="_resolve_prefill_dp_rank(): on D, three quick answers.">
+  <doc-pin line="1120" tone="info" title="The request says it">For routers that choose the copy themselves.</doc-pin>
+  <doc-pin line="1123" tone="info" title="There is only one">Our example.</doc-pin>
+  <doc-pin line="1130" tone="info" title="The rule">Same calculation as in P's controller.</doc-pin>
+  <doc-pin line="1132" tone="info" title="Otherwise ask">P then writes the copy down at its bootstrap server, and D looks it up there.</doc-pin>
+</doc-code>
+<details class="quiz"><summary>What would go wrong if P used <code>round_robin</code> and D still counted room % copies?</summary><p>D would send its slots to the wrong copy. That copy has no request for this room. The right copy would never hear from D. After 300 seconds both sides would give up. In truth D asks in this case, because P registers which rule it uses.</p></details>
+
+<h2 id="transfer">How the KV gets across</h2>
+<p class="lead">P writes into D's GPU memory over the network. D's scheduler only looks now and then whether it is done.</p>
+<p>The technique is called <b>RDMA</b>: a network card reads or writes the memory of another machine without that machine's processor. Here P's card copies from P's slots to D's slots. The two lists of slots do not have to be alike:</p>
+<doc-anim id="write" caption="Our small example: a prompt of 14 tokens, chunk size 8. The slots on P are recorded. D's free list is made up to be scattered. Green = has the KV, · = reserved but empty.">
+  <div data-step="D has reserved 14 slots and sent the list. P has computed nothing yet.">
+    <div class="tok-row"><span class="tok-label">P's slots</span><span class="tok free">1</span><span class="tok free">2</span><span class="tok free">…</span><span class="tok free">8</span><span class="tok free">9</span><span class="tok free">…</span><span class="tok free">14</span></div>
+    <div class="tok-row"><span class="tok-label">D's slots</span><span class="tok free">51 ·</span><span class="tok free">52 ·</span><span class="tok free">…</span><span class="tok free">58 ·</span><span class="tok free">91 ·</span><span class="tok free">…</span><span class="tok free">96 ·</span></div>
+    <p class="frame-note">D's 14 slots are lost for others from now on.</p>
+  </div>
+  <div data-step="Step 1 on P computes tokens 0–7. They are written to the first 8 places of D's list.">
+    <div class="tok-row"><span class="tok-label">P's slots</span><span class="tok new">1</span><span class="tok new">2</span><span class="tok new">…</span><span class="tok new">8</span><span class="tok free">9</span><span class="tok free">…</span><span class="tok free">14</span></div>
+    <div class="tok-row"><span class="tok-label">D's slots</span><span class="tok new">51</span><span class="tok new">52</span><span class="tok new">…</span><span class="tok new">58</span><span class="tok free">91 ·</span><span class="tok free">…</span><span class="tok free">96 ·</span></div>
+    <p class="frame-note">Recorded call: send(slots 1–8). Step 2 is already running on the GPU.</p>
+  </div>
+  <div data-step="Step 2 computes tokens 8–13. The last piece carries the first token too.">
+    <div class="tok-row"><span class="tok-label">P's slots</span><span class="tok new">1</span><span class="tok new">2</span><span class="tok new">…</span><span class="tok new">8</span><span class="tok new">9</span><span class="tok new">…</span><span class="tok new">14</span></div>
+    <div class="tok-row"><span class="tok-label">D's slots</span><span class="tok new">51</span><span class="tok new">52</span><span class="tok new">…</span><span class="tok new">58</span><span class="tok new">91</span><span class="tok new">…</span><span class="tok new">96</span></div>
+    <p class="frame-note">Recorded call: send(slots 9–14). Then the state on P becomes Success.</p>
+  </div>
+</doc-anim>
+<doc-code src="python/sglang/srt/disaggregation/prefill.py" lines="2624-2632" hl="2625,2627,2632" caption="_send_kv(): which tokens go out now.">
+  <doc-pin line="2625" tone="info" title="Where the last send ended">At first: what D already had.</doc-pin>
+  <doc-pin line="2627" tone="info" title="Is this the last piece?">The last piece is sent even if it has no KV left, because it carries the first token.</doc-pin>
+  <doc-pin line="2632" tone="info" title="Whole pages only">With 64-token pages and 100 tokens done, 64 go out. The other 36 wait for the next piece. Only the last piece may end inside a page.</doc-pin>
+</doc-code>
+<ul>
+  <li><b>When a chunk is sent.</b> With the <a href="09-overlap-scheduler.html">overlap scheduler</a> on, when the result of its step is processed, one step later (<code>srt/disaggregation/prefill.py:2502</code>). The threads that send wait for the GPU if they have to, so the scheduler does not.</li>
+  <li><b>A prefix that P has in its cache</b> can be sent before the first step (<code>srt/disaggregation/prefill.py:2530</code>).</li>
+  <li><b>Both servers may have a different number of GPUs.</b> With P on TP 1 and D on TP 2, P cuts each slot into two halves of 4 KV heads. The layout from the bootstrap server says how.</li>
+  <li><b>These must be equal:</b> page size and data type of the KV. D checks them when it meets P.</li>
+</ul>
+<h3 id="backends">The backends</h3>
+<table class="nw">
+  <tr><th><code>--disaggregation-transfer-backend</code></th><th>What it uses</th><th>Who acts</th></tr>
+  <tr><td><code>mooncake</code>, the default</td><td>Mooncake's transfer engine: RDMA cards; with extra settings NVLink or AWS EFA</td><td>P writes (<code>srt/disaggregation/mooncake/transport.py:153</code>)</td></tr>
+  <tr><td><code>mooncake_tcp</code></td><td>the same, forced to plain TCP; for machines without RDMA (<code>srt/arg_groups/pd_disaggregation_hook.py:31</code>)</td><td>P writes</td></tr>
+  <tr><td><code>nixl</code></td><td>NVIDIA's NIXL, by default with UCX below it (<code>srt/environ.py:907</code>)</td><td>P writes (<code>srt/disaggregation/nixl/transport.py:445</code>)</td></tr>
+  <tr><td><code>fake</code></td><td>nothing is moved; to test a decode server alone</td><td>nobody</td></tr>
+</table>
+<p>Two more names, <code>mori</code> and <code>ascend</code>, are for other makers' hardware. P and D must use the same backend. If they do not, requests between them fail, and the log of D says why.</p>
+
+<h2 id="queues">The queues on each side</h2>
+<p class="lead">Each server puts new queues around the scheduler of page 01. A request can wait for the other server without blocking anybody.</p>
+<figure><svg viewBox="0 0 680 300" role="img" aria-label="Queues of the prefill server and of the decode server" style="width:100%;max-width:680px;height:auto" fill="currentColor">
+<defs><marker id="q-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker></defs>
+<text x="10" y="22" font-size="14" font-weight="600">Prefill server</text>
+<rect x="10" y="34" width="130" height="50" rx="8" class="f-p"/><text x="75" y="64" text-anchor="middle" font-size="14">bootstrap</text>
+<rect x="190" y="34" width="130" height="50" rx="8" class="f-p"/><text x="255" y="64" text-anchor="middle" font-size="14">waiting</text>
+<rect x="370" y="34" width="130" height="50" rx="8" class="f-g"/><text x="435" y="64" text-anchor="middle" font-size="14">prefill steps</text>
+<rect x="550" y="34" width="120" height="50" rx="8" class="f-p"/><text x="610" y="64" text-anchor="middle" font-size="14">transfer</text>
+<path d="M500 59H548" fill="none" stroke="currentColor" stroke-width="1.5" marker-end="url(#q-arrow)"/><path d="M320 59H368" fill="none" stroke="currentColor" stroke-width="1.5" marker-end="url(#q-arrow)"/><path d="M140 59H188" fill="none" stroke="currentColor" stroke-width="1.5" marker-end="url(#q-arrow)"/>
+<text x="10" y="276" font-size="14" font-weight="600">Decode server</text>
+<rect x="10" y="204" width="130" height="50" rx="8" class="f-p"/><text x="75" y="234" text-anchor="middle" font-size="14">prealloc</text>
+<rect x="190" y="204" width="130" height="50" rx="8" class="f-p"/><text x="255" y="234" text-anchor="middle" font-size="14">transfer</text>
+<rect x="370" y="204" width="130" height="50" rx="8" class="f-p"/><text x="435" y="234" text-anchor="middle" font-size="14">waiting</text>
+<rect x="550" y="204" width="120" height="50" rx="8" class="f-g"/><text x="610" y="234" text-anchor="middle" font-size="14">decode steps</text>
+<path d="M140 229H188" fill="none" stroke="currentColor" stroke-width="1.5" marker-end="url(#q-arrow)"/><path d="M320 229H368" fill="none" stroke="currentColor" stroke-width="1.5" marker-end="url(#q-arrow)"/><path d="M500 229H548" fill="none" stroke="currentColor" stroke-width="1.5" marker-end="url(#q-arrow)"/>
+<path d="M75 204V86" fill="none" stroke="currentColor" stroke-width="1.5" stroke-dasharray="5 4" marker-end="url(#q-arrow)"/><text x="85" y="130" font-size="13">D's slots</text>
+<path d="M435 84V145H275V202" fill="none" stroke="currentColor" stroke-width="1.5" stroke-dasharray="5 4" marker-end="url(#q-arrow)"/><text x="355" y="138" text-anchor="middle" font-size="13">KV, in pieces</text>
+<path d="M610 84V178H235V202" fill="none" stroke="currentColor" stroke-width="1.5" stroke-dasharray="5 4" marker-end="url(#q-arrow)"/><text x="520" y="171" text-anchor="middle" font-size="13">"Success"</text>
+</svg><figcaption>Solid: a request moves on in one server. Dashed: a message or data between the servers. Blue boxes are queues, green boxes are steps on the GPU.</figcaption></figure>
+<table class="nw">
+  <tr><th>Queue</th><th>A request waits for</th><th>What it holds meanwhile</th></tr>
+  <tr><td>P: bootstrap</td><td>D's list of slots</td><td>nothing on the GPU</td></tr>
+  <tr><td>P: waiting</td><td>its turn, as usual</td><td>D already holds slots for it</td></tr>
+  <tr><td>P: transfer</td><td>the end of the sending</td><td>its slots on P <i>and</i> on D</td></tr>
+  <tr><td>D: prealloc</td><td>P's layout, and enough free slots here</td><td>nothing</td></tr>
+  <tr><td>D: transfer</td><td>the KV</td><td>its slots on D</td></tr>
+  <tr><td>D: waiting</td><td>a place in the running batch</td><td>its slots, now full</td></tr>
+</table>
+<p>The two descriptions at the top of <code>srt/disaggregation/prefill.py:2</code> and <code>srt/disaggregation/decode.py:2</code> list the same steps.</p>
+<h3 id="run">Seen in a run</h3>
+<p>Prompt: 14 tokens, 4 output tokens, chunk size 8. The two servers ran one after the other, with the fake backend.</p>
+<table>
+  <tr><th>P, round</th><th>What happened</th><th>Free slots</th></tr>
+  <tr><td>9</td><td>The request arrives in the bootstrap queue. The fake backend says at once: ready. Step 1 starts with 8 tokens.</td><td>29,008 → 29,000</td></tr>
+  <tr><td>10</td><td>Step 2 starts with the other 6. The result of step 1 is processed, and slots 1–8 are sent.</td><td>28,994</td></tr>
+  <tr><td>11</td><td>The result of step 2 gives the first token. Slots 9–14 are sent. State: Success.</td><td>29,008</td></tr>
+</table>
+<table>
+  <tr><th>D, round</th><th>What happened</th><th>Free slots</th></tr>
+  <tr><td>10</td><td>The request arrives in the prealloc queue. In the same round D takes 14 slots.</td><td>29,008 → 28,994</td></tr>
+  <tr><td>11</td><td>D sends its list, slots 1–14. The state becomes Success. First <i>decode</i> step: 15 tokens long.</td><td>28,993</td></tr>
+  <tr><td>12–14</td><td>Three more decode steps. The last is one too many. The rule that <a href="09-overlap-scheduler.html#by-length">stops in time</a> is switched on only in the loop of an ordinary server (<code>srt/managers/scheduler.py:2625</code>).</td><td>28,990</td></tr>
+  <tr><td>15</td><td>Finished: 1 token from the hand-over and 3 of its own.</td><td>29,008</td></tr>
+</table>
+<p>D never ran a prefill. It builds a batch that looks as if a prefill had just ended (<code>srt/disaggregation/decode.py:3600</code>) and joins it to the running batch.</p>
+<h3 id="policy">When D reserves its slots</h3>
+<p>By default D reserves <b>early</b>: before P has even started. This is why P can send from the first chunk on. It has a cost. If 20 such prompts wait in P's queue and D has the room, D holds 20 × 8,192 = 163,840 empty slots for them, 20 GiB for our model. A flag moves the moment:</p>
+<table class="nw">
+  <tr><th><code>--disaggregation-decode-allocation-policy</code></th><th>D reserves when</th><th>Chunks sent during prefill?</th></tr>
+  <tr><td><code>early</code>, the default</td><td>the request arrives and there is room</td><td>yes</td></tr>
+  <tr><td><code>prefill_start</code></td><td>P puts the request into its first batch</td><td>yes, once D has answered</td></tr>
+  <tr><td><code>prefill_complete</code></td><td>P has finished the prompt</td><td>no</td></tr>
+</table>
+<div class="why"><ul>
+  <li><b>Why three.</b> <a href="https://github.com/sgl-project/sglang/pull/50467">#50467</a> (December 2026) explains it. When prompts queue up at P, <code>early</code> reserves too much on D, and that in turn holds P back. <code>prefill_complete</code> avoids this, but the handshake and the transfer then come on top of the time to the first token. <code>prefill_start</code> lies between them.</li>
+  <li><b>Both servers need the same setting.</b> Otherwise D fails the request (<code>srt/disaggregation/common/conn.py:3666</code>).</li>
+</ul></div>
+<details class="quiz"><summary>D's pool is full. A new request arrives at both servers. What does P do, with the default policy?</summary><p>Nothing yet. D cannot reserve, so it does not send a list. The request stays in P's bootstrap queue and uses no GPU memory there. After 300 seconds P gives up on it. So a full D shows itself as a long bootstrap queue on P.</p></details>
+
+<h2 id="failures">Failures and time-outs</h2>
+<p class="lead">Each side has a clock for the time when it can only wait for the other. D also checks regularly whether P is still alive.</p>
+<table>
+  <tr><th>What happens</th><th>Who notices, and when</th><th>Result</th></tr>
+  <tr><td>D never sends its slots</td><td>P, after 300 s in <code>Bootstrapping</code> (<code>srt/disaggregation/common/conn.py:3466</code>)</td><td>P's half fails.</td></tr>
+  <tr><td>The KV does not arrive</td><td>D, 300 s after it sent its slots (<code>srt/disaggregation/common/conn.py:4116</code>)</td><td>D fails the request and tells P to stop.</td></tr>
+  <tr><td>P is dead</td><td>D asks P's bootstrap server for <code>/health</code> every 5 s. After 2 failures in a row P counts as lost (<code>srt/disaggregation/common/conn.py:2980</code>).</td><td>All requests that were waiting for P fail at once. D forgets P's layout, and will ask again.</td></tr>
+  <tr><td>A write fails</td><td>P, in the sending thread</td><td>P sends D the state <code>Failed</code> and the reason.</td></tr>
+  <tr><td>The client goes away</td><td>the server that gets the abort</td><td>It tells the other side.</td></tr>
+  <tr><td>Different page size or data type</td><td>D, at the first meeting</td><td>An exception in D's scheduler, not only a failed request (<code>srt/disaggregation/common/conn.py:2190</code>).</td></tr>
+</table>
+<p>A failed request is not computed again by itself. The client gets an error with status 500 (<code>srt/disaggregation/decode.py:2900</code>). The times can be changed with <code>SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT</code>, <code>…_WAITING_TIMEOUT</code>, <code>…_HEARTBEAT_INTERVAL</code> and <code>…_HEARTBEAT_MAX_FAILURE</code> (<code>srt/environ.py:899</code>).</p>
+<div class="example" data-label="Why D does not free the slots at once">
+  <p>Suppose D gives up on room 42 and hands its slots to another request. P may still be writing to them, because D's processor takes no part in a write. The new request would get foreign KV, and nobody would notice. So D holds the slots until P confirms that it has stopped, or for 30 seconds at most (<code>srt/environ.py:929</code>). Mooncake and NIXL can both confirm. If you switch the waiting off, a comment in the code names the danger (<code>srt/disaggregation/decode.py:3001</code>).</p>
+</div>
+<p>As an extra check, <code>--disaggregation-enable-kv-checksum</code> on both servers compares a checksum of the KV before the request runs.</p>
+
+<h2 id="cache">What happens to the prefix cache</h2>
+<p class="lead">P has a normal <span class="tip">prefix cache<template><h5>Prefix cache</h5><p>Keeps the KV of earlier prompts, so that a new prompt with the same start does not compute it again.</p><p class="tip-more"><a href="02-prefix-cache.html#match">More ›</a></p></template></span>. D has none, unless you ask for it.</p>
+<ul>
+  <li><b>On P</b> nothing changes. After the transfer P puts the prompt's KV into its tree (<code>srt/disaggregation/prefill.py:2224</code>). The next prompt with the same start computes less. But P still <i>sends</i> all of it, because D did not keep it.</li>
+  <li><b>On D</b> the tree is off by default (<code>srt/arg_groups/pd_disaggregation_hook.py:150</code>). When an answer ends, its slots are free again. Our run shows this too.</li>
+  <li><b>With <code>--disaggregation-decode-enable-radix-cache</code></b> D looks into its own tree first. It reserves slots only for the rest, and tells P how many tokens it has. P then starts its sending there. The log calls this experimental.</li>
+</ul>
+<p>An example with a chat. The first turn had 8,192 tokens of prompt and 500 of answer. The second turn sends all of it again plus 100 new tokens, 8,792 in all:</p>
+<table class="num">
+  <tr><th>Second turn</th><th>P computes</th><th>P sends</th></tr>
+  <tr><td>Default</td><td>600</td><td>8,792 tokens, 1.07 GiB</td></tr>
+  <tr><td>With D's tree</td><td>600</td><td>about 101 tokens, 13 MiB</td></tr>
+  <tr><td>With D's tree, prompts only</td><td>600</td><td>600 tokens, 75 MiB</td></tr>
+</table>
+<p>P computes the 500 answer tokens again, because D made them and P never saw their KV. In the second row D has them itself. It is 101 and not 100, because the last token of an answer is never fed to the model, so its KV does not exist. The third row is <code>--disaggregation-decode-radix-cache-prompt-only</code>: D keeps only what P sent. The flag's text gives the reason: the results then match those of a D without a tree. All three rows assume a page size of 1 and that nothing was thrown out in between.</p>
+<p>With several D servers this only helps if the second turn goes to the same D. That is the <a href="12-router-and-frontend.html#policies">router's task</a>.</p>
+<details class="quiz"><summary>Why does P's cache hit not save any network traffic?</summary><p>P's hit saves computing on P. The network carries what is missing on D, and D has thrown away its copy. Only D's own tree can save traffic.</p></details>
+
+<h2 id="sglang-vs-vllm">SGLang vs vLLM</h2>
+<p class="lead">Both can move KV with Mooncake or NIXL. SGLang's P always writes. In vLLM the connector decides, and with the common <code>NixlConnector</code> D reads when P has finished.</p>
+<h3 id="vs-example">The same example, side by side</h3>
+<p>8,192 tokens, Llama-3.1-8B, one GPU per server. vLLM with its <code>NixlConnector</code>, as on <a href="../vllm-inference/06a-pd-disaggregation.html#lifecycle">page 06a of that series</a>. Neither was run by us.</p>
+<table>
+  <tr><th></th><th>SGLang, default</th><th>vLLM, <code>NixlConnector</code></th></tr>
+  <tr><td>The request goes to</td><td>P and D at the same time</td><td>P first, then D with P's answer</td></tr>
+  <tr><td>D reserves</td><td>8,192 slots, before P starts</td><td>128 blocks of 64 tokens, after P has finished</td></tr>
+  <tr><td>Transfer</td><td>P writes, in pieces during prefill</td><td>D reads, in one go (<code>vllm/distributed/kv_transfer/kv_connector/v1/nixl/pull_worker.py:521</code>)</td></tr>
+  <tr><td>Size</td><td>1 GiB, at least 21.5 ms at 50 GB/s</td><td>the same</td></tr>
+  <tr><td>First token</td><td>P's token is used</td><td>P's token is dropped; D computes the last prompt token again</td></tr>
+  <tr><td>P frees its KV</td><td>when it has finished writing</td><td>when D says it has read, or when a lease of 30 s ends</td></tr>
+</table>
+<h3 id="vs-same">What is the same</h3>
+<ul>
+  <li>Two ordinary servers, and something in front that sends each request to both.</li>
+  <li>GPU memory to GPU memory, with a slow first meeting and a short message per request.</li>
+  <li>A server with other GPU counts on the other side is possible, within limits.</li>
+  <li>P keeps a prefix cache.</li>
+</ul>
+<h3 id="vs-differs">What differs, and why</h3>
+<table>
+  <tr><th></th><th>SGLang</th><th>vLLM</th><th>What it means</th></tr>
+  <tr><td>Where the code is</td><td>own event loops and queues for P and D</td><td><a href="../vllm-inference/06a-pd-disaggregation.html#scheduler-hooks">hooks in the one scheduler</a>, and a connector that can be exchanged</td><td>In vLLM the same interface also serves caches on the host or on disk.</td></tr>
+  <tr><td>Direction</td><td>push, in both backends</td><td>depends on the connector: <code>NixlConnector</code> pulls; <code>NixlPushConnector</code> and <code>MooncakeConnector</code> push (<code>vllm/distributed/kv_transfer/kv_connector/factory.py:222</code>)</td><td>Push can start early. Pull lets D reserve late.</td></tr>
+  <tr><td>Empty slots on D</td><td>for the whole prefill, by default</td><td>only during the transfer</td><td>If D's pool is the bottleneck, look at SGLang's other two policies.</td></tr>
+  <tr><td>D's prefix cache</td><td>off</td><td>on, as usual; D reads only what it lacks</td><td>For chats with many turns, try SGLang's flag.</td></tr>
+  <tr><td>A failed transfer</td><td>the request fails</td><td>fails by default, or D can compute the prompt itself (<code>vllm/config/kv_transfer.py:117</code>)</td><td>vLLM's D is a full server. It can always do a prefill.</td></tr>
+  <tr><td>Router</td><td><code>sgl-router</code>, in the same repository</td><td>separate projects, such as <a href="12-router-and-frontend.html#vs-differs">vLLM Router</a>; its own tree has example proxies under <code>examples/disaggregated</code></td><td>For vLLM, check which versions of router and engine fit.</td></tr>
+</table>
+<h3 id="vs-flags">Flags and defaults</h3>
+<table>
+  <tr><th>Purpose</th><th>SGLang</th><th>vLLM</th></tr>
+  <tr><td>Role</td><td><code>--disaggregation-mode prefill</code> or <code>decode</code> (<code>srt/arg_groups/fields/disagg.py:60</code>)</td><td><code>kv_role</code> in <code>--kv-transfer-config</code>: producer, consumer or both</td></tr>
+  <tr><td>Backend</td><td><code>--disaggregation-transfer-backend mooncake</code></td><td><code>kv_connector</code>; no default</td></tr>
+  <tr><td>Port to meet</td><td><code>--disaggregation-bootstrap-port 8998</code></td><td>set by the connector</td></tr>
+  <tr><td>Network cards</td><td><code>--disaggregation-ib-device</code></td><td>set in the library, for example <code>UCX_NET_DEVICES</code></td></tr>
+  <tr><td>D's cache</td><td><code>--disaggregation-decode-enable-radix-cache</code>, off</td><td>prefix caching, on</td></tr>
+  <tr><td>Giving up</td><td>300 s on both sides; 5 s × 2 for a dead P</td><td>30 s lease on P, renewed while D waits</td></tr>
+</table>
+<h3 id="vs-when">When it matters</h3>
+<ul>
+  <li><b>Long prompts and strict limits for the time between tokens.</b> This is the case for a split, in both engines.</li>
+  <li><b>Short prompts.</b> The transfer is small, but so is the gain. Try chunked prefill on one server first.</li>
+  <li><b>More throughput?</b> vLLM's documentation says plainly that its split does not improve it. SGLang's names delays, not throughput, as the first reason. Measure before you believe either.</li>
+  <li><b>Many prompts waiting at P.</b> SGLang's default then fills D with empty slots. Watch how full D's pool is.</li>
+</ul>
+
+<h2 id="pitfalls">Easy to get wrong</h2>
+<p class="lead">Mostly about who waits for whom.</p>
+<ul>
+  <li><b>P also waits for D.</b> By default it does not begin before D has reserved its slots, even if P itself is idle.</li>
+  <li><b>You cannot send a normal request to P or D.</b> Without the router's three fields, a request for more than one token is refused.</li>
+  <li><b>Two prefill servers on one machine</b> need two bootstrap ports. Both would take 8998.</li>
+  <li><b>D's cache is off.</b> A low hit rate on D is not a bug.</li>
+  <li><b>P's answer is not the answer.</b> It has one token and the finish reason "length".</li>
+  <li><b>The same number of GPUs is not needed,</b> but the same page size is. Two GPU generations can have <a href="04-attention-backends.html#page-size">different default page sizes</a>. Set <code>--page-size</code> on both.</li>
+  <li><b>Results from the <code>fake</code> backend</b> say something about load on D, and nothing about text.</li>
+</ul>
+
+<h2 id="glossary">Glossary</h2>
+<p class="lead">The words of this page, in the sense used here.</p>
+<dl class="glossary">
+  <dt>bootstrap</dt><dd>Everything before the first byte of KV: finding P, comparing layouts, sending the list of slots.</dd>
+  <dt>bootstrap server</dt><dd>A small HTTP server inside P where D asks for P's layout.</dd>
+  <dt>D, decode server</dt><dd>The server that produces all tokens after the first.</dd>
+  <dt>heartbeat</dt><dd>A regular question "are you alive?", here D's call to <code>/health</code> on P's bootstrap server.</dd>
+  <dt>Mooncake, NIXL</dt><dd>Two libraries that copy memory between GPUs on different machines.</dd>
+  <dt>P, prefill server</dt><dd>The server that computes the prompt and the first token.</dd>
+  <dt>PD disaggregation</dt><dd>The usual name for this split.</dd>
+  <dt>push, pull</dt><dd>Who starts the copy: the side that has the data, or the side that needs it.</dd>
+  <dt>RDMA</dt><dd>Remote direct memory access: a network card reads or writes another machine's memory without its processor.</dd>
+  <dt>room</dt><dd>The random number that both halves of a request share: <code>bootstrap_room</code>.</dd>
+  <dt>router</dt><dd>The process in front, which picks P and D for each request.</dd>
+</dl>
+
+<h2 id="read-path">Read the code</h2>
+<p class="lead">In the order in which a request passes it.</p>
+<ol class="read-path">
+  <li><code>sgl-router/src/server/routes/chat/preparation.rs:1302</code>: the room number.</li>
+  <li><code>srt/disaggregation/prefill.py:1</code> and <code>srt/disaggregation/decode.py:1</code>: the life of a request, in words.</li>
+  <li><code>srt/disaggregation/decode.py:1504</code>: <code>move_preallocated()</code>, where D reserves.</li>
+  <li><code>srt/disaggregation/common/conn.py:4058</code>: <code>send_metadata()</code>, D's message to P.</li>
+  <li><code>srt/disaggregation/prefill.py:1053</code>: <code>move_bootstrapped()</code>, where P lets the request in.</li>
+  <li><code>srt/disaggregation/prefill.py:2612</code>: <code>_send_kv()</code>.</li>
+  <li><code>srt/disaggregation/mooncake/conn.py:3493</code>: <code>transfer_worker()</code>, the thread that writes.</li>
+  <li><code>srt/disaggregation/decode.py:2580</code>: <code>_commit_transfer_to_req()</code>, where D takes the first token.</li>
+  <li>In vLLM: <code>vllm/distributed/kv_transfer/kv_connector/v1/nixl/pull_scheduler.py:249</code>, the lease on P's blocks.</li>
+</ol>
+
+<h2 id="references">References</h2>
+<p class="lead">The code at the two commits above wins where a text disagrees.</p>
+<ul>
+  <li>SGLang documentation: <a href="https://docs.sglang.io/docs/advanced_features/pd_disaggregation">PD Disaggregation</a>, with start commands for one and for several machines.</li>
+  <li>vLLM documentation: <a href="https://docs.vllm.ai/en/latest/features/disagg_prefill.html">Disaggregated Prefilling</a>.</li>
+  <li>codedocs: <a href="../vllm-inference/06a-pd-disaggregation.html">the same subject in vLLM</a>, <a href="../vllm-inference/05-distributed.html#disaggregated-prefill-two-kinds-of-instance">the idea in short</a>.</li>
+  <li><a href="https://github.com/kvcache-ai/Mooncake">Mooncake</a> and <a href="https://github.com/ai-dynamo/nixl">NIXL</a>.</li>
+  <li>Pull requests in <code>sgl-project/sglang</code>: <a href="https://github.com/sgl-project/sglang/pull/4654">#4654</a>, <a href="https://github.com/sgl-project/sglang/pull/4880">#4880</a> (the beginning), <a href="https://github.com/sgl-project/sglang/pull/8846">#8846</a> (a pipeline on P), <a href="https://github.com/sgl-project/sglang/pull/50467">#50467</a> (when to reserve), <a href="https://github.com/sgl-project/sglang/pull/50895">#50895</a> and <a href="https://github.com/sgl-project/sglang/pull/53293">#53293</a> (first token), <a href="https://github.com/sgl-project/sglang/pull/53153">#53153</a> (one-token requests).</li>
+</ul>
+</main>
+</body>
+</html>

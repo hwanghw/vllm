@@ -1,0 +1,424 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="code-base" content="https://github.com/sgl-project/sglang/blob/bd2e0edd7747395cd614e9f96d967e03fd2a42e9/">
+<meta name="code-base-vllm" content="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/">
+<title>SGLang: the Overlap Scheduler</title>
+<link rel="stylesheet" href="runtime/htmlplan.css">
+<link rel="stylesheet" href="runtime/htmldesign.css">
+<script src="runtime/htmlplan.js" defer></script>
+<script src="runtime/htmldesign.js" defer></script>
+<style>
+.grid td, .grid th { text-align: center; padding: 4px 7px; font-size: 14px; }
+.grid td:first-child, .grid th:first-child { text-align: left; white-space: nowrap; }
+.g-p { background: var(--green-soft); } .g-d { background: var(--blue-soft); } .g-w { color: var(--ink-3); font-style: italic; } .g-x { background: var(--red-soft); }
+.nw td:first-child code { white-space: nowrap; }
+.num td:not(:first-child), .num th:not(:first-child) { text-align: right; }
+.key span { padding: 1px 8px; margin-right: 4px; border-radius: 4px; }
+figure svg text { font-family: var(--sans, sans-serif); }
+.f-cpu { fill: var(--blue-soft); stroke: var(--blue); } .f-gpu { fill: var(--green-soft); stroke: var(--green); } .f-wait { fill: none; stroke: var(--ink-3); stroke-dasharray: 4 3; } .f-idle { fill: var(--red-soft); stroke: var(--red); stroke-dasharray: 3 3; }
+.dim { opacity: .28; }
+@media (max-width: 700px) { /* phone: wide drawings and tables scroll in their own frame */
+main figure:has(> svg), .an-show { overflow-x: auto; }
+main figure > svg, .an-show svg:not(.nw) { min-width: 620px; }
+.fig-frame > svg.nw:is([width^="5"], [width^="6"], [width^="7"]) { min-width: 480px; }
+.fig-frame > svg.nw[width^="4"] { min-width: 400px; }
+figcaption, .an-show > p { position: sticky; left: 0; }
+main table:is(:has(th:nth-child(4)), :has(td:nth-child(3) code), .nw:has(th:nth-child(3))):not(.grid, .num) { display: block; overflow-x: auto; }
+main table:is(:has(th:nth-child(4)), :has(td:nth-child(3) code), .nw:has(th:nth-child(3))):not(.grid, .num) > tbody { display: table; width: 560px; }
+main table:has(th:nth-child(4)):not(.grid, .num) > tbody { width: 700px; }
+}
+</style>
+<body class="design">
+<header>
+  <p class="kicker">SGLang · page 09</p>
+  <h1>The Overlap Scheduler</h1>
+  <p class="dek">How SGLang plans and starts the next step while the GPU still computes this one, although the tokens of this step are not known yet.</p>
+  <p class="meta">SGLang <code>bd2e0edd77</code> (2026-12-25) · vLLM <code>2cff16864d</code> (2026-12-22) · <a href="README.html">all pages</a> · previous: <a href="08-sampling-and-constrained-decoding.html">08, sampling</a> · next: <a href="11-hicache.html">11, HiCache</a></p>
+</header>
+<main>
+
+<div class="overview">
+  <h4>In one screen</h4>
+  <p>Between two steps the CPU has work to do: read new requests, handle the last tokens, choose the next batch. If the GPU waits for that, time is lost at every step. So SGLang runs <b>one step ahead</b>: it launches step N + 1 while the GPU computes step N, and only then looks at the result of N.</p>
+  <ol>
+    <li><b>The gain</b> is the idle time between steps, 11 to 19% in our small test (<a href="#timeline">§2</a>).</li>
+    <li><b>The loop</b> is: plan, launch, then handle the result of the step before (<a href="#loop">§3</a>).</li>
+    <li><b>The missing token</b> never visits the CPU on its way: the GPU leaves it in a small buffer, the <code>FutureMap</code>, and the next step picks it up there (<a href="#future-map">§4</a>).</li>
+    <li><b>The price:</b> the CPU sees tokens one step late. A request that ends by a stop token computes one token too many (<a href="#stopping">§6</a>).</li>
+    <li><b>A few cases</b> need the real token first, and wait for it (<a href="#off">§7</a>).</li>
+  </ol>
+  <doc-flow id="map" stack dashed="one step later" caption="One turn of the loop. A box opens its section.">
+<script type="text/plain">
+legend: blue = work of the CPU; green = work of the GPU; muted = data
+plan = plan step 7 / A and B [blue href=#loop]
+  note: Results up to step 5 are known.
+gpu6 = step 6 runs / on the GPU [green href=#timeline]
+  note: Started one turn ago.
+lau  = launch step 7 / returns at once [blue href=#launch]
+  note: The input ids are still unknown here.
+fm   = FutureMap / one id per row [muted href=#future-map]
+  note: Step 6 writes, step 7 reads.
+res  = handle result of 6 / C is finished [blue href=#stopping]
+  note: Waits until step 6 is done.
+gpu7 = step 7 runs / on the GPU [green href=#timeline]
+  note: Starts when step 6 ends.
+| plan | gpu6 |
+| lau | fm |
+| res | gpu7 |
+plan -> lau : batch
+gpu6 -> fm : ids
+lau -> res : then
+fm -> gpu7 : ids
+res --> plan : next turn
+</script>
+  </doc-flow>
+</div>
+
+<div class="example" data-label="Before you read">
+  <p><a href="01-scheduler-and-batching.html#one-turn">Page 01</a> explains what "plan a step" means. <a href="03-model-execution.html#calls">Page 03</a> follows one step to the GPU. vLLM does the same under the name async scheduling: <a href="../vllm-inference/01c-continuous-batching-async.html#concurrency">deep dive 1C</a> introduces CUDA streams and events from zero, and this page uses them.</p>
+</div>
+
+<h2 id="setup">The runs behind this page</h2>
+<p class="lead">Token ids and the order of events come from the shared example. The times come from a second test, because twelve tiny steps are too few to measure.</p>
+<ul>
+  <li><b>Shared example:</b> requests A, B, C and D, Qwen3-0.6B, the <a href="00-sglang-inference.html#example-steps">12 steps of page 00</a>. We ran it with overlap, without overlap, with a stop token for A, and with a JSON schema for B.</li>
+  <li><b>Timing test:</b> 8 requests with 64 prompt tokens each, all decoding together, 200 or 400 new tokens. Overlap on and off, three pairs of runs.</li>
+  <li><b>Machine:</b> one RTX 5070 Ti Laptop GPU (12 GB) under WSL2, FlashInfer backend, <span class="tip">decode graphs<template><h5>CUDA graph</h5><p>A recording of a step's kernel launches, which the GPU can replay without waiting for Python.</p><p class="tip-more"><a href="03-model-execution.html#decode-graph">More ›</a></p></template></span> on.</li>
+  <li><b>How we measured:</b> CPU times with the host clock, GPU times with CUDA events, which add no waiting. The event clock of this machine ran 3.5% slow against the host clock, so we scaled the GPU times.</li>
+  <li><b>Not run:</b> larger models, an H100, several GPUs.</li>
+</ul>
+
+<h2 id="timeline">Why the GPU would be idle <span class="eli5-tag">ELI5</span></h2>
+<p class="lead">Without overlap, CPU and GPU take turns: one works, the other waits. With overlap, the CPU does its part while the GPU is busy anyway.</p>
+<details class="eli5"><summary>Like a cook and a waiter</summary>
+<p>If the waiter takes the next order only after a dish has left the kitchen, the cook stands still in between. If the waiter always has the next order ready on the counter, the cook never stops.</p>
+<p>Where the picture stops being true: here the next order depends on the dish that is still cooking. The next step needs the token that this step will produce. <a href="#future-map">§4</a> shows how that is solved.</p></details>
+<doc-anim id="lanes" caption="Measured, steps 99 to 102 of the first pair of runs. 8 requests, Qwen3-0.6B, RTX 5070 Ti Laptop. The two halves are separate runs, drawn from the start of a turn.">
+  <div data-step="The whole picture: about two and a half steps of 8 requests, one token each. Blue: read messages, plan and launch. Dashed: the CPU waits. Small green CPU bars: handle a result. Red: the GPU has nothing to do.">
+    <svg viewBox="0 0 680 275" role="img" aria-label="CPU and GPU lanes without and with overlap" style="width:100%;max-width:760px;height:auto" fill="currentColor"><text x="10" y="25" font-size="14" font-weight="600">Overlap off</text><text x="10" y="53" font-size="12">CPU</text><text x="10" y="87" font-size="12">GPU</text><g class=""><rect x="52.0" y="35" width="36.8" height="26" class="f-cpu"/><text x="70.4" y="52" text-anchor="middle" font-size="11">100</text></g><g class=""><rect x="327.1" y="35" width="37.1" height="26" class="f-cpu"/><text x="345.7" y="52" text-anchor="middle" font-size="11">101</text></g><g class=""><rect x="88.9" y="35" width="228.5" height="26" class="f-wait"/><text x="203.2" y="52" text-anchor="middle" font-size="11">wait for 100</text></g><g class=""><rect x="317.4" y="35" width="9.4" height="26" class="f-gpu"/></g><g class=""><rect x="606.8" y="35" width="40.4" height="26" class="f-cpu"/><text x="626.9" y="52" text-anchor="middle" font-size="11">102</text></g><g class=""><rect x="364.4" y="35" width="226.4" height="26" class="f-wait"/><text x="477.6" y="52" text-anchor="middle" font-size="11">wait for 101</text></g><g class=""><rect x="590.8" y="35" width="15.4" height="26" class="f-gpu"/></g><g class=""><rect x="647.3" y="35" width="19.1" height="26" class="f-wait"/></g><g class=""><rect x="52.0" y="69" width="17.5" height="26" class="f-idle"/></g><g class=""><rect x="69.5" y="69" width="247.9" height="26" class="f-gpu"/><text x="193.5" y="86" text-anchor="middle" font-size="11">step 100</text></g><g class=""><rect x="317.4" y="69" width="27.4" height="26" class="f-idle"/><text x="331.1" y="86" text-anchor="middle" font-size="11"></text></g><g class=""><rect x="344.8" y="69" width="246.0" height="26" class="f-gpu"/><text x="467.8" y="86" text-anchor="middle" font-size="11">step 101</text></g><g class=""><rect x="590.8" y="69" width="37.8" height="26" class="f-idle"/><text x="609.7" y="86" text-anchor="middle" font-size="11"></text></g><g class=""><rect x="628.6" y="69" width="37.8" height="26" class="f-gpu"/></g><text x="10" y="140" font-size="14" font-weight="600">Overlap on (default)</text><text x="10" y="168" font-size="12">CPU</text><text x="10" y="202" font-size="12">GPU</text><g class=""><rect x="52.0" y="150" width="47.8" height="26" class="f-cpu"/><text x="75.9" y="167" text-anchor="middle" font-size="11">100</text></g><g class=""><rect x="100.7" y="150" width="163.2" height="26" class="f-wait"/><text x="182.3" y="167" text-anchor="middle" font-size="11">wait for 99</text></g><g class=""><rect x="263.9" y="150" width="5.2" height="26" class="f-gpu"/></g><g class=""><rect x="269.6" y="150" width="53.8" height="26" class="f-cpu"/><text x="296.5" y="167" text-anchor="middle" font-size="11">101</text></g><g class=""><rect x="324.3" y="150" width="152.5" height="26" class="f-wait"/><text x="400.6" y="167" text-anchor="middle" font-size="11">wait for 100</text></g><g class=""><rect x="476.9" y="150" width="4.7" height="26" class="f-gpu"/></g><g class=""><rect x="482.0" y="150" width="47.7" height="26" class="f-cpu"/><text x="505.9" y="167" text-anchor="middle" font-size="11">102</text></g><g class=""><rect x="530.6" y="150" width="135.8" height="26" class="f-wait"/><text x="598.5" y="167" text-anchor="middle" font-size="11">wait for 101</text></g><g class=""><rect x="52.0" y="184" width="210.6" height="26" class="f-gpu"/><text x="157.3" y="201" text-anchor="middle" font-size="11">step 99</text></g><g class=""><rect x="263.9" y="184" width="212.5" height="26" class="f-gpu"/><text x="370.2" y="201" text-anchor="middle" font-size="11">step 100</text></g><g class=""><rect x="477.8" y="184" width="188.6" height="26" class="f-gpu"/><text x="572.1" y="201" text-anchor="middle" font-size="11">step 101</text></g><path d="M52 250H666" stroke="currentColor" stroke-opacity=".5"/><path d="M52 247v6" stroke="currentColor" stroke-opacity=".5"/><text x="52" y="267" text-anchor="middle" font-size="11" opacity=".75">0 ms</text><path d="M116 247v6" stroke="currentColor" stroke-opacity=".5"/><text x="116" y="267" text-anchor="middle" font-size="11" opacity=".75">1</text><path d="M180 247v6" stroke="currentColor" stroke-opacity=".5"/><text x="180" y="267" text-anchor="middle" font-size="11" opacity=".75">2</text><path d="M244 247v6" stroke="currentColor" stroke-opacity=".5"/><text x="244" y="267" text-anchor="middle" font-size="11" opacity=".75">3</text><path d="M308 247v6" stroke="currentColor" stroke-opacity=".5"/><text x="308" y="267" text-anchor="middle" font-size="11" opacity=".75">4</text><path d="M372 247v6" stroke="currentColor" stroke-opacity=".5"/><text x="372" y="267" text-anchor="middle" font-size="11" opacity=".75">5</text><path d="M436 247v6" stroke="currentColor" stroke-opacity=".5"/><text x="436" y="267" text-anchor="middle" font-size="11" opacity=".75">6</text><path d="M500 247v6" stroke="currentColor" stroke-opacity=".5"/><text x="500" y="267" text-anchor="middle" font-size="11" opacity=".75">7</text><path d="M564 247v6" stroke="currentColor" stroke-opacity=".5"/><text x="564" y="267" text-anchor="middle" font-size="11" opacity=".75">8</text><path d="M628 247v6" stroke="currentColor" stroke-opacity=".5"/><text x="628" y="267" text-anchor="middle" font-size="11" opacity=".75">9</text></svg>
+    <p class="frame-note">Same model, same requests, same scale. The number in a blue bar is the step that is being planned.</p>
+  </div>
+  <div data-step="Off: the CPU plans and launches step 100, then waits until the GPU has finished it.">
+    <svg viewBox="0 0 680 275" role="img" aria-label="CPU and GPU lanes without and with overlap" style="width:100%;max-width:760px;height:auto" fill="currentColor"><text x="10" y="25" font-size="14" font-weight="600">Overlap off</text><text x="10" y="53" font-size="12">CPU</text><text x="10" y="87" font-size="12">GPU</text><g class=""><rect x="52.0" y="35" width="36.8" height="26" class="f-cpu"/><text x="70.4" y="52" text-anchor="middle" font-size="11">100</text></g><g class="dim"><rect x="327.1" y="35" width="37.1" height="26" class="f-cpu"/><text x="345.7" y="52" text-anchor="middle" font-size="11">101</text></g><g class=""><rect x="88.9" y="35" width="228.5" height="26" class="f-wait"/><text x="203.2" y="52" text-anchor="middle" font-size="11">wait for 100</text></g><g class="dim"><rect x="317.4" y="35" width="9.4" height="26" class="f-gpu"/></g><g class="dim"><rect x="606.8" y="35" width="40.4" height="26" class="f-cpu"/><text x="626.9" y="52" text-anchor="middle" font-size="11">102</text></g><g class="dim"><rect x="364.4" y="35" width="226.4" height="26" class="f-wait"/><text x="477.6" y="52" text-anchor="middle" font-size="11">wait for 101</text></g><g class="dim"><rect x="590.8" y="35" width="15.4" height="26" class="f-gpu"/></g><g class="dim"><rect x="647.3" y="35" width="19.1" height="26" class="f-wait"/></g><g class="dim"><rect x="52.0" y="69" width="17.5" height="26" class="f-idle"/></g><g class=""><rect x="69.5" y="69" width="247.9" height="26" class="f-gpu"/><text x="193.5" y="86" text-anchor="middle" font-size="11">step 100</text></g><g class="dim"><rect x="317.4" y="69" width="27.4" height="26" class="f-idle"/><text x="331.1" y="86" text-anchor="middle" font-size="11"></text></g><g class="dim"><rect x="344.8" y="69" width="246.0" height="26" class="f-gpu"/><text x="467.8" y="86" text-anchor="middle" font-size="11">step 101</text></g><g class="dim"><rect x="590.8" y="69" width="37.8" height="26" class="f-idle"/><text x="609.7" y="86" text-anchor="middle" font-size="11"></text></g><g class="dim"><rect x="628.6" y="69" width="37.8" height="26" class="f-gpu"/></g><text x="10" y="140" font-size="14" font-weight="600">Overlap on (default)</text><text x="10" y="168" font-size="12">CPU</text><text x="10" y="202" font-size="12">GPU</text><g class="dim"><rect x="52.0" y="150" width="47.8" height="26" class="f-cpu"/><text x="75.9" y="167" text-anchor="middle" font-size="11">100</text></g><g class="dim"><rect x="100.7" y="150" width="163.2" height="26" class="f-wait"/><text x="182.3" y="167" text-anchor="middle" font-size="11">wait for 99</text></g><g class="dim"><rect x="263.9" y="150" width="5.2" height="26" class="f-gpu"/></g><g class="dim"><rect x="269.6" y="150" width="53.8" height="26" class="f-cpu"/><text x="296.5" y="167" text-anchor="middle" font-size="11">101</text></g><g class="dim"><rect x="324.3" y="150" width="152.5" height="26" class="f-wait"/><text x="400.6" y="167" text-anchor="middle" font-size="11">wait for 100</text></g><g class="dim"><rect x="476.9" y="150" width="4.7" height="26" class="f-gpu"/></g><g class="dim"><rect x="482.0" y="150" width="47.7" height="26" class="f-cpu"/><text x="505.9" y="167" text-anchor="middle" font-size="11">102</text></g><g class="dim"><rect x="530.6" y="150" width="135.8" height="26" class="f-wait"/><text x="598.5" y="167" text-anchor="middle" font-size="11">wait for 101</text></g><g class="dim"><rect x="52.0" y="184" width="210.6" height="26" class="f-gpu"/><text x="157.3" y="201" text-anchor="middle" font-size="11">step 99</text></g><g class="dim"><rect x="263.9" y="184" width="212.5" height="26" class="f-gpu"/><text x="370.2" y="201" text-anchor="middle" font-size="11">step 100</text></g><g class="dim"><rect x="477.8" y="184" width="188.6" height="26" class="f-gpu"/><text x="572.1" y="201" text-anchor="middle" font-size="11">step 101</text></g><path d="M52 250H666" stroke="currentColor" stroke-opacity=".5"/><path d="M52 247v6" stroke="currentColor" stroke-opacity=".5"/><text x="52" y="267" text-anchor="middle" font-size="11" opacity=".75">0 ms</text><path d="M116 247v6" stroke="currentColor" stroke-opacity=".5"/><text x="116" y="267" text-anchor="middle" font-size="11" opacity=".75">1</text><path d="M180 247v6" stroke="currentColor" stroke-opacity=".5"/><text x="180" y="267" text-anchor="middle" font-size="11" opacity=".75">2</text><path d="M244 247v6" stroke="currentColor" stroke-opacity=".5"/><text x="244" y="267" text-anchor="middle" font-size="11" opacity=".75">3</text><path d="M308 247v6" stroke="currentColor" stroke-opacity=".5"/><text x="308" y="267" text-anchor="middle" font-size="11" opacity=".75">4</text><path d="M372 247v6" stroke="currentColor" stroke-opacity=".5"/><text x="372" y="267" text-anchor="middle" font-size="11" opacity=".75">5</text><path d="M436 247v6" stroke="currentColor" stroke-opacity=".5"/><text x="436" y="267" text-anchor="middle" font-size="11" opacity=".75">6</text><path d="M500 247v6" stroke="currentColor" stroke-opacity=".5"/><text x="500" y="267" text-anchor="middle" font-size="11" opacity=".75">7</text><path d="M564 247v6" stroke="currentColor" stroke-opacity=".5"/><text x="564" y="267" text-anchor="middle" font-size="11" opacity=".75">8</text><path d="M628 247v6" stroke="currentColor" stroke-opacity=".5"/><text x="628" y="267" text-anchor="middle" font-size="11" opacity=".75">9</text></svg>
+    <p class="frame-note">Nothing can be planned in the meantime, because the next plan needs the result of step 100.</p>
+  </div>
+  <div data-step="Off: now the CPU handles the result, reads messages, plans step 101 and starts to launch it. All that time the GPU is idle.">
+    <svg viewBox="0 0 680 275" role="img" aria-label="CPU and GPU lanes without and with overlap" style="width:100%;max-width:760px;height:auto" fill="currentColor"><text x="10" y="25" font-size="14" font-weight="600">Overlap off</text><text x="10" y="53" font-size="12">CPU</text><text x="10" y="87" font-size="12">GPU</text><g class="dim"><rect x="52.0" y="35" width="36.8" height="26" class="f-cpu"/><text x="70.4" y="52" text-anchor="middle" font-size="11">100</text></g><g class=""><rect x="327.1" y="35" width="37.1" height="26" class="f-cpu"/><text x="345.7" y="52" text-anchor="middle" font-size="11">101</text></g><g class="dim"><rect x="88.9" y="35" width="228.5" height="26" class="f-wait"/><text x="203.2" y="52" text-anchor="middle" font-size="11">wait for 100</text></g><g class=""><rect x="317.4" y="35" width="9.4" height="26" class="f-gpu"/></g><g class="dim"><rect x="606.8" y="35" width="40.4" height="26" class="f-cpu"/><text x="626.9" y="52" text-anchor="middle" font-size="11">102</text></g><g class="dim"><rect x="364.4" y="35" width="226.4" height="26" class="f-wait"/><text x="477.6" y="52" text-anchor="middle" font-size="11">wait for 101</text></g><g class="dim"><rect x="590.8" y="35" width="15.4" height="26" class="f-gpu"/></g><g class="dim"><rect x="647.3" y="35" width="19.1" height="26" class="f-wait"/></g><g class="dim"><rect x="52.0" y="69" width="17.5" height="26" class="f-idle"/></g><g class="dim"><rect x="69.5" y="69" width="247.9" height="26" class="f-gpu"/><text x="193.5" y="86" text-anchor="middle" font-size="11">step 100</text></g><g class=""><rect x="317.4" y="69" width="27.4" height="26" class="f-idle"/><text x="331.1" y="86" text-anchor="middle" font-size="11"></text></g><g class="dim"><rect x="344.8" y="69" width="246.0" height="26" class="f-gpu"/><text x="467.8" y="86" text-anchor="middle" font-size="11">step 101</text></g><g class="dim"><rect x="590.8" y="69" width="37.8" height="26" class="f-idle"/><text x="609.7" y="86" text-anchor="middle" font-size="11"></text></g><g class="dim"><rect x="628.6" y="69" width="37.8" height="26" class="f-gpu"/></g><text x="10" y="140" font-size="14" font-weight="600">Overlap on (default)</text><text x="10" y="168" font-size="12">CPU</text><text x="10" y="202" font-size="12">GPU</text><g class="dim"><rect x="52.0" y="150" width="47.8" height="26" class="f-cpu"/><text x="75.9" y="167" text-anchor="middle" font-size="11">100</text></g><g class="dim"><rect x="100.7" y="150" width="163.2" height="26" class="f-wait"/><text x="182.3" y="167" text-anchor="middle" font-size="11">wait for 99</text></g><g class="dim"><rect x="263.9" y="150" width="5.2" height="26" class="f-gpu"/></g><g class="dim"><rect x="269.6" y="150" width="53.8" height="26" class="f-cpu"/><text x="296.5" y="167" text-anchor="middle" font-size="11">101</text></g><g class="dim"><rect x="324.3" y="150" width="152.5" height="26" class="f-wait"/><text x="400.6" y="167" text-anchor="middle" font-size="11">wait for 100</text></g><g class="dim"><rect x="476.9" y="150" width="4.7" height="26" class="f-gpu"/></g><g class="dim"><rect x="482.0" y="150" width="47.7" height="26" class="f-cpu"/><text x="505.9" y="167" text-anchor="middle" font-size="11">102</text></g><g class="dim"><rect x="530.6" y="150" width="135.8" height="26" class="f-wait"/><text x="598.5" y="167" text-anchor="middle" font-size="11">wait for 101</text></g><g class="dim"><rect x="52.0" y="184" width="210.6" height="26" class="f-gpu"/><text x="157.3" y="201" text-anchor="middle" font-size="11">step 99</text></g><g class="dim"><rect x="263.9" y="184" width="212.5" height="26" class="f-gpu"/><text x="370.2" y="201" text-anchor="middle" font-size="11">step 100</text></g><g class="dim"><rect x="477.8" y="184" width="188.6" height="26" class="f-gpu"/><text x="572.1" y="201" text-anchor="middle" font-size="11">step 101</text></g><path d="M52 250H666" stroke="currentColor" stroke-opacity=".5"/><path d="M52 247v6" stroke="currentColor" stroke-opacity=".5"/><text x="52" y="267" text-anchor="middle" font-size="11" opacity=".75">0 ms</text><path d="M116 247v6" stroke="currentColor" stroke-opacity=".5"/><text x="116" y="267" text-anchor="middle" font-size="11" opacity=".75">1</text><path d="M180 247v6" stroke="currentColor" stroke-opacity=".5"/><text x="180" y="267" text-anchor="middle" font-size="11" opacity=".75">2</text><path d="M244 247v6" stroke="currentColor" stroke-opacity=".5"/><text x="244" y="267" text-anchor="middle" font-size="11" opacity=".75">3</text><path d="M308 247v6" stroke="currentColor" stroke-opacity=".5"/><text x="308" y="267" text-anchor="middle" font-size="11" opacity=".75">4</text><path d="M372 247v6" stroke="currentColor" stroke-opacity=".5"/><text x="372" y="267" text-anchor="middle" font-size="11" opacity=".75">5</text><path d="M436 247v6" stroke="currentColor" stroke-opacity=".5"/><text x="436" y="267" text-anchor="middle" font-size="11" opacity=".75">6</text><path d="M500 247v6" stroke="currentColor" stroke-opacity=".5"/><text x="500" y="267" text-anchor="middle" font-size="11" opacity=".75">7</text><path d="M564 247v6" stroke="currentColor" stroke-opacity=".5"/><text x="564" y="267" text-anchor="middle" font-size="11" opacity=".75">8</text><path d="M628 247v6" stroke="currentColor" stroke-opacity=".5"/><text x="628" y="267" text-anchor="middle" font-size="11" opacity=".75">9</text></svg>
+    <p class="frame-note">The red gap has a median of 0.45 ms in this run, 11% of the time.</p>
+  </div>
+  <div data-step="On: the CPU plans and launches step 100 while the GPU is still computing step 99.">
+    <svg viewBox="0 0 680 275" role="img" aria-label="CPU and GPU lanes without and with overlap" style="width:100%;max-width:760px;height:auto" fill="currentColor"><text x="10" y="25" font-size="14" font-weight="600">Overlap off</text><text x="10" y="53" font-size="12">CPU</text><text x="10" y="87" font-size="12">GPU</text><g class="dim"><rect x="52.0" y="35" width="36.8" height="26" class="f-cpu"/><text x="70.4" y="52" text-anchor="middle" font-size="11">100</text></g><g class="dim"><rect x="327.1" y="35" width="37.1" height="26" class="f-cpu"/><text x="345.7" y="52" text-anchor="middle" font-size="11">101</text></g><g class="dim"><rect x="88.9" y="35" width="228.5" height="26" class="f-wait"/><text x="203.2" y="52" text-anchor="middle" font-size="11">wait for 100</text></g><g class="dim"><rect x="317.4" y="35" width="9.4" height="26" class="f-gpu"/></g><g class="dim"><rect x="606.8" y="35" width="40.4" height="26" class="f-cpu"/><text x="626.9" y="52" text-anchor="middle" font-size="11">102</text></g><g class="dim"><rect x="364.4" y="35" width="226.4" height="26" class="f-wait"/><text x="477.6" y="52" text-anchor="middle" font-size="11">wait for 101</text></g><g class="dim"><rect x="590.8" y="35" width="15.4" height="26" class="f-gpu"/></g><g class="dim"><rect x="647.3" y="35" width="19.1" height="26" class="f-wait"/></g><g class="dim"><rect x="52.0" y="69" width="17.5" height="26" class="f-idle"/></g><g class="dim"><rect x="69.5" y="69" width="247.9" height="26" class="f-gpu"/><text x="193.5" y="86" text-anchor="middle" font-size="11">step 100</text></g><g class="dim"><rect x="317.4" y="69" width="27.4" height="26" class="f-idle"/><text x="331.1" y="86" text-anchor="middle" font-size="11"></text></g><g class="dim"><rect x="344.8" y="69" width="246.0" height="26" class="f-gpu"/><text x="467.8" y="86" text-anchor="middle" font-size="11">step 101</text></g><g class="dim"><rect x="590.8" y="69" width="37.8" height="26" class="f-idle"/><text x="609.7" y="86" text-anchor="middle" font-size="11"></text></g><g class="dim"><rect x="628.6" y="69" width="37.8" height="26" class="f-gpu"/></g><text x="10" y="140" font-size="14" font-weight="600">Overlap on (default)</text><text x="10" y="168" font-size="12">CPU</text><text x="10" y="202" font-size="12">GPU</text><g class=""><rect x="52.0" y="150" width="47.8" height="26" class="f-cpu"/><text x="75.9" y="167" text-anchor="middle" font-size="11">100</text></g><g class="dim"><rect x="100.7" y="150" width="163.2" height="26" class="f-wait"/><text x="182.3" y="167" text-anchor="middle" font-size="11">wait for 99</text></g><g class="dim"><rect x="263.9" y="150" width="5.2" height="26" class="f-gpu"/></g><g class="dim"><rect x="269.6" y="150" width="53.8" height="26" class="f-cpu"/><text x="296.5" y="167" text-anchor="middle" font-size="11">101</text></g><g class="dim"><rect x="324.3" y="150" width="152.5" height="26" class="f-wait"/><text x="400.6" y="167" text-anchor="middle" font-size="11">wait for 100</text></g><g class="dim"><rect x="476.9" y="150" width="4.7" height="26" class="f-gpu"/></g><g class="dim"><rect x="482.0" y="150" width="47.7" height="26" class="f-cpu"/><text x="505.9" y="167" text-anchor="middle" font-size="11">102</text></g><g class="dim"><rect x="530.6" y="150" width="135.8" height="26" class="f-wait"/><text x="598.5" y="167" text-anchor="middle" font-size="11">wait for 101</text></g><g class=""><rect x="52.0" y="184" width="210.6" height="26" class="f-gpu"/><text x="157.3" y="201" text-anchor="middle" font-size="11">step 99</text></g><g class="dim"><rect x="263.9" y="184" width="212.5" height="26" class="f-gpu"/><text x="370.2" y="201" text-anchor="middle" font-size="11">step 100</text></g><g class="dim"><rect x="477.8" y="184" width="188.6" height="26" class="f-gpu"/><text x="572.1" y="201" text-anchor="middle" font-size="11">step 101</text></g><path d="M52 250H666" stroke="currentColor" stroke-opacity=".5"/><path d="M52 247v6" stroke="currentColor" stroke-opacity=".5"/><text x="52" y="267" text-anchor="middle" font-size="11" opacity=".75">0 ms</text><path d="M116 247v6" stroke="currentColor" stroke-opacity=".5"/><text x="116" y="267" text-anchor="middle" font-size="11" opacity=".75">1</text><path d="M180 247v6" stroke="currentColor" stroke-opacity=".5"/><text x="180" y="267" text-anchor="middle" font-size="11" opacity=".75">2</text><path d="M244 247v6" stroke="currentColor" stroke-opacity=".5"/><text x="244" y="267" text-anchor="middle" font-size="11" opacity=".75">3</text><path d="M308 247v6" stroke="currentColor" stroke-opacity=".5"/><text x="308" y="267" text-anchor="middle" font-size="11" opacity=".75">4</text><path d="M372 247v6" stroke="currentColor" stroke-opacity=".5"/><text x="372" y="267" text-anchor="middle" font-size="11" opacity=".75">5</text><path d="M436 247v6" stroke="currentColor" stroke-opacity=".5"/><text x="436" y="267" text-anchor="middle" font-size="11" opacity=".75">6</text><path d="M500 247v6" stroke="currentColor" stroke-opacity=".5"/><text x="500" y="267" text-anchor="middle" font-size="11" opacity=".75">7</text><path d="M564 247v6" stroke="currentColor" stroke-opacity=".5"/><text x="564" y="267" text-anchor="middle" font-size="11" opacity=".75">8</text><path d="M628 247v6" stroke="currentColor" stroke-opacity=".5"/><text x="628" y="267" text-anchor="middle" font-size="11" opacity=".75">9</text></svg>
+    <p class="frame-note">Step 100 now stands in the GPU's queue.</p>
+  </div>
+  <div data-step="On: the CPU waits for step 99, the older one. The GPU finishes it and goes straight on to step 100.">
+    <svg viewBox="0 0 680 275" role="img" aria-label="CPU and GPU lanes without and with overlap" style="width:100%;max-width:760px;height:auto" fill="currentColor"><text x="10" y="25" font-size="14" font-weight="600">Overlap off</text><text x="10" y="53" font-size="12">CPU</text><text x="10" y="87" font-size="12">GPU</text><g class="dim"><rect x="52.0" y="35" width="36.8" height="26" class="f-cpu"/><text x="70.4" y="52" text-anchor="middle" font-size="11">100</text></g><g class="dim"><rect x="327.1" y="35" width="37.1" height="26" class="f-cpu"/><text x="345.7" y="52" text-anchor="middle" font-size="11">101</text></g><g class="dim"><rect x="88.9" y="35" width="228.5" height="26" class="f-wait"/><text x="203.2" y="52" text-anchor="middle" font-size="11">wait for 100</text></g><g class="dim"><rect x="317.4" y="35" width="9.4" height="26" class="f-gpu"/></g><g class="dim"><rect x="606.8" y="35" width="40.4" height="26" class="f-cpu"/><text x="626.9" y="52" text-anchor="middle" font-size="11">102</text></g><g class="dim"><rect x="364.4" y="35" width="226.4" height="26" class="f-wait"/><text x="477.6" y="52" text-anchor="middle" font-size="11">wait for 101</text></g><g class="dim"><rect x="590.8" y="35" width="15.4" height="26" class="f-gpu"/></g><g class="dim"><rect x="647.3" y="35" width="19.1" height="26" class="f-wait"/></g><g class="dim"><rect x="52.0" y="69" width="17.5" height="26" class="f-idle"/></g><g class="dim"><rect x="69.5" y="69" width="247.9" height="26" class="f-gpu"/><text x="193.5" y="86" text-anchor="middle" font-size="11">step 100</text></g><g class="dim"><rect x="317.4" y="69" width="27.4" height="26" class="f-idle"/><text x="331.1" y="86" text-anchor="middle" font-size="11"></text></g><g class="dim"><rect x="344.8" y="69" width="246.0" height="26" class="f-gpu"/><text x="467.8" y="86" text-anchor="middle" font-size="11">step 101</text></g><g class="dim"><rect x="590.8" y="69" width="37.8" height="26" class="f-idle"/><text x="609.7" y="86" text-anchor="middle" font-size="11"></text></g><g class="dim"><rect x="628.6" y="69" width="37.8" height="26" class="f-gpu"/></g><text x="10" y="140" font-size="14" font-weight="600">Overlap on (default)</text><text x="10" y="168" font-size="12">CPU</text><text x="10" y="202" font-size="12">GPU</text><g class="dim"><rect x="52.0" y="150" width="47.8" height="26" class="f-cpu"/><text x="75.9" y="167" text-anchor="middle" font-size="11">100</text></g><g class=""><rect x="100.7" y="150" width="163.2" height="26" class="f-wait"/><text x="182.3" y="167" text-anchor="middle" font-size="11">wait for 99</text></g><g class="dim"><rect x="263.9" y="150" width="5.2" height="26" class="f-gpu"/></g><g class="dim"><rect x="269.6" y="150" width="53.8" height="26" class="f-cpu"/><text x="296.5" y="167" text-anchor="middle" font-size="11">101</text></g><g class="dim"><rect x="324.3" y="150" width="152.5" height="26" class="f-wait"/><text x="400.6" y="167" text-anchor="middle" font-size="11">wait for 100</text></g><g class="dim"><rect x="476.9" y="150" width="4.7" height="26" class="f-gpu"/></g><g class="dim"><rect x="482.0" y="150" width="47.7" height="26" class="f-cpu"/><text x="505.9" y="167" text-anchor="middle" font-size="11">102</text></g><g class="dim"><rect x="530.6" y="150" width="135.8" height="26" class="f-wait"/><text x="598.5" y="167" text-anchor="middle" font-size="11">wait for 101</text></g><g class=""><rect x="52.0" y="184" width="210.6" height="26" class="f-gpu"/><text x="157.3" y="201" text-anchor="middle" font-size="11">step 99</text></g><g class=""><rect x="263.9" y="184" width="212.5" height="26" class="f-gpu"/><text x="370.2" y="201" text-anchor="middle" font-size="11">step 100</text></g><g class="dim"><rect x="477.8" y="184" width="188.6" height="26" class="f-gpu"/><text x="572.1" y="201" text-anchor="middle" font-size="11">step 101</text></g><path d="M52 250H666" stroke="currentColor" stroke-opacity=".5"/><path d="M52 247v6" stroke="currentColor" stroke-opacity=".5"/><text x="52" y="267" text-anchor="middle" font-size="11" opacity=".75">0 ms</text><path d="M116 247v6" stroke="currentColor" stroke-opacity=".5"/><text x="116" y="267" text-anchor="middle" font-size="11" opacity=".75">1</text><path d="M180 247v6" stroke="currentColor" stroke-opacity=".5"/><text x="180" y="267" text-anchor="middle" font-size="11" opacity=".75">2</text><path d="M244 247v6" stroke="currentColor" stroke-opacity=".5"/><text x="244" y="267" text-anchor="middle" font-size="11" opacity=".75">3</text><path d="M308 247v6" stroke="currentColor" stroke-opacity=".5"/><text x="308" y="267" text-anchor="middle" font-size="11" opacity=".75">4</text><path d="M372 247v6" stroke="currentColor" stroke-opacity=".5"/><text x="372" y="267" text-anchor="middle" font-size="11" opacity=".75">5</text><path d="M436 247v6" stroke="currentColor" stroke-opacity=".5"/><text x="436" y="267" text-anchor="middle" font-size="11" opacity=".75">6</text><path d="M500 247v6" stroke="currentColor" stroke-opacity=".5"/><text x="500" y="267" text-anchor="middle" font-size="11" opacity=".75">7</text><path d="M564 247v6" stroke="currentColor" stroke-opacity=".5"/><text x="564" y="267" text-anchor="middle" font-size="11" opacity=".75">8</text><path d="M628 247v6" stroke="currentColor" stroke-opacity=".5"/><text x="628" y="267" text-anchor="middle" font-size="11" opacity=".75">9</text></svg>
+    <p class="frame-note">Between two steps the GPU pauses for 0.02 ms.</p>
+  </div>
+  <div data-step="On: the CPU handles the result of 99 and plans 101. The GPU does not notice: it is busy with step 100.">
+    <svg viewBox="0 0 680 275" role="img" aria-label="CPU and GPU lanes without and with overlap" style="width:100%;max-width:760px;height:auto" fill="currentColor"><text x="10" y="25" font-size="14" font-weight="600">Overlap off</text><text x="10" y="53" font-size="12">CPU</text><text x="10" y="87" font-size="12">GPU</text><g class="dim"><rect x="52.0" y="35" width="36.8" height="26" class="f-cpu"/><text x="70.4" y="52" text-anchor="middle" font-size="11">100</text></g><g class="dim"><rect x="327.1" y="35" width="37.1" height="26" class="f-cpu"/><text x="345.7" y="52" text-anchor="middle" font-size="11">101</text></g><g class="dim"><rect x="88.9" y="35" width="228.5" height="26" class="f-wait"/><text x="203.2" y="52" text-anchor="middle" font-size="11">wait for 100</text></g><g class="dim"><rect x="317.4" y="35" width="9.4" height="26" class="f-gpu"/></g><g class="dim"><rect x="606.8" y="35" width="40.4" height="26" class="f-cpu"/><text x="626.9" y="52" text-anchor="middle" font-size="11">102</text></g><g class="dim"><rect x="364.4" y="35" width="226.4" height="26" class="f-wait"/><text x="477.6" y="52" text-anchor="middle" font-size="11">wait for 101</text></g><g class="dim"><rect x="590.8" y="35" width="15.4" height="26" class="f-gpu"/></g><g class="dim"><rect x="647.3" y="35" width="19.1" height="26" class="f-wait"/></g><g class="dim"><rect x="52.0" y="69" width="17.5" height="26" class="f-idle"/></g><g class="dim"><rect x="69.5" y="69" width="247.9" height="26" class="f-gpu"/><text x="193.5" y="86" text-anchor="middle" font-size="11">step 100</text></g><g class="dim"><rect x="317.4" y="69" width="27.4" height="26" class="f-idle"/><text x="331.1" y="86" text-anchor="middle" font-size="11"></text></g><g class="dim"><rect x="344.8" y="69" width="246.0" height="26" class="f-gpu"/><text x="467.8" y="86" text-anchor="middle" font-size="11">step 101</text></g><g class="dim"><rect x="590.8" y="69" width="37.8" height="26" class="f-idle"/><text x="609.7" y="86" text-anchor="middle" font-size="11"></text></g><g class="dim"><rect x="628.6" y="69" width="37.8" height="26" class="f-gpu"/></g><text x="10" y="140" font-size="14" font-weight="600">Overlap on (default)</text><text x="10" y="168" font-size="12">CPU</text><text x="10" y="202" font-size="12">GPU</text><g class="dim"><rect x="52.0" y="150" width="47.8" height="26" class="f-cpu"/><text x="75.9" y="167" text-anchor="middle" font-size="11">100</text></g><g class="dim"><rect x="100.7" y="150" width="163.2" height="26" class="f-wait"/><text x="182.3" y="167" text-anchor="middle" font-size="11">wait for 99</text></g><g class=""><rect x="263.9" y="150" width="5.2" height="26" class="f-gpu"/></g><g class=""><rect x="269.6" y="150" width="53.8" height="26" class="f-cpu"/><text x="296.5" y="167" text-anchor="middle" font-size="11">101</text></g><g class="dim"><rect x="324.3" y="150" width="152.5" height="26" class="f-wait"/><text x="400.6" y="167" text-anchor="middle" font-size="11">wait for 100</text></g><g class="dim"><rect x="476.9" y="150" width="4.7" height="26" class="f-gpu"/></g><g class="dim"><rect x="482.0" y="150" width="47.7" height="26" class="f-cpu"/><text x="505.9" y="167" text-anchor="middle" font-size="11">102</text></g><g class="dim"><rect x="530.6" y="150" width="135.8" height="26" class="f-wait"/><text x="598.5" y="167" text-anchor="middle" font-size="11">wait for 101</text></g><g class="dim"><rect x="52.0" y="184" width="210.6" height="26" class="f-gpu"/><text x="157.3" y="201" text-anchor="middle" font-size="11">step 99</text></g><g class=""><rect x="263.9" y="184" width="212.5" height="26" class="f-gpu"/><text x="370.2" y="201" text-anchor="middle" font-size="11">step 100</text></g><g class="dim"><rect x="477.8" y="184" width="188.6" height="26" class="f-gpu"/><text x="572.1" y="201" text-anchor="middle" font-size="11">step 101</text></g><path d="M52 250H666" stroke="currentColor" stroke-opacity=".5"/><path d="M52 247v6" stroke="currentColor" stroke-opacity=".5"/><text x="52" y="267" text-anchor="middle" font-size="11" opacity=".75">0 ms</text><path d="M116 247v6" stroke="currentColor" stroke-opacity=".5"/><text x="116" y="267" text-anchor="middle" font-size="11" opacity=".75">1</text><path d="M180 247v6" stroke="currentColor" stroke-opacity=".5"/><text x="180" y="267" text-anchor="middle" font-size="11" opacity=".75">2</text><path d="M244 247v6" stroke="currentColor" stroke-opacity=".5"/><text x="244" y="267" text-anchor="middle" font-size="11" opacity=".75">3</text><path d="M308 247v6" stroke="currentColor" stroke-opacity=".5"/><text x="308" y="267" text-anchor="middle" font-size="11" opacity=".75">4</text><path d="M372 247v6" stroke="currentColor" stroke-opacity=".5"/><text x="372" y="267" text-anchor="middle" font-size="11" opacity=".75">5</text><path d="M436 247v6" stroke="currentColor" stroke-opacity=".5"/><text x="436" y="267" text-anchor="middle" font-size="11" opacity=".75">6</text><path d="M500 247v6" stroke="currentColor" stroke-opacity=".5"/><text x="500" y="267" text-anchor="middle" font-size="11" opacity=".75">7</text><path d="M564 247v6" stroke="currentColor" stroke-opacity=".5"/><text x="564" y="267" text-anchor="middle" font-size="11" opacity=".75">8</text><path d="M628 247v6" stroke="currentColor" stroke-opacity=".5"/><text x="628" y="267" text-anchor="middle" font-size="11" opacity=".75">9</text></svg>
+    <p class="frame-note">The CPU does the same work as before, but behind the GPU's back.</p>
+  </div>
+</doc-anim>
+<table class="num">
+  <tr><th>Median of the decode steps</th><th>Overlap on</th><th>Overlap off</th></tr>
+  <tr><td>Time per step, run pair 1</td><td>3.39 ms</td><td>4.35 ms</td></tr>
+  <tr><td>Time per step, run pair 2</td><td>4.01 ms</td><td>5.57 ms</td></tr>
+  <tr><td>Time per step, run pair 3</td><td>3.62 ms</td><td>4.79 ms</td></tr>
+  <tr><td>GPU idle between steps, pairs 1 to 3</td><td>0.6, 0.5, 0.6%</td><td>10.8, 19.1, 12.5%</td></tr>
+  <tr><td>CPU: read messages + plan (pair 1)</td><td>0.18 ms</td><td>0.16 ms</td></tr>
+  <tr><td>CPU: launch (pair 1)</td><td>0.59 ms</td><td>0.43 ms</td></tr>
+  <tr><td>CPU: handle the result (pair 1)</td><td>0.07 ms</td><td>0.15 ms</td></tr>
+</table>
+<p>A step was 22 to 28% shorter with overlap. That is more than the idle gap alone. The rest is inside the GPU's own time, which was 3.36 ms with overlap and 3.88 ms without. Our reading: without overlap, the first small kernels of a step also have to wait for the CPU to launch them. We did not trace single kernels to prove it.</p>
+<p><b>Do not carry these numbers over.</b> The CPU's share is large here because the model is tiny. A step of a big model takes tens of milliseconds, and the same CPU work is then a small part of it. SGLang's own <a href="https://lmsys.org/blog/2024-12-04-sglang-v0-4/">announcement</a> from December 2024 says the same: 1.1 times the throughput of the version before, "most significant on small models and large tensor parallelism sizes".</p>
+
+<h2 id="loop">The loop, line by line</h2>
+<p class="lead">This is the whole trick: the result that is handled at the end of a turn is not the one of the batch launched in this turn, but the one before.</p>
+<p>We follow turn 7 of the shared example. Step 6 (A, B and C) is on the GPU. The CPU has seen the results of steps 1 to 5.</p>
+<doc-anim bubble id="walk" caption="event_loop_overlap() in turn 7.">
+<doc-code src="python/sglang/srt/managers/scheduler.py" lines="2639-2684"></doc-code>
+<div data-line="2640" data-step="Read new messages. There are none in this turn; D arrives one turn later."><div class="walk-vars"><span class="tok">last_batch = step 6</span><span class="tok">inflight_steps = [6]</span></div></div>
+<div data-line="2645-2649" data-step="Is this one of the cases that need the result of step 6 first? No. So its result stays in the queue for now."><div class="walk-vars"><span class="tok">process_last_batch_early = False</span></div></div>
+<div data-line="2659-2661" data-step="Plan step 7. The scheduler knows 2 tokens of C and that a third is on its way. C may have 3, so C is left out."><div class="walk-vars"><span class="tok">batch = A, B</span><span class="tok">slots 31, 32</span></div></div>
+<div data-line="2668" data-step="Launch step 7. The call returns when everything is queued on the GPU, not when it is computed."><div class="walk-vars"><span class="tok">batch_result.next_token_ids: exists, content not known yet</span></div></div>
+<div data-line="2670" data-step="Make sure that later changes to the slot table wait until step 7 has read it."><div class="walk-vars"><span class="tok">schedule stream waits for an event</span></div></div>
+<div data-line="2671" data-step="Put step 7 into the queue. A copy of the batch is stored, because the scheduler will change the original while planning step 8."><div class="walk-vars"><span class="tok">inflight_steps = [6, 7]</span></div></div>
+<div data-line="2676-2678" data-step="Now handle the oldest entry, step 6. This waits until its token ids have arrived in CPU memory."><div class="walk-vars"><span class="tok">A +576</span><span class="tok">B +264</span><span class="tok">C +825, finished</span><span class="tok">inflight_steps = [7]</span></div></div>
+<div data-line="2684" data-step="Step 7 becomes the last batch. The next turn begins."><div class="walk-vars"><span class="tok">last_batch = step 7</span></div></div>
+</doc-anim>
+<p>So there are never more than two steps in the queue, and only for a moment. Without overlap, <code>event_loop_normal()</code> (<code>srt/managers/scheduler.py:2586</code>) does the obvious thing: plan, launch, handle the result of the same batch. In our example both loops ran the same 12 steps and gave the same tokens; only the moment of handling differs.</p>
+<table class="grid">
+  <tr><th>Turn</th><th>1</th><th>2</th><th>3</th><th>4</th><th>5</th><th>6</th><th>7</th><th>8</th><th>9</th><th>10</th><th>11</th><th>12</th><th>13</th></tr>
+  <tr><td>launches step</td><td class="g-d">1</td><td class="g-d">2</td><td class="g-d">3</td><td class="g-d">4</td><td class="g-d">5</td><td class="g-d">6</td><td class="g-d">7</td><td class="g-d">8</td><td class="g-d">9</td><td class="g-d">10</td><td class="g-d">11</td><td class="g-d">12</td><td></td></tr>
+  <tr><td>then handles, overlap on</td><td></td><td class="g-p">1</td><td class="g-p">2</td><td class="g-p">3</td><td class="g-p">4</td><td class="g-p">5</td><td class="g-p">6</td><td class="g-p">7</td><td class="g-p">8</td><td class="g-p">9</td><td class="g-p">10</td><td class="g-p">11</td><td class="g-p">12</td></tr>
+  <tr><td>then handles, overlap off</td><td class="g-p">1</td><td class="g-p">2</td><td class="g-p">3</td><td class="g-p">4</td><td class="g-p">5</td><td class="g-p">6</td><td class="g-p">7</td><td class="g-p">8</td><td class="g-p">9</td><td class="g-p">10</td><td class="g-p">11</td><td class="g-p">12</td><td></td></tr>
+</table>
+<div class="why"><ul>
+  <li><b>The idea</b> is older than SGLang's version. The announcement credits <a href="https://arxiv.org/abs/2408.12757">NanoFlow</a> and describes the goal: the scheduler "runs one batch ahead and prepares all the metadata required for the next batch".</li>
+  <li><b>History:</b> added as an option in October 2024 (<a href="https://github.com/sgl-project/sglang/pull/1677">#1677</a>), on by default since November 2024 (<a href="https://github.com/sgl-project/sglang/pull/2067">#2067</a>).</li>
+</ul></div>
+
+<h2 id="future-map">The token that is not there yet: <code>FutureMap</code></h2>
+<p class="lead">Step 6 needs the tokens that step 5 samples. The CPU does not have them, but the GPU does. So the GPU keeps them in a buffer with one place per row, and the CPU only says which rows to read.</p>
+<p>The buffer is called <code>output_tokens_buf</code>. It has one 64-bit number for each row of the <a href="03-model-execution.html#slots">slot table</a>, here five: rows 0 to 4. Row 0 is for padding, and not shown below.</p>
+<doc-anim id="fm-steps" caption="The buffer in steps 4 to 9, as recorded. Rows: 4 is A, 3 is B, 2 is first C, then D. Row 1 is never used.">
+  <div data-step="Step 4, a prefill, computes the last prompt token of C and samples 5779. The id goes into row 2.">
+    <div class="tok-row"><span class="tok-label">row</span><span class="tok ">1</span><span class="tok ">2 C</span><span class="tok ">3 B</span><span class="tok ">4 A</span></div>
+    <div class="tok-row"><span class="tok-label">buffer before</span><span class="tok ">0</span><span class="tok ">11627</span><span class="tok ">358</span><span class="tok ">12095</span></div>
+    <div class="tok-row"><span class="tok-label">input_ids of step 4</span><span class="tok acc">11627</span></div>
+    <div class="tok-row"><span class="tok-label">sampled</span><span class="tok new">5779</span></div>
+    <div class="tok-row"><span class="tok-label">buffer after</span><span class="tok ">0</span><span class="tok new">5779</span><span class="tok ">358</span><span class="tok ">12095</span></div>
+    <p class="frame-note">Input from the CPU. A's and B's ids have been there since step 2. The two steps in between were prefills of C, so nobody read them.</p>
+  </div>
+  <div data-step="Step 5 decodes A, B and C. The input ids are read from rows 4, 3 and 2. The sampled ids overwrite them.">
+    <div class="tok-row"><span class="tok-label">row</span><span class="tok ">1</span><span class="tok ">2 C</span><span class="tok ">3 B</span><span class="tok ">4 A</span></div>
+    <div class="tok-row"><span class="tok-label">buffer before</span><span class="tok ">0</span><span class="tok hit">5779</span><span class="tok hit">358</span><span class="tok hit">12095</span></div>
+    <div class="tok-row"><span class="tok-label">input_ids of step 5</span><span class="tok hit">12095</span><span class="tok hit">358</span><span class="tok hit">5779</span></div>
+    <div class="tok-row"><span class="tok-label">sampled</span><span class="tok new">13</span><span class="tok new">2776</span><span class="tok new">5779</span></div>
+    <div class="tok-row"><span class="tok-label">buffer after</span><span class="tok ">0</span><span class="tok new">5779</span><span class="tok new">2776</span><span class="tok new">13</span></div>
+    <p class="frame-note">Input from the buffer. When the CPU launched this step, it had not seen 5779 yet. It did not need to.</p>
+  </div>
+  <div data-step="Step 6 reads what step 5 has written.">
+    <div class="tok-row"><span class="tok-label">row</span><span class="tok ">1</span><span class="tok ">2 C</span><span class="tok ">3 B</span><span class="tok ">4 A</span></div>
+    <div class="tok-row"><span class="tok-label">buffer before</span><span class="tok ">0</span><span class="tok hit">5779</span><span class="tok hit">2776</span><span class="tok hit">13</span></div>
+    <div class="tok-row"><span class="tok-label">input_ids of step 6</span><span class="tok hit">13</span><span class="tok hit">2776</span><span class="tok hit">5779</span></div>
+    <div class="tok-row"><span class="tok-label">sampled</span><span class="tok new">576</span><span class="tok new">264</span><span class="tok new">825</span></div>
+    <div class="tok-row"><span class="tok-label">buffer after</span><span class="tok ">0</span><span class="tok new">825</span><span class="tok new">264</span><span class="tok new">576</span></div>
+    <p class="frame-note">Input from the buffer. 825 is C's third and last token.</p>
+  </div>
+  <div data-step="Step 7 has only A and B. Row 2 is not read any more.">
+    <div class="tok-row"><span class="tok-label">row</span><span class="tok ">1</span><span class="tok ">2 C</span><span class="tok ">3 B</span><span class="tok ">4 A</span></div>
+    <div class="tok-row"><span class="tok-label">buffer before</span><span class="tok ">0</span><span class="tok ">825</span><span class="tok hit">264</span><span class="tok hit">576</span></div>
+    <div class="tok-row"><span class="tok-label">input_ids of step 7</span><span class="tok hit">576</span><span class="tok hit">264</span></div>
+    <div class="tok-row"><span class="tok-label">sampled</span><span class="tok new">6722</span><span class="tok new">501</span></div>
+    <div class="tok-row"><span class="tok-label">buffer after</span><span class="tok ">0</span><span class="tok ">825</span><span class="tok new">501</span><span class="tok new">6722</span></div>
+    <p class="frame-note">Input from the buffer. The CPU left C out because it could count: this was the last token allowed. The old 825 stays in the buffer and does no harm.</p>
+  </div>
+  <div data-step="Step 8 is the prefill of D, which got C's old row 2. It takes its input from the CPU and only writes.">
+    <div class="tok-row"><span class="tok-label">row</span><span class="tok ">1</span><span class="tok ">2 D</span><span class="tok ">3 B</span><span class="tok ">4 A</span></div>
+    <div class="tok-row"><span class="tok-label">buffer before</span><span class="tok ">0</span><span class="tok ">825</span><span class="tok ">501</span><span class="tok ">6722</span></div>
+    <div class="tok-row"><span class="tok-label">input_ids of step 8</span><span class="tok acc">7772</span><span class="tok acc">11580</span></div>
+    <div class="tok-row"><span class="tok-label">sampled</span><span class="tok new">304</span></div>
+    <div class="tok-row"><span class="tok-label">buffer after</span><span class="tok ">0</span><span class="tok new">304</span><span class="tok ">501</span><span class="tok ">6722</span></div>
+    <p class="frame-note">Input from the CPU. Rows A and B are untouched, because they wait during a prefill.</p>
+  </div>
+  <div data-step="Step 9 decodes A, B and D.">
+    <div class="tok-row"><span class="tok-label">row</span><span class="tok ">1</span><span class="tok ">2 D</span><span class="tok ">3 B</span><span class="tok ">4 A</span></div>
+    <div class="tok-row"><span class="tok-label">buffer before</span><span class="tok ">0</span><span class="tok hit">304</span><span class="tok hit">501</span><span class="tok hit">6722</span></div>
+    <div class="tok-row"><span class="tok-label">input_ids of step 9</span><span class="tok hit">6722</span><span class="tok hit">501</span><span class="tok hit">304</span></div>
+    <div class="tok-row"><span class="tok-label">sampled</span><span class="tok new">315</span><span class="tok new">1196</span><span class="tok new">279</span></div>
+    <div class="tok-row"><span class="tok-label">buffer after</span><span class="tok ">0</span><span class="tok new">279</span><span class="tok new">1196</span><span class="tok new">315</span></div>
+    <p class="frame-note">Input from the buffer. A's and B's ids were written in step 7, D's in step 8. The map does not care which step an id comes from.</p>
+  </div>
+</doc-anim>
+<h3 id="fm-code">In code: one line to read, one line to write</h3>
+<doc-code src="python/sglang/srt/managers/overlap_utils.py" lines="172-181" hl="173,177" caption="resolve_forward_inputs(): where do the input ids come from?">
+  <doc-pin line="173" tone="info" title="Step 8, a prefill">The ids of D's prompt, 7772 and 11580, copied from the CPU.</doc-pin>
+  <doc-pin line="177" tone="info" title="Step 6, a decode">output_tokens_buf[[4, 3, 2]] gives [13, 2776, 5779]. The CPU queues this read without knowing the values.</doc-pin>
+</doc-code>
+<doc-code src="python/sglang/srt/managers/overlap_utils.py" lines="871-876" hl="874" caption="_stash(), at the end of every step: write the sampled ids.">
+  <doc-pin line="874" tone="info" title="Step 6">output_tokens_buf[[4, 3, 2]] = [576, 264, 825].</doc-pin>
+</doc-code>
+<p>Why is the value there in time? Both lines queue work on the same GPU stream, and a stream runs its work in order. The write of step 5 comes before the read of step 6, so no waiting is needed.</p>
+<h3 id="counting">What the CPU does know</h3>
+<p>The scheduler does not know <em>which</em> token comes, but it knows <em>that</em> one comes. That is enough for planning. The new length is the old one plus 1, the new token needs one slot, and both are filled in before the token exists (<code>srt/managers/schedule_batch.py:1366</code> and line 1373). vLLM counts such tokens as <a href="../vllm-inference/01c-continuous-batching-async.html#placeholders">placeholders</a>.</p>
+<p>The names in the code come from here: a <i>future</i> is a value that is promised but not yet computed. At first the engine put negative numbers into the input ids, as marks for "to be filled in". It still did so when <a href="https://github.com/sgl-project/sglang/pull/10715">#10715</a> introduced the <code>FutureMap</code> class in September 2025. Today there are no marks: <code>input_ids</code> stays empty until the launch (<code>srt/managers/scheduler.py:6743</code>).</p>
+<details class="quiz"><summary>With overlap switched off, is the FutureMap still used?</summary><p>Yes. The non-overlap path calls the same <code>resolve_forward_inputs()</code>. Our run without overlap shows the same reads. A comment in the code calls it "always-on". The CPU has the ids by then, but there is no reason to send them back.</p></details>
+
+<h2 id="launch">Inside the launch: three streams</h2>
+<p class="lead">A CUDA stream is a queue of GPU work. Work in one stream runs in order; different streams may run at the same time. SGLang uses three, so that small jobs need not wait behind a whole forward pass.</p>
+<table>
+  <tr><th>Stream</th><th>What runs on it</th><th>In step 7</th></tr>
+  <tr><td><b>schedule</b></td><td>The scheduler's own GPU work: <span class="tip">slots<template><h5>Slot</h5><p>The place in the KV pool for one token's key and value, in every layer.</p><p class="tip-more"><a href="00-sglang-inference.html#step-2-tensors">More ›</a></p></template></span>, lengths, <span class="tip">slot table<template><h5>Slot table</h5><p>One row per request, one slot number per position. The code calls it <code>req_to_token</code>.</p><p class="tip-more"><a href="03-model-execution.html#slots">More ›</a></p></template></span></td><td>write slots 31 and 32 into rows 4 and 3</td></tr>
+  <tr><td><b>forward</b></td><td>Input ids, the model, sampling, writing the FutureMap</td><td>read [576, 264], compute, write [6722, 501]</td></tr>
+  <tr><td><b>copy</b></td><td>Token ids to CPU memory</td><td>copy [6722, 501]</td></tr>
+</table>
+<doc-anim id="streams" caption="Turn 7 on four lanes. A dashed arrow is a wait: the later work must not start before the earlier one is done.">
+<doc-seq>
+<script type="text/plain">
+participants: c "CPU" s "schedule stream" f "forward stream" p "copy stream"
+c -> s : slots 31, 32
+s --> f : wait
+c -> f : read ids, model, sample
+f -> f : write FutureMap
+f --> p : wait
+c -> p : copy ids to CPU
+f --> s : table was read
+p --> c : ids of step 6
+</script>
+</doc-seq>
+<script type="text/plain">
+step Planning step 7 queues small writes: the new slots go into the slot table.
+  msg 1
+step The forward pass must see these writes. So the forward stream waits for the schedule stream.
+  msg 2
+step The CPU queues the whole step: read the input ids, replay the decode graph, sample.
+  msg 3
+step The sampled ids go into the FutureMap, for step 8.
+  msg 4
+step The copy may start when the forward pass is done. Only the copy stream waits here; the forward stream goes on.
+  msg 5
+step The ids are copied to pinned CPU memory. An event, copy_done, marks the end.
+  msg 6
+step Planning step 8 will write to the slot table again. It must wait until step 7 has read it.
+  msg 7
+step The CPU handles step 6: it waits for the event of step 6, not of step 7.
+  msg 8
+</script>
+</doc-anim>
+<table>
+  <tr><th>In <code>run_batch()</code></th><th>Line</th></tr>
+  <tr><td>forward waits for schedule</td><td><code>srt/managers/scheduler.py:6666</code></td></tr>
+  <tr><td>input ids from the FutureMap</td><td><code>srt/managers/scheduler.py:6683</code></td></tr>
+  <tr><td>model and sampling</td><td><code>srt/managers/scheduler.py:6703</code></td></tr>
+  <tr><td>sampled ids into the FutureMap</td><td><code>srt/managers/scheduler.py:6731</code></td></tr>
+  <tr><td>copy to the CPU</td><td><code>srt/managers/scheduler.py:6740</code></td></tr>
+</table>
+<h3 id="hazards">Three things that can go wrong</h3>
+<ul>
+  <li><b>The table changes while it is being read.</b> Step 7 on the GPU still needs the slot table when the CPU already plans step 8 and writes to it. <code>_apply_war_barrier()</code> (<code>srt/managers/scheduler.py:2560</code>) makes those writes wait. WAR means "write after read". Without it, a benchmark on DeepSeek-V4 gave unstable accuracy (<a href="https://github.com/sgl-project/sglang/pull/26380">#26380</a>). At first the writes waited for the whole forward pass. Since <a href="https://github.com/sgl-project/sglang/pull/28363">#28363</a> they wait only until the pass has finished reading the table, if the <span class="tip">attention backend<template><h5>Attention backend</h5><p>The code between the batch and one attention library: it builds the index the kernel wants and calls it.</p><p class="tip-more"><a href="04-attention-backends.html#default">More ›</a></p></template></span> can tell when that is.</li>
+  <li><b>Memory is reused too early.</b> When Python drops a tensor, PyTorch may give its memory to someone else, although a queued step still needs it. So the scheduler keeps the last two batches alive in <code>batch_record_buf</code> (<code>srt/managers/scheduler.py:6510</code>).</li>
+  <li><b>The scheduler's small jobs come too late.</b> The schedule stream has high priority, since <a href="https://github.com/sgl-project/sglang/pull/16438">#16438</a>: small kernels were sometimes delayed, and the next batch was not ready in time.</li>
+</ul>
+
+<h2 id="stopping">One step late: what that means for stopping</h2>
+<p class="lead">When the CPU plans step N + 1, it has not seen the token of step N. If that token ends the request, does the request run once too often? It depends on how it ends.</p>
+<table class="grid">
+  <tr><th>Request A, step</th><th>2</th><th>5</th><th>6</th><th>7</th><th>9</th><th>10</th></tr>
+  <tr><td>ends by length (5 tokens)</td><td class="g-p">" Paris"</td><td class="g-d">"."</td><td class="g-d">" The"</td><td class="g-d">" capital"</td><td class="g-d">" of" (5th)</td><td class="g-w">left out</td></tr>
+  <tr><td>ends by stop token " The"</td><td class="g-p">" Paris"</td><td class="g-d">"."</td><td class="g-d">" The" (stop)</td><td class="g-x">thrown away</td><td></td><td></td></tr>
+</table>
+<p class="key"><span class="g-p">prefill</span><span class="g-d">decode</span><span class="g-x">computed for nothing</span></p>
+<h3 id="by-length">By length: no waste</h3>
+<p>The CPU can count. Before planning step 10 it knows 4 tokens of A and that a fifth is on its way, and A may have 5. So A is left out, although it does not count as finished yet.</p>
+<doc-code src="python/sglang/srt/managers/scheduler.py" lines="6366-6376" hl="6373,6375" caption="_reqs_finishing_inflight(): who gets the last token from the step that is running?">
+  <doc-pin line="6373" tone="info" title="A: 1 step in flight">Step 9.</doc-pin>
+  <doc-pin line="6375" tone="info" title="4 + 1 ≥ 5: true">The test is in srt/managers/req.py, line 1135.</doc-pin>
+</doc-code>
+<p>This is new: <a href="https://github.com/sgl-project/sglang/pull/42720">#42720</a>, October 2026. Before it, every request that ended by length ran one step too many. The PR's example: 8 requests with 4 new tokens each took 4 decode steps instead of 3. The rule holds for this loop; a <a href="06a-pd-disaggregation.html#run">decode server</a> has its own loop and still runs the extra step.</p>
+<h3 id="by-token">By stop token: one wasted row</h3>
+<p>Nobody can know in advance that step 6 will sample the stop token. We gave A the stop token 576, " The", and this is what the run shows:</p>
+<ol>
+  <li>Step 7 is planned with A and B. A gets slot 31.</li>
+  <li>The result of step 6 arrives: 576. A is finished, its answer goes out, its slots are released, slot 31 too.</li>
+  <li>The GPU computes a token for A in step 7 anyway.</li>
+  <li>The result of step 7 arrives. A is no longer in the batch, so its token is skipped (<code>srt/managers/scheduler_components/batch_result_processor.py:1512</code>).</li>
+</ol>
+<p>The client never sees the extra token, and does not wait for it either. The cost is one row in one decode step, and one slot for the length of a step. Slot 31 may be given away at once: a new owner writes to it in a later step, and the forward stream runs the steps in order.</p>
+<details class="quiz"><summary>Only one request is running, and it ends with a stop token. What is wasted?</summary><p>A whole step. Step N + 1 holds only this request, and all of it is thrown away. The answer is sent before that step is finished, so the user does not notice.</p></details>
+
+<h2 id="off">When it has to wait after all</h2>
+<p class="lead">Some features need the real token on the CPU before the next one may be chosen. SGLang has two ways to deal with them: delay only the sampling, or handle the result before planning.</p>
+<table>
+  <tr><th>Case</th><th>What happens</th><th>Still overlapped?</th></tr>
+  <tr><td>Grammar, for example a JSON schema</td><td>The model runs ahead; only sampling waits for the last token (<a href="#grammar">below</a>)</td><td>yes</td></tr>
+  <tr><td>Custom logits processors that read the output so far</td><td>The same way, since <a href="https://github.com/sgl-project/sglang/pull/52497">#52497</a>. Processors that cannot take the newest tokens as an extra input still need the early way.</td><td>mostly</td></tr>
+  <tr><td><a href="07-speculative-decoding.html#overlap">Speculative decoding</a></td><td>The FutureMap carries drafts as well as tokens. The number of accepted tokens is not known in advance, so the lengths take the same way.</td><td>yes</td></tr>
+  <tr><td>n-gram speculation together with a <span class="tip">grammar<template><h5>Grammar</h5><p>The rules that say which tokens may come next, for example made from a JSON schema.</p><p class="tip-more"><a href="08-sampling-and-constrained-decoding.html#mask">More ›</a></p></template></span></td><td>The result is handled before planning. This method drafts on the CPU.</td><td>not for this step</td></tr>
+  <tr><td><code>SGLANG_DISABLE_OVERLAP_AFTER_PREFILL=1</code>, off by default</td><td>After a prefill, the result is handled before planning, to send the first token earlier</td><td>not after a prefill</td></tr>
+  <tr><td>Several pipeline stages (<code>--pp-size</code> above 1)</td><td>This loop is switched off; another one, <code>event_loop_pp()</code>, takes over (<code>srt/arg_groups/overrides.py:2394</code>, <code>srt/managers/scheduler.py:8515</code>)</td><td>different loop</td></tr>
+  <tr><td><code>--disable-overlap-schedule</code></td><td><code>event_loop_normal()</code></td><td>no</td></tr>
+</table>
+<p>"Handle before planning" is decided once per turn, in <code>should_process_last_batch_early()</code> (<code>srt/managers/scheduler.py:2688</code>). The variable for prefills exists because of <a href="https://github.com/sgl-project/sglang/pull/11856">#11856</a>. With two long prefills in a row, the first token of the first one was ready but had to wait until the second was launched. The author measured a 21% lower P99 time to first token with Qwen3-Next-80B on 8 H20 GPUs, in November 2025. Today you have to switch it on.</p>
+<h3 id="grammar">Grammar: delay the draw, not the model</h3>
+<p>A grammar says which tokens are allowed next, and that depends on the last token. But the model itself does not need to know: the logits are the same with or without a grammar. So step N + 1 is computed ahead, and just before sampling the CPU stops at a <b>sampling barrier</b>:</p>
+<doc-code src="python/sglang/srt/managers/tp_worker.py" lines="851-864" hl="853,854,860" caption="forward_batch_generation(), after the model has been launched. B has a JSON schema in this run.">
+  <doc-pin line="853" tone="info" title="True in steps 5 to 7 and 9 to 12">A decode with a grammar row. False in step 8, which holds only D's prompt.</doc-pin>
+  <doc-pin line="854" tone="info" title="Wait here">Until the ids of the step before have arrived. Then B's grammar moves on by one token.</doc-pin>
+  <doc-pin line="860" tone="info" title="Now sample">With a fresh mask of allowed tokens.</doc-pin>
+</doc-code>
+<p>B's answer in our run began with <code>{"a":10000</code>, and A, C and D got the same tokens as without a grammar. While the CPU waits at the barrier, the GPU is computing: first the end of step N, then the model part of N + 1. A gap appears only if the CPU needs longer for the mask than the GPU for the model. We did not measure it. <a href="08-sampling-and-constrained-decoding.html#mask">Page 08</a> shows how a mask is made.</p>
+
+<h2 id="sglang-vs-vllm">SGLang vs vLLM</h2>
+<p class="lead">Both engines plan one step ahead by default, keep the sampled ids on the GPU, and throw away one token after a stop token. The designs are close; the differences lie in who does the work and how far ahead it may run.</p>
+<h3 id="vs-example">The same example, side by side</h3>
+<table>
+  <tr><th></th><th>SGLang</th><th>vLLM</th></tr>
+  <tr><td>One turn</td><td>launch 7, then handle 6</td><td>send N + 1, then <a href="../vllm-inference/09-cpu-gpu-overlap.html#queue-anim">collect N</a></td></tr>
+  <tr><td>A's next input</td><td><code>output_tokens_buf[4]</code> → 576</td><td><code>last_sampled_tokens</code>, at A's place in the request state (<code>vllm/v1/worker/gpu/input_batch.py:498</code>)</td></tr>
+  <tr><td>A's unknown token, on the CPU</td><td>length + 1, one step in flight</td><td>one <a href="../vllm-inference/01c-continuous-batching-async.html#placeholders">output placeholder</a></td></tr>
+  <tr><td>C ends by length</td><td>left out of step 7</td><td><a href="../vllm-inference/01c-continuous-batching-async.html#skip">gets no step</a> either (<code>vllm/v1/core/sched/scheduler.py:3851</code>)</td></tr>
+  <tr><td>A ends by stop token</td><td>one row wasted, result skipped</td><td>the same (<code>vllm/v1/core/sched/scheduler.py:2836</code>)</td></tr>
+</table>
+<h3 id="vs-same">What is the same</h3>
+<ul>
+  <li>On by default, with one step running and one waiting.</li>
+  <li>The sampled ids go from step to step on the GPU. The CPU gets a copy later, on a separate copy stream.</li>
+  <li>With a grammar, only the sampling is delayed. vLLM calls it a <a href="../vllm-inference/09-cpu-gpu-overlap.html#deferred">deferred step</a>.</li>
+</ul>
+<h3 id="vs-differs">What differs, and why</h3>
+<table>
+  <tr><th></th><th>SGLang</th><th>vLLM</th><th>What it means</th></tr>
+  <tr><td>How far ahead</td><td>One step, fixed: "at most two unconsumed results" (<code>srt/managers/scheduler.py:2205</code>)</td><td><code>--async-scheduling-depth</code>, 2 by default, can be raised (<code>vllm/config/scheduler.py:311</code>)</td><td>vLLM's docs name the case for more: the round trip takes longer than a GPU step, for example across machines.</td></tr>
+  <tr><td>Who plans, with several GPUs</td><td>The scheduler in <a href="06-distributed.html#agree">every GPU's process</a>. Each launches its own step.</td><td>One EngineCore. It sends the plan to all workers.</td><td>vLLM's round trip includes messages between processes. SGLang's schedulers must all come to the same plan.</td></tr>
+  <tr><td>Waiting at a grammar</td><td>Inside the launch; the CPU stops at the barrier</td><td>The sampling call is sent later, after the output has been handled</td><td>The same order of work. SGLang needs no second message, because sampling runs in the scheduler's own process.</td></tr>
+  <tr><td>Waiting for the ids</td><td>A default CUDA event</td><td>A blocking event, which lets the thread sleep (<code>vllm/v1/worker/gpu/async_utils.py:160</code>)</td><td>vLLM's comment gives the reason: "to avoid busy-polling the accelerator driver lock".</td></tr>
+  <tr><td>Pipeline stages</td><td>Overlap loop off, own loop instead</td><td>Same mechanism; one more batch in flight per stage</td><td>In vLLM, one queue covers both cases.</td></tr>
+</table>
+<h3 id="vs-flags">Flags and defaults</h3>
+<table>
+  <tr><th>Purpose</th><th>SGLang</th><th>vLLM</th></tr>
+  <tr><td>Plan ahead</td><td>on; <code>--disable-overlap-schedule</code> turns it off. <code>srt/arg_groups/fields/schedule.py:236</code></td><td>on where supported; <code>--no-async-scheduling</code> turns it off. <code>vllm/config/scheduler.py:306</code></td></tr>
+  <tr><td>Steps in flight</td><td>fixed</td><td><code>--async-scheduling-depth</code>: 2</td></tr>
+  <tr><td>First token sooner</td><td><code>SGLANG_DISABLE_OVERLAP_AFTER_PREFILL</code>: off</td><td>no flag of this kind that we know of</td></tr>
+  <tr><td>Off by itself</td><td>pipeline stages, some Mamba caches, sparse-head embedding models, speculation on a CPU</td><td>pooling models, executors without support. <code>vllm/config/vllm.py:2012</code></td></tr>
+</table>
+<h3 id="vs-when">When it matters</h3>
+<ul>
+  <li><b>Small models and fast GPUs.</b> The shorter the step, the larger the CPU's share. Keep overlap on.</li>
+  <li><b>Large models.</b> The gain is small, and so is the loss of one row now and then.</li>
+  <li><b>Very short answers that end with a stop token.</b> The wasted row counts most here: a one-token answer pays for two.</li>
+  <li><b>Looking for a bug.</b> Turn it off to see whether the bug depends on timing. Everything then happens in the order you would expect.</li>
+  <li><b>Comparing engines.</b> Leave it on, or turn it off, in both.</li>
+</ul>
+
+<h2 id="pitfalls">Easy to get wrong</h2>
+<p class="lead">Six points that confuse readers of the code and of the logs.</p>
+<ul>
+  <li><b>Overlap does not run two forward passes at once.</b> Steps run one after the other on one stream. What overlaps is CPU work and GPU work.</li>
+  <li><b>It does not delay the answer by a step.</b> A result is handled as soon as it is there, or when the launch in progress is done, if that is later.</li>
+  <li><b>A long launch does delay a token.</b> That is the case <a href="https://github.com/sgl-project/sglang/pull/11856">#11856</a> is about.</li>
+  <li><b><code>.item()</code> or <code>.tolist()</code> in the launch path breaks it.</b> Reading a GPU value on the CPU makes the CPU wait for the running step.</li>
+  <li><b>The time spent in <code>run_batch()</code> is not the time of the step.</b> In our test it returned after 0.59 ms; the step took 3.4 ms.</li>
+  <li><b>"Zero overhead" is a name from 2024.</b> The CPU work is still there. It is hidden as long as it is shorter than the GPU step.</li>
+</ul>
+
+<h2 id="glossary">Glossary</h2>
+<p class="lead">The words of this page, in the sense used here.</p>
+<dl class="glossary">
+  <dt>barrier</dt><dd>A point where one side waits until the other has got far enough.</dd>
+  <dt>CUDA event</dt><dd>A marker in a stream. The CPU or another stream can wait for it.</dd>
+  <dt>CUDA stream</dt><dd>A queue of GPU work that runs in order.</dd>
+  <dt>FutureMap</dt><dd>The GPU buffers that carry sampled ids, one per row, from one step to the next.</dd>
+  <dt>in flight</dt><dd>Launched, result not handled yet.</dd>
+  <dt>launch</dt><dd>To queue a step on the GPU. It returns before the step is computed.</dd>
+  <dt>overlap</dt><dd>Doing CPU work for the next step while the GPU computes this one. vLLM: async scheduling.</dd>
+  <dt>pinned memory</dt><dd>CPU memory that stays in place, so that the GPU can copy to it without help from the CPU.</dd>
+  <dt>sampling barrier</dt><dd>The wait before sampling when a grammar needs the token of the step before.</dd>
+  <dt>WAR barrier</dt><dd>"Write after read": a write waits until an earlier step has read the old value.</dd>
+</dl>
+
+<h2 id="read-path">Read the code</h2>
+<p class="lead">Read the plain loop first, then the overlapped one. They are next to each other.</p>
+<ol class="read-path">
+  <li><code>srt/managers/scheduler.py:2586</code>: <code>event_loop_normal()</code>.</li>
+  <li><code>srt/managers/scheduler.py:2623</code>: <code>event_loop_overlap()</code>.</li>
+  <li><code>srt/managers/scheduler.py:6652</code>: the overlap branch of <code>run_batch()</code>.</li>
+  <li><code>srt/managers/overlap_utils.py:135</code>: <code>resolve_forward_inputs()</code>, then the class <code>FutureMap</code> at line 320.</li>
+  <li><code>srt/managers/scheduler.py:7071</code>: <code>_copy_result_to_cpu()</code>.</li>
+  <li><code>srt/managers/scheduler_components/batch_result_processor.py:1440</code>: <code>process_batch_result_decode()</code>.</li>
+  <li><code>srt/managers/scheduler.py:2723</code>: <code>_sampling_barrier()</code>.</li>
+  <li>In vLLM: <code>vllm/v1/engine/core.py:762</code>, <code>step_with_batch_queue()</code>, walked through in <a href="../vllm-inference/09-cpu-gpu-overlap.html#ow-queue">deep dive 9</a>.</li>
+</ol>
+
+<h2 id="references">References</h2>
+<p class="lead">The code at the two commits above wins where a text disagrees.</p>
+<ul>
+  <li>SGLang team, <a href="https://lmsys.org/blog/2024-12-04-sglang-v0-4/">SGLang v0.4: Zero-Overhead Batch Scheduler</a> (LMSYS blog, December 2024): the idea, a profile of five steps, the 1.1×.</li>
+  <li>vLLM codedocs: <a href="../vllm-inference/01c-continuous-batching-async.html">deep dive 1C</a> on streams, events and carry-over; <a href="../vllm-inference/09-cpu-gpu-overlap.html">deep dive 9</a> on the batch queue.</li>
+  <li>Pull requests in <code>sgl-project/sglang</code>: <a href="https://github.com/sgl-project/sglang/pull/1677">#1677</a>, <a href="https://github.com/sgl-project/sglang/pull/2067">#2067</a> (the loop), <a href="https://github.com/sgl-project/sglang/pull/10715">#10715</a> (FutureMap), <a href="https://github.com/sgl-project/sglang/pull/11856">#11856</a> and <a href="https://github.com/sgl-project/sglang/pull/47716">#47716</a> (early handling), <a href="https://github.com/sgl-project/sglang/pull/16438">#16438</a> (stream priority), <a href="https://github.com/sgl-project/sglang/pull/26380">#26380</a> and <a href="https://github.com/sgl-project/sglang/pull/28363">#28363</a> (WAR barrier), <a href="https://github.com/sgl-project/sglang/pull/42720">#42720</a> (no extra step by length), <a href="https://github.com/sgl-project/sglang/pull/52497">#52497</a> (sampling barrier for custom processors).</li>
+</ul>
+</main>
+</body>
+</html>

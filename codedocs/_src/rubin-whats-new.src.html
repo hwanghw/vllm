@@ -1,0 +1,376 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="code-base" content="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/">
+<title>What Is New in SM107 (Rubin)</title>
+<link rel="stylesheet" href="/home/wangh/.claude/skills/html-design/runtime/htmlplan.css">
+<link rel="stylesheet" href="/home/wangh/.claude/skills/html-design/runtime/htmldesign.css">
+<script src="/home/wangh/.claude/skills/html-design/runtime/htmlplan.js" defer></script>
+<script src="/home/wangh/.claude/skills/html-design/runtime/htmldesign.js" defer></script>
+<style>
+/* page-local styles, prefix rb- (Rubin series) */
+.pt-series { font: 13px/1.5 var(--mono); margin: 10px 0 0; padding: 6px 10px; border-left: 3px solid var(--accent); }
+.pt-series b { color: var(--accent); }
+.rb-first { border: 2px solid var(--accent); background: var(--accent-soft); border-radius: var(--r-sm); padding: 10px 14px; margin: 14px 0 18px; font-size: 15px; }
+.rb-fig { margin: 12px 0 18px; overflow-x: auto; }
+.rb-svg { width: 100%; min-width: 600px; height: auto; display: block; }
+.rb-svg text { font: 13px var(--sans); fill: var(--ink-2); }
+.rb-svg .h { font-weight: 600; fill: var(--ink); }
+.rb-svg .m { font: 12px var(--mono); fill: var(--ink); }
+.rb-svg .xs { font: 11px var(--mono); fill: var(--ink-3); }
+.rb-svg .c { text-anchor: middle; }
+.rb-svg .ln { stroke: var(--ink-3); fill: none; }
+.rb-svg .box { fill: var(--sunk); stroke: var(--line); }
+.rb-svg .pa { fill: var(--blue-soft); stroke: var(--blue); }
+.rb-svg .pb { fill: var(--amber-soft); stroke: var(--amber); }
+.rb-svg .pc { fill: var(--green-soft); stroke: var(--green); }
+.rb-svg .pd { fill: var(--purple-soft); stroke: var(--purple); }
+.rb-svg .px { fill: var(--sunk); stroke: var(--ink-3); stroke-dasharray: 4 3; }
+.rb-svg .cut { stroke: var(--red); stroke-width: 2; stroke-dasharray: 6 4; fill: none; }
+table.rb-t { font-size: 14px; }
+table.rb-t td.n { font-family: var(--mono); text-align: right; white-space: nowrap; }
+table.rb-t td.c { white-space: nowrap; }
+.rb-gw { overflow-x: auto; }
+.rb-wr { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 6px 0 14px; }
+.rb-wr > div { border-radius: var(--r-sm); padding: 6px 10px; font-size: 14px; }
+.rb-wr > .w { background: var(--red-soft); border: 1px solid var(--red); }
+.rb-wr > .r { background: var(--green-soft); border: 1px solid var(--green); }
+.rb-wr b.k { display: block; font-size: 12px; text-transform: uppercase; letter-spacing: .04em; }
+@media (max-width: 640px) { .rb-wr { grid-template-columns: 1fr; } }
+.rb-calc { font: 13px/1.6 var(--mono); color: var(--ink-2); background: var(--sunk); border-radius: 6px; padding: 8px 12px; margin: 8px 0; white-space: pre-wrap; }
+.rb-src { font-size: .92em; white-space: nowrap; }
+</style>
+
+<body class="design">
+<header>
+  <p class="kicker">Rubin (SM107) series · page 1 of 3</p>
+  <h1>What Is New in SM107, and How vLLM Builds for It</h1>
+  <p class="dek">SM107 is the compiler's name for NVIDIA's Rubin GPUs. This page shows what a kernel author can do there that was impossible on Blackwell (SM100), when an SM100 binary still runs, how vLLM's build picks a target for each kernel, and which parts of vLLM already have Rubin code.</p>
+  <p class="meta">vLLM at <code>2cff1686</code> · Dao-AILab flash-attention at <code>928cdea0</code> · FlashInfer 0.7.7 · public NVIDIA docs read 2026-12-24 · no SM107 GPU was available for this page: every speed number comes from a pull request and names its GPU</p>
+  <nav class="pt-series" aria-label="Rubin SM107 series">Rubin (SM107) series: <b>1 What is new in SM107</b> · <a href="02-attention-on-sm107.html">2 Attention on SM107</a> · <a href="03-lut-b-moe-gemm.html">3 The LUT-B MoE GEMM</a></nav>
+</header>
+<main>
+
+<div class="rb-first"><b>What you should know first.</b> This series assumes the Blackwell pages: <a href="../attention-tutorial/08a-fa4-cute-dsl.html">8A</a> (tensor memory, matrix instructions, the <span class="tip">CuTe DSL<template><h5>CuTe DSL</h5><p>CUTLASS's Python front end for writing kernels. FlashAttention-4 is written in it.</p></template></span>), <a href="../attention-tutorial/08b-fa4-sm100-forward.html">8B</a> (an <span class="tip">SM100<template><h5>SM100</h5><p>Compute capability 10.0: data-center Blackwell (B200, GB200).</p></template></span> attention kernel) and, for page 3, <a href="../vllm-inference/04-moe-vs-dense.html">MoE page 04</a>. New Rubin terms are explained where they first appear and again in the <a href="#rw-gloss">glossary</a>.</div>
+
+<div class="overview">
+  <h4>In one screen</h4>
+  <p><b><span class="tip">SM107<template><h5>SM107</h5><p>The compiler's name for NVIDIA Rubin GPUs: compute capability 10.7.</p><p class="tip-more"><a href="#rw-hw">More ›</a></p></template></span> is a bigger SM100, not a new design.</b> It has the same programming model (tensor memory, <code>tcgen05</code> matrix instructions, <span class="tip">warps<template><h5>Warp</h5><p>32 GPU threads that execute the same instruction together. Kernels often hand out work per warp, for example one warp per key/value (KV) head.</p></template></span> with roles), so SM100 <em>family</em> code runs on it unchanged. New code gets four main things:</p>
+  <ol>
+    <li><b>Wider matrix instructions</b> (<a href="#rw-k64">§2</a>): one <span class="tip">FP8<template><h5>FP8</h5><p>8-bit floating point, 1 byte per number. Weights, activations or the key/value (KV) cache can be stored in it, with a scale factor that keeps values in range.</p><p class="tip-more"><a href="../vllm-inference/15-quantization.html#fmt-fp8">More ›</a></p></template></span> instruction multiplies 64 values per row, not 32.</li>
+    <li><b>More on-chip memory</b> (<a href="#rw-smem">§3</a>): 328 KB of shared memory per block instead of 228 KB, and 576 tensor memory columns instead of 512, if one block takes them all.</li>
+    <li><b>Weights the hardware unpacks</b> (<a href="#rw-other">§4</a>): 3-bit indices into a small table, decoded inside the <span class="tip">tensor core<template><h5>Tensor cores</h5><p>Matrix-multiply units inside each streaming multiprocessor (SM). They do most of the math in linear layers and attention; Triton's <code>tl.dot</code> runs on them. Their instructions are MMAs (matrix multiply-accumulate).</p></template></span>.</li>
+    <li><b>Help for softmax</b> (<a href="#rw-other">§4</a>): faster exponentials and a 2-out-of-4 sparse path for attention scores.</li>
+  </ol>
+  <p><b>In vLLM</b> most kernels already run on Rubin as SM100-family code. The build decides kernel by kernel (<a href="#rw-select">§6</a>). Only a few parts have Rubin-only code (<a href="#rw-map">§8</a>).</p>
+</div>
+
+<h2 id="rw-hw">SM100 and SM107 side by side <span class="eli5-tag">ELI5</span></h2>
+<p class="lead">The numbers that change a kernel's design are the K size of one matrix instruction, shared memory per block and tensor memory columns.</p>
+<details class="eli5"><summary>The same kitchen with a bigger counter</summary><p>A cook who knows the old kitchen can work in the new one on day one: the stove and the drawers are in the same places. But recipes written for the small counter leave half of the new one empty. To gain speed you rewrite the recipe: bigger trays per trip, and more dishes prepared in advance.</p></details>
+
+<figure class="rb-fig" id="rw-ba">
+<svg class="rb-svg" viewBox="0 0 900 402" role="img" aria-label="Before and after: one streaming multiprocessor on SM100 and on SM107">
+  <text class="h" x="20" y="24">Before: SM100 (Blackwell)</text><text class="h" x="470" y="24">After: SM107 (Rubin)</text>
+  <rect class="box" x="20" y="36" width="410" height="318" rx="6"/><rect class="box" x="470" y="36" width="410" height="318" rx="6"/>
+  <text x="34" y="62">Shared memory per block: 228 KB</text><rect class="pa" x="34" y="70" width="264" height="34"/><text class="m" x="44" y="92">Q, K, V tiles</text>
+  <text x="484" y="62">Shared memory per block: 328 KB (opt-in)</text><rect class="pa" x="484" y="70" width="264" height="34"/><rect class="pc" x="748" y="70" width="116" height="34"/><text class="m" x="494" y="92">Q, K, V tiles</text><text class="m" x="756" y="92">+100 KB</text>
+  <text x="34" y="134">Tensor memory: 512 columns × 128 lanes</text><rect class="pb" x="34" y="142" width="320" height="34"/><text class="m" x="44" y="164">scores S/P, output O</text>
+  <text x="484" y="134">Tensor memory: 576 columns, exclusive use only</text><rect class="pb" x="484" y="142" width="320" height="34"/><rect class="pc" x="804" y="142" width="40" height="34"/><text class="m" x="494" y="164">scores S/P, output O</text><text class="m c" x="824" y="164">+64</text>
+  <text x="34" y="206">One MXFP8 matrix instruction: K = 32</text>
+  <rect class="pd" x="34" y="214" width="76" height="34"/><rect class="px" x="114" y="214" width="76" height="34"/><rect class="px" x="194" y="214" width="76" height="34"/><rect class="px" x="274" y="214" width="76" height="34"/><text class="xs" x="34" y="264">4 instructions for a tile with K = 128</text>
+  <text x="484" y="206">One MXFP8 matrix instruction: K = 64</text>
+  <rect class="pd" x="484" y="214" width="156" height="34"/><rect class="px" x="644" y="214" width="156" height="34"/><text class="xs" x="484" y="264">2 instructions for the same tile</text>
+  <text x="34" y="294">Weights (operand B): FP8, or FP4 unpacked by</text><text x="34" y="312">the copy engine before the instruction reads it</text>
+  <text x="484" y="294">Weights (operand B): FP8, packed FP4, or 3-bit</text><text x="484" y="312">indices the tensor core looks up in a table</text>
+  <text x="34" y="340">Exponentials per clock: 1× FP32, 1× BF16</text><text x="484" y="340">Exponentials per clock: 2× FP32, 4× BF16</text>
+  <rect class="pc" x="20" y="370" width="16" height="14"/><text class="xs" x="42" y="381">new on SM107</text><rect class="pd" x="150" y="370" width="16" height="14"/><text class="xs" x="172" y="381">one instruction</text><rect class="px" x="300" y="370" width="16" height="14"/><text class="xs" x="322" y="381">the following instructions</text>
+</svg>
+<figcaption>One streaming multiprocessor (SM) before and after. Widths are to scale within each row. The exponential rates are NVIDIA's, relative to Blackwell.</figcaption>
+</figure>
+
+<div class="rb-gw"><table class="rb-t">
+<thead><tr><th>Property</th><th>SM100 (<span class="tip">B200<template><h5>B200</h5><p>NVIDIA Blackwell data-center GPU, compute capability 10.0 (SM100).</p><p class="tip-more"><a href="../attention-tutorial/08-flashattention-4-explained.html#fa4-hw">More ›</a></p></template></span>)</th><th><span class="tip">SM103<template><h5>SM103</h5><p>Compute capability 10.3: Blackwell Ultra (B300, GB300).</p></template></span> (<span class="tip">B300<template><h5>B300</h5><p>NVIDIA Blackwell Ultra data-center GPU, compute capability 10.3 (SM103).</p></template></span>)</th><th>SM107 (Rubin)</th><th>Source</th></tr></thead>
+<tbody>
+<tr><td>Compute capability</td><td class="n">10.0</td><td class="n">10.3</td><td class="n">10.7</td><td><a href="https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/compute-capabilities.html#compute-capabilities-family-specific-compatibility">CUDA guide, Table 31</a></td></tr>
+<tr><td><span class="tip">SMs<template><h5>SM (streaming multiprocessor)</h5><p>One of the GPU's compute units: an H100 has 132. Each SM runs several thread blocks at once and has its own shared memory (on-chip static RAM, SRAM).</p><p class="tip-more"><a href="../attention-tutorial/03-flash-attention-in-vllm.html#the-gpu-words-you-need">More ›</a></p></template></span> that flash-attention's own tests use</td><td class="n">148</td><td class="n">152</td><td class="n">212</td><td><a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/tests/cute/test_flash_attn_hd512_sm100.py#L561-L580"><code>test_flash_attn_hd512_sm100.py:561-580</code></a>; NVIDIA states 224 SMs for the full chip (<a href="https://developer.nvidia.com/blog/inside-nvidia-rubin-gpu-architecture-powering-the-era-of-agentic-ai/">blog</a>)</td></tr>
+<tr><td><span class="tip">L1<template><h5>L1 cache</h5><p>The cache inside one SM. It shares its space with the SM's shared memory.</p></template></span> data cache and shared memory per SM</td><td class="n">256 KB</td><td class="n">256 KB</td><td class="n">336 KB</td><td><a href="https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/compute-capabilities.html#compute-capabilities-table-shared-memory-capacity-per-compute-capability">CUDA guide, Table 35</a></td></tr>
+<tr><td>Largest shared memory setting</td><td class="n">228 KB</td><td class="n">228 KB</td><td class="n">328 KB</td><td>same table; a kernel must opt in to 328 KB</td></tr>
+<tr><td>Tensor memory columns</td><td class="n">512</td><td class="n">512</td><td class="n">576</td><td><span class="tip">CuTe DSL<template><h5>CuTe DSL</h5><p>CUTLASS's Python front end for writing kernels. FlashAttention-4 is written in it.</p></template></span> 4.8.0, <code>cute/arch/tmem.py:34</code>; above 512 only for an exclusive allocation</td></tr>
+<tr><td>K of one dense <span class="tip">MXFP8<template><h5>MXFP8</h5><p>The Open Compute Project 8-bit float: FP8 values in blocks of 32, each block with a power-of-two scale.</p><p class="tip-more"><a href="../cuda-tutorial/10-tensor-cores.html#tc-mxfp8">More ›</a></p></template></span> instruction</td><td class="n">32</td><td class="n">32</td><td class="n">64</td><td><a href="https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#tcgen05-matrix-shape-target-isa-note">PTX ISA, matrix shape note</a></td></tr>
+<tr><td>K of one dense <span class="tip">MXFP4<template><h5>MXFP4</h5><p>The Open Compute Project (OCP) Microscaling 4-bit float: E2M1 values (2 exponent bits, 1 mantissa bit) in blocks of 32, each with a power-of-two scale (E8M0: 8 exponent bits, no mantissa). gpt-oss ships in it.</p><p class="tip-more"><a href="../vllm-inference/15-quantization.html#fmt-fp4">More ›</a></p></template></span>/NVFP4 instruction</td><td class="n">64</td><td class="n">64, 96</td><td class="n">64, 96, 128</td><td>same note</td></tr>
+<tr><td>Exponential rate per SM, <span class="tip">FP32<template><h5>FP32</h5><p>Ordinary 32-bit floating point, 4 bytes per number.</p></template></span> / <span class="tip">BF16<template><h5>BF16</h5><p>16-bit floating point with FP32's exponent range: 2 bytes per number. Most models are served in it.</p></template></span></td><td class="n">1× / 1×</td><td class="n">2× / 2×</td><td class="n">2× / 4×</td><td><a href="https://developer.nvidia.com/blog/inside-nvidia-rubin-gpu-architecture-powering-the-era-of-agentic-ai/">NVIDIA blog, Table 1</a></td></tr>
+<tr><td>GPU memory</td><td colspan="2">not compared here</td><td class="n">288 GB, 22 TB/s</td><td><a href="https://developer.nvidia.com/blog/inside-nvidia-rubin-gpu-architecture-powering-the-era-of-agentic-ai/">NVIDIA blog</a>, "up to"</td></tr>
+</tbody></table></div>
+<doc-note tone="info">Real parts can have fewer SMs than the full chip. Code should ask the device, as vLLM's kernels do, and never hard-code 212 or 224.</doc-note>
+
+<h2 id="rw-k64">One matrix instruction now covers K = 64</h2>
+<p class="lead">On SM107 an FP8 matrix instruction consumes 64 values of each row, so the same tile needs half as many instructions. The result can differ in the last bit.</p>
+<p>A matrix multiply kernel computes one output tile by looping over <b>K</b>, the dimension that disappears: <code>C[m, n] = Σₖ A[m, k] × B[n, k]</code>. Each <code>tcgen05.mma</code> instruction handles a fixed slice of K and adds the slice to an accumulator in tensor memory. <a href="../attention-tutorial/08a-fa4-cute-dsl.html#fa4a-mma">Page 8A</a> explains the instruction.</p>
+<div class="example" data-label="One 128 × 128 output tile, K = 128, MXFP8">
+<div class="rb-gw"><table class="rb-t"><thead><tr><th></th><th>SM100</th><th>SM107</th></tr></thead><tbody>
+<tr><td>K slices</td><td><code>0–31, 32–63, 64–95, 96–127</code></td><td><code>0–63, 64–127</code></td></tr>
+<tr><td>Instructions</td><td class="n">128 / 32 = 4</td><td class="n">128 / 64 = 2</td></tr>
+<tr><td>Bytes of A per instruction (M = 128, FP8)</td><td class="n">128 × 32 = 4,096</td><td class="n">128 × 64 = 8,192</td></tr>
+<tr><td>Scale factors per row and instruction (one per 32 values)</td><td class="n">1</td><td class="n">2</td></tr>
+</tbody></table></div>
+</div>
+<p><b><span class="tip">MXFP8<template><h5>MXFP8</h5><p>The Open Compute Project 8-bit float: FP8 values in blocks of 32, each block with a power-of-two scale.</p><p class="tip-more"><a href="../cuda-tutorial/10-tensor-cores.html#tc-mxfp8">More ›</a></p></template></span></b> means each group of 32 FP8 values shares one power-of-two scale. The scale is stored as a <b><span class="tip">UE8M0<template><h5>UE8M0</h5><p>One unsigned byte that stores a power of two: byte e means 2^(e − 127).</p><p class="tip-more"><a href="../cuda-tutorial/10-tensor-cores.html#tc-mxfp8">More ›</a></p></template></span></b> byte: an 8-bit exponent <code>e</code> that means <code>2^(e−127)</code>. An instruction that covers 64 values therefore needs two scales for every row of A and of B.</p>
+<h3 id="rw-k64-round">Why the results are not bit-identical</h3>
+<p>The tensor core rounds when it adds an instruction's sum to the accumulator. Four small sums round more often than two large ones.</p>
+<div class="example" data-label="Toy accumulator that keeps 3 decimal digits (not the real width)">
+<div class="rb-calc">products in slice 0–31 add up to 1.004, products in slice 32–63 add up to 2.004
+K = 32 twice : round(1.004) = 1.00 ; round(1.00 + 2.004) = round(3.004) = 3.00
+K = 64 once  : round(1.004 + 2.004) = round(3.008) = 3.01</div>
+</div>
+<p>This happened in vLLM. The DeepSeek-V4.1 <span class="tip">decode<template><h5>Decode</h5><p>Generating one new token per request per step, attending to all the request's cached keys and values (K/V).</p><p class="tip-more"><a href="../vllm-inference/01-continuous-batching.html#prefill-decode">More ›</a></p></template></span> kernels are tested for bit-exact agreement with <span class="tip">FlashInfer<template><h5>FlashInfer</h5><p>A library of attention and sampling kernels, and one of vLLM's attention backends (<code>--attention-backend FLASHINFER</code>).</p></template></span>. On Rubin, FlashInfer used the K = 64 instruction and vLLM's kernel still used K = 32. About 5 in 100,000 BF16 outputs differed, mostly in the last bit, and 37 tests failed. <a href="https://github.com/vllm-project/vllm/pull/70867">PR #70867</a> moved the kernel to K = 64 when it compiles for SM107 (<a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/models/deepseek_v41/nvidia/specialized_decode/moe/routed_expert_gemm_cute.py#L56-L64"><code>routed_expert_gemm_cute.py:56-64</code></a>).</p>
+<div class="why"><ul><li><b>Why the hardware does this:</b> NVIDIA doubled the data per instruction along K rather than along M or N. When a model is split over many GPUs, each GPU's output slice shrinks but K stays large (<a href="https://developer.nvidia.com/blog/inside-nvidia-rubin-gpu-architecture-powering-the-era-of-agentic-ai/">NVIDIA blog</a>).</li><li><b>Why SM100 code does not speed up by itself:</b> an SM100-family binary contains K = 32 instructions. It runs correctly on Rubin, but it still issues four of them.</li></ul></div>
+
+<h2 id="rw-smem">Shared memory: 328 KB, and an address that needs one more bit</h2>
+<p class="lead">Rubin blocks can use 100 KB more shared memory. Addresses above 256 KB do not fit the SM100 address field, so old helper code silently reads the wrong bytes.</p>
+<p>A matrix instruction does not take a pointer. It takes a 64-bit <b>descriptor</b> that packs the start address, two strides and the layout. The address is stored in units of 16 bytes. SM100 code keeps 14 bits of it, which reaches 2¹⁴ × 16 = 262,144 bytes (256 KB). SM107 uses 15 bits, which reaches 512 KB.</p>
+<div class="example" data-label="Descriptor address for a tile at byte 262,656 (256 KB + 512)">
+<div class="rb-calc">address            = 262,656 = 0x40200
+SM100 mask 0x3FFFF : 0x40200 &amp; 0x3FFFF = 0x00200 → &gt;&gt; 4 = 0x0020 → the instruction reads byte     512   WRONG
+SM107 mask 0x7FFFF : 0x40200 &amp; 0x7FFFF = 0x40200 → &gt;&gt; 4 = 0x4020 → the instruction reads byte 262,656   right</div>
+</div>
+<div class="rb-wr"><div class="w"><b class="k">14 bits (old helper)</b>No error and no crash. The kernel multiplies by whatever lies at byte 512: barriers or an older tile. Only layouts above 256 KB are affected.</div><div class="r"><b class="k">15 bits</b><a href="https://github.com/Dao-AILab/flash-attention/pull/3029">flash-attention#3029</a> widened the mask in flash-attention (<a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/mma_sm100_desc.py#L285-L292"><code>mma_sm100_desc.py:285-292</code></a>). SM100 descriptors do not change, because their addresses never reach the extra bit.</div></div>
+<doc-note tone="warn">vLLM's flash-attention fork still has the 14-bit mask (<a href="https://github.com/vllm-project/flash-attention/blob/b995998b455d2490e7864671af5bec495d6f9739/flash_attn/cute/mma_sm100_desc.py#L287"><code>mma_sm100_desc.py:287</code></a>). That is safe today because the fork also caps every layout at 227 KB. The public PTX manual is inconsistent here: its table gives the field 15 bits (0–14), but the formula under it still says <code>(x &amp; 0x3FFFF) &gt;&gt; 4</code> (<a href="https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#tcgen05-instruction-memory-descriptor-target-isa-note">PTX ISA</a>).</doc-note>
+<p>Two more rules apply to the new sizes:</p>
+<ul>
+  <li><b>328 KB is an opt-in.</b> The kernel must set <code>cudaSharedMemoryModeAllowOversizedSharedMemory</code> as a function or launch attribute (<a href="https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/compute-capabilities.html#compute-capabilities-table-shared-memory-capacity-per-compute-capability">CUDA guide, note to Table 35</a>). flash-attention plans with 327 KB (<a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/config.py#L1307-L1320"><code>config.py:1307-1320</code></a>), the <span class="tip">CuTe DSL<template><h5>CuTe DSL</h5><p>CUTLASS's Python front end for writing kernels. FlashAttention-4 is written in it.</p></template></span>'s limit of 334,848 bytes.</li>
+  <li><b>576 columns need an exclusive allocation.</b> A normal <code>tcgen05.alloc</code> takes a power of two up to 512. The new <code>.exclusive</code> form lets one block own all of tensor memory, and no other block on that <span class="tip">SM<template><h5>SM (streaming multiprocessor)</h5><p>One of the GPU's compute units: an H100 has 132. Each SM runs several thread blocks at once and has its own shared memory (on-chip static RAM, SRAM).</p><p class="tip-more"><a href="../attention-tutorial/03-flash-attention-in-vllm.html#the-gpu-words-you-need">More ›</a></p></template></span> can allocate until it finishes (<a href="https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#tcgen05-instructions-tcgen05-alloc-dealloc-relinquish-alloc-permit">PTX ISA</a>). The PTX text gives a range of 32 to 512 columns for it, while the CuTe DSL uses 576. We could not test which one the hardware enforces.</li>
+</ul>
+<p><a href="02-attention-on-sm107.html#ra-budget">Page 2</a> shows an attention kernel that uses both: it goes from 3 to 5 buffered key/value tiles.</p>
+
+<h2 id="rw-other">The other new instructions</h2>
+<p class="lead">Most of the remaining changes move work from ordinary threads into the tensor core or the copy engine.</p>
+<div class="rb-gw"><table class="rb-t">
+<thead><tr><th>New on SM107</th><th>What it does</th><th>Why it helps</th><th>Used by</th></tr></thead>
+<tbody>
+<tr><td><code>.decompress::lut::b</code></td><td>B holds 3-bit indices. The tensor core looks each one up in a table of eight FP8 values.</td><td>A weight takes about 3.4 bits, and nothing is unpacked in memory.</td><td>vLLM, <a href="03-lut-b-moe-gemm.html">page 3</a></td></tr>
+<tr><td><code>.collector::b::fill</code>, <code>use</code>, <code>lastuse</code></td><td>Keeps operand B in a small buffer between two instructions.</td><td>The second instruction does not read B from shared memory again.</td><td>vLLM, <a href="03-lut-b-moe-gemm.html#rl-mma">page 3</a></td></tr>
+<tr><td>Packed <span class="tip">FP4<template><h5>FP4</h5><p>4-bit floating point. With so few values, every small block of numbers gets its own scale.</p><p class="tip-more"><a href="../vllm-inference/15-quantization.html#fmt-fp4">More ›</a></p></template></span> operand from shared memory</td><td>The K = 64 <span class="tip">MXFP8<template><h5>MXFP8</h5><p>The Open Compute Project 8-bit float: FP8 values in blocks of 32, each block with a power-of-two scale.</p><p class="tip-more"><a href="../cuda-tutorial/10-tensor-cores.html#tc-mxfp8">More ›</a></p></template></span>×FP4 instruction reads two FP4 values per byte.</td><td>On Blackwell the copy engine must first unpack each one to a byte.</td><td>vLLM, <a href="https://github.com/vllm-project/vllm/pull/70867">PR #70867</a></td></tr>
+<tr><td><code>tcgen05.ld … .spcompress</code></td><td>Loads scores from tensor memory and keeps 2 of every 4, plus their positions.</td><td>Softmax and the P × V multiply handle half the values.</td><td>FlashInfer's <code>Spcomp</code> kernels (<a href="https://github.com/flashinfer-ai/flashinfer/blob/7ac8e6a88583dbb9ca027ba25e1787a8305cfd08/flashinfer/utils.py#L439-L453"><code>utils.py:439-453</code></a>). vLLM never asks for them</td></tr>
+<tr><td><code>.override::global_address</code></td><td>One tensor descriptor serves many tensors: the copy instruction brings its own address.</td><td>In a <span class="tip">mixture-of-experts<template><h5>MoE (mixture of experts)</h5><p>The MLP (multilayer perceptron) is replaced by many small MLPs (experts), and a router picks a few per token. Qwen3-30B-A3B has 128 experts per layer and uses 8 per token.</p><p class="tip-more"><a href="../vllm-inference/04-moe-vs-dense.html#dense-and-moe-in-one-layer">More ›</a></p></template></span> layer every expert's weights share one descriptor.</td><td>We found no direct use in vLLM</td></tr>
+<tr><td>UE5M3 scales</td><td>Scale factors with 3 mantissa bits, not only powers of two.</td><td>Finer scaling for FP4 blocks.</td><td>cuBLASLt from CUDA 13.5 (<a href="https://docs.nvidia.com/cuda/cuda-toolkit-release-notes/index.html">release notes</a>)</td></tr>
+</tbody></table></div>
+<p>The instruction names come from the list of changes in <a href="https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#changes-in-ptx-isa-version-9-4">PTX ISA 9.4</a>. NVIDIA's motivation for the table lookup, the sparse scores and the descriptor override is in its <a href="https://developer.nvidia.com/blog/inside-nvidia-rubin-gpu-architecture-powering-the-era-of-agentic-ai/">architecture post</a>.</p>
+
+<h2 id="rw-targets">Family and exact targets: when does an SM100 binary run on Rubin? <span class="eli5-tag">ELI5</span></h2>
+<p class="lead">Code built for the SM100 family (<code>10.0f</code>) runs on SM107. Code built for exactly SM100 (<code>10.0a</code>) does not. Code built for SM107 never runs on SM100.</p>
+<details class="eli5"><summary>Three kinds of driving licence</summary><p>A plain target is a licence for every later car, but you may not touch the special buttons. A family target lets you use the buttons that all cars of one series share. An exact target lets you use every button of one model, and it is valid for that model only.</p></details>
+<p>The compiler (<code>nvcc</code>) writes one machine-code <b>image</b> per target into the binary, and the driver picks an image the GPU can run. The letter after the number decides how far an image reaches:</p>
+<div class="rb-gw"><table class="rb-t">
+<thead><tr><th>Target</th><th>Kind</th><th>Runs on 10.0</th><th>10.3</th><th>10.7</th><th>May use tensor cores?</th></tr></thead>
+<tbody>
+<tr><td><code>10.0</code></td><td>plain</td><td>yes</td><td>yes</td><td>yes</td><td>no: it has only the baseline features</td></tr>
+<tr><td><code>10.0f</code></td><td>family</td><td>yes</td><td>yes</td><td><b>yes</b></td><td>yes, the features the whole family shares</td></tr>
+<tr><td><code>10.0a</code></td><td>exact</td><td>yes</td><td>no</td><td><b>no</b></td><td>yes, everything on SM100</td></tr>
+<tr><td><code>10.3f</code></td><td>family</td><td>no</td><td>yes</td><td><b>yes</b></td><td>yes, from SM103 on</td></tr>
+<tr><td><code>10.7f</code></td><td>family</td><td>no</td><td>no</td><td><b>yes</b></td><td>yes, K = 64 and <span class="tip">LUT-B<template><h5>LUT-B</h5><p>Weights stored as 3-bit indices into a table of eight FP8 values.</p><p class="tip-more"><a href="03-lut-b-moe-gemm.html#rl-format">More ›</a></p></template></span> included</td></tr>
+<tr><td><code>10.7a</code></td><td>exact</td><td>no</td><td>no</td><td><b>yes</b></td><td>yes, everything on SM107</td></tr>
+</tbody></table></div>
+<p>The rows follow <a href="https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/compute-capabilities.html#compute-capabilities-family-specific-compatibility">Table 31 of the CUDA programming guide</a>. SM101 (Jetson Thor, later renamed SM110) shares the major number 10 but belongs to another family.</p>
+<doc-note tone="warn">"It is family code" describes how a file was <em>compiled</em>, not what is inside a library. FlashInfer also ships kernels that were compiled ahead of time and are picked <em>by name</em>. On Rubin it looks for names with <code>sm107a</code> and refuses the <code>sm100f</code> ones (<a href="https://github.com/vllm-project/vllm/pull/70867">PR #70867</a>). Two vLLM fixes exist only because such names differ: <a href="https://github.com/vllm-project/vllm/pull/70185">PR #70185</a> and <a href="https://github.com/vllm-project/vllm/pull/73119">PR #73119</a>.</doc-note>
+<p>What a compile target is, and what happens when it does not match the GPU: <a href="../cuda-tutorial/10-tensor-cores.html#tc-targets">CUDA tutorial 10</a>.</p>
+
+
+<h2 id="rw-select">How vLLM's build picks a target for each kernel</h2>
+<p class="lead">Each kernel lists the targets it supports. For every GPU you ask for, CMake takes the exact version if the kernel has one, else a family image, else a plain one.</p>
+<p>You choose GPUs with <code>TORCH_CUDA_ARCH_LIST</code>, for example <code>"10.0;10.7"</code>. The list of all GPUs vLLM can build for got <code>10.7</code> with CUDA 13.4 (<a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/CMakeLists.txt#L208-L215"><code>CMakeLists.txt:208-215</code></a>). Each kernel then names a list of supported targets with the first compiler version that can build them:</p>
+<doc-code src="CMakeLists.txt" lines="521-534" lang="cmake" caption="Shared target lists. The marker 13.4: means: use the entries after it only with CUDA 13.4 or newer.">
+<doc-pin line="524" tone="info" title="Family replaces exact">With CUDA 13.0 one family image replaces the 10.0a and 10.3a images.</doc-pin>
+<doc-pin line="525" tone="ok" title="The Rubin entry">Kernels that use this list get a native Rubin image from CUDA 13.4 on.</doc-pin>
+<doc-pin line="533" tone="info" title="No 10.7 here">The NVLink kernels need nothing new, so Rubin runs their SM103 or SM100 family image.</doc-pin>
+</doc-code>
+
+<doc-anim id="rw-anim" caption="The selector on CUDA 13.5, request 10.0 and 10.7, for a kernel that uses SM100_ARCHS. Values are from running cuda_archs.cmake.">
+  <div data-step="Read the kernel's list. Every entry has a minimum compiler version.">
+    <div class="tok-row"><span class="tok-label">12.8:</span><span class="tok">10.0a</span><span class="tok">10.1a</span><span class="tok">10.3a</span></div>
+    <div class="tok-row"><span class="tok-label">13.0:</span><span class="tok">10.0f</span><span class="tok">11.0f</span></div>
+    <div class="tok-row"><span class="tok-label">13.4:</span><span class="tok">10.7f</span></div>
+  </div>
+  <div data-step="Keep what this compiler can build: CUDA 13.5 is newer than all three markers, so every entry stays.">
+    <div class="tok-row"><span class="tok-label">can build</span><span class="tok hit">10.0a</span><span class="tok hit">10.1a</span><span class="tok hit">10.3a</span><span class="tok hit">10.0f</span><span class="tok hit">11.0f</span><span class="tok hit">10.7f</span></div>
+  </div>
+  <div data-step="A family target from a newer compiler replaces the older exact targets it covers. 10.1a stays: it is not in the SM100 family.">
+    <div class="tok-row"><span class="tok-label">supported</span><span class="tok gone">10.0a</span><span class="tok">10.1a</span><span class="tok gone">10.3a</span><span class="tok hit">10.0f</span><span class="tok">11.0f</span><span class="tok hit">10.7f</span></div>
+  </div>
+  <div data-step="Request 10.0: an entry with the same version exists, so take 10.0f.">
+    <div class="tok-row"><span class="tok-label">want</span><span class="tok new">10.0</span></div>
+    <div class="tok-row"><span class="tok-label">image</span><span class="tok acc">10.0f</span></div>
+  </div>
+  <div data-step="Request 10.7: 10.7f (same version) beats 10.0f (family fallback). This order keeps native Rubin code from being hidden.">
+    <div class="tok-row"><span class="tok-label">want</span><span class="tok new">10.7</span></div>
+    <div class="tok-row"><span class="tok-label">image</span><span class="tok acc">10.7f</span><span class="tok gone">10.0f</span></div>
+  </div>
+  <div data-step="Result: two images in the binary. SM103 GPUs also run the first one.">
+    <div class="tok-row"><span class="tok-label">build</span><span class="tok acc">10.0f</span><span class="tok acc">10.7f</span></div>
+  </div>
+</doc-anim>
+
+<p>The next table shows the real output of the selector for five kernels' lists. We ran vLLM's <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/cmake/cuda_archs.cmake"><code>cmake/cuda_archs.cmake</code></a> with <code>cmake -P</code>, which needs no GPU and no compiler.</p>
+<div class="rb-gw"><table class="rb-t" id="rw-select-table">
+<thead><tr><th>Kernel list</th><th>CUDA 13.0, want 10.7</th><th>CUDA 13.5, want 10.7</th><th>CUDA 13.5, want 10.0;10.7</th><th>CUDA 13.5, want 10.7a</th></tr></thead>
+<tbody>
+<tr><td><code>SM100_ARCHS</code> (most tensor core kernels)</td><td><code>10.0f</code></td><td><b><code>10.7f</code></b></td><td><code>10.0f, 10.7f</code></td><td><code>10.7a</code></td></tr>
+<tr><td><span class="tip">LUT<template><h5>LUT (lookup table)</h5><p>Store a small index instead of the number, and look the number up in a table. LUT-B does it for the weights of a matrix multiply.</p><p class="tip-more"><a href="03-lut-b-moe-gemm.html#rl-format">More ›</a></p></template></span>-B kernel: <code>13.4: 10.7f</code></td><td>not built</td><td><b><code>10.7f</code></b></td><td><code>10.7f</code></td><td><code>10.7a</code></td></tr>
+<tr><td>FlashMLA: <code>12.9: 9.0a 10.0f 13.4: 10.7f</code></td><td><code>10.0f</code></td><td><b><code>10.7f</code></b></td><td><code>10.0f, 10.7f</code></td><td><code>10.7a</code></td></tr>
+<tr><td><code>NVLINK_MULTICAST_ARCHS</code></td><td><code>10.3f</code></td><td><code>10.3f</code></td><td><code>10.0f</code></td><td><code>10.7a</code></td></tr>
+<tr><td><code>ALL</code>, prefer <code>13.0: 10.0f</code></td><td><code>10.0f</code></td><td><code>10.0f</code></td><td><code>10.0f</code></td><td><code>10.7a</code></td></tr>
+</tbody></table></div>
+<ul>
+  <li><b>Row 4 is not a mistake.</b> For Rubin alone the newest family image is <code>10.3f</code>. When SM100 is also requested, <code>10.0f</code> is already being built and covers Rubin, so the build reuses it and compiles one image instead of two (<a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/cmake/cuda_archs.cmake#L173-L196"><code>cuda_archs.cmake:173-196</code></a>).</li>
+  <li><b>An exact request always specializes.</b> With <code>10.7a</code>, family source code is compiled again for exactly SM107.</li>
+</ul>
+<div class="why"><ul><li><b>Exact before family</b> (<a href="https://github.com/vllm-project/vllm/pull/49387">PR #49387</a>): with the opposite order <code>10.0f</code> would also match <code>10.7</code> and hide the native <code>10.7f</code> code.</li><li><b>One decision per requested GPU</b> (<a href="https://github.com/vllm-project/vllm/pull/66095">PR #66095</a>): the old matcher worked on whole lists. A Rubin-only build of DeepSelect, which supports <code>10.0f</code>, got a <em>plain</em> <code>10.7</code> image without any tensor core features.</li></ul></div>
+
+<h2 id="rw-gates">Which toolchain you need</h2>
+<p class="lead">CUDA 13.4 can compile for Rubin, and CUDA 13.5 is the first release NVIDIA supports for production on it.</p>
+<div class="rb-gw"><table class="rb-t">
+<thead><tr><th>Component</th><th>Version</th><th>Why</th><th>Source</th></tr></thead>
+<tbody>
+<tr><td>CUDA toolkit</td><td class="c">13.4 to compile, 13.5 for GA</td><td>13.4 added <code>sm_107</code> as a developer preview, "not intended for benchmarking … or production". 13.5 made it generally available.</td><td><a href="https://docs.nvidia.com/cuda/archive/13.4.1/cuda-toolkit-release-notes/index.html">13.4 notes</a>, <a href="https://developer.nvidia.com/blog/nvidia-cuda-13-5-brings-nvidia-vera-rubin-ga-support">13.5 post</a></td></tr>
+<tr><td>Driver</td><td class="c">R620</td><td>On R610 the CUDA 13.5 compatibility driver reports no direct access between GPUs. Symmetric-memory <span class="tip">all-reduce<template><h5>All-reduce</h5><p>Every rank contributes a tensor and every rank gets the sum. Tensor parallelism (TP) needs one after <code>o_proj</code> and one after <code>down_proj</code> in every layer.</p><p class="tip-more"><a href="../vllm-inference/05-distributed.html#how-an-all-reduce-actually-runs-the-ring">More ›</a></p></template></span> and FlashInfer's fused all-reduce then fall back to <span class="tip">NCCL<template><h5>NCCL</h5><p>NVIDIA's collective communication library: all-reduce, all-gather and the rest, over NVLink, PCIe or the network. vLLM wraps it as <code>PyNcclCommunicator</code>.</p><p class="tip-more"><a href="../vllm-inference/06-distributed-vllm.html#communicators-picking-the-fastest-all-reduce">More ›</a></p></template></span>.</td><td><a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/getting_started/installation/gpu.cuda.inc.md#L531-L538"><code>gpu.cuda.inc.md:531-538</code></a></td></tr>
+<tr><td>NCCL</td><td class="c">2.32.3</td><td>First release that knows SM107.</td><td><a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/getting_started/installation/gpu.cuda.inc.md#L469-L471"><code>gpu.cuda.inc.md:469-471</code></a></td></tr>
+<tr><td><span class="tip">CUTLASS<template><h5>CUTLASS</h5><p>NVIDIA's C++ template library for GEMM and attention kernels.</p></template></span> (C++)</td><td class="c">4.8.1</td><td>First version vLLM uses with native SM107 paths. Before it, a header forced the SM100 paths on.</td><td><a href="https://github.com/vllm-project/vllm/pull/71444">PR #71444</a>, <a href="https://github.com/vllm-project/vllm/pull/71453">PR #71453</a></td></tr>
+<tr><td><span class="tip">CuTe DSL<template><h5>CuTe DSL</h5><p>CUTLASS's Python front end for writing kernels. FlashAttention-4 is written in it.</p></template></span> (Python)</td><td class="c">4.8</td><td>Older versions need <code>CUTE_DSL_ARCH=sm_100f</code>.</td><td><a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/attention/backends/flashinfer_ts.py#L59-L63"><code>flashinfer_ts.py:59-63</code></a></td></tr>
+<tr><td><span class="tip">Triton<template><h5>Triton</h5><p>A Python-like language for writing GPU kernels. Many of vLLM's small kernels are written in it: input preparation, sampling, the <code>TRITON_ATTN</code> attention backend.</p></template></span></td><td class="c">3.9</td><td>Compiles for SM107 through LLVM's SM100 target.</td><td><a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/getting_started/installation/gpu.cuda.inc.md#L463-L466"><code>gpu.cuda.inc.md:463-466</code></a></td></tr>
+</tbody></table></div>
+<doc-note tone="risk">The assembler <code>ptxas</code> 13.5.37 in CUDA 13.5.0 silently miscompiles some <code>sm_107a</code> code, which can corrupt model output. vLLM's Rubin images need <code>TRITON_PTXAS_BLACKWELL_PATH</code> set to the 13.4 <code>ptxas</code> that Triton bundles (<a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/getting_started/installation/gpu.cuda.inc.md#L540-L552"><code>gpu.cuda.inc.md:540-552</code></a>, <a href="https://github.com/vllm-project/vllm/pull/68036">PR #68036</a>).</doc-note>
+<p>vLLM's own <a href="https://docs.vllm.ai/en/latest/getting_started/installation/gpu.html">GPU installation page</a> has the full Docker commands. They build with <code>torch_cuda_arch_list=10.7</code>.</p>
+
+<h2 id="rw-map">Rubin across vLLM</h2>
+<p class="lead">Three levels of support exist: SM100-family code that runs as it is, tables with a Rubin row, and kernels written for Rubin.</p>
+<doc-flow id="rw-flow" stack="req attn moe gemm comm lut mega" caption="Where Rubin shows up in one inference step. Tap a box for what it uses.">
+<script type="text/plain">
+legend: green = has code written for Rubin; amber = a table or name list has a Rubin row; plain = SM100-family code runs as it is
+req = One decoder layer / attention, then MoE
+  note: The step itself is the same on every GPU.
+attn = Attention / FlashInfer first [amber href=02-attention-on-sm107.html chip=page_2]
+  note: Same priority list as SM100; FlashInfer has sm107a kernels.
+moe = MoE experts / backend per format [href=#rw-map-table]
+  note: DeepGEMM and FlashInfer kernels, picked by weight format.
+gemm = Low-latency GEMMs / GLM-5, Kimi-K3 [amber href=#rw-map-table]
+  note: A measured table picks a kernel per layer and token count.
+comm = All-reduce over NVLink / sum across GPUs [amber href=#rw-comm]
+  note: Size limits per GPU type decide NVLink path or NCCL.
+lut = LUT-B GEMM / 3-bit weights [green href=03-lut-b-moe-gemm.html chip=page_3]
+  note: csrc/moe/lut_b_moe_sm107.cu, vLLM's own Rubin kernel.
+mega = MegaMoE / experts + exchange in one [green href=#rw-mega]
+  note: FlashInfer's CuTe DSL kernel for NVFP4 and MXFP4.
+| req | attn | comm |
+| gemm | moe | . |
+| . | lut | mega |
+req -> attn
+req -> moe
+attn -> comm : TP sum
+moe -> lut
+moe -> mega
+moe -> gemm
+</script>
+</doc-flow>
+<div class="rb-gw"><table class="rb-t" id="rw-map-table">
+<thead><tr><th>Part</th><th>On SM107</th><th>Where</th></tr></thead>
+<tbody>
+<tr><td>Attention</td><td>FlashInfer first, then flash-attention's SM100 kernels, then Triton: the SM100 list</td><td><a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/platforms/cuda.py#L154-L166"><code>cuda.py:154-166</code></a>, <a href="02-attention-on-sm107.html">page 2</a></td></tr>
+<tr><td>DeepGEMM</td><td>native <code>10.7f</code> image from CUDA 13.4</td><td><a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/cmake/external_projects/deepgemm.cmake#L89-L93"><code>deepgemm.cmake:89-93</code></a></td></tr>
+<tr><td>FlashMLA</td><td>native <code>10.7f</code> image from CUDA 13.4</td><td><a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/cmake/external_projects/flashmla.cmake#L51-L55"><code>flashmla.cmake:51-55</code></a></td></tr>
+<tr><td><span class="tip">LUT<template><h5>LUT (lookup table)</h5><p>Store a small index instead of the number, and look the number up in a table. LUT-B does it for the weights of a matrix multiply.</p><p class="tip-more"><a href="03-lut-b-moe-gemm.html#rl-format">More ›</a></p></template></span>-B MoE <span class="tip">GEMM<template><h5>GEMM</h5><p>General matrix multiply, C = A × B. Every linear layer is one: Llama-3-8B's <code>qkv_proj</code> is [tokens, 4096] × [4096, 6144].</p></template></span></td><td>written for Rubin; other GPUs emulate the arithmetic</td><td><a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/csrc/moe/lut_b_moe_sm107.cu"><code>lut_b_moe_sm107.cu</code></a>, <a href="03-lut-b-moe-gemm.html">page 3</a></td></tr>
+<tr><td>FlashInfer <span class="tip">MegaMoE<template><h5>MegaMoE</h5><p>One kernel that sends the tokens to their experts' GPUs, runs the experts and brings the results back. DeepGEMM has one, and FlashInfer has its own version.</p><p class="tip-more"><a href="../flashinfer-tutorial/05-whats-new.html#fw-moe">More ›</a></p></template></span></td><td>separate SM107 configurations for <span class="tip">NVFP4<template><h5>NVFP4</h5><p>NVIDIA's 4-bit float: E2M1 values (2 exponent bits, 1 mantissa bit: 0, 0.5, 1, 1.5, 2, 3, 4, 6) in blocks of 16, each block with an E4M3 scale (8-bit float: 4 exponent, 3 mantissa bits), plus one FP32 (32-bit float) scale per tensor. About 4.5 bits per value; FP4 (4-bit floating point) tensor cores on Blackwell.</p><p class="tip-more"><a href="../vllm-inference/15-quantization.html#fmt-fp4">More ›</a></p></template></span> and <span class="tip">MXFP4<template><h5>MXFP4</h5><p>The Open Compute Project (OCP) Microscaling 4-bit float: E2M1 values (2 exponent bits, 1 mantissa bit) in blocks of 32, each with a power-of-two scale (E8M0: 8 exponent bits, no mantissa). gpt-oss ships in it.</p><p class="tip-more"><a href="../vllm-inference/15-quantization.html#fmt-fp4">More ›</a></p></template></span></td><td><a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/model_executor/layers/fused_moe/flashinfer_moe_ep.py#L52-L79"><code>flashinfer_moe_ep.py:52-79</code></a></td></tr>
+<tr><td>GLM-5 low-latency GEMMs</td><td>own table, measured on <span class="tip">VR200<template><h5>VR200</h5><p>NVIDIA's announced data-center GPU of the Vera Rubin generation, after Blackwell.</p></template></span></td><td><a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/models/deepseek_v32/nvidia/glm52_low_latency_gemm.py#L445-L453"><code>glm52_low_latency_gemm.py:445-453</code></a></td></tr>
+<tr><td>Inkling 2 expert GEMMs</td><td>own kernel-name table</td><td><a href="https://github.com/vllm-project/vllm/pull/70185">PR #70185</a></td></tr>
+<tr><td>All-reduce</td><td>SM103 size limits reused; fused version has its own row</td><td><a href="#rw-comm">below</a></td></tr>
+</tbody></table></div>
+
+<h3 id="rw-comm">All-reduce: a missing table row meant a silent fallback</h3>
+<p>With <span class="tip">tensor parallelism<template><h5>TP (tensor parallelism)</h5><p>Every layer's weights are split across GPUs; each GPU computes a slice, and an all-reduce adds the partial results. It needs fast links such as NVLink.</p><p class="tip-more"><a href="../vllm-inference/05-distributed.html#tensor-parallelism-slicing-every-layer">More ›</a></p></template></span> every GPU holds a part of each layer, and an <b>all-reduce</b> adds the parts after attention and after the <span class="tip">MLP<template><h5>MLP (FFN)</h5><p>The feed-forward block of each layer: up-project, activation, down-project. It works on each token alone and holds about two thirds of a dense model's weights.</p></template></span>. vLLM has fast <span class="tip">NVLink<template><h5>NVLink</h5><p>NVIDIA's GPU-to-GPU link inside a server: about 900 GB/s per H100. That is roughly 18 times a 400 Gb/s network port.</p><p class="tip-more"><a href="../vllm-inference/05-distributed.html#the-wires-nvlink-pcie-and-infiniband">More ›</a></p></template></span> versions. Each has a table: compute capability → number of GPUs → largest message it should handle. Larger messages go to <span class="tip">NCCL<template><h5>NCCL</h5><p>NVIDIA's collective communication library: all-reduce, all-gather and the rest, over NVLink, PCIe or the network. vLLM wraps it as <code>PyNcclCommunicator</code>.</p><p class="tip-more"><a href="../vllm-inference/06-distributed-vllm.html#communicators-picking-the-fastest-all-reduce">More ›</a></p></template></span>. When Rubin had no row, <em>every</em> message went to NCCL, without a warning. <a href="https://github.com/vllm-project/vllm/pull/49647">PR #49647</a> added the rows.</p>
+<div class="example" data-label="One all-reduce on 4 Rubin GPUs">
+<p>A batch of 512 tokens with hidden size 6,144 in BF16 is 512 × 6,144 × 2 = <b>6,291,456 bytes (6 MiB)</b>.</p>
+<div class="rb-gw"><table class="rb-t"><thead><tr><th>Path</th><th>Limit for 4 × SM107</th><th>6 MiB fits?</th></tr></thead><tbody>
+<tr><td>vLLM's <span class="tip">custom all-reduce<template><h5>Custom all-reduce</h5><p>vLLM's own all-reduce for small tensors inside one machine. Ranks read each other's buffers directly over NVLink through CUDA inter-process communication (IPC), faster than NCCL for decode-sized messages.</p><p class="tip-more"><a href="../vllm-inference/06-distributed-vllm.html#communicators-picking-the-fastest-all-reduce">More ›</a></p></template></span></td><td class="n">4 MiB</td><td>no</td></tr>
+<tr><td>Symmetric-memory all-reduce</td><td class="n">32 MiB</td><td>yes</td></tr>
+<tr><td>FlashInfer all-reduce fused with the next <span class="tip">RMSNorm<template><h5>RMSNorm</h5><p>Root-mean-square normalisation: divide a vector by its root mean square, then multiply by learned weights. It keeps the hidden state's scale stable; Llama applies it before attention and before the MLP (multilayer perceptron).</p></template></span></td><td class="n">64 MB</td><td>yes, when the compiler pass matches</td></tr>
+<tr><td>Without the 10.7 rows</td><td class="n">none</td><td>NCCL</td></tr>
+</tbody></table></div>
+</div>
+<p>The first two rows are marked "reuse 10.3 all-reduce thresholds" in <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/distributed/device_communicators/all_reduce_utils.py#L50-L84"><code>all_reduce_utils.py:50-84</code></a>. They are copied values, not Rubin measurements. The fused table has its own Rubin row, which allows 2 MB at 8 GPUs where SM103 allows 4 MB, and it has no entry for 16 GPUs (<a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/config/compilation.py#L236-L253"><code>compilation.py:236-253</code></a>). <a href="../vllm-inference/05-distributed.html#how-an-all-reduce-actually-runs-the-ring">Page 05</a> explains the algorithm.</p>
+
+<h3 id="rw-mega">MegaMoE: experts and token exchange in one kernel</h3>
+<p>In <b>expert parallelism</b> each GPU holds some of the experts, so tokens travel to the GPU of their expert and back. A MegaMoE kernel does the sending, both expert multiplies and the return trip in one launch. On Rubin, vLLM uses FlashInfer's version with <code>--moe-backend flashinfer_moe_ep_cutedsl --enable-expert-parallel</code>.</p>
+<ul>
+  <li><b>Formats:</b> NVFP4 (<a href="https://github.com/vllm-project/vllm/pull/65974">PR #65974</a>) and MXFP4 (<a href="https://github.com/vllm-project/vllm/pull/66158">PR #66158</a>). MXFP4 weights always run with <span class="tip">MXFP8<template><h5>MXFP8</h5><p>The Open Compute Project 8-bit float: FP8 values in blocks of 32, each block with a power-of-two scale.</p><p class="tip-more"><a href="../cuda-tutorial/10-tensor-cores.html#tc-mxfp8">More ›</a></p></template></span> activations.</li>
+  <li><b>Never automatic.</b> You need <code>nvshmem4py-cu13</code> and <code>CUTE_DSL_ARCH=sm_107a</code> (<a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/serving/expert_parallel_deployment.md#L161-L177"><code>expert_parallel_deployment.md:161-177</code></a>, <a href="https://docs.vllm.ai/en/latest/serving/expert_parallel_deployment.html">rendered page</a>).</li>
+  <li><b>Moving experts between GPUs</b> (<span class="tip">EPLB<template><h5>EPLB (expert-parallel load balancer)</h5><p>Counts the tokens each expert receives and periodically moves or copies hot experts, so every GPU does similar work.</p><p class="tip-more"><a href="../vllm-inference/06-distributed-vllm.html#eplb-moving-hot-experts">More ›</a></p></template></span>, expert parallel load balancing) works since <a href="https://github.com/vllm-project/vllm/pull/71844">PR #71844</a>, for a fixed set of GPUs. Changing the number of GPUs at run time is still refused, because the memory library needs a global rank map.</li>
+  <li><b>DeepSeek-V4 routing switches a check off.</b> That router can produce non-finite scores on valid routes, and FlashInfer's Rubin route check would stop the worker. vLLM sets <code>FLASHINFER_SM107_MEGA_CHECK_ROUTES=0</code> unless you set it yourself (<a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/model_executor/layers/fused_moe/flashinfer_moe_ep.py#L455-L458"><code>flashinfer_moe_ep.py:455-458</code></a>).</li>
+</ul>
+
+<h2 id="rw-timeline">How Rubin support arrived, July to December 2026</h2>
+<p class="lead">First make it build, then make it correct, then make it fast.</p>
+<div class="rb-gw"><table class="rb-t">
+<thead><tr><th>Theme</th><th>Changes (merge date)</th><th>Why</th></tr></thead>
+<tbody>
+<tr><td>Build targets</td><td><a href="https://github.com/vllm-project/vllm/pull/49387">PR #49387</a> (07-24), <a href="https://github.com/vllm-project/vllm/pull/66095">PR #66095</a>, <a href="https://github.com/vllm-project/vllm/pull/71444">PR #71444</a> (12-10), <a href="https://github.com/vllm-project/vllm/pull/71453">PR #71453</a> (12-15)</td><td>Compile for SM107 without giving up SM100-family reuse. Later, builds for Rubin alone and native CUTLASS paths.</td></tr>
+<tr><td>Images</td><td><a href="https://github.com/vllm-project/vllm/pull/55953">PR #55953</a> (09-17), <a href="https://github.com/vllm-project/vllm/pull/59288">PR #59288</a> (10-03), <a href="https://github.com/vllm-project/vllm/pull/65765">PR #65765</a> (11-11), <a href="https://github.com/vllm-project/vllm/pull/68036">PR #68036</a> (11-21)</td><td>Nightly CUDA 13.4 images, the <span class="tip">NCCL<template><h5>NCCL</h5><p>NVIDIA's collective communication library: all-reduce, all-gather and the rest, over NVLink, PCIe or the network. vLLM wraps it as <code>PyNcclCommunicator</code>.</p><p class="tip-more"><a href="../vllm-inference/06-distributed-vllm.html#communicators-picking-the-fastest-all-reduce">More ›</a></p></template></span> release with SM107, CUDA 13.5, and the <code>ptxas</code> workaround.</td></tr>
+<tr><td>Communication</td><td><a href="https://github.com/vllm-project/vllm/pull/49647">PR #49647</a> (07-29), <a href="https://github.com/vllm-project/vllm/pull/54268">PR #54268</a> (11-16)</td><td>Stop the silent fallback to NCCL. Make FlashInfer's one-sided exchange the default on Blackwell and Rubin.</td></tr>
+<tr><td>New kernels</td><td><a href="https://github.com/vllm-project/vllm/pull/62759">PR #62759</a> (11-05), <a href="https://github.com/vllm-project/vllm/pull/65974">PR #65974</a> (11-15), <a href="https://github.com/vllm-project/vllm/pull/66158">PR #66158</a> (11-18)</td><td><span class="tip">LUT<template><h5>LUT (lookup table)</h5><p>Store a small index instead of the number, and look the number up in a table. LUT-B does it for the weights of a matrix multiply.</p><p class="tip-more"><a href="03-lut-b-moe-gemm.html#rl-format">More ›</a></p></template></span>-B weights and MegaMoE, both written for SM107.</td></tr>
+<tr><td>Speed</td><td><a href="https://github.com/vllm-project/vllm/pull/62843">PR #62843</a> (10-22), <a href="https://github.com/vllm-project/vllm/pull/65706">PR #65706</a> (11-17), <a href="https://github.com/vllm-project/vllm/pull/76255">PR #76255</a> (12-22)</td><td>Decode multiplies very few tokens at a time, where a general library kernel is slow. <a href="https://github.com/vllm-project/vllm/pull/65706">PR #65706</a> reports a 1.21× geometric mean over cuBLAS on 216 planned points, on <span class="tip">VR200<template><h5>VR200</h5><p>NVIDIA's announced data-center GPU of the Vera Rubin generation, after Blackwell.</p></template></span>.</td></tr>
+<tr><td>Correctness</td><td><a href="https://github.com/vllm-project/vllm/pull/70185">PR #70185</a> (11-28), <a href="https://github.com/vllm-project/vllm/pull/70867">PR #70867</a> (11-30), <a href="https://github.com/vllm-project/vllm/pull/73119">PR #73119</a> (12-20)</td><td>Kernel names and K = 64 rounding that differ from Blackwell.</td></tr>
+</tbody></table></div>
+
+<h2 id="rw-pitfalls">Easy to get wrong</h2>
+<p class="lead">Most Rubin mistakes give no error: the kernel runs, but slower or with wrong bytes.</p>
+<div class="rb-wr"><div class="w"><b class="k">Wrong</b>"Our kernel is built for <code>10.0a</code>, so Rubin will run it slowly."</div><div class="r"><b class="k">Right</b>Rubin will not run it at all. <code>10.0f</code> runs. Rebuild with the family target.</div></div>
+<div class="rb-wr"><div class="w"><b class="k">Wrong</b>"It runs on Rubin, so it uses K = 64."</div><div class="r"><b class="k">Right</b>A <code>10.0f</code> image still has K = 32 instructions: 4 per tile with K = 128, not 2.</div></div>
+<div class="rb-wr"><div class="w"><b class="k">Wrong</b><code>if major == 10 and minor == 3</code> for "newer Blackwell"</div><div class="r"><b class="k">Right</b>Decide which one you mean. vLLM offers an exact check, a minimum check and a family check (<a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/platforms/interface.py#L570-L628"><code>interface.py:570-628</code></a>). The <span class="tip">LUT<template><h5>LUT (lookup table)</h5><p>Store a small index instead of the number, and look the number up in a table. LUT-B does it for the weights of a matrix multiply.</p><p class="tip-more"><a href="03-lut-b-moe-gemm.html#rl-format">More ›</a></p></template></span>-B kernel needs the exact one: <code>(10, 7)</code>.</div></div>
+<div class="rb-wr"><div class="w"><b class="k">Wrong</b>Switching a kernel to K = 64 and leaving FP4 data unpacked.</div><div class="r"><b class="k">Right</b>Change both. <a href="https://github.com/vllm-project/vllm/pull/70867">PR #70867</a> notes that K = 64 with unpacked data gives wrong results, because the Rubin instruction reads two values per byte.</div></div>
+
+<h2 id="rw-gloss">Glossary</h2>
+<p class="lead">The terms this series uses that the Blackwell pages do not explain.</p>
+<dl class="glossary">
+<dt>SM107, compute capability 10.7</dt><dd>The compiler's and driver's names for Rubin GPUs. VR200 is the part in the Vera Rubin racks.</dd>
+<dt>Family target (<code>10.0f</code>)</dt><dd>Machine code that uses only features every GPU of a family has. It runs on that GPU and on later ones of the family.</dd>
+<dt>Exact target (<code>10.7a</code>)</dt><dd>Machine code that may use every feature of one GPU type and runs only there.</dd>
+<dt>Image</dt><dd>One compiled version of a kernel inside a binary. A binary can hold several.</dd>
+<dt>K</dt><dd>The dimension a matrix multiply sums over. For a weight matrix it is the input size.</dd>
+<dt>MXFP8, UE8M0</dt><dd>FP8 values in groups of 32 that share a scale. The scale is one byte <code>e</code> that means <code>2^(e−127)</code>.</dd>
+<dt>Collector</dt><dd>A small buffer in the tensor core that keeps an operand between instructions. On SM107 kernels can control it for operand B too.</dd>
+<dt>Exclusive allocation</dt><dd>A block takes all tensor memory of its SM. Only then are the columns above 512 available.</dd>
+<dt>LUT-B</dt><dd>Lookup table for operand B: weights stored as 3-bit indices. See <a href="03-lut-b-moe-gemm.html">page 3</a>.</dd>
+<dt>BF16</dt><dd>16-bit floating point with FP32's exponent range: 2 bytes per number. Most models are served in it.</dd>
+<dt>CuTe DSL</dt><dd>CUTLASS's Python front end for writing kernels. FlashAttention-4 is written in it.</dd>
+<dt>EPLB (expert-parallel load balancer)</dt><dd>Counts the tokens each expert receives and moves or copies the busy ones, so every GPU does similar work.</dd>
+<dt>FP8</dt><dd>8-bit floating point, 1 byte per number, with a scale factor that keeps the values in range.</dd>
+<dt>GEMM</dt><dd>General matrix multiply, C = A × B. Every linear layer is one.</dd>
+<dt>ISA (instruction set architecture)</dt><dd>The list of instructions a processor offers, and what each one does.</dd>
+<dt>MLP</dt><dd>The feed-forward block of each layer: project up, activation, project down. It works on each token alone.</dd>
+<dt>MXFP4</dt><dd>The Open Compute Project 4-bit float: blocks of 32 values, each block with a power-of-two scale.</dd>
+<dt>NCCL</dt><dd>NVIDIA's library for all-reduce, all-gather and other group operations between GPUs.</dd>
+<dt>NVFP4</dt><dd>NVIDIA's 4-bit float: blocks of 16 values, each block with an FP8 scale, plus one FP32 scale per tensor.</dd>
+<dt>SM (streaming multiprocessor)</dt><dd>One of the GPU's compute units: an H100 has 132. Each SM runs several thread blocks at once and has its own shared memory.</dd>
+<dt>VR200</dt><dd>NVIDIA's announced data-center GPU of the Vera Rubin generation, after Blackwell.</dd>
+</dl>
+
+<h2 id="rw-read">Read the code</h2>
+<p class="lead">Start with the selector: it is short and you can run it without a GPU.</p>
+<ol class="read-path">
+<li><a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/cmake/cuda_archs.cmake#L1-L30"><code>cuda_archs.cmake:1-30</code></a>: how a kernel declares its targets.</li>
+<li><a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/cmake/cuda_archs.cmake#L50-L62"><code>cuda_archs.cmake:50-62</code></a>: which GPU belongs to which family.</li>
+<li><a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/cmake/cuda_archs.cmake#L64-L78"><code>cuda_archs.cmake:64-78</code></a>: the matching rules in words, then the function.</li>
+<li><a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/CMakeLists.txt#L1207-L1214"><code>CMakeLists.txt:1207-1214</code></a>: the only kernel in the main build that is declared for <code>10.7f</code> alone.</li>
+<li><a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/distributed/device_communicators/all_reduce_utils.py#L50-L84"><code>all_reduce_utils.py:50-84</code></a>: the two all-reduce tables.</li>
+<li><a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/model_executor/layers/fused_moe/flashinfer_moe_ep.py#L443-L490"><code>flashinfer_moe_ep.py:443-490</code></a>: how the MegaMoE adapter picks an SM107 configuration.</li>
+</ol>
+
+<h2 id="rw-refs">References</h2>
+<p class="lead">Public NVIDIA pages, vLLM's documentation, and the pages of this site to read next.</p>
+<ul>
+<li>NVIDIA: <a href="https://developer.nvidia.com/blog/inside-nvidia-rubin-gpu-architecture-powering-the-era-of-agentic-ai/">Inside the Rubin GPU architecture</a> · <a href="https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/compute-capabilities.html">CUDA programming guide, compute capabilities</a> · <a href="https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#changes-in-ptx-isa-version-9-4">PTX ISA 9.4 changes</a> · <a href="https://docs.nvidia.com/cuda/archive/13.4.1/cuda-toolkit-release-notes/index.html">CUDA 13.4 release notes</a> · <a href="https://docs.nvidia.com/cuda/cuda-toolkit-release-notes/index.html">CUDA 13.5 release notes</a> · <a href="https://developer.nvidia.com/blog/nvidia-cuda-13-5-brings-nvidia-vera-rubin-ga-support">CUDA 13.5 announcement</a></li>
+<li>vLLM docs: <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/getting_started/installation/gpu.cuda.inc.md#L459-L552"><code>gpu.cuda.inc.md:459-552</code></a> (Rubin images) and <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/getting_started/installation/gpu.cuda.inc.md#L184-L187"><code>gpu.cuda.inc.md:184-187</code></a> (target selection), rendered as <a href="https://docs.vllm.ai/en/latest/getting_started/installation/gpu.html">GPU installation</a> · <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/serving/expert_parallel_deployment.md#L161-L177"><code>expert_parallel_deployment.md:161-177</code></a> (MegaMoE on SM107)</li>
+<li>Next: <a href="02-attention-on-sm107.html">page 2, attention on SM107</a> · <a href="03-lut-b-moe-gemm.html">page 3, the LUT-B kernel</a> · earlier: <a href="../attention-tutorial/08e-fa4-sm100-changes.html#fa4e-arch">8E, other architectures in flash-attention</a></li>
+</ul>
+<nav class="chapters"><span></span><a href="02-attention-on-sm107.html">Attention on SM107 →</a></nav>
+</main>
+</body>
+</html>

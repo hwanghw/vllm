@@ -91,7 +91,7 @@ cute -> kern : launch
 </div>
 
 <!-- ═════════════════════ 1 select ═════════════════════ -->
-<h2 id="fa4d-select">1 · When vLLM picks FA4</h2>
+<h2 id="fa4d-select">When vLLM picks FA4</h2>
 <p class="lead">Each <span class="tip">FlashAttention<template><h5>FlashAttention</h5><p>An exact attention algorithm that works on tiles held in shared memory (on-chip static RAM, SRAM) with an online softmax, so the score matrix never goes to high-bandwidth memory (HBM). vLLM's default attention kernel on most NVIDIA GPUs (FlashInfer first on B200).</p><p class="tip-more"><a href="03-flash-attention-in-vllm.html#naive-attention-vs-flashattention-in-pytorch">More ›</a></p></template></span> layer asks <code>get_flash_attn_version</code> once, at construction. It starts from the GPU generation, applies the user's override, then walks a list of fallbacks and upgrades.</p>
 <doc-code title="vllm/v1/attention/backends/fa_utils.py" start="98" lang="py" caption="Step 1: the default per GPU generation. Permalink: <a href='https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/attention/backends/fa_utils.py#L98-L107'><code>vllm/v1/attention/backends/fa_utils.py:98–107</code></a>.">
 <script type="text/plain">
@@ -125,9 +125,10 @@ cute -> kern : launch
 </ul></div>
 <doc-note tone="warn"><b>Easy to get wrong: "Blackwell" is two families.</b> Data-centre Blackwell is compute capability 10.x and gets FA4. Consumer Blackwell (RTX 50, 12.x) falls to FA2 here, even though FA4 has an <span class="tip">SM120<template><h5>SM12x</h5><p>Compute capability 12.0 and 12.1: workstation and consumer Blackwell (RTX PRO 6000, RTX 50 series). No TMEM and no tcgen05, so FA4's SM100 kernel cannot run there.</p></template></span> kernel. vLLM's comment says "restrict to <span class="tip">SM100<template><h5>SM100</h5><p>Compute capability 10.0: data-center Blackwell (B200, GB200). The SM100 family also covers 10.3 (B300, GB300); FA4's main kernel targets it.</p><p class="tip-more"><a href="08-flashattention-4-explained.html#fa4-hw">More ›</a></p></template></span> for now".</doc-note>
 <p>The design doc <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/design/attention_backends.md">docs/design/attention_backends.md</a> (<a href="https://docs.vllm.ai/en/latest/design/attention_backends.html">docs.vllm.ai</a>) lists how the FLASH_ATTN backend itself is chosen among backends.</p>
+<p>The rules for all GPUs and backends, not only this one: <a href="03b-attention-backends.html#ab-fa-version">which FlashAttention version runs</a> and <a href="03b-attention-backends.html#ab-gpus">which backend each GPU gets</a>.</p>
 
 <!-- ═════════════════════ 2 stack ═════════════════════ -->
-<h2 id="fa4d-stack">2 · The call, hop by hop, for D3</h2>
+<h2 id="fa4d-stack">The call, hop by hop, for D3</h2>
 <p class="lead">Six hops take <span class="tip">D3<template><h5>D3 (running example)</h5><p>One Llama-3-8B decode layer on a B200: 3 requests with 100, 1,000 and 8,000 cached tokens, 1 new token each. 32 query heads and 8 KV heads, head size 128, BF16, paged KV with block size 64.</p><p class="tip-more"><a href="08c-fa4-inference-features.html#fa4c-examples">More ›</a></p></template></span> from vLLM's attention layer into the CuTe kernel. Each hop below names the file and line at the pins, and the D3 values that pass through it.</p>
 <div class="example" data-label="Running example · D3 at vLLM's entry">
 <p><b>Input to <code>FlashAttentionImpl.forward</code>:</b> <code>query</code> bf16 (3, 32, 128); <code>kv_cache</code> bf16 (num_blocks, 8, 64, 256). <b>Metadata:</b> <span class="tip"><code>query_start_loc</code><template><h5>query_start_loc (cu_seqlens_q)</h5><p>Cumulative row offsets per request in the ragged batch. [0, 1, 2, 8] means A is row 0, B row 1 and C rows 2–7.</p></template></span> = <code>[0, 1, 2, 3]</code>, <span class="tip"><code>seq_lens</code><template><h5>seq_lens (seqused_k)</h5><p>Per request, how many tokens have keys and values (K/V) once this step's are written: [13, 4, 6]. Attention reads that many keys.</p></template></span> = <code>[100, 1000, 8000]</code>, <span class="tip"><code>block_table</code><template><h5>Block table</h5><p>Per request, the ids of the blocks that hold its key/value (KV) cache, in order. A's is [1, 3, 4, 2]; key position p sits in block <code>table[p // block_size]</code>. The PagedAttention paper's operating-system analogy calls it a page table, and FlashAttention's code calls it <code>page_table</code>.</p><p class="tip-more"><a href="../vllm-inference/00-vllm-inference.html#block-table-read">More ›</a></p></template></span> int32 (3, 128) with R0's row starting <code>[7, 3]</code>, <code>max_num_splits</code> = 0. <b>Output:</b> <code>output[:3]</code> bf16 (3, 32, 128).</p>
@@ -198,7 +199,7 @@ cute -> kern : launch
 <p>The host-side walk through <code>_flash_attn_fwd</code>, line by line, is in <a href="08-code-1-overview.html#call-stack">Code 1 › call stack</a> and <a href="08-code-2-host.html#interface">Code 2 › interface, config, compile cache</a>. Those pages use Dao's <code>928cdea0</code>; the fork's lines differ as listed in §4.</p>
 
 <!-- ═════════════════════ 3 build ═════════════════════ -->
-<h2 id="fa4d-build">3 · What vLLM builds and ships</h2>
+<h2 id="fa4d-build">What vLLM builds and ships</h2>
 <p class="lead">vLLM fetches the fork at a fixed commit during its CMake build. The <span class="tip">FA2<template><h5>FA2 (FlashAttention-2)</h5><p>The Ampere-era FlashAttention (2023): better work split across warps and sequence-parallel CTAs.</p><p class="tip-more"><a href="06-flashattention-2-explained.html">More ›</a></p></template></span> and <span class="tip">FA3<template><h5>FA3 (FlashAttention-3)</h5><p>The Hopper version of FlashAttention, the default on an H100. vLLM calls it through <code>flash_attn_varlen_func</code>.</p><p class="tip-more"><a href="07-flashattention-3-explained.html#fa3-problem">More ›</a></p></template></span> CUDA code becomes two compiled modules; the <span class="tip">FA4<template><h5>FA4 (FlashAttention-4)</h5><p>FlashAttention for Blackwell (2026), written in CuTe DSL: TMEM accumulators, a software exp2, lazy rescaling and 2-CTA MMAs. vLLM's FLASH_ATTN backend uses it on SM100.</p><p class="tip-more"><a href="08-flashattention-4-explained.html">More ›</a></p></template></span> CuTe code is Python and is copied with its imports rewritten.</p>
 <doc-code title="cmake/external_projects/vllm_flash_attn.cmake" start="38" lang="cmake" caption="The pin. Permalink: <a href='https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/cmake/external_projects/vllm_flash_attn.cmake#L38-L42'><code>cmake/external_projects/vllm_flash_attn.cmake:38–42</code></a>.">
 <script type="text/plain">
@@ -238,8 +239,9 @@ endif()
 <doc-note tone="warn"><b>Easy to get wrong: reading <code>vllm/vllm_flash_attn/cute</code> in a checkout.</b> That folder exists only after a build, and it is the fork's code at the pin, not Dao's. Setting <code>VLLM_FLASH_ATTN_SRC_DIR</code> replaces the copy with a symlink to your own clone (<a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/cmake/external_projects/vllm_flash_attn.cmake#L24-L37"><code>lines 24–37</code></a>).</doc-note>
 
 <!-- ═════════════════════ 4 fork ═════════════════════ -->
-<h2 id="fa4d-fork">4 · The fork against Dao's main <span class="eli5-tag">ELI5</span></h2>
+<h2 id="fa4d-fork">The fork against Dao's main <span class="eli5-tag">ELI5</span></h2>
 <p class="lead">The fork tracks Dao-AILab with squashed sync PRs and adds its own commits between syncs. To compare fairly, split the difference at the last sync point, Dao commit <code>54b044c8</code>.</p>
+<p>SGLang keeps <a href="../sglang/04-attention-backends.html#fa4-copy">a copy of its own</a> of FlashAttention-4.</p>
 
 <details class="eli5"><summary>Like a translated book that follows a living original</summary><p>Dao's repository is the original book, still being written. vLLM keeps a translated edition with its own extra chapters. Every few months a sync PR translates the new original chapters in one batch. Between batches the original keeps growing, so the edition lags it; the extra chapters never go back to the original unless someone sends them.</p></details>
 <h3>Timeline</h3>
@@ -324,7 +326,7 @@ git rev-list --count b995998b..928cdea0 → 217 Dao commits not reachable from t
 </table>
 <p>The API change is concrete. vLLM's <code>flash_attn_interface.py</code> passes <code>q_descale</code>, <code>k_descale</code>, <code>v_descale</code>, <code>output_scale</code>, <code>dynamic_causal</code> and <code>gather_kv_valid_length</code>. The fork's signature has them; Dao's has <code>scales</code> instead (<a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/interface.py#L673"><code>interface.py:673</code> at 928cdea0</a>).</p>
 <doc-code src="flash_attn/cute/interface.py" lines="641-648" caption="The fork's _flash_attn_fwd keeps separate descales and adds vLLM's arguments.">
-<doc-pin line="641">Dao 928cdea0 replaced these three with one <code>scales</code> argument (#3027).</doc-pin>
+<doc-pin line="641">Dao 928cdea0 replaced these three with one <code>scales</code> argument (<a href="https://github.com/Dao-AILab/flash-attention/pull/3027">#3027</a>).</doc-pin>
 <doc-pin line="646">Fork only (fused FP8 output, #135).</doc-pin>
 </doc-code>
 
@@ -337,14 +339,14 @@ git rev-list --count b995998b..928cdea0 → 217 Dao commits not reachable from t
 <tr><td><code>flash_fwd_hd512_sm100.py</code>, <code>flash_fwd_hd512_sm120.py</code></td><td>Dao only</td><td><a href="https://github.com/Dao-AILab/flash-attention/pull/3341">#3341</a>, <a href="https://github.com/Dao-AILab/flash-attention/pull/3342">#3342</a></td></tr>
 <tr><td><code>blockscaled_utils.py</code></td><td>Dao only</td><td>MXFP8, <a href="https://github.com/Dao-AILab/flash-attention/pull/3018">#3018</a></td></tr>
 <tr><td><code>interface.py</code></td><td>both; fork +1,025 −72, drift +1,024 −391</td><td>fork: FP8 output, descales, dynamic causal, compile specs, SM90 routing; drift: <code>scales</code>, hd512, caches</td></tr>
-<tr><td><code>flash_fwd_sm100.py</code></td><td>both; fork +17 −1, drift +1,221 −264</td><td>fork: <code>output_scale</code>, <code>mDynamicCausal</code>; drift: #3016, #3017, MXFP8, scheduler</td></tr>
+<tr><td><code>flash_fwd_sm100.py</code></td><td>both; fork +17 −1, drift +1,221 −264</td><td>fork: <code>output_scale</code>, <code>mDynamicCausal</code>; drift: <a href="https://github.com/Dao-AILab/flash-attention/pull/3016">#3016</a>, <a href="https://github.com/Dao-AILab/flash-attention/pull/3017">#3017</a>, MXFP8, scheduler</td></tr>
 <tr><td><code>flash_fwd_sm90.py</code></td><td>both; fork +5,180 −746</td><td>the fork's Hopper FP8 and hd512 kernels</td></tr>
 <tr><td><code>config.py</code></td><td>both; fork +131 −14, drift +1,596 −220</td><td>fork: SM90 split rules, routing; drift: tuned overrides, MXFP8, hd512</td></tr>
 </table>
 <p>Counts are <code>git diff --shortstat</code> from <code>54b044c8</code> to each side (<code>W/UFA4/b/gen/diffstat-all.txt</code>). The fork's <code>flash_attn/cute</code> holds 62 Python files, matching vLLM's installed copy.</p>
 
 <!-- ═════════════════════ 5 read ═════════════════════ -->
-<h2 id="fa4d-which">5 · Which code to read for which question</h2>
+<h2 id="fa4d-which">Which code to read for which question</h2>
 <p class="lead">Three trees hold "<span class="tip">FA4<template><h5>FA4 (FlashAttention-4)</h5><p>FlashAttention for Blackwell (2026), written in CuTe DSL: TMEM accumulators, a software exp2, lazy rescaling and 2-CTA MMAs. vLLM's FLASH_ATTN backend uses it on SM100.</p><p class="tip-more"><a href="08-flashattention-4-explained.html">More ›</a></p></template></span>". Pick by the question you are asking.</p>
 <table class="fa4d-t">
 <tr><th>Question</th><th>Read</th></tr>

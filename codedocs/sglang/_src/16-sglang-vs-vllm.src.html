@@ -1,0 +1,278 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="code-base" content="https://github.com/sgl-project/sglang/blob/bd2e0edd7747395cd614e9f96d967e03fd2a42e9/">
+<meta name="code-base-vllm" content="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/">
+<title>SGLang vs vLLM: the Whole Matrix</title>
+<link rel="stylesheet" href="runtime/htmlplan.css">
+<link rel="stylesheet" href="runtime/htmldesign.css">
+<script src="runtime/htmlplan.js" defer></script>
+<script src="runtime/htmldesign.js" defer></script>
+<style>
+.bdg { font: 600 11.5px var(--mono); padding: 2px 7px; border-radius: 4px; white-space: nowrap; }
+.bdg.sg { background: var(--accent-soft); color: var(--accent); } .bdg.vl { background: var(--blue-soft); color: var(--blue); } .bdg.bo { background: var(--green-soft); color: var(--green); }
+.bdg.no { background: var(--line, #e6e3da); color: var(--ink-3, #666); }
+.cmpt { table-layout: fixed; width: 100%; } .cmpt td { vertical-align: top; overflow-wrap: anywhere; }
+.cmpt th:nth-child(1) { width: 21%; } .cmpt th:nth-child(2) { width: 27%; } .cmpt th:nth-child(3) { width: 27%; }
+.cmpt code { overflow-wrap: anywhere; }
+.cmpt .bdg { display: inline-block; margin-top: 5px; }
+@media (max-width: 700px) { /* phone: wide drawings and tables scroll in their own frame */
+main figure:has(> svg), .an-show { overflow-x: auto; }
+main figure > svg, .an-show svg:not(.nw) { min-width: 620px; }
+.fig-frame > svg.nw:is([width^="5"], [width^="6"], [width^="7"]) { min-width: 480px; }
+.fig-frame > svg.nw[width^="4"] { min-width: 400px; }
+figcaption, .an-show > p { position: sticky; left: 0; }
+main table:is(:has(th:nth-child(4)), :has(td:nth-child(3) code), .nw:has(th:nth-child(3))):not(.grid, .num) { display: block; overflow-x: auto; }
+main table:is(:has(th:nth-child(4)), :has(td:nth-child(3) code), .nw:has(th:nth-child(3))):not(.grid, .num) > tbody { display: table; width: 560px; }
+main table:has(th:nth-child(4)):not(.grid, .num) > tbody { width: 700px; }
+}
+</style>
+<body class="design">
+<header>
+  <p class="kicker">SGLang · page 16</p>
+  <h1>SGLang vs vLLM: the Whole Matrix</h1>
+  <p class="dek">All comparison sections of this series in one place: what each engine does, what it means for you, and where it is explained.</p>
+  <p class="meta">SGLang <code>bd2e0edd77</code> (2026-12-25) · vLLM <code>2cff16864d</code> (2026-12-22) · <a href="README.html">all pages</a> · previous: <a href="14-lora-and-quantization.html">14, LoRA and quantization</a> · start: <a href="00-sglang-inference.html">00, one request</a></p>
+</header>
+<main>
+
+<div class="overview">
+  <h4>In one screen</h4>
+  <p>The two engines do the same job with the same main ideas: a new batch at every step, a <span class="tip">prefix cache<template><h5>Prefix cache</h5><p>Keeps the KV of earlier prompts, so that a new prompt with the same start does not compute it again.</p><p class="tip-more"><a href="02-prefix-cache.html#match">More ›</a></p></template></span>, planning ahead of the GPU, and mostly the same kernels. They differ in defaults and in where the parts are attached. Six differences explain most of the others:</p>
+  <ol>
+    <li><b>Prompts first, or answers first.</b> SGLang stops the running answers while it computes prompts. vLLM gives every running request its token and fills the step with prompts (<a href="01-scheduler-and-batching.html#vs-differs">page 01</a>).</li>
+    <li><b>Careful or bold at the door.</b> SGLang asks whether the whole answer will fit. vLLM asks only about the prompt, and takes a request back if it was wrong (<a href="01-scheduler-and-batching.html#admission">page 01</a>).</li>
+    <li><b>A tree of tokens, or a table of blocks.</b> SGLang can share any number of tokens. vLLM shares blocks of 64 (<a href="02-prefix-cache.html#vs-differs">page 02</a>).</li>
+    <li><b>Many planners, or one.</b> With several GPUs, SGLang plans in every GPU's process. vLLM plans once and sends the plan (<a href="06-distributed.html#agree">page 06</a>, <a href="00-sglang-inference.html#arch-differs">page 00</a>).</li>
+    <li><b>Plain PyTorch, or a compiler.</b> SGLang records ordinary code in <span class="tip">CUDA graphs<template><h5>CUDA graph</h5><p>A recording of a step's kernel launches, which the GPU can replay without waiting for Python.</p><p class="tip-more"><a href="03-model-execution.html#decode-graph">More ›</a></p></template></span>. vLLM normally sends the model through <code>torch.compile</code> first (<a href="03-model-execution.html#vs-differs">page 03</a>).</li>
+    <li><b>Built in, or plugged in.</b> CPU cache and split prefill are part of SGLang's scheduler. In vLLM both are connectors behind one interface (<a href="11-hicache.html#vs-differs">pages 11</a> and <a href="06a-pd-disaggregation.html#vs-differs">06a</a>).</li>
+  </ol>
+  <p>For the structure alone, see page 00: it <a href="00-sglang-inference.html#architecture">draws both engines on the same grid</a>, counts the processes and lists pros and cons. Its six differences are about where things sit. Those above also include what the engines decide.</p>
+  <p>Jump to: <a href="#cases">my case</a> · <a href="#m-sched">scheduling</a> · <a href="#m-cache">cache</a> · <a href="#m-model">model</a> · <a href="#m-out">tokens</a> · <a href="#m-many">many GPUs</a> · <a href="#m-adapt">adapters, numbers, programs</a> · <a href="#flags">flags</a> · <a href="#traps">same words, other meaning</a> · <a href="#speed">speed</a></p>
+</div>
+
+<div class="example" data-label="Before you read">
+  <p>This page only collects. Each topic links to the section that shows it with an example. If the words are new, read <a href="00-sglang-inference.html">page 00</a> and <a href="01-scheduler-and-batching.html">page 01</a> first.</p>
+</div>
+
+<h2 id="setup">What this page is based on</h2>
+<p class="lead">Every row has a page or a line of code behind it, for both engines, at the two commits named above.</p>
+<ul>
+  <li><span class="bdg bo">both</span> The feature is in both. We did not find a difference that matters here, or did not look further; the row says which.</li>
+  <li><span class="bdg bo">both, differs</span> Both have it, but the default or the mechanism is different.</li>
+  <li><span class="bdg sg">SGLang only</span> <span class="bdg vl">vLLM only</span> We searched the other tree and did not find it. All of these were <a href="#rechecked">searched again</a> for this page.</li>
+  </ul>
+<p>Both projects change every day. A row can be out of date a week later, so look at the line before you decide something by it.</p>
+
+<h2 id="cases">Which would I look at first for my case?</h2>
+<p class="lead">No engine wins this table. It names the part of each engine that your case depends on, so that you know what to test.</p>
+<table class="cmpt">
+  <tr><th>Your case</th><th>In SGLang, look at</th><th>In vLLM, look at</th><th>The trade-off</th></tr>
+  <tr><td><b>Chat with many users;</b> pauses are visible</td><td><a href="01-scheduler-and-batching.html#mixed"><code>--enable-mixed-chunk</code></a>, a smaller <span class="tip">chunk<template><h5>Chunk</h5><p>A piece of a prompt computed in one step, at most <code>--chunked-prefill-size</code> tokens.</p><p class="tip-more"><a href="01-scheduler-and-batching.html#cut">More ›</a></p></template></span>, or <code>--prefill-decode-interval</code></td><td>the default order; <code>--max-num-batched-tokens</code></td><td>Answers without pauses cost new prompts some waiting. SGLang's default favours the first token, vLLM's the next ones.</td></tr>
+  <tr><td><b>Batch jobs;</b> only the total time counts</td><td>the default order; realistic <code>max_new_tokens</code></td><td>a larger token budget and more running requests</td><td>Nobody sees the pauses. Memory for running requests is usually the limit.</td></tr>
+  <tr><td><b>Agents, long chats</b></td><td><a href="02-prefix-cache.html">radix tree</a>, <a href="11-hicache.html">HiCache</a></td><td>prefix cache, <a href="../vllm-inference/11b-kv-offloading.html">KV offloading</a></td><td>For prefixes of thousands of tokens, block or token hardly matters. Host memory does: switch it on in both.</td></tr>
+  <tr><td><b>Many short prompts with a short common start</b></td><td>the <span class="tip">page size<template><h5>Page</h5><p>The smallest run of tokens the prefix tree stores; 1 token unless the attention backend needs more.</p><p class="tip-more"><a href="02-prefix-cache.html#page-size">More ›</a></p></template></span> of your <a href="04-attention-backends.html#page-size">attention backend</a></td><td>a smaller <code>--block-size</code></td><td>Fine sharing against longer tables and fewer usable backends.</td></tr>
+  <tr><td><b>Hybrid models</b> (attention with Mamba or similar)</td><td><a href="11-hicache.html#unified"><code>--enable-unified-memory</code></a>, and the number of requests that really run</td><td><a href="../vllm-inference/02a-hybrid-kv-cache.html#why-groups">groups in one pool</a></td><td>SGLang's fixed pools can be tuned, and must be. vLLM has no split to tune.</td></tr>
+  <tr><td><b>Several servers</b></td><td><a href="12-router-and-frontend.html#start"><code>sgl-router</code></a> with <code>cache_aware</code></td><td><a href="12-router-and-frontend.html#vs-differs">vLLM Router</a> or production-stack</td><td>One repository against separate projects with their own versions.</td></tr>
+  <tr><td><b>Prefill and decode apart</b></td><td><a href="06a-pd-disaggregation.html#queues">how full the decode server is</a></td><td><a href="../vllm-inference/06a-pd-disaggregation.html">which connector</a></td><td>Early copy against late reservation.</td></tr>
+  <tr><td><b>JSON output with unusual schemas</b></td><td><code>--grammar-backend llguidance</code>, for the whole server</td><td>the default, which tries several</td><td>One known behaviour, or fewer refused requests.</td></tr>
+  <tr><td><b>Few users, long answers</b></td><td><a href="07-speculative-decoding.html#tree">trees</a>, adaptive mode</td><td><a href="../vllm-inference/07-speculative-decoding.html">DFlash, DSpark, suffix</a> and others</td><td>First check which <span class="tip">draft model<template><h5>Draft model</h5><p>A small model that guesses the next tokens; the large model checks the guesses in one pass.</p><p class="tip-more"><a href="07-speculative-decoding.html#loop">More ›</a></p></template></span> exists for your model, and in which engine it runs.</td></tr>
+  <tr><td><b>Your own changes</b></td><td>code that runs in every <span class="tip">rank<template><h5>Rank</h5><p>The number of a process in its group; here one process has one GPU. Often the process itself is meant.</p><p class="tip-more"><a href="06-distributed.html#setup">More ›</a></p></template></span> and must decide alike</td><td>connector and platform interfaces; code that the compiler must be able to trace</td><td>Direct code with more care, or more layers with fixed interfaces.</td></tr>
+</table>
+
+<h2 id="m-sched">Scheduling</h2>
+<p class="lead">Pages 01 and 09. Here the defaults differ most.</p>
+<table class="cmpt">
+  <tr><th>Topic</th><th>SGLang</th><th>vLLM</th><th>What it means</th></tr>
+  <tr><td><a href="01-scheduler-and-batching.html#one-turn">Who goes first</a><br><span class="bdg bo">both, differs</span></td><td>New prompts. Running answers wait meanwhile.</td><td>Running requests. Prompts get the rest of the token budget.</td><td>Pauses between tokens in SGLang, steps of mixed work in vLLM.</td></tr>
+  <tr><td><a href="01-scheduler-and-batching.html#mixed">Prompts and answers in one step</a><br><span class="bdg bo">both, differs</span></td><td>Only with <code>--enable-mixed-chunk</code></td><td>Always</td><td>Switch it on in SGLang before you compare gaps between tokens.</td></tr>
+  <tr><td><a href="01-scheduler-and-batching.html#admission">When a request may start</a><br><span class="bdg bo">both, differs</span></td><td>Its prompt and its full output limit must fit, beside an estimate for the others</td><td>Its whole prompt must fit</td><td>A high <code>max_new_tokens</code> keeps requests waiting in SGLang only.</td></tr>
+  <tr><td><a href="01-scheduler-and-batching.html#retraction">Memory runs out</a><br><span class="bdg bo">both, differs</span></td><td>Takes back the request with the fewest output tokens; it goes to the end of the queue</td><td>Takes back the newest; it goes to the front</td><td>Both compute it again later.</td></tr>
+  <tr><td><a href="01-scheduler-and-batching.html#policies">Order of the queue</a><br><span class="bdg bo">both, differs</span></td><td>9 policies, among them longest cached prefix</td><td><code>fcfs</code> or <code>priority</code>, and an optional window that prefers cached prompts</td><td>First come, first served by default in both.</td></tr>
+  <tr><td><a href="09-overlap-scheduler.html#loop">Planning ahead</a><br><span class="bdg bo">both, differs</span></td><td>One step, fixed</td><td>2 steps in flight by default, more on request</td><td>On by default in both. More depth helps when messages between machines are slow.</td></tr>
+  <tr><td><a href="09-overlap-scheduler.html#stopping">After a stop token</a><br><span class="bdg bo">both</span></td><td>One token computed for nothing</td><td>The same</td><td>No difference.</td></tr>
+</table>
+
+<h2 id="m-cache">The KV cache</h2>
+<p class="lead">Pages 02 and 11. The same hits for long prefixes, by different means.</p>
+<table class="cmpt">
+  <tr><th>Topic</th><th>SGLang</th><th>vLLM</th><th>What it means</th></tr>
+  <tr><td><a href="02-prefix-cache.html#node">Structure</a><br><span class="bdg bo">both, differs</span></td><td>A tree of token ids</td><td>A table from the hash of a block to the block</td><td>Both find the longest known beginning. The tree also knows what follows it.</td></tr>
+  <tr><td><a href="02-prefix-cache.html#page-size">Finest match</a><br><span class="bdg bo">both, differs</span></td><td>1 token, or 16 to 128 with some <span class="tip">attention backends<template><h5>Attention backend</h5><p>The code between the batch and one attention library: it builds the index the kernel wants and calls it.</p><p class="tip-more"><a href="04-attention-backends.html#default">More ›</a></p></template></span></td><td>A full block, 64 tokens by default</td><td>At most 63 tokens per request. It counts for short shared prefixes.</td></tr>
+  <tr><td><a href="02-prefix-cache.html#vs-differs">When a prefix can be shared</a><br><span class="bdg bo">both, differs</span></td><td>After it was computed</td><td>As soon as it is planned</td><td>In a burst of equal prompts, vLLM's second request already profits.</td></tr>
+  <tr><td><a href="02-prefix-cache.html#evict">What is thrown out</a><br><span class="bdg bo">both, differs</span></td><td>The least recently used leaf, as a whole; other rules by flag</td><td>The block that was freed longest ago</td><td>vLLM frees exactly what it needs. SGLang lets you choose the rule.</td></tr>
+  <tr><td><a href="11-hicache.html#unified">Models with several kinds of cache</a><br><span class="bdg bo">both, differs</span></td><td>A fixed pool per kind. One pool for all with <code>--enable-unified-memory</code></td><td>One pool for all, always (<code>vllm/v1/core/kv_cache_utils.py:1151</code>)</td><td>In SGLang one full pool can limit the requests while others are empty.</td></tr>
+  <tr><td><a href="11-hicache.html#follow">KV in CPU memory and storage</a><br><span class="bdg bo">both, differs</span></td><td><span class="tip">HiCache<template><h5>HiCache</h5><p>SGLang's prefix cache on GPU, host memory and storage.</p><p class="tip-more"><a href="11-hicache.html#tree">More ›</a></p></template></span>, built into the tree. A host hit is loaded during the step.</td><td>A connector beside the GPU cache. By default a request waits some steps for its copy.</td><td>Off by default in both.</td></tr>
+  <tr><td><a href="11-hicache.html#vs-differs">Host memory</a><br><span class="bdg bo">both, differs</span></td><td>One pool per GPU</td><td>One region for all GPUs</td><td>The same number in the two flags is not the same memory.</td></tr>
+  <tr><td><a href="11-hicache.html#prefetch">Slow storage</a><br><span class="bdg bo">both, differs</span></td><td>Can start with the part that has arrived</td><td>Waits until all has arrived</td><td>SGLang computes the rest again instead of waiting.</td></tr>
+  <tr><td><a href="../vllm-inference/11e-kv-offload-tiers.html#gds">Files straight to the GPU</a><br><span class="bdg vl">vLLM only</span></td><td>By way of the host pool</td><td>Possible, with GPUDirect Storage</td><td>Needs hardware and drivers that support it.</td></tr>
+</table>
+
+<h2 id="m-model">Running the model</h2>
+<p class="lead">Pages 03 and 04. Mostly the same kernels, in a different frame.</p>
+<table class="cmpt">
+  <tr><th>Topic</th><th>SGLang</th><th>vLLM</th><th>What it means</th></tr>
+  <tr><td><a href="03-model-execution.html#slots">Address of a token's KV</a><br><span class="bdg bo">both, differs</span></td><td>One slot number per token</td><td>One block number per 64 tokens</td><td>Neither engine can read the other's cache.</td></tr>
+  <tr><td><a href="03-model-execution.html#graphs">Prefill graphs</a><br><span class="bdg bo">both, differs</span></td><td>Cut at attention by a decorator; ordinary PyTorch in the pieces</td><td>Mostly cut from the graph of <code>torch.compile</code></td><td>vLLM's first start takes longer; the compiler can then change the code.</td></tr>
+  <tr><td><a href="../vllm-inference/10-fusion-passes.html">Fusion passes</a><br><span class="bdg vl">vLLM only</span></td><td>Fused kernels are called by hand. There is a pass manager (<code>srt/compilation/pass_manager.py:3</code>), but we found no fusion pass.</td><td>The compiler replaces groups of operations by one kernel</td><td>Two ways to similar kernels. Which ones apply depends on the model.</td></tr>
+  <tr><td><a href="03-model-execution.html#pool">Size of the cache</a><br><span class="bdg bo">both, differs</span></td><td>From a formula</td><td>From a trial run, corrected after warm-up</td><td>If SGLang runs out of memory while serving, lower <code>--mem-fraction-static</code>.</td></tr>
+  <tr><td><a href="#rechecked">Saved CUDA graphs</a><br><span class="bdg sg">SGLang only</span></td><td>Written to disk and loaded at the next start, with an extra package (<code>srt/arg_groups/fields/exec_.py:824</code>)</td><td>Not found. A stopped process can be saved as a whole in both.</td><td>For fast restarts. The same model, flags and GPUs are needed.</td></tr>
+  <tr><td><a href="04-attention-backends.html#default">Attention kernels</a><br><span class="bdg bo">both, differs</span></td><td>FA3 on Hopper, TRT-LLM on data-center Blackwell, <b>FlashInfer</b> elsewhere</td><td>The same two, <b>FlashAttention-2</b> elsewhere</td><td>On a laptop or an A100 you compare two libraries as well.</td></tr>
+  <tr><td><a href="04-attention-backends.html#page-size">Backend and block size</a><br><span class="bdg bo">both, differs</span></td><td>The backend may enlarge the page</td><td>The block size may rule out a backend</td><td>Look at the start-up log.</td></tr>
+  <tr><td><a href="04-attention-backends.html#split">Kernels for prefill and decode</a><br><span class="bdg bo">both, differs</span></td><td>Can be different, by flag</td><td>No such flag</td><td>Follows from the two kinds of step in SGLang.</td></tr>
+</table>
+
+<h2 id="m-out">Choosing tokens</h2>
+<p class="lead">Pages 07 and 08. Same names, not always the same tokens.</p>
+<table class="cmpt">
+  <tr><th>Topic</th><th>SGLang</th><th>vLLM</th><th>What it means</th></tr>
+  <tr><td><a href="08-sampling-and-constrained-decoding.html#one-token">Repetition penalty</a><br><span class="bdg bo">both, differs</span></td><td>Counts output tokens</td><td>Counts prompt and output</td><td>The same value acts differently.</td></tr>
+  <tr><td><a href="08-sampling-and-constrained-decoding.html#vs-example">top-k with top-p</a><br><span class="bdg bo">both, differs</span></td><td>top-p counts the whole vocabulary</td><td>top-p counts what top-k left</td><td>With both set, vLLM keeps fewer tokens.</td></tr>
+  <tr><td><a href="08-sampling-and-constrained-decoding.html#vs-differs">Log-probabilities</a><br><span class="bdg bo">both, differs</span></td><td>After penalties, mask and temperature</td><td>Before all of them</td><td>Never compare them without changing one setting.</td></tr>
+  <tr><td><a href="08-sampling-and-constrained-decoding.html#grammar">JSON schemas and grammars</a><br><span class="bdg bo">both, differs</span></td><td>One backend per server</td><td>Chosen per request; others are tried if XGrammar cannot</td><td>An unusual schema may fail in SGLang and work in vLLM.</td></tr>
+  <tr><td><a href="08-sampling-and-constrained-decoding.html#jump">Jump-forward decoding</a><br><span class="bdg no">neither</span></td><td>Not at this commit</td><td>Never put to use: a comment only (<code>vllm/v1/structured_output/backend_xgrammar.py:246</code>)</td><td>SGLang's paper has it. Its numbers do not describe today's code.</td></tr>
+  <tr><td><a href="07-speculative-decoding.html#tree">Speculation: shape of the guesses</a><br><span class="bdg bo">both, differs</span></td><td>Chain or tree</td><td>Chain</td><td>A tree tries several next tokens at once, and costs more per step.</td></tr>
+  <tr><td><a href="07-speculative-decoding.html#accept">Speculation: accept rule</a><br><span class="bdg bo">both, differs</span></td><td>The target's probabilities; rejection sampling by flag</td><td>Rejection sampling</td><td>Matters only with a temperature above 0.</td></tr>
+  <tr><td><a href="07-speculative-decoding.html#adaptive">Speculation: number of guesses</a><br><span class="bdg bo">both, differs</span></td><td>Can adapt to recent success</td><td>Can follow a table by batch size, or the predicted confidence</td><td>Off by default in both.</td></tr>
+  <tr><td><a href="#rechecked">Speculation on two servers</a><br><span class="bdg sg">SGLang only</span></td><td>The draft model can run in a server of its own (<code>srt/arg_groups/fields/disagg.py:51</code>)</td><td>Not found</td><td>Not described in this series.</td></tr>
+  <tr><td>Beam search<br><span class="bdg bo">both</span></td><td><code>srt/beam_search/beam_group.py:41</code></td><td><code>vllm/entrypoints/generate/beam_search/offline.py:63</code></td><td>Not compared further.</td></tr>
+</table>
+
+<h2 id="m-many">Many GPUs and many servers</h2>
+<p class="lead">Pages 05, 06, 06a and 12. The sizes per GPU are equal; the organization is not.</p>
+<table class="cmpt">
+  <tr><th>Topic</th><th>SGLang</th><th>vLLM</th><th>What it means</th></tr>
+  <tr><td><a href="06-distributed.html#agree">Who plans</a><br><span class="bdg bo">both, differs</span></td><td>A scheduler in every GPU's process. All must decide the same.</td><td>One engine core sends the plan to all workers</td><td>With one GPU there is no such difference. With several, SGLang's ranks make two <a href="00-sglang-inference.html#arch-same-process">small exchanges</a> on every pass, and vLLM sends the changes of its plan. We found no test that compares the cost. vLLM's workers cannot disagree.</td></tr>
+  <tr><td><a href="00-sglang-inference.html#arch-differs">Token ids to text</a><br><span class="bdg bo">both, differs</span></td><td>A process of its own</td><td>In the API server's process</td><td>One hop more, or work that shares a process with HTTP. Applies to one GPU as well.</td></tr>
+  <tr><td><a href="06-distributed.html#attn-dp">Attention copies for MoE</a><br><span class="bdg bo">both, differs</span></td><td><code>--attn-dp-size</code>, inside <code>--tp-size</code></td><td><code>--data-parallel-size</code> with <code>--enable-expert-parallel</code></td><td>See <a href="#traps">same words, other meaning</a>.</td></tr>
+  <tr><td><a href="05-moe.html#a2a">Sending tokens to experts on other GPUs</a><br><span class="bdg bo">both, differs</span></td><td>You name the backend, else none</td><td>Chosen from GPU, network and model</td><td>In SGLang, start with <code>--ep-size</code> and <code>--moe-a2a-backend</code>.</td></tr>
+  <tr><td><a href="05-moe.html#tbo">Two half batches in turn</a><br><span class="bdg bo">both, differs</span></td><td>A list of operations per model</td><td>Two threads, and only above a number of tokens</td><td>Off by default in both.</td></tr>
+  <tr><td><a href="05-moe.html#eplb">Moving busy experts (EPLB)</a><br><span class="bdg bo">both, differs</span></td><td>Off. Every 1,000 steps; no spare copies unless you ask (<code>srt/arg_groups/fields/exec_.py:1108</code>)</td><td>Off. Every 3,000 steps; the smallest possible number of copies (<code>vllm/config/parallel.py:183</code>)</td><td>Set both numbers before you compare. vLLM plans in the background, SGLang between two steps.</td></tr>
+  <tr><td><a href="05-moe.html#paged">Experts that do not fit on the GPU</a><br><span class="bdg bo">both, differs</span></td><td>Keeps some <span class="tip">experts<template><h5>Experts</h5><p>Many small feed-forward networks in one layer; each token uses only a few of them.</p><p class="tip-more"><a href="05-moe.html#layer">More ›</a></p></template></span> on the GPU and fetches others on demand (<code>srt/arg_groups/fields/exec_.py:1221</code>), or computes them on the CPU with KTransformers</td><td>Leaves chosen weights in CPU memory; the GPU reads them there (<code>vllm/config/offload.py:34</code>)</td><td>The goal is the same. SGLang has two special mechanisms for it. General weight offload exists in both (<code>srt/arg_groups/fields/exec_.py:1313</code>).</td></tr>
+  <tr><td><a href="06-distributed.html#dp">Choosing among copies in one server</a><br><span class="bdg bo">both, differs</span></td><td>In turn</td><td>By load</td><td>Neither looks at the caches.</td></tr>
+  <tr><td><a href="12-router-and-frontend.html#policies">Router in front of servers</a><br><span class="bdg bo">both, differs</span></td><td><code>sgl-router</code>, in the same repository</td><td>Separate projects of the vLLM organization</td><td>vLLM's router began as a copy of SGLang's older one.</td></tr>
+  <tr><td><a href="06a-pd-disaggregation.html#transfer">Prefill and decode apart: the copy</a><br><span class="bdg bo">both, differs</span></td><td>P writes, during prefill</td><td>Depends on the connector; the common one lets D read afterwards</td><td>Writing starts earlier. Reading keeps D's memory free for longer.</td></tr>
+  <tr><td><a href="06a-pd-disaggregation.html#cache">Prefix cache on the decode server</a><br><span class="bdg bo">both, differs</span></td><td>Off</td><td>On</td><td>For chats with many turns, try SGLang's flag.</td></tr>
+  <tr><td><a href="06a-pd-disaggregation.html#failures">A failed copy</a><br><span class="bdg bo">both, differs</span></td><td>The request fails</td><td>The same by default; D can compute the prompt itself, by a setting</td><td>vLLM's decode server is a complete server.</td></tr>
+  <tr><td><a href="06a-pd-disaggregation.html#vs-differs">One interface for all KV transport</a><br><span class="bdg vl">vLLM only</span></td><td>Separate code for host cache and for <span class="tip">PD<template><h5>PD disaggregation</h5><p>Prefill and decode on separate servers.</p><p class="tip-more"><a href="06a-pd-disaggregation.html#why">More ›</a></p></template></span></td><td>One connector class; <code>MultiConnector</code> joins several (<code>vllm/distributed/kv_transfer/kv_connector/v1/multi_connector.py:181</code>)</td><td>If you write your own store, compare the two interfaces first.</td></tr>
+  <tr><td>One sequence's cache over several GPUs (DCP)<br><span class="bdg bo">both</span></td><td><code>srt/arg_groups/fields/parallel.py:57</code></td><td><code>vllm/config/parallel.py:602</code></td><td>Not compared further.</td></tr>
+  <tr><td>Image encoder on its own server<br><span class="bdg bo">both</span></td><td><code>srt/arg_groups/fields/disagg.py:168</code></td><td><code>vllm/config/ec_transfer.py:26</code></td><td>Not compared further.</td></tr>
+  <tr><td><a href="05-moe.html#elastic-ep">Elastic expert parallelism</a><br><span class="bdg bo">both</span></td><td><code>srt/arg_groups/fields/exec_.py:1159</code></td><td><code>vllm/config/parallel.py:434</code></td><td>Add or remove GPUs while serving. Not compared further.</td></tr>
+</table>
+
+<h2 id="m-adapt">Adapters, number formats, programs</h2>
+<p class="lead">Pages 14 and 12.</p>
+<table class="cmpt">
+  <tr><th>Topic</th><th>SGLang</th><th>vLLM</th><th>What it means</th></tr>
+  <tr><td><a href="14-lora-and-quantization.html#pool">LoRA adapters in one batch</a><br><span class="bdg bo">both, differs</span></td><td>8 places, and requests without an <span class="tip">adapter<template><h5>LoRA adapter</h5><p>Two small matrices A and B per layer that change a base model.</p><p class="tip-more"><a href="14-lora-and-quantization.html#lora-idea">More ›</a></p></template></span> use one of them (<code>srt/arg_groups/fields/lora.py:97</code>)</td><td>1 by default; requests without an adapter do not count (<code>vllm/config/lora.py:44</code>)</td><td>With vLLM's default, requests for a second adapter wait. Raise <code>--max-loras</code>.</td></tr>
+  <tr><td><a href="14-lora-and-quantization.html#vs-flags">Largest LoRA rank</a><br><span class="bdg bo">both, differs</span></td><td>Taken from the adapters given at start (<code>srt/arg_groups/fields/lora.py:72</code>)</td><td>16 (<code>vllm/config/lora.py:38</code>)</td><td>If you load adapters later, set it in both.</td></tr>
+  <tr><td><a href="14-lora-and-quantization.html#pool">LoRA adapters in CPU memory</a><br><span class="bdg bo">both, differs</span></td><td>No limit unless set (<code>srt/arg_groups/fields/lora.py:93</code>)</td><td>As many as places on the GPU, unless set (<code>vllm/config/lora.py:160</code>)</td><td>SGLang can fill the memory. vLLM may read an adapter from disk again.</td></tr>
+  <tr><td><a href="14-lora-and-quantization.html#overlap-load">Loading an adapter while the GPU computes</a><br><span class="bdg sg">SGLang only</span></td><td>An option</td><td>Not found</td><td>Helps when many adapters come and go.</td></tr>
+  <tr><td><a href="14-lora-and-quantization.html#limits">An adapter that waits too long</a><br><span class="bdg sg">SGLang only</span></td><td>Can free a place for it, as an option</td><td>Not found</td><td>In vLLM, give it more places.</td></tr>
+  <tr><td><a href="14-lora-and-quantization.html#detect">Quantized weights</a><br><span class="bdg bo">both, differs</span></td><td>Read from the checkpoint, or made at start: <code>fp8</code>, <code>mxfp8</code>, <code>nvfp4_online</code> (<code>srt/arg_groups/choices.py:37</code>)</td><td>The same two ways; at start for example <code>fp8_per_block</code>, <code>nvfp4_per_token</code> (<code>vllm/model_executor/layers/quantization/__init__.py:15</code>)</td><td>The names in <code>--quantization</code> differ. <a href="../vllm-inference/15-quantization.html#dispatch">vLLM's side</a>.</td></tr>
+  <tr><td><a href="14-lora-and-quantization.html#kv">Quantized KV cache</a><br><span class="bdg bo">both, differs</span></td><td><code>--kv-cache-dtype</code>: 8-bit and 4-bit forms; <code>auto</code> follows model and GPU (<code>srt/arg_groups/fields/model.py:278</code>)</td><td><code>--kv-cache-dtype</code>, also <code>auto</code> (<code>vllm/config/cache.py:44</code>); <a href="../vllm-inference/15-quantization.html#kv-fp8">explained here</a></td><td>Write the type down when you compare quality or memory.</td></tr>
+  <tr><td>Same output in any batch<br><span class="bdg bo">both</span></td><td><code>srt/arg_groups/fields/exec_.py:1418</code></td><td><code>vllm/envs.py:101</code></td><td>Off by default. For training and for finding bugs.</td></tr>
+  <tr><td><a href="12-router-and-frontend.html#language">Language for programs of many calls</a><br><span class="bdg sg">SGLang only</span></td><td><code>gen</code>, <code>select</code>, <code>fork</code></td><td>Not found</td><td>Plain Python with the API profits from the prefix cache too.</td></tr>
+</table>
+
+<h2 id="flags">Flags: same purpose, other name or default</h2>
+<p class="lead">For moving a start command from one engine to the other. The pages behind the links have the lines of code.</p>
+<table class="cmpt">
+  <tr><th>Purpose</th><th>SGLang</th><th>vLLM</th><th>Mind</th></tr>
+  <tr><td>Start a server</td><td><code>sglang serve --model-path M</code></td><td><code>vllm serve M</code></td><td></td></tr>
+  <tr><td><a href="03-model-execution.html#vs-flags">GPU memory</a></td><td><code>--mem-fraction-static</code>: about 0.83 on an H100</td><td><code>--gpu-memory-utilization</code>: 1.0 or 0.92</td><td>Not the same share. See below.</td></tr>
+  <tr><td><a href="01-scheduler-and-batching.html#vs-flags">Prompt tokens per step</a></td><td><code>--chunked-prefill-size</code>: 8,192 on an H100</td><td><code>--max-num-batched-tokens</code>: 8,192 on an H100</td><td>vLLM's also counts the running answers.</td></tr>
+  <tr><td><a href="01-scheduler-and-batching.html#vs-flags">Running requests</a></td><td><code>--max-running-requests</code>: worked out, up to 4,096</td><td><code>--max-num-seqs</code>: 1,024 on an H100</td><td>Set both before you compare.</td></tr>
+  <tr><td><a href="01-scheduler-and-batching.html#vs-flags">Order of the queue</a></td><td><code>--schedule-policy fcfs</code></td><td><code>--scheduling-policy fcfs</code></td><td></td></tr>
+  <tr><td><a href="09-overlap-scheduler.html#vs-flags">Plan ahead: off</a></td><td><code>--disable-overlap-schedule</code></td><td><code>--no-async-scheduling</code></td><td>On in both.</td></tr>
+  <tr><td><a href="02-prefix-cache.html#vs-flags">Prefix cache: off</a></td><td><code>--disable-radix-cache</code></td><td><code>--no-enable-prefix-caching</code></td><td>On in both.</td></tr>
+  <tr><td><a href="02-prefix-cache.html#vs-flags">Unit of the cache</a></td><td><code>--page-size</code>: 1, or by the backend</td><td><code>--block-size</code>: 64</td><td></td></tr>
+  <tr><td><a href="11-hicache.html#vs-flags">Cache in CPU memory</a></td><td><code>--enable-hierarchical-cache</code> with <code>--hicache-ratio</code> or <code>--hicache-size</code></td><td><code>--kv-offloading-size</code></td><td>Per GPU, against all GPUs together.</td></tr>
+  <tr><td><a href="04-attention-backends.html#vs-flags">Attention kernel</a></td><td><code>--attention-backend fa3</code></td><td><code>--attention-backend FLASH_ATTN</code></td><td>Same flag, other names.</td></tr>
+  <tr><td><a href="03-model-execution.html#vs-flags">No CUDA graphs</a></td><td><code>--disable-decode-cuda-graph</code>, <code>--disable-prefill-cuda-graph</code></td><td><code>--enforce-eager</code></td><td></td></tr>
+  <tr><td><a href="06-distributed.html#vs-flags">GPUs per model</a></td><td><code>--tp-size</code>, <code>--pp-size</code></td><td><code>--tensor-parallel-size</code>, <code>--pipeline-parallel-size</code></td><td>SGLang also accepts <code>--tensor-parallel-size</code> (<code>srt/arg_groups/fields/parallel.py:54</code>).</td></tr>
+  <tr><td><a href="07-speculative-decoding.html#vs-flags">Speculation</a></td><td><code>--speculative-algorithm</code> and several flags</td><td><code>--speculative-config</code>, one JSON value</td><td>The counts differ by one.</td></tr>
+  <tr><td><a href="08-sampling-and-constrained-decoding.html#vs-flags">Grammars</a></td><td><code>--grammar-backend xgrammar</code></td><td><code>backend</code> in <code>--structured-outputs-config</code>: <code>auto</code></td><td></td></tr>
+  <tr><td><a href="06a-pd-disaggregation.html#vs-flags">Prefill or decode role</a></td><td><code>--disaggregation-mode</code></td><td><code>kv_role</code> in <code>--kv-transfer-config</code></td><td>vLLM has no default connector.</td></tr>
+  <tr><td><a href="14-lora-and-quantization.html#vs-flags">LoRA</a></td><td><code>--lora-paths</code>, <code>--max-device-loras 8</code></td><td><code>--enable-lora</code>, <code>--lora-modules</code>, <code>--max-loras 1</code></td><td>SGLang's 8 include one place for requests without an adapter.</td></tr>
+  <tr><td><a href="05-moe.html#vs-flags">Spread the experts</a></td><td><code>--ep-size</code>: 1</td><td><code>--enable-expert-parallel</code>: off</td><td>A number, against on or off.</td></tr>
+  <tr><td><a href="05-moe.html#vs-flags">Balance the experts</a></td><td><code>--enable-eplb</code></td><td><code>--enable-eplb</code></td><td>Same name; 1,000 against 3,000 steps.</td></tr>
+</table>
+
+<h2 id="traps">Same words, other meaning</h2>
+<p class="lead">These do the most harm, because the command runs and only the result is different.</p>
+<table>
+  <tr><th>You copy</th><th>What changes</th></tr>
+  <tr><td>A memory share of 0.9</td><td>vLLM: everything it uses. SGLang: weights and cache only; the working memory must fit into the other 0.1 (<a href="03-model-execution.html#pool">page 03</a>).</td></tr>
+  <tr><td>A host cache of 32, with 4 GPUs</td><td>vLLM: 32 GiB. SGLang: 4 × 32 = 128 GB (<a href="11-hicache.html#vs-flags">page 11</a>).</td></tr>
+  <tr><td>vLLM's DP 8 × TP 1 for an MoE model</td><td>In SGLang <code>--tp-size 8 --attn-dp-size 8 --ep-size 8</code>. With <code>--dp-size 8</code> you get 8 whole copies (pages <a href="05-moe.html#vs-when">05</a> and <a href="06-distributed.html#attn-dp">06</a>).</td></tr>
+  <tr><td>3 guessed tokens</td><td><code>num_speculative_tokens: 3</code> is <code>--speculative-num-draft-tokens 4</code> (<a href="07-speculative-decoding.html#vs-flags">page 07</a>).</td></tr>
+  <tr><td><code>repetition_penalty</code> 1.2</td><td>vLLM also punishes words of the prompt (<a href="08-sampling-and-constrained-decoding.html#vs-differs">page 08</a>).</td></tr>
+  <tr><td>The log-probabilities in a test</td><td>In our example −0.21 against −0.32 for the same token (<a href="08-sampling-and-constrained-decoding.html#vs-example">page 08</a>).</td></tr>
+  <tr><td>The router policy <code>cache_aware</code></td><td><span class="tip">sgl-router<template><h5>sgl-router</h5><p>SGLang's Rust program in front of several servers; it picks a server for every request.</p><p class="tip-more"><a href="12-router-and-frontend.html#path">More ›</a></p></template></span>: what the servers report. vLLM Router: what it has sent (<a href="12-router-and-frontend.html#vs-example">page 12</a>).</td></tr>
+</table>
+
+<h2 id="speed">What about speed?</h2>
+<p class="lead">We measured none. We found two recent comparisons that name version, date and GPU. They agree with the matrix: defaults and model type decide, not the name of the engine.</p>
+<table class="cmpt">
+  <tr><th>Source</th><th>Setup</th><th>Result</th><th>How to read it</th></tr>
+  <tr><td><a href="https://www.spheron.network/research/vllm-vs-sglang-coding-agents/">Spheron Research</a>, 8 December 2026. The page also offers GPUs for rent.</td><td>vLLM 0.34.0, SGLang 1.0.0. One H200, Qwen3-Coder-30B-A3B FP8.</td><td>Random prompts: equal within 2.1% (1,419.8 and 1,449.8 tokens/s at 16 requests). Recorded agent sessions at 16: half of the first tokens came within 241 ms with SGLang and 428 ms with vLLM. KV offloading: 2.38 times the throughput in vLLM, 2.48 in SGLang.</td><td>"There is no single universal winner", says the page itself. It prefers SGLang for latency and vLLM for peak throughput at 16 to 32 requests. Runs of 180 seconds.</td></tr>
+  <tr><td><a href="https://www.zenml.io/benchmarks/sglang-vs-vllm">ZenML</a>, run on 9 October 2026</td><td>vLLM 0.31.0, SGLang 0.5.20. One H100, Qwen3.8-27B, a <i>hybrid</i> model. 32 agent sessions, 720 s.</td><td>Requests finished with default settings: 504 with vLLM, 277 with SGLang. With two other SGLang settings: 417 and 435.</td><td>SGLang ran at most 5 requests at once, because each request needs memory for the state of the linear-attention layers. See the row "several kinds of cache" above. One run per setting. Not tested: <span class="tip">unified memory<template><h5>Unified memory (SGLang)</h5><p>One GPU pool for all kinds of KV and state of a hybrid model.</p><p class="tip-more"><a href="11-hicache.html#unified">More ›</a></p></template></span>.</td></tr>
+</table>
+<p>Both used other versions than this series. Numbers without version, date and GPU are not listed here.</p>
+<h3 id="fair">If you measure yourself</h3>
+<p>Make these equal first, or you compare defaults:</p>
+<ul>
+  <li>tokens per step, running requests, and mixing of prompts and answers;</li>
+  <li>the attention kernel, and the page or block size, as the start-up log shows them;</li>
+  <li>prefix cache, host cache in real gigabytes, and number format of weights and KV;</li>
+  <li>speculation: off, or the same number of guesses in chains;</li>
+  <li>the output length: fix it, because the same sampling settings can end at different places.</li>
+</ul>
+
+<h2 id="rechecked">"Only" claims, searched again</h2>
+<p class="lead">We searched both trees once more for each feature that a page of this series gives to one engine alone. Two did not hold.</p>
+<table>
+  <tr><th>Claim</th><th>Result</th></tr>
+  <tr><td>Unified memory pool: SGLang only</td><td><b>Corrected.</b> vLLM's groups of layers always share one pool. SGLang has it as an option.</td></tr>
+  <tr><td>MoE models whose experts do not fit on the GPU: SGLang only</td><td><b>Corrected.</b> vLLM can leave experts in CPU memory, too. Paging on demand and computing on the CPU (KTransformers) were found only in SGLang.</td></tr>
+  <tr><td>One token budget, block pool with hashes: vLLM only</td><td>True, but these are other ways to do the same thing, not missing features. Here they are "both, differs".</td></tr>
+  <tr><td>Saved CUDA graphs: SGLang only</td><td>Holds. Both have an endpoint that prepares a whole process for a checkpoint (<code>srt/entrypoints/http_server.py:1944</code>, <code>vllm/config/model.py:430</code>).</td></tr>
+  <tr><td>Draft model in its own server, trees of guesses, frontend language, the two LoRA options: SGLang only</td><td>Holds. "Tree" and "select" occur in vLLM with other meanings.</td></tr>
+  <tr><td>Fusion passes, files straight to the GPU, one connector class: vLLM only</td><td>Holds. SGLang's NIXL backend can use GPUDirect Storage, but between files and the host pool (<code>srt/mem_cache/storage/nixl/hicache_nixl.py:737</code>).</td></tr>
+</table>
+<p>"Not found" is weaker than "does not exist". A plug-in or an open pull request may have it.</p>
+
+<h2 id="glossary">Glossary</h2>
+<p class="lead">A few words of the tables. Each page has its own longer list.</p>
+<dl class="glossary">
+  <dt>block, page</dt><dd>The unit in which KV is stored and shared: vLLM's word, and SGLang's.</dd>
+  <dt>connector</dt><dd>In vLLM, a class that moves KV out of the engine and back in.</dd>
+  <dt>chunk</dt><dd>The part of a long prompt that is computed in one step.</dd>
+  <dt>engine core</dt><dd>The process in vLLM that plans every step.</dd>
+  <dt>EPLB</dt><dd>Moving or copying busy experts so that all GPUs have equal work.</dd>
+  <dt>hybrid model</dt><dd>A model with several kinds of layers that remember different things, for example attention and Mamba.</dd>
+  <dt>P, D</dt><dd>The prefill server and the decode server, when they are separate.</dd>
+  <dt>rank</dt><dd>One GPU's process in a group that runs one model together.</dd>
+</dl>
+
+<h2 id="read-path">Read the code</h2>
+<p class="lead">Pairs of places that do the same job. Read them side by side.</p>
+<ol class="read-path">
+  <li>One step: <code>srt/managers/scheduler.py:2623</code> and <code>vllm/v1/core/sched/scheduler.py:808</code>.</li>
+  <li>The prefix cache: <code>srt/mem_cache/unified_radix_cache.py:283</code> and <code>vllm/v1/core/block_pool.py:109</code>.</li>
+  <li>The offload to CPU: <code>srt/managers/cache_controller.py:377</code> and <code>vllm/distributed/kv_transfer/kv_connector/v1/offloading_connector.py:58</code>.</li>
+  <li>LoRA: <code>srt/lora/lora_manager.py:74</code> and <code>vllm/lora/model_manager.py:76</code>.</li>
+</ol>
+
+<h2 id="references">References</h2>
+<p class="lead">The matrix rests on the pages of this series; each has its own sources.</p>
+<ul>
+  <li>This series: <a href="00-sglang-inference.html">00</a>, <a href="01-scheduler-and-batching.html">01</a>, <a href="02-prefix-cache.html">02</a>, <a href="03-model-execution.html">03</a>, <a href="04-attention-backends.html">04</a>, <a href="05-moe.html">05</a>, <a href="06-distributed.html">06</a>, <a href="06a-pd-disaggregation.html">06a</a>, <a href="07-speculative-decoding.html">07</a>, <a href="08-sampling-and-constrained-decoding.html">08</a>, <a href="09-overlap-scheduler.html">09</a>, <a href="11-hicache.html">11</a>, <a href="12-router-and-frontend.html">12</a>, <a href="14-lora-and-quantization.html">14</a>.</li>
+  <li>vLLM's side: <a href="../vllm-inference/00-vllm-inference.html">the vLLM inference series</a>.</li>
+  <li>Projects: <a href="https://docs.sglang.io/">SGLang documentation</a>, <a href="https://docs.vllm.ai/en/latest/">vLLM documentation</a>.</li>
+  <li>Measurements, read on 25 December 2026: <a href="https://www.spheron.network/research/vllm-vs-sglang-coding-agents/">Spheron Research</a>, <a href="https://www.zenml.io/benchmarks/sglang-vs-vllm">ZenML</a>.</li>
+</ul>
+</main>
+</body>
+</html>

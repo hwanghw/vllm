@@ -1,0 +1,414 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="code-base" content="https://github.com/sgl-project/sglang/blob/bd2e0edd7747395cd614e9f96d967e03fd2a42e9/">
+<meta name="code-base-vllm" content="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/">
+<title>SGLang: HiCache</title>
+<link rel="stylesheet" href="runtime/htmlplan.css">
+<link rel="stylesheet" href="runtime/htmldesign.css">
+<script src="runtime/htmlplan.js" defer></script>
+<script src="runtime/htmldesign.js" defer></script>
+<style>
+.grid td, .grid th { text-align: center; padding: 4px 7px; font-size: 14px; }
+.grid td:first-child, .grid th:first-child { text-align: left; white-space: nowrap; }
+.g-p { background: var(--green-soft); } .g-d { background: var(--blue-soft); } .g-w { color: var(--ink-3); font-style: italic; } .g-x { background: var(--red-soft); }
+.nw td:first-child code { white-space: nowrap; }
+.num td:not(:first-child), .num th:not(:first-child) { text-align: right; }
+.key span { padding: 1px 8px; margin-right: 4px; border-radius: 4px; }
+figure svg text { font-family: var(--sans, sans-serif); }
+.f-cpu { fill: var(--blue-soft); stroke: var(--blue); } .f-gpu { fill: var(--green-soft); stroke: var(--green); } .f-wait { fill: none; stroke: var(--ink-3); stroke-dasharray: 4 3; } .f-idle { fill: var(--red-soft); stroke: var(--red); stroke-dasharray: 3 3; }
+.dim { opacity: .28; }
+.t-x { fill: var(--green-soft); stroke: var(--green); stroke-width: 2; } .t-o { fill: none; stroke: var(--ink-3); } .t-free { fill: none; stroke: var(--ink-3); stroke-dasharray: 3 4; opacity: .5; }
+@media (max-width: 700px) { /* phone: wide drawings and tables scroll in their own frame */
+main figure:has(> svg), .an-show { overflow-x: auto; }
+main figure > svg, .an-show svg:not(.nw) { min-width: 620px; }
+.fig-frame > svg.nw:is([width^="5"], [width^="6"], [width^="7"]) { min-width: 480px; }
+.fig-frame > svg.nw[width^="4"] { min-width: 400px; }
+figcaption, .an-show > p { position: sticky; left: 0; }
+main table:is(:has(th:nth-child(4)), :has(td:nth-child(3) code), .nw:has(th:nth-child(3))):not(.grid, .num) { display: block; overflow-x: auto; }
+main table:is(:has(th:nth-child(4)), :has(td:nth-child(3) code), .nw:has(th:nth-child(3))):not(.grid, .num) > tbody { display: table; width: 560px; }
+main table:has(th:nth-child(4)):not(.grid, .num) > tbody { width: 700px; }
+}
+</style>
+<body class="design">
+<header>
+  <p class="kicker">SGLang · page 11</p>
+  <h1>HiCache: GPU, Host and Storage</h1>
+  <p class="dek">When the GPU has no room for old prefixes, HiCache keeps them in CPU memory and in storage, and brings them back when a prompt needs them.</p>
+  <p class="meta">SGLang <code>bd2e0edd77</code> (2026-12-25) · vLLM <code>2cff16864d</code> (2026-12-22) · <a href="README.html">all pages</a> · previous: <a href="09-overlap-scheduler.html">09, overlap scheduler</a> · next: <a href="12-router-and-frontend.html">12, the router and the frontend language</a></p>
+</header>
+<main>
+
+<div class="overview">
+  <h4>In one screen</h4>
+  <p>The <a href="02-prefix-cache.html">prefix cache</a> lives in GPU memory. When that is full, old prefixes are thrown away and must be computed again. With <code>--enable-hierarchical-cache</code> they are kept in two more places: <b>host memory</b> (the CPU's RAM) and, if you like, <b>storage</b> (files, or a store that several servers share).</p>
+  <ol>
+    <li><b>One tree</b> covers GPU and host. A node says where its KV is. Storage is not in the tree; it is asked by hash (<a href="#tree">§3</a>).</li>
+    <li><b>Down:</b> by default every new prefix is copied to the host at once, and from there to storage (<a href="#write">§4</a>).</li>
+    <li><b>Out:</b> dropping a backed-up prefix from the GPU then costs nothing (<a href="#evict">§5</a>).</li>
+    <li><b>Up:</b> storage is read into the host while the request waits in the queue; host to GPU is copied layer by layer while the model already runs (<a href="#load">§6</a>, <a href="#prefetch">§7</a>).</li>
+    <li><b>It pays</b> when copying is faster than computing: often for long prefixes and large models, not always for storage (<a href="#pays">§10</a>).</li>
+  </ol>
+  <doc-flow id="map" stack dashed="copy down" caption="The three places, and who moves the KV. A box opens its section.">
+<script type="text/plain">
+legend: blue = scheduler; green = GPU memory; muted = host and storage
+queue = request in the queue / look in storage [blue href=#prefetch]
+  note: Only for the part that GPU and host do not have.
+store = L3: storage / one entry per page [muted href=#backends]
+  note: Found by hash. May be shared.
+admit = admission / host hit? [blue href=#load]
+  note: Reserve GPU slots, start the copy.
+host = L2: host memory / pinned, private [muted href=#tree]
+  note: Default: twice the GPU pool.
+run = the step / waits per layer [blue href=#layerwise]
+gpu = L1: GPU pool [green href=#evict]
+  note: The only place the model can read.
+| queue | store |
+| admit | host |
+| run | gpu |
+queue -> admit : then
+store -> host : prefetch
+admit -> run : then
+host -> gpu : load back
+gpu --> host : write
+host --> store : backup
+</script>
+  </doc-flow>
+</div>
+
+<div class="example" data-label="Before you read">
+  <p>You need <a href="02-prefix-cache.html#walk">page 02</a>: nodes, matching, <span class="tip">eviction<template><h5>Eviction</h5><p>Freeing the slots of cached KV that no running request uses.</p><p class="tip-more"><a href="02-prefix-cache.html#evict">More ›</a></p></template></span>, <span class="tip">locks<template><h5>Lock</h5><p>A claim on cached KV: while a request uses it, it cannot be evicted.</p><p class="tip-more"><a href="02-prefix-cache.html#locks">More ›</a></p></template></span>. vLLM's <a href="../vllm-inference/11a-kv-offloading-simple.html#why">deep dive 11A</a> introduces KV offloading from zero, and <a href="../vllm-inference/11f-kv-offload-performance.html">11F</a> does the arithmetic. This page links there and does not repeat it. The SGLang docs call the places L1, L2 and L3; we mostly write GPU, host and storage.</p>
+</div>
+
+<h2 id="setup">The runs behind this page</h2>
+<p class="lead">We made the pools tiny on purpose, so that a prefix is pushed out of the GPU, then out of the host, within a dozen requests.</p>
+<ul>
+  <li><b>Model:</b> Qwen3-0.6B. The KV of one token takes 114,688 bytes (112 KiB): 28 layers × 2 (K and V) × 8 heads × 128 numbers × 2 bytes.</li>
+  <li><b>Pools:</b> GPU 1,024 tokens, host 2,112 tokens (0.24 GB). Page size 64. Storage: the <code>file</code> backend in a folder on disk.</li>
+  <li><b>Requests:</b> prompts of 321 random tokens, 2 new tokens each. X comes four times, with other prompts in between.</li>
+  <li><b>Settings:</b> defaults, except the threshold for storage reads, which we lowered from 256 to 64 tokens. We used the Python version of the tree to print its nodes. The same requests with the default Rust version were served from the same places.</li>
+  <li><b>Machine:</b> RTX 5070 Ti Laptop GPU (12 GB) under WSL2.</li>
+  <li><b>One change was needed.</b> Under WSL2 the first copy from GPU to host crashed with "illegal memory access". SGLang pins its host memory with <code>cudaHostRegister</code>, and the GPU could not use such memory here. vLLM's code <a href="../vllm-inference/11f-kv-offload-performance.html#lap-wsl">fails the same way</a> on this machine. In our test script we switched to SGLang's other allocator, <code>pin_memory</code>. The SGLang source was not changed.</li>
+  <li><b>Not run:</b> several GPUs, shared storage, a hybrid model, unified memory.</li>
+</ul>
+
+<h2 id="follow">Follow one prefix down and up again</h2>
+<p class="lead">X is computed once. Then it moves: GPU, host, files, and back. The model gives the same answer every time.</p>
+<doc-anim id="tiers" caption="Real node states of our run. A box is the KV of one prompt: 320 tokens, 5 pages, 35 MiB. Slots are reused, so the order of the boxes in the host row is simplified.">
+  <div data-step="X arrives for the first time. All 321 tokens are computed. Then 320 of them, 5 pages, are copied down to the host and into 5 files.">
+    <svg viewBox="0 0 690 250" role="img" aria-label="GPU: X. Host: X" style="width:100%;max-width:690px;height:auto" fill="currentColor"><text x="8" y="56" font-size="14" font-weight="600">GPU</text><text x="8" y="72" font-size="11" opacity=".75">3 prompts fit</text><text x="8" y="136" font-size="14" font-weight="600">Host</text><text x="8" y="152" font-size="11" opacity=".75">6 prompts fit</text><text x="8" y="216" font-size="14" font-weight="600">Files</text><text x="8" y="232" font-size="11" opacity=".75">no limit set</text><rect x="130" y="38" width="68" height="40" rx="5" class="t-x"/><text x="164" y="63" text-anchor="middle" font-size="14">X</text><rect x="208" y="38" width="68" height="40" rx="5" class="t-free"/><rect x="286" y="38" width="68" height="40" rx="5" class="t-free"/><rect x="130" y="118" width="68" height="40" rx="5" class="t-x"/><text x="164" y="143" text-anchor="middle" font-size="14">X</text><rect x="208" y="118" width="68" height="40" rx="5" class="t-free"/><rect x="286" y="118" width="68" height="40" rx="5" class="t-free"/><rect x="364" y="118" width="68" height="40" rx="5" class="t-free"/><rect x="442" y="118" width="68" height="40" rx="5" class="t-free"/><rect x="520" y="118" width="68" height="40" rx="5" class="t-free"/><rect x="130" y="198" width="68" height="40" rx="5" class="t-x"/><text x="164" y="223" text-anchor="middle" font-size="14">X</text><text x="130" y="22" font-size="12.5">copy down, twice</text></svg>
+    <p class="frame-note">Node 10 of the tree now says: GPU slots 64–383, host slots 0–319. The files are not noted in the tree.</p>
+  </div>
+  <div data-step="Y and Z arrive. Each is copied down too. For Z the GPU needs room, so the oldest prompt, X, leaves the GPU.">
+    <svg viewBox="0 0 690 250" role="img" aria-label="GPU: Z, Y. Host: X, Y, Z" style="width:100%;max-width:690px;height:auto" fill="currentColor"><text x="8" y="56" font-size="14" font-weight="600">GPU</text><text x="8" y="72" font-size="11" opacity=".75">3 prompts fit</text><text x="8" y="136" font-size="14" font-weight="600">Host</text><text x="8" y="152" font-size="11" opacity=".75">6 prompts fit</text><text x="8" y="216" font-size="14" font-weight="600">Files</text><text x="8" y="232" font-size="11" opacity=".75">no limit set</text><rect x="130" y="38" width="68" height="40" rx="5" class="t-o"/><text x="164" y="63" text-anchor="middle" font-size="14">Z</text><rect x="208" y="38" width="68" height="40" rx="5" class="t-o"/><text x="242" y="63" text-anchor="middle" font-size="14">Y</text><rect x="286" y="38" width="68" height="40" rx="5" class="t-free"/><rect x="130" y="118" width="68" height="40" rx="5" class="t-x"/><text x="164" y="143" text-anchor="middle" font-size="14">X</text><rect x="208" y="118" width="68" height="40" rx="5" class="t-o"/><text x="242" y="143" text-anchor="middle" font-size="14">Y</text><rect x="286" y="118" width="68" height="40" rx="5" class="t-o"/><text x="320" y="143" text-anchor="middle" font-size="14">Z</text><rect x="364" y="118" width="68" height="40" rx="5" class="t-free"/><rect x="442" y="118" width="68" height="40" rx="5" class="t-free"/><rect x="520" y="118" width="68" height="40" rx="5" class="t-free"/><rect x="130" y="198" width="68" height="40" rx="5" class="t-x"/><text x="164" y="223" text-anchor="middle" font-size="14">X</text><rect x="208" y="198" width="146" height="40" rx="5" class="t-o"/><text x="281.0" y="223" text-anchor="middle" font-size="14">Y, Z</text><text x="130" y="22" font-size="12.5">X leaves the GPU</text></svg>
+    <p class="frame-note">No copy is needed now: the host already has X. Node 10 stays in the tree: GPU none, host slots 0–319.</p>
+  </div>
+  <div data-step="V arrives, and Y leaves the GPU in the same way. Then X comes back. The tree finds it on the host and copies it up.">
+    <svg viewBox="0 0 690 250" role="img" aria-label="GPU: free, V, X. Host: X, Y, Z, V" style="width:100%;max-width:690px;height:auto" fill="currentColor"><text x="8" y="56" font-size="14" font-weight="600">GPU</text><text x="8" y="72" font-size="11" opacity=".75">3 prompts fit</text><text x="8" y="136" font-size="14" font-weight="600">Host</text><text x="8" y="152" font-size="11" opacity=".75">6 prompts fit</text><text x="8" y="216" font-size="14" font-weight="600">Files</text><text x="8" y="232" font-size="11" opacity=".75">no limit set</text><rect x="130" y="38" width="68" height="40" rx="5" class="t-free"/><rect x="208" y="38" width="68" height="40" rx="5" class="t-o"/><text x="242" y="63" text-anchor="middle" font-size="14">V</text><rect x="286" y="38" width="68" height="40" rx="5" class="t-x"/><text x="320" y="63" text-anchor="middle" font-size="14">X</text><rect x="130" y="118" width="68" height="40" rx="5" class="t-x"/><text x="164" y="143" text-anchor="middle" font-size="14">X</text><rect x="208" y="118" width="68" height="40" rx="5" class="t-o"/><text x="242" y="143" text-anchor="middle" font-size="14">Y</text><rect x="286" y="118" width="68" height="40" rx="5" class="t-o"/><text x="320" y="143" text-anchor="middle" font-size="14">Z</text><rect x="364" y="118" width="68" height="40" rx="5" class="t-o"/><text x="398" y="143" text-anchor="middle" font-size="14">V</text><rect x="442" y="118" width="68" height="40" rx="5" class="t-free"/><rect x="520" y="118" width="68" height="40" rx="5" class="t-free"/><rect x="130" y="198" width="68" height="40" rx="5" class="t-x"/><text x="164" y="223" text-anchor="middle" font-size="14">X</text><rect x="208" y="198" width="146" height="40" rx="5" class="t-o"/><text x="281.0" y="223" text-anchor="middle" font-size="14">Y, Z, V</text><text x="130" y="22" font-size="12.5">X copied up from the host</text></svg>
+    <p class="frame-note">New GPU slots: 704–1023. Only 1 token has to be computed. The host copy stays. Z was dropped from the GPU to make room.</p>
+  </div>
+  <div data-step="Six other prompts, P1 to P6. The GPU keeps the last two. The host has room for six in all, so it must drop some.">
+    <svg viewBox="0 0 690 250" role="img" aria-label="GPU: free, P5, P6. Host: P1, P2, P3, P4, P5, P6" style="width:100%;max-width:690px;height:auto" fill="currentColor"><text x="8" y="56" font-size="14" font-weight="600">GPU</text><text x="8" y="72" font-size="11" opacity=".75">3 prompts fit</text><text x="8" y="136" font-size="14" font-weight="600">Host</text><text x="8" y="152" font-size="11" opacity=".75">6 prompts fit</text><text x="8" y="216" font-size="14" font-weight="600">Files</text><text x="8" y="232" font-size="11" opacity=".75">no limit set</text><rect x="130" y="38" width="68" height="40" rx="5" class="t-free"/><rect x="208" y="38" width="68" height="40" rx="5" class="t-o"/><text x="242" y="63" text-anchor="middle" font-size="14">P5</text><rect x="286" y="38" width="68" height="40" rx="5" class="t-o"/><text x="320" y="63" text-anchor="middle" font-size="14">P6</text><rect x="130" y="118" width="68" height="40" rx="5" class="t-o"/><text x="164" y="143" text-anchor="middle" font-size="14">P1</text><rect x="208" y="118" width="68" height="40" rx="5" class="t-o"/><text x="242" y="143" text-anchor="middle" font-size="14">P2</text><rect x="286" y="118" width="68" height="40" rx="5" class="t-o"/><text x="320" y="143" text-anchor="middle" font-size="14">P3</text><rect x="364" y="118" width="68" height="40" rx="5" class="t-o"/><text x="398" y="143" text-anchor="middle" font-size="14">P4</text><rect x="442" y="118" width="68" height="40" rx="5" class="t-o"/><text x="476" y="143" text-anchor="middle" font-size="14">P5</text><rect x="520" y="118" width="68" height="40" rx="5" class="t-o"/><text x="554" y="143" text-anchor="middle" font-size="14">P6</text><rect x="130" y="198" width="68" height="40" rx="5" class="t-x"/><text x="164" y="223" text-anchor="middle" font-size="14">X</text><rect x="208" y="198" width="302" height="40" rx="5" class="t-o"/><text x="359.0" y="223" text-anchor="middle" font-size="14">Y, Z, V, P1 to P6</text><text x="130" y="22" font-size="12.5">Y, Z, V, then X leave the host</text></svg>
+    <p class="frame-note">X was used more recently than Y, Z and V, so it goes last. With no copy on GPU or host, node 10 is deleted from the tree.</p>
+  </div>
+  <div data-step="X comes back again. The tree knows nothing of it, but the files are there. P1 gives up its host slots, and 5 files are read into them.">
+    <svg viewBox="0 0 690 250" role="img" aria-label="GPU: free, P5, P6. Host: X, P2, P3, P4, P5, P6" style="width:100%;max-width:690px;height:auto" fill="currentColor"><text x="8" y="56" font-size="14" font-weight="600">GPU</text><text x="8" y="72" font-size="11" opacity=".75">3 prompts fit</text><text x="8" y="136" font-size="14" font-weight="600">Host</text><text x="8" y="152" font-size="11" opacity=".75">6 prompts fit</text><text x="8" y="216" font-size="14" font-weight="600">Files</text><text x="8" y="232" font-size="11" opacity=".75">no limit set</text><rect x="130" y="38" width="68" height="40" rx="5" class="t-free"/><rect x="208" y="38" width="68" height="40" rx="5" class="t-o"/><text x="242" y="63" text-anchor="middle" font-size="14">P5</text><rect x="286" y="38" width="68" height="40" rx="5" class="t-o"/><text x="320" y="63" text-anchor="middle" font-size="14">P6</text><rect x="130" y="118" width="68" height="40" rx="5" class="t-x"/><text x="164" y="143" text-anchor="middle" font-size="14">X</text><rect x="208" y="118" width="68" height="40" rx="5" class="t-o"/><text x="242" y="143" text-anchor="middle" font-size="14">P2</text><rect x="286" y="118" width="68" height="40" rx="5" class="t-o"/><text x="320" y="143" text-anchor="middle" font-size="14">P3</text><rect x="364" y="118" width="68" height="40" rx="5" class="t-o"/><text x="398" y="143" text-anchor="middle" font-size="14">P4</text><rect x="442" y="118" width="68" height="40" rx="5" class="t-o"/><text x="476" y="143" text-anchor="middle" font-size="14">P5</text><rect x="520" y="118" width="68" height="40" rx="5" class="t-o"/><text x="554" y="143" text-anchor="middle" font-size="14">P6</text><rect x="130" y="198" width="68" height="40" rx="5" class="t-x"/><text x="164" y="223" text-anchor="middle" font-size="14">X</text><rect x="208" y="198" width="302" height="40" rx="5" class="t-o"/><text x="359.0" y="223" text-anchor="middle" font-size="14">Y, Z, V, P1 to P6</text><text x="130" y="22" font-size="12.5">5 files read into host memory</text></svg>
+    <p class="frame-note">A new node, number 20, appears: GPU none, host yes. For the tree this is now the same case as before.</p>
+  </div>
+  <div data-step="From the host X goes to the GPU, as in the third picture. P5 leaves the GPU to make room.">
+    <svg viewBox="0 0 690 250" role="img" aria-label="GPU: X, free, P6. Host: X, P2, P3, P4, P5, P6" style="width:100%;max-width:690px;height:auto" fill="currentColor"><text x="8" y="56" font-size="14" font-weight="600">GPU</text><text x="8" y="72" font-size="11" opacity=".75">3 prompts fit</text><text x="8" y="136" font-size="14" font-weight="600">Host</text><text x="8" y="152" font-size="11" opacity=".75">6 prompts fit</text><text x="8" y="216" font-size="14" font-weight="600">Files</text><text x="8" y="232" font-size="11" opacity=".75">no limit set</text><rect x="130" y="38" width="68" height="40" rx="5" class="t-x"/><text x="164" y="63" text-anchor="middle" font-size="14">X</text><rect x="208" y="38" width="68" height="40" rx="5" class="t-free"/><rect x="286" y="38" width="68" height="40" rx="5" class="t-o"/><text x="320" y="63" text-anchor="middle" font-size="14">P6</text><rect x="130" y="118" width="68" height="40" rx="5" class="t-x"/><text x="164" y="143" text-anchor="middle" font-size="14">X</text><rect x="208" y="118" width="68" height="40" rx="5" class="t-o"/><text x="242" y="143" text-anchor="middle" font-size="14">P2</text><rect x="286" y="118" width="68" height="40" rx="5" class="t-o"/><text x="320" y="143" text-anchor="middle" font-size="14">P3</text><rect x="364" y="118" width="68" height="40" rx="5" class="t-o"/><text x="398" y="143" text-anchor="middle" font-size="14">P4</text><rect x="442" y="118" width="68" height="40" rx="5" class="t-o"/><text x="476" y="143" text-anchor="middle" font-size="14">P5</text><rect x="520" y="118" width="68" height="40" rx="5" class="t-o"/><text x="554" y="143" text-anchor="middle" font-size="14">P6</text><rect x="130" y="198" width="68" height="40" rx="5" class="t-x"/><text x="164" y="223" text-anchor="middle" font-size="14">X</text><rect x="208" y="198" width="302" height="40" rx="5" class="t-o"/><text x="359.0" y="223" text-anchor="middle" font-size="14">Y, Z, V, P1 to P6</text><text x="130" y="22" font-size="12.5">X copied up from the host</text></svg>
+    <p class="frame-note">One more request with X, right after this, finds it on the GPU. No copy at all.</p>
+  </div>
+</doc-anim>
+<table class="num">
+  <tr><th>Request with X</th><th>Found in</th><th>Tokens computed</th><th>Total time</th></tr>
+  <tr><td>1st</td><td>nowhere</td><td>321</td><td>110 ms (first request of the server)</td></tr>
+  <tr><td>2nd</td><td>host</td><td>1</td><td>35.6 ms</td></tr>
+  <tr><td>3rd</td><td>files</td><td>1</td><td>90.2 ms</td></tr>
+  <tr><td>4th</td><td>GPU</td><td>1</td><td>23.8 ms</td></tr>
+  <tr><td><i>A new prompt, for comparison</i></td><td>nowhere</td><td>321</td><td>25 to 31 ms</td></tr>
+</table>
+<p>Look at the last line. For this tiny model and a short prompt, <b>computing is faster than fetching</b>. This run shows how it works, not that it pays; <a href="#pays">§10</a> looks at that.</p>
+<div class="why"><ul>
+  <li><b>Why more tiers?</b> The first pull request, <a href="https://github.com/sgl-project/sglang/pull/2693">#2693</a> (February 2025), says it: GPU capacity is the bottleneck for the hit rate, and caches that would be useful are discarded. A server's RAM is often several times larger than its GPU memory.</li>
+</ul></div>
+
+<h2 id="tree">One tree for GPU and host</h2>
+<p class="lead">A node of the tree stands for a run of tokens. HiCache adds a second list of <span class="tip">slots<template><h5>Slot</h5><p>The place in the KV pool for one token's key and value, in every layer.</p><p class="tip-more"><a href="00-sglang-inference.html#step-2-tensors">More ›</a></p></template></span> to it: the slots in host memory.</p>
+<table>
+  <tr><th>GPU slots</th><th>Host slots</th><th>What it means</th><th>In our run</th></tr>
+  <tr><td>yes</td><td>no</td><td>New, or not copied yet</td><td>X while it is being computed</td></tr>
+  <tr><td>yes</td><td>yes</td><td>Backed up. Can leave the GPU for free.</td><td>X after its first use</td></tr>
+  <tr><td>no</td><td>yes</td><td>A host hit, if a prompt asks for it</td><td>X when Z came</td></tr>
+  <tr><td>no</td><td>no</td><td>The node is deleted</td><td>X after P6</td></tr>
+</table>
+<p>A match goes down the tree from the root. So a prompt's prefix may lie on the GPU in its first part and on the host in the next. The order is always this one: a node leaves the GPU only when no child of it is there.</p>
+<p>Storage is left out of the tree. Keeping a list of files in step with other servers would cost too much, say the design docs, so SGLang asks the store when it needs to know. The name of a page is a SHA-256 hash of its tokens <i>and of the hash of the page before it</i> (<code>srt/mem_cache/utils.py:124</code>). So one name stands for the whole text up to that page. In our run a file is called <code>&lt;hash&gt;_Qwen-Qwen3-0.6B-dtype_bfloat16_0_1.bin</code> and holds 7,340,032 bytes: 64 tokens.</p>
+<p>Host memory belongs to one server process, and with several GPUs to one GPU's process. Two servers on the same machine cannot read each other's host pool. Sharing is the job of storage.</p>
+
+<h2 id="write">Down: when is a copy made?</h2>
+<p class="lead">Three policies. The default copies early, so that eviction never has to wait. The others copy less.</p>
+<table>
+  <tr><th><code>--hicache-write-policy</code></th><th>Copied to the host</th><th>What we saw</th></tr>
+  <tr><td><code>write_through</code> (default)</td><td>When the prefix enters the tree</td><td>The copy of X started at once and was seen as done 2.5 ms later</td></tr>
+  <tr><td><code>write_through_selective</code></td><td>When it is used the second time</td><td>X was copied on its second use. Y, used once, was lost when it left the GPU.</td></tr>
+  <tr><td><code>write_back</code></td><td>Only when it has to leave the GPU</td><td>No copy at first; the eviction started one</td></tr>
+</table>
+<p>The decision is a counter in each node:</p>
+<doc-code src="python/sglang/srt/mem_cache/unified_cache/unified_tree_core.py" lines="1290-1308" hl="1294-1296,1304-1308" caption="Called for each node when a finished prompt is put into the tree. True means: copy it now.">
+  <doc-pin line="1294" tone="info" title="write_back">Never here.</doc-pin>
+  <doc-pin line="1296" tone="info" title="X: 0 → 1">First use.</doc-pin>
+  <doc-pin line="1307" tone="info" title="1 ≥ 1: copy">The threshold is 1 for write_through, 2 for selective (srt/mem_cache/unified_radix_cache.py:784).</doc-pin>
+</doc-code>
+<p>Then the copy itself. It runs on its own CUDA stream, so the scheduler only starts it and goes on:</p>
+<doc-code src="python/sglang/srt/managers/cache_controller.py" lines="1188-1223" hl="1196-1203,1206,1213" caption="start_writing() for X.">
+  <doc-pin line="1192" tone="info" title="Merge">Several waiting copies become one.</doc-pin>
+  <doc-pin line="1201" tone="info" title="Wait for the model first">On the GPU; the CPU does not wait.</doc-pin>
+  <doc-pin line="1206" tone="info" title="36,700,160 bytes">320 tokens.</doc-pin>
+  <doc-pin line="1213" tone="info" title="A note for later">The scheduler checks once per turn whether the copy is done.</doc-pin>
+</doc-code>
+<p>While the copy runs, the node is locked, so its GPU slots cannot be given away. When it is done, the lock moves to the host slots, and a background thread writes the pages to storage. In our run the 5 files were written 51 ms later.</p>
+<div class="why"><ul>
+  <li><b>Why wait for the model's stream?</b> With <a href="09-overlap-scheduler.html">overlap</a>, a finished request enters the tree while the next step still writes KV for its last token. <a href="https://github.com/sgl-project/sglang/pull/42701">#42701</a> (October 2026) fixed a bug here: the copy was too early, the host kept a wrong last token, and the next turn of the chat went wrong.</li>
+  <li><b>Why copy early by default?</b> The docs call it the strongest caching benefit if there is enough bandwidth. The price is that everything is copied, also what is never used again.</li>
+</ul></div>
+
+<h2 id="evict">Out: eviction in three places</h2>
+<p class="lead">Each place throws out its least recently used leaves, on its own. What happens to a leaf depends on where else it is.</p>
+<doc-code src="python/sglang/srt/mem_cache/unified_cache/unified_tree_core.py" lines="2123-2149" hl="2124-2125,2132-2134,2142" caption="evict_device_leaf(): one leaf must leave the GPU. X, when Z arrives.">
+  <doc-pin line="2124" tone="info" title="write_back only">No copy yet: make one first, then drop it.</doc-pin>
+  <doc-pin line="2132" tone="info" title="No copy, other policies">Delete the node. This is how Y was lost with the selective policy.</doc-pin>
+  <doc-pin line="2142" tone="info" title="X: has a copy">Free the GPU slots, keep the node.</doc-pin>
+</doc-code>
+<table>
+  <tr><th>Place</th><th>Asked for room when</th><th>Who goes first</th><th>Then</th></tr>
+  <tr><td>GPU</td><td>A prompt does not fit</td><td>The oldest leaf that nobody uses (<a href="02-prefix-cache.html#evict">page 02</a>)</td><td>as above</td></tr>
+  <tr><td>Host</td><td>A copy from the GPU or from storage needs slots</td><td>The oldest node without children on the host</td><td>If it is not on the GPU either, the node is deleted</td></tr>
+  <tr><td>Storage</td><td>Depends on the backend</td><td>The backend decides</td><td>SGLang notices only when a page is not found</td></tr>
+</table>
+<p>In our run the host pool was full at P3. The scheduler asked for 128 slots and got 320, because a node is freed as a whole: Y's. For P4 it was Z, for P5 V, and for P6 X.</p>
+
+<h2 id="load">Up: from host to GPU</h2>
+<p class="lead">The scheduler finds a host hit during matching. It reserves GPU slots, starts the copy, and launches the step without waiting for the copy to end.</p>
+<doc-anim bubble id="walk" caption="start_loading() for the second request with X.">
+<doc-code src="python/sglang/srt/managers/cache_controller.py" lines="1331-1378"></doc-code>
+<div data-line="1332-1333" data-step="The admission of X has put one entry into the queue: 320 host slots, 320 fresh GPU slots."><div class="walk-vars"><span class="tok">host 0–319</span><span class="tok">GPU 704–1023</span></div></div>
+<div data-line="1335" data-step="Take one of three counters. A counter knows, layer by layer, how far the copy has come."><div class="walk-vars"><span class="tok">producer_id = 0</span></div></div>
+<div data-line="1336-1338" data-step="If several requests of the batch have host hits, their copies are merged into one."><div class="walk-vars"><span class="tok">node_ids = [10]</span></div></div>
+<div data-line="1342-1348" data-step="The GPU slots may just have been taken from another prefix. A step that is still running could be using them. So the copy waits for the model's stream."><div class="walk-vars"><span class="tok">step 8: finished long ago, no wait</span></div></div>
+<div data-line="1353-1358" data-step="Submit the copy, layer 0 first. After each layer an event is set."><div class="walk-vars"><span class="tok">28 layers × 1.25 MiB</span><span class="tok">on_layer_done</span></div></div>
+<div data-line="1367-1377" data-step="Remember the copy. When it is done, the lock on the node is released."><div class="walk-vars"><span class="tok">ack_load_queue: 1 entry</span></div></div>
+<div data-line="1378" data-step="The number of the counter goes into the batch. The step will wait on exactly this copy."><div class="walk-vars"><span class="tok">return 0</span></div></div>
+</doc-anim>
+<h3 id="layerwise">The model runs behind the copy</h3>
+<p>Layer 5 needs the KV of layer 5, not that of layer 27. So the model may start as soon as layer 0 is there. The wait is hidden in the function that hands out the KV tensor of a layer:</p>
+<doc-code src="python/sglang/srt/mem_cache/memory_pool.py" lines="3419-3425" hl="3423-3424" caption="Every attention layer asks for its KV through this function.">
+  <doc-pin line="3424" tone="info" title="Wait for this layer only">On the GPU, by a CUDA event. Without a load, there is nothing to wait for.</doc-pin>
+</doc-code>
+<p>So copy and computing overlap, and the step takes about as long as the slower of the two, not the sum. In our run the step was launched 2.1 ms after the copy was submitted, and one token was computed instead of 321.</p>
+<div class="why"><ul>
+  <li><b>Why wait for the model's stream before loading?</b> <a href="https://github.com/sgl-project/sglang/pull/36738">#36738</a>: without the wait, copies wrote into slots that a running step was still writing.</li>
+  <li><b>Small hits are skipped.</b> A host hit needs at least 10 tokens to be loaded (<code>srt/mem_cache/unified_radix_cache.py:803</code>).</li>
+</ul></div>
+
+<h2 id="prefetch">Up: from storage to host</h2>
+<p class="lead">Storage is slow, so SGLang starts reading when a request enters the queue, not when its turn comes. The time in the queue is used for the read.</p>
+<p>This is the third request with X, message by message. Time 0 is the moment the request reached the scheduler.</p>
+<table>
+  <tr><th>ms</th><th>Who</th><th>What</th></tr>
+  <tr><td>0.0</td><td>Scheduler</td><td>GPU and host have 0 tokens of X. Asks for 320 tokens and puts the request into <code>prefetch_queue</code>.</td></tr>
+  <tr><td>0.6</td><td>Scheduler</td><td>First look: not ready. Skips the request in this turn.</td></tr>
+  <tr><td>0.9</td><td>Thread <code>hicache-prefetch</code></td><td>Computes 5 hashes and asks the store: all 5 exist. That is above the threshold.</td></tr>
+  <tr><td>2.2</td><td>Scheduler</td><td>Needs 320 host slots. The host is full, so P1 has to go.</td></tr>
+  <tr><td>58.7</td><td>Thread <code>hicache-prefetch-io</code></td><td>Has read 5 files, 35 MiB.</td></tr>
+  <tr><td>60.4</td><td>Scheduler</td><td>Puts node 20 into the tree, with host slots only. The request is ready.</td></tr>
+  <tr><td>61.5</td><td>Scheduler</td><td>Admits X: takes GPU slots 64–383.</td></tr>
+  <tr><td>62.7</td><td>Scheduler</td><td>Starts the copy from host to GPU.</td></tr>
+  <tr><td>64.2</td><td>Scheduler</td><td>Launches the step with 1 token.</td></tr>
+</table>
+<p>With several GPUs, a further thread (<code>hicache-prefetch-sync</code>) makes all processes agree on the number of pages that arrived: the smallest number counts. The fourth thread, <code>hicache-backup</code>, writes. The threads never touch the tree. They put notes into queues, and the scheduler reads those once per turn in <code>check_hicache_events()</code> (<code>srt/mem_cache/unified_radix_cache.py:5716</code>).</p>
+<h3 id="stop">How long may a request wait?</h3>
+<p>If the read is not done when the request's turn comes, a stop policy decides:</p>
+<table>
+  <tr><th><code>--hicache-storage-prefetch-policy</code></th><th>When its turn comes</th><th>Good for</th></tr>
+  <tr><td><code>best_effort</code></td><td>Stop reading, use what is there</td><td>Low latency</td></tr>
+  <tr><td><code>wait_complete</code></td><td>Wait until all pages are there</td><td>High hit rate</td></tr>
+  <tr><td><code>timeout</code> (default)</td><td>Wait, but not longer than 1 s + 0.25 s per 1,024 tokens</td><td>Between the two</td></tr>
+</table>
+<doc-code src="python/sglang/srt/mem_cache/unified_radix_cache.py" lines="3625-3640" hl="3626-3631,3638-3639" caption="May the read be stopped now? Asked each time the request is looked at.">
+  <doc-pin line="3639" tone="info" title="X: limit 1.08 s">1 + 0.25 × 320 / 1024. The read took 0.06 s.</doc-pin>
+</doc-code>
+<p>Pages that arrived before a stop are used. The rest is computed. While one request waits, the scheduler goes on with others behind it in the queue (<code>srt/managers/scheduler.py:5912</code>).</p>
+<p>Hits below 256 tokens are not read at all (default). Also, reads may fill only half of the host pool, so that room is left for copies from the GPU (<code>srt/managers/cache_controller.py:824</code>).</p>
+
+<h2 id="backends">Storage backends</h2>
+<p class="lead"><code>--hicache-storage-backend</code> is empty by default: only GPU and host are used. The names below are registered in <code>srt/mem_cache/storage/backend_factory.py:217</code>. We ran only <code>file</code>.</p>
+<table>
+  <tr><th>Name</th><th>What it is</th><th>Shared by several servers?</th></tr>
+  <tr><td><code>file</code></td><td>One file per page, in <code>/tmp/hicache</code> unless you set <code>SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR</code>. A reference, good for tests.</td><td>Only on a shared file system</td></tr>
+  <tr><td><code>fast_file</code></td><td>The same files, made for a fast local disk</td><td>as above</td></tr>
+  <tr><td><code>shm</code></td><td>Shared memory of one machine</td><td>On that machine</td></tr>
+  <tr><td><code>mooncake</code></td><td>Mooncake Store: memory of many machines, over a fast network</td><td>yes</td></tr>
+  <tr><td><code>hf3fs</code></td><td>DeepSeek's 3FS file system</td><td>yes</td></tr>
+  <tr><td><code>nixl</code></td><td>NVIDIA's transfer library, with plug-ins for files, 3FS and object stores</td><td>depends on the plug-in</td></tr>
+  <tr><td><code>seaweedfs</code></td><td>One object per page, over an S3 interface</td><td>yes</td></tr>
+  <tr><td><code>kvcr</code></td><td>KVCR, a store in the memory of other machines</td><td>yes</td></tr>
+  <tr><td><code>aibrix</code>, <code>eic</code>, <code>simm</code>, <code>mori</code>, <code>tensorcast</code>, <code>npu_memcache</code></td><td>Stores of other projects and vendors; the last one for Ascend NPUs</td><td>see their docs</td></tr>
+  <tr><td><code>sim</code></td><td>Stores nothing; it only waits as long as a real store would. For benchmarks, never for real answers.</td><td>no</td></tr>
+  <tr><td><code>dynamic</code></td><td>Your own Python class</td><td>up to you</td></tr>
+</table>
+<p>LMCache and FlexKV are not in the list. They replace HiCache instead of sitting below it. A backend can also be attached to a running server and taken off again.</p>
+<p>On a machine where CPU and GPU share one memory, a host copy would only waste it. There, with a storage backend, the host pool is used as a <b>buffer only</b>: pages pass through on their way and are not kept (<code>--hicache-host-memory-mode buffer_only</code>, <code>srt/arg_groups/fields/memory.py:113</code>).</p>
+
+<h2 id="page-size">Page size: set it before you use storage</h2>
+<p class="lead">The tree, the host pool and the storage all work in pages of <code>--page-size</code> tokens. On the GPU the usual size is 1. For storage that is far too small.</p>
+<ul>
+  <li>With <span class="tip">page size<template><h5>Page</h5><p>The smallest run of tokens the prefix tree stores; 1 token unless the attention backend needs more.</p><p class="tip-more"><a href="02-prefix-cache.html#page-size">More ›</a></p></template></span> 1, the <code>file</code> backend would write one file per token. The code does not stop you. The docs use 64 in their examples.</li>
+  <li>A larger page means fewer reads, but a coarser grid: only full pages are saved. X has 321 tokens and 320 are kept. With 300 tokens it would be 256.</li>
+  <li>The hashes cover whole pages. Servers that share a store must use the same page size, or they find nothing.</li>
+  <li>By default the name also contains the number of the GPU and how many there are. Another number of GPUs finds nothing. <code>--hicache-storage-key-scheme unified</code> removes that limit for some setups.</li>
+  <li>With <a href="07-speculative-decoding.html#bigram">EAGLE</a> the cache counts pairs of tokens, so a page holds 64 pairs.</li>
+</ul>
+
+<h2 id="pays">Does loading beat computing?</h2>
+<p class="lead">Loading costs bytes divided by bandwidth. Computing costs operations divided by the GPU's speed. Both grow with the length, so the ratio depends on the model and the machine.</p>
+<p>vLLM's page <a href="../vllm-inference/11f-kv-offload-performance.html#example">11F</a> derives this rule, and it holds for SGLang too: <b>a hit pays if the time for all copies, plus the steps the request waits, is less than the time to compute the prefix.</b> Its example is 32,768 tokens of Llama-3.1-8B, 4 GiB: about 1.5 s to compute on an H100 at half of its peak speed, 86 ms to copy at 50 GB/s.</p>
+<p>And our small case, a prompt of 4,097 tokens of which 4,096 can be cached, 448 MiB, with one new token:</p>
+<table class="num">
+  <tr><th>Prefix found in</th><th>Runs</th><th>Median time of the request</th><th>Range</th></tr>
+  <tr><td>nowhere, all computed</td><td>22</td><td>131 ms</td><td>129–138</td></tr>
+  <tr><td>host</td><td>10</td><td>24 ms</td><td>24–52</td></tr>
+  <tr><td>GPU</td><td>9</td><td>17 ms</td><td>16–20</td></tr>
+  <tr><td>files (separate run)</td><td>25</td><td>332 ms</td><td>163–968</td></tr>
+</table>
+<p>Setup: Qwen3-0.6B, page size 64, one request at a time, RTX 5070 Ti Laptop, WSL2, pinned memory. The run with files is noisy, because files of earlier requests were still being written.</p>
+<ul>
+  <li><b>Host: clearly worth it</b> at 4,096 tokens, more than 5 times faster. At 320 tokens it was not: 36 ms against 25 to 31.</li>
+  <li><b>Files: not worth it here.</b> Even the fastest was slower than computing. A small model computes 4,096 tokens in an eighth of a second, and the plain <code>file</code> backend on this disk cannot keep up.</li>
+  <li><b>A larger model moves the balance.</b> From Qwen3-0.6B to an 8B model, the work per token grows by a factor of more than ten, but the KV per token hardly grows: 112 KiB here, 128 KiB for Llama-3.1-8B.</li>
+</ul>
+<p>So test with your model and your store. SGLang's own <a href="https://lmsys.org/blog/2025-09-10-sglang-hicache/">announcement</a> (September 2025) reports up to 6 times the throughput and up to 80% less time to the first token, on servers with 8 H20 or H800 GPUs. The text does not name the SGLang version.</p>
+
+<h2 id="unified">Unified memory: one pool instead of several</h2>
+<p class="lead">This is another answer to "the GPU is full", for hybrid models only. It is off by default: <code>--enable-unified-memory</code>.</p>
+<h3 id="um-problem">The problem</h3>
+<p>A <b>hybrid</b> model has more than one kind of memory per request. Full attention needs KV for every token. Sliding-window attention needs KV only for the last tokens. Recurrent layers (Mamba, GDN) need one state of fixed size, no matter how long the text is. vLLM's <a href="../vllm-inference/02a-hybrid-kv-cache.html#why-groups">deep dive 2A</a> explains the three kinds, and <a href="../vllm-inference/03d-gdn-replayssm.html">3D</a> the recurrent state.</p>
+<p>By default SGLang makes one pool per kind and fixes their sizes at startup, by <code>--swa-full-tokens-ratio</code> and <code>--mamba-full-memory-ratio</code>. But the right split depends on the requests. Many short chats need many states and little KV; a few long documents need the opposite. If the guess is wrong, one pool is full while another one is empty.</p>
+<p>A published test shows how much that can cost. <a href="https://zenml.io/benchmarks/sglang-vs-vllm.md">ZenML</a> (October 2026: SGLang 0.5.20, vLLM 0.31.0, one H100, Qwen3.8-27B, agent traffic with 32 sessions) counted 277 finished requests for SGLang and 504 for vLLM, both with their default settings. SGLang could run only five requests at a time on this hybrid model. With its <span class="tip">prefix cache<template><h5>Prefix cache</h5><p>Keeps the KV of earlier prompts, so that a new prompt with the same start does not compute it again.</p><p class="tip-more"><a href="02-prefix-cache.html#match">More ›</a></p></template></span> off, it finished 435. It is one test with one model, and without unified memory.</p>
+<h3 id="um-how">How it works</h3>
+<figure><svg viewBox="0 0 700 172" role="img" aria-label="Separate pools against one arena" style="width:100%;max-width:700px;height:auto" fill="currentColor"><text x="6" y="34" font-size="13">Two pools: a full one</text><rect x="170" y="10" width="60" height="38" class="f-gpu"/><text x="200.0" y="34" text-anchor="middle" font-size="12">state: full</text><rect x="230" y="10" width="4" height="38" class="t-o"/><rect x="234" y="10" width="180" height="38" class="f-cpu"/><text x="324.0" y="34" text-anchor="middle" font-size="12">KV in use</text><rect x="414" y="10" width="266" height="38" class="f-wait"/><text x="547.0" y="34" text-anchor="middle" font-size="12">KV free, not usable for state</text><text x="6" y="88" font-size="13">One arena, few long</text><rect x="170" y="64" width="60" height="38" class="f-gpu"/><text x="200.0" y="88" text-anchor="middle" font-size="12">state</text><rect x="230" y="64" width="270" height="38" class="f-wait"/><text x="365.0" y="88" text-anchor="middle" font-size="12">free for either side</text><rect x="500" y="64" width="180" height="38" class="f-cpu"/><text x="590.0" y="88" text-anchor="middle" font-size="12">full-attention KV</text><text x="6" y="142" font-size="13">One arena, many short</text><rect x="170" y="118" width="240" height="38" class="f-gpu"/><text x="290.0" y="142" text-anchor="middle" font-size="12">state</text><rect x="410" y="118" width="110" height="38" class="f-wait"/><text x="465.0" y="142" text-anchor="middle" font-size="12">free</text><rect x="520" y="118" width="160" height="38" class="f-cpu"/><text x="600.0" y="142" text-anchor="middle" font-size="12">full-attention KV</text></svg><figcaption>Our sketch, not to scale, for a model with full attention and recurrent state. Window KV would sit in the middle.</figcaption></figure>
+<ol>
+  <li><b>One arena.</b> All kinds share one block of bytes (<code>srt/mem_cache/kv/memory/arena.py:83</code>). Each kind owns a continuous part, a <b>band</b>. The states grow from the left, the full-attention KV from the right, windows float between them.</li>
+  <li><b>One question at admission:</b> is there any arrangement of the bands in which this request fits? The search works on counts kept on the CPU, so the GPU is not asked (<code>srt/mem_cache/kv/alloc/pricing.py:579</code>).</li>
+  <li><b>Pages can move.</b> The <span class="tip">slot table<template><h5>Slot table</h5><p>One row per request, one slot number per position. The code calls it <code>req_to_token</code>.</p><p class="tip-more"><a href="03-model-execution.html#slots">More ›</a></p></template></span> of a request holds <i>virtual</i> numbers. A second table maps them to real pages. So a page can be copied to close a hole, and no request notices.</li>
+  <li><b>Moving is delayed.</b> A freed page is first a hole. Holes are closed later, or when room is needed. A page that a running step may still read is marked as pending until that step is over.</li>
+</ol>
+<h3 id="um-numbers">What it brings, and where it does not work</h3>
+<p>The <a href="https://lmsys.org/blog/2026-11-11-unified-memory/">announcement</a> (November 2026, one H200, commit <code>daa171846f</code>) reports for gpt-oss-20b with 1,024 users about 1,000 requests running at once instead of 618, and 14% more throughput; for Qwen3.5-4B, 26% more. At moderate load there was no gain: 5,830 against 5,880 tokens/s. We did not run it.</p>
+<ul>
+  <li><b>Refused</b> for models with only one kind of memory, such as Qwen3-0.6B: there is nothing to share. DeepSeek-V4 and some other models are refused too.</li>
+  <li><b>With HiCache:</b> yes, one host pool per kind. Not together with EAGLE.</li>
+  <li><b>With priorities:</b> urgent requests go first, but do not push running ones out (<code>srt/arg_groups/validation_hook.py:575</code>).</li>
+</ul>
+<p>The team's <a href="https://github.com/sgl-project/sglang/issues/49944">roadmap</a> wants to make it the default later.</p>
+
+<h2 id="sglang-vs-vllm">SGLang vs vLLM</h2>
+<p class="lead">Both keep old KV in CPU memory and in storage. SGLang builds it into its <span class="tip">prefix tree<template><h5>Radix tree</h5><p>A tree in which each node holds a run of tokens and no two children start alike.</p><p class="tip-more"><a href="02-prefix-cache.html#glossary">More ›</a></p></template></span>. vLLM puts it behind a connector interface, beside its GPU cache.</p>
+<h3 id="vs-example">The same example, side by side</h3>
+<table>
+  <tr><th>X's prefix</th><th>SGLang</th><th>vLLM, CPU tier plus files</th></tr>
+  <tr><td>First use</td><td>Copied to the host when the prompt enters the tree, after its last step</td><td>Copied <a href="../vllm-inference/11c-kv-offload-flow.html#store-on-compute">chunk by chunk</a>, one step after each was computed</td></tr>
+  <tr><td>Leaves the GPU</td><td>The node stays, with host slots</td><td>The block's hash leaves the GPU map; the CPU tier has its own index</td></tr>
+  <tr><td>Host hit</td><td>Loaded in the same step, layer by layer</td><td>The request <a href="../vllm-inference/11c-kv-offload-flow.html#load">waits some steps</a> until the copy is done; others go on. <a href="../vllm-inference/11c-kv-offload-flow.html#load-sync">Same-step loading</a> is an option.</td></tr>
+  <tr><td>File hit</td><td>Files → host → GPU, read while waiting in the queue</td><td>Files → CPU tier → GPU (<a href="../vllm-inference/11e-kv-offload-tiers.html#promotion">promotion</a>)</td></tr>
+</table>
+<h3 id="vs-same">What is the same</h3>
+<ul>
+  <li>Off by default. Copies go through pinned CPU memory, on their own CUDA streams.</li>
+  <li>By default both copy early, not at eviction, and pass on to storage at once.</li>
+  <li>Storage finds pages by a chain of hashes over the tokens.</li>
+  <li>Both can use LMCache and Mooncake.</li>
+</ul>
+<h3 id="vs-differs">What differs, and why</h3>
+<table>
+  <tr><th></th><th>SGLang</th><th>vLLM</th><th>What it means</th></tr>
+  <tr><td>Where it lives</td><td>In the radix tree and the scheduler</td><td>In a connector: <code>vllm/distributed/kv_transfer/kv_connector/v1/offloading_connector.py:58</code></td><td>SGLang can load within a step. In vLLM other systems can take the same place.</td></tr>
+  <tr><td>Who reads storage</td><td>Threads in every GPU's process</td><td>The engine core, once for all GPUs; the <a href="../vllm-inference/11e-kv-offload-tiers.html#gds">GPU workers</a> for direct file access</td><td>SGLang's processes must agree on how much arrived.</td></tr>
+  <tr><td>Host memory</td><td>One private pool per GPU</td><td>One region for all GPUs of the engine</td><td>Mind this when you compare sizes.</td></tr>
+  <tr><td>Files straight to the GPU</td><td>Always by way of the host pool</td><td>Possible with <a href="../vllm-inference/11e-kv-offload-tiers.html#gds">GDS</a></td><td>One copy less, if the hardware can do it.</td></tr>
+  <tr><td>When to copy</td><td>Three policies, one of them at eviction</td><td><a href="../vllm-inference/11b-kv-offloading.html#kow-cfg">Settings</a> of the connector</td><td>SGLang's <code>write_back</code> saves copies when most prefixes are never reused.</td></tr>
+  <tr><td>Waiting for storage</td><td>Three stop policies with a time limit</td><td>The request waits until the promotion is done</td><td>SGLang can start with half of a prefix.</td></tr>
+  <tr><td>Hybrid models on the GPU</td><td>One pool per kind, or unified memory</td><td><a href="../vllm-inference/02a-hybrid-kv-cache.html#why-groups">One shared pool</a> of equal blocks, always</td><td>vLLM has no split to tune. SGLang needs the flag for the same effect.</td></tr>
+</table>
+<h3 id="vs-flags">Flags and defaults</h3>
+<table>
+  <tr><th>Purpose</th><th>SGLang</th><th>vLLM</th></tr>
+  <tr><td>Turn on</td><td><code>--enable-hierarchical-cache</code>: off. <code>srt/arg_groups/fields/memory.py:109</code></td><td><code>--kv-offloading-size</code>: none, off. <code>vllm/config/cache.py:447</code></td></tr>
+  <tr><td>Host memory</td><td><code>--hicache-ratio</code>: 2.0 times the GPU pool, less if RAM is short. Or <code>--hicache-size</code> in GB, <b>per GPU</b></td><td>the same flag, in GiB, <b>for all GPUs together</b></td></tr>
+  <tr><td>Storage</td><td><code>--hicache-storage-backend</code>: none</td><td><a href="../vllm-inference/11e-kv-offload-tiers.html#config">secondary tiers</a>: none</td></tr>
+  <tr><td>Write policy</td><td><code>--hicache-write-policy</code>: <code>write_through</code></td><td>store when computed</td></tr>
+  <tr><td>Stop policy</td><td><code>--hicache-storage-prefetch-policy</code>: <code>timeout</code></td><td>no flag that we know of</td></tr>
+  <tr><td>Shared GPU pool for hybrids</td><td><code>--enable-unified-memory</code>: off. <code>srt/arg_groups/fields/memory.py:89</code></td><td>always</td></tr>
+</table>
+<p>With 4 GPUs, <code>--hicache-size 32</code> takes 128 GB of RAM, and <code>--kv-offloading-size 32</code> takes 32 GiB.</p>
+<h3 id="vs-when">When it matters</h3>
+<ul>
+  <li><b>Long chats and agents.</b> The next turn comes after a pause, and the old text has left the GPU. The best case in both engines.</li>
+  <li><b>Many servers, one long system prompt.</b> A shared store helps; host memory alone does not.</li>
+  <li><b>No repeated prefixes.</b> Leave it off. With the default policy every prompt is copied for nothing.</li>
+  <li><b>A hybrid model with many users.</b> In SGLang, look at how many requests really run, and try unified memory.</li>
+</ul>
+
+<h2 id="pitfalls">Easy to get wrong</h2>
+<p class="lead">Seven points about sizes, names and numbers.</p>
+<ul>
+  <li><b>A hit is not always a gain.</b> See <a href="#pays">§10</a>. The answer reports where the prefix came from: <code>device</code>, <code>host</code> or <code>storage</code>.</li>
+  <li><b>The host pool should be larger than the GPU pool.</b> Everything on the GPU is copied to the host as well. A smaller host pool holds little that the GPU does not have.</li>
+  <li><b>Page size 1 with storage</b> means one entry per token.</li>
+  <li><b>The files stay after the server stops.</b> The <code>file</code> backend has no size limit unless you set one. Our small tests left 4 GB.</li>
+  <li><b>WSL2 may crash</b> at the first copy, as described in <a href="#setup">§1</a>.</li>
+  <li><b>Old names.</b> Texts from 2025 speak of <code>HiRadixCache</code>. The class was removed in <a href="https://github.com/sgl-project/sglang/pull/40787">#40787</a>; HiCache is now part of <code>UnifiedRadixCache</code>. And the Rust tree, now the default, does support HiCache since <a href="https://github.com/sgl-project/sglang/pull/39627">#39627</a>.</li>
+  <li><b>"Unified memory" is not the memory shared by CPU and GPU</b> that NVIDIA and Apple call by this name. Here it means one pool for several kinds of KV, all on the GPU.</li>
+</ul>
+
+<h2 id="glossary">Glossary</h2>
+<p class="lead">The words of this page, in the sense used here.</p>
+<dl class="glossary">
+  <dt>arena</dt><dd>The one block of GPU memory that unified memory divides among all kinds of KV and state.</dd>
+  <dt>backed up</dt><dd>A node that has a copy on the host.</dd>
+  <dt>band</dt><dd>The continuous part of the arena that one kind of memory uses.</dd>
+  <dt>host memory</dt><dd>The RAM of the CPU.</dd>
+  <dt>hybrid model</dt><dd>A model whose layers need different kinds of memory per request.</dd>
+  <dt>L1, L2, L3</dt><dd>GPU, host and storage in SGLang's docs. Not the caches of a CPU.</dd>
+  <dt>load back</dt><dd>Copying KV from the host to the GPU.</dd>
+  <dt>pinned memory</dt><dd>RAM that stays in place, so that the GPU can copy from and to it by itself.</dd>
+  <dt>prefetch</dt><dd>Reading pages from storage into the host pool while the request waits in the queue.</dd>
+  <dt>write-back</dt><dd>Copy only when the data has to leave.</dd>
+  <dt>write-through</dt><dd>Copy as soon as the data is there.</dd>
+</dl>
+
+<h2 id="read-path">Read the code</h2>
+<p class="lead">The tree decides, the controller copies. Read them in the order of a prefix's life.</p>
+<ol class="read-path">
+  <li><code>srt/mem_cache/unified_cache/unified_tree_core.py:1290</code>: copy this node now?</li>
+  <li><code>srt/managers/cache_controller.py:1188</code>: <code>start_writing()</code>; <code>:1331</code>: <code>start_loading()</code>.</li>
+  <li><code>srt/mem_cache/unified_radix_cache.py:1412</code>: a leaf leaves the GPU; <code>:2351</code>: room on the host.</li>
+  <li><code>srt/managers/scheduler.py:4687</code>: a new request asks storage.</li>
+  <li><code>srt/mem_cache/unified_radix_cache.py:3371</code>: <code>prefetch_from_storage()</code>; <code>:3889</code>: the pages have arrived.</li>
+  <li><code>srt/managers/scheduler_components/prefill_admission.py:1082</code>: the load at admission.</li>
+  <li><code>srt/mem_cache/hicache_storage.py:956</code>: <code>HiCacheFile</code>, the simplest backend.</li>
+  <li><code>srt/mem_cache/kv/alloc/chain.py:270</code>: the allocator of unified memory.</li>
+  <li>In vLLM: <a href="../vllm-inference/11c-kv-offload-flow.html">deep dive 11C</a>, then <a href="../vllm-inference/11e-kv-offload-tiers.html">11E</a>.</li>
+</ol>
+
+<h2 id="references">References</h2>
+<p class="lead">The code at the two commits above wins where a text disagrees.</p>
+<ul>
+  <li>SGLang documentation: <a href="https://docs.sglang.io/docs/advanced_features/hicache_design">HiCache design</a>, <a href="https://docs.sglang.io/docs/advanced_features/hicache_best_practices">HiCache best practices</a>, <a href="https://docs.sglang.io/docs/advanced_features/unified_memory">unified memory</a>, <a href="https://docs.sglang.io/docs/advanced_features/unified_memory_design">its design</a>.</li>
+  <li>LMSYS blog: <a href="https://lmsys.org/blog/2025-09-10-sglang-hicache/">HiCache</a> (September 2025), <a href="https://lmsys.org/blog/2026-11-11-unified-memory/">unified memory</a> (November 2026).</li>
+  <li>vLLM codedocs: deep dives <a href="../vllm-inference/11a-kv-offloading-simple.html">11A</a>, <a href="../vllm-inference/11b-kv-offloading.html">11B</a>, <a href="../vllm-inference/11c-kv-offload-flow.html">11C</a>, <a href="../vllm-inference/11d-kv-offload-worker.html">11D</a>, <a href="../vllm-inference/11e-kv-offload-tiers.html">11E</a>, <a href="../vllm-inference/11f-kv-offload-performance.html">11F</a>, and <a href="../vllm-inference/02a-hybrid-kv-cache.html">2A</a>.</li>
+  <li>Pull requests in <code>sgl-project/sglang</code>: <a href="https://github.com/sgl-project/sglang/pull/2693">#2693</a> (first version), <a href="https://github.com/sgl-project/sglang/pull/36738">#36738</a>, <a href="https://github.com/sgl-project/sglang/pull/42701">#42701</a> (waiting for the model's stream), <a href="https://github.com/sgl-project/sglang/pull/35081">#35081</a>, <a href="https://github.com/sgl-project/sglang/pull/40787">#40787</a> (one tree), <a href="https://github.com/sgl-project/sglang/pull/39627">#39627</a> (Rust tree), <a href="https://github.com/sgl-project/sglang/pull/48012">#48012</a> (one layout search in unified memory).</li>
+</ul>
+</main>
+</body>
+</html>

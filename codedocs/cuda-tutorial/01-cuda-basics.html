@@ -3895,15 +3895,15 @@ table.cu-pit code { white-space: normal; overflow-wrap: anywhere; }
   <p class="kicker">CUDA tutorial · 01 · the GPU words, through one example</p>
   <h1>CUDA Basics, Through the PagedAttention Kernel</h1>
   <p class="dek">Kernels, grids, thread blocks, warps and lanes; registers, shared and global memory; coalesced and vectorized loads; warp shuffles, barriers and bank conflicts; templates and occupancy. Each idea comes with a tiny runnable kernel and with the place the 2024 PagedAttention kernel uses it, on the running example.</p>
-  <p class="meta">Runnable: <a href="code/cuda_basics.cu">code/cuda_basics.cu</a> (seven demos) and <a href="code/pitfalls.cu">code/pitfalls.cu</a> (three mistakes) · kernel: <code>csrc/attention/attention_kernels.cu</code> at <code>7f5edb5900</code> · GPU: RTX 5070 Ti Laptop (sm_120, 46 SMs), CUDA 13.1 · <b>dotted text</b> = hover or tap for a worked example</p>
-  <nav class="cu-series" aria-label="CUDA tutorial">CUDA tutorial: <a href="00-index.html">00 Roadmap</a> · <b>01 CUDA basics</b> · <a href="02-example-slides.html">02 Example slides</a> · <a href="03-end-to-end.html">03 End to end</a> · <a href="04-paged-attention-kernel.html">04 The kernel</a> · <a href="05-demo-code-walk.html">05 Demo code walk</a> · <a href="06-lab.html">06 Lab</a> · <a href="07-performance.html">07 Performance</a> · <a href="08-today.html">08 Today</a></nav>
+  <p class="meta">Runnable: <a href="code/cuda_basics.cu">code/cuda_basics.cu</a> (seven demos) and <a href="code/pitfalls.cu">code/pitfalls.cu</a> (three mistakes) and <a href="code/fit_and_align.cu">code/fit_and_align.cu</a> (fit and alignment) · kernel: <code>csrc/attention/attention_kernels.cu</code> at <code>7f5edb5900</code> · GPU: RTX 5070 Ti Laptop (sm_120, 46 SMs), CUDA 13.1 · <b>dotted text</b> = hover or tap for a worked example</p>
+  <nav class="cu-series" aria-label="CUDA tutorial">CUDA tutorial: <a href="00-index.html">00 Roadmap</a> · <b>01 CUDA basics</b> · <a href="02-example-slides.html">02 Example slides</a> · <a href="03-end-to-end.html">03 End to end</a> · <a href="04-paged-attention-kernel.html">04 The kernel</a> · <a href="05-demo-code-walk.html">05 Demo code walk</a> · <a href="06-lab.html">06 Lab</a> · <a href="07-performance.html">07 Performance</a> · <a href="08-today.html">08 Today</a> · <a href="09-moving-data.html">09 Moving data</a> · <a href="10-tensor-cores.html">10 Tensor cores</a> · <a href="11-warps-with-jobs.html">11 Warps with jobs</a></nav>
 </header>
 
 <main>
 
 <div class="overview">
   <h4>In one screen</h4>
-  <p>A GPU runs one function, a <span class="tip" data-cu-s="kernel">kernel<template></template></span>, in thousands of threads at once. The threads are grouped three ways, and each grouping has its own way to share data. The 2024 PagedAttention kernel uses all three: for the running example 32 thread blocks × 4 warps × 32 lanes = 4,096 threads.</p>
+  <p>A GPU runs one function, a <span class="tip" data-cu-s="kernel">kernel<template></template></span>, in thousands of threads at once. The threads are grouped three ways, and each grouping has its own way to share data. The 2024 <span class="tip">PagedAttention<template><h5>PagedAttention</h5><p>Storing each request's key/value (KV) cache in fixed-size blocks anywhere in GPU memory, found through a block table (Kwon et al., SOSP 2023, the Symposium on Operating Systems Principles). Today it names the cache layout, not a separate kernel.</p><p class="tip-more"><a href="../attention-tutorial/03-flash-attention-in-vllm.html#pagedattention-vs-flashattention-not-alternative">More ›</a></p></template></span> kernel uses all three: for the running example 32 thread blocks × 4 warps × 32 lanes = 4,096 threads.</p>
   <ol>
     <li><b>Grid → thread block → warp → thread</b>: who does what; <code>blockIdx</code> picks the head, <code>threadIdx</code> the part of the work (<a href="#cb-launch">§1</a>, <a href="#cb-warp">§2</a>).</li>
     <li><b>Memory levels</b>: registers (one thread), shared memory (one thread block), global memory (everyone, slow) (<a href="#cb-memory">§3</a>).</li>
@@ -3911,6 +3911,7 @@ table.cu-pit code { white-space: normal; overflow-wrap: anywhere; }
     <li><b>Talking inside a warp</b>: shuffles, no memory needed (<a href="#cb-shuffle">§5</a>).</li>
     <li><b>Talking inside a thread block</b>: shared memory plus <code>__syncthreads()</code>; races and bank conflicts (<a href="#cb-smem">§6</a>).</li>
     <li><b>Compile-time shapes and resources</b>: templates, unrolling, dynamic shared memory, occupancy, fp16 types (<a href="#cb-compile">§7</a>).</li>
+    <li><b>Two budgets to check by hand</b>: how many thread blocks fit on an SM (<a href="#cb-occupancy">§8</a>), and when a 16-byte load is allowed (<a href="#cb-align">§9</a>).</li>
   </ol>
   <doc-flow id="cb-overview" stack="cpu grid tb warp th reg smem gmem" caption="The thread hierarchy (top) and the memory each level can use (bottom), with the running example's numbers. Click a box for its section." dashed="can read and write">
 <script type="text/plain">
@@ -3946,7 +3947,7 @@ th --> gmem
 </div>
 
 <div class="example" data-label="Running example (page 00)">
-<p>One decode step of a Llama-3.1-8B-shaped attention layer in fp16: 32 query heads, 8 KV heads, head size 128, BLOCK_SIZE 16, one 37-token sequence in KV blocks [7, 2, 9]. The 2024 kernel launches grid (32, 1, 1) with 128 threads per thread block. We follow thread block (5,0,0), which computes query head 5 against KV head 1, and in it thread 41.</p>
+<p>One <span class="tip">decode<template><h5>Decode</h5><p>Generating one new token per request per step, attending to all the request's cached keys and values (K/V).</p><p class="tip-more"><a href="../vllm-inference/01-continuous-batching.html#prefill-decode">More ›</a></p></template></span> step of a Llama-3.1-8B-shaped attention layer in fp16: 32 query heads, 8 <span class="tip">KV heads<template><h5>KV head</h5><p>A key/value head. With grouped-query attention (GQA) there are fewer KV heads than query heads: Llama-3-8B stores 8 KV heads of 128 numbers per token per layer.</p></template></span>, head size 128, BLOCK_SIZE 16, one 37-token sequence in KV blocks [7, 2, 9]. The 2024 kernel launches grid (32, 1, 1) with 128 threads per thread block. We follow thread block (5,0,0), which computes query head 5 against KV head 1, and in it thread 41.</p>
 </div>
 
 <h2 id="cb-launch">Kernels, launches, grids and thread blocks <span class="eli5-tag">ELI5</span></h2>
@@ -3955,7 +3956,7 @@ th --> gmem
 <p>The grid is the building, each thread block a room with 128 seats, and every seat holds the same exam paper (the kernel). The room number (<code>blockIdx</code>) says which question the room works on (head 5); the seat number (<code>threadIdx</code>) says which part of it this student does. Students in one room can share a whiteboard (shared memory); students in different rooms cannot talk.</p>
 <p>Where the picture stops: rooms run in any order and possibly at the same time, and a room's students are actually seated in rows of 32 (warps) that always act together.</p>
 </details>
-<doc-code src="codedocs/cuda-tutorial/code/cuda_basics.cu" lines="19-26" caption="cuda_basics ids: each thread prints its indices; the running example's mapping from thread to warp, lane and thread group." file="codedocs/cuda-tutorial/code/cuda_basics.cu" start="19" sha="62e5f0244d+w"><script type="text/plain">// ---- ids: who am I? The running example's block is 128 threads = 4 warps.
+<doc-code src="codedocs/cuda-tutorial/code/cuda_basics.cu" lines="19-26" caption="cuda_basics ids: each thread prints its indices; the running example's mapping from thread to warp, lane and thread group." file="codedocs/cuda-tutorial/code/cuda_basics.cu" start="19" sha="243571cde7+w"><script type="text/plain">// ---- ids: who am I? The running example's block is 128 threads = 4 warps.
 __global__ void whoami() {
   const int t = threadIdx.x, warp = t / 32, lane = t % 32;
   const int thread_group = t / 2, offset = t % 2;   // THREAD_GROUP_SIZE = 2 when BLOCK_SIZE = 16
@@ -4010,18 +4011,18 @@ blockIdx=(0,0,0) threadIdx.x= 63 -&gt; warp 1 lane 31 | thread group 31 offset 1
 
 <h2 id="cb-warp">Warps, lanes and SIMT: why the kernel thinks in 32s</h2>
 <p class="lead">The SM issues one instruction for 32 threads at a time, a <span class="tip" data-cu-s="warp">warp<template></template></span>. Code that gives the 32 lanes of a warp neighbouring work runs at full speed; code where lanes take different branches runs each branch in turn (<span class="tip" data-cu-s="simt">SIMT<template></template></span> divergence). The 2024 kernel sizes everything to the warp: <code>THREAD_GROUP_SIZE = 32 / BLOCK_SIZE</code>, so one warp covers one KV block.</p>
-<table class="cu-t"><caption>Warps of thread block (5,0,0) in the QK loop, running example.</caption>
+<table class="cu-t"><caption>Warps of thread block (5,0,0) in the <span class="tip">QK<template><h5>QK</h5><p>The multiply Q × Kᵀ that gives the attention scores.</p><p class="tip-more"><a href="../attention-tutorial/01-attention-tutorial.html#online-softmax">More ›</a></p></template></span> loop, running example.</caption>
 <tr><th>Warp</th><th>Threads</th><th>KV block (logical → physical)</th><th>Tokens</th></tr>
 <tr><td>0</td><td>0–31</td><td>0 → 7</td><td>0–15</td></tr>
 <tr><td>1</td><td>32–63</td><td>1 → 2</td><td>16–31 (thread group 20 = threads 40, 41 → token 20)</td></tr>
 <tr><td>2</td><td>64–95</td><td>2 → 9</td><td>32–36; tokens 37–47 (slots 5–15 of block 9) masked</td></tr>
 <tr><td>3</td><td>96–127</td><td>none: block index 3 = end</td><td>–</td></tr>
 </table>
-<p>A <span class="tip" data-cu-s="tg">thread group<template></template></span> is the kernel's own unit inside a warp: 2 lanes that split one 128-dim dot product. Divergence appears in small places: in <code>if (thread_group_offset == 0)</code> only even lanes store a score, and in the LV write only even lanes write. Warp 3 skipping both loops is not divergence: all its 32 lanes skip together.</p>
+<p>A <span class="tip" data-cu-s="tg">thread group<template></template></span> is the kernel's own unit inside a warp: 2 lanes that split one 128-dim dot product. Divergence appears in small places: in <code>if (thread_group_offset == 0)</code> only even lanes store a score, and in the <span class="tip">LV<template><h5>LV</h5><p>The value step of the old PagedAttention kernel: softmax weights (L) times values (V), summed over the tokens. Other pages call it P × V.</p><p class="tip-more"><a href="04-paged-attention-kernel.html#pk-lv">More ›</a></p></template></span> write only even lanes write. Warp 3 skipping both loops is not divergence: all its 32 lanes skip together.</p>
 <details class="quiz"><summary>With BLOCK_SIZE 32, how big is a thread group, and how many tokens does a warp cover per step?</summary><p>THREAD_GROUP_SIZE = max(32 / 32, 1) = 1: every lane computes a whole dot product alone, and a warp covers 32 tokens, one block. VEC_SIZE becomes 16 / (1 × 2) = 8 halves: 16-byte key loads.</p></details>
 
 <h2 id="cb-memory">Registers, shared memory, global memory</h2>
-<p class="lead">Every variable lives at one level. Registers are private to a thread and fastest; shared memory is on the SM, shared by one thread block and gone when it ends; global memory is the GPU's DRAM, seen by everyone and by later kernels, and slowest. The kernel's design is mostly a choice of level for each array.</p>
+<p class="lead">Every variable lives at one level. Registers are private to a thread and fastest; shared memory is on the SM, shared by one thread block and gone when it ends; global memory is the GPU's <span class="tip">DRAM<template><h5>DRAM</h5><p>The large, slower kind of memory: the CPU's RAM, or the GPU's main memory outside the chip (HBM).</p></template></span>, seen by everyone and by later kernels, and slowest. The kernel's design is mostly a choice of level for each array.</p>
 <!--gen:run-basics-props--><div class="cu-out">$ ./cuda_basics props
 NVIDIA GeForce RTX 5070 Ti Laptop GPU, compute capability 12.0
 SMs 46 | warp size 32 | max threads/block 1024 | max threads/SM 1536
@@ -4029,17 +4030,17 @@ registers/SM 65536 | shared memory/SM 100 KiB | default shared/block 48 KiB | op
 L2 cache 36864 KiB | global memory 11.9 GiB | memory bus 192 bits</div><!--/gen:run-basics-props-->
 <table class="cu-t"><caption>Where the 2024 kernel keeps each piece of data, for thread block (5,0,0).</caption>
 <tr><th>Data</th><th>Level</th><th class="n">Size</th><th>Why there</th></tr>
-<tr><td><code>q</code>, <code>k_cache</code>, <code>v_cache</code>, <code>block_tables</code>, <code>out</code></td><td><span class="tip" data-cu-s="gmem">global<template></template></span></td><td class="n">cache: GBs</td><td>inputs and outputs outlive the kernel</td></tr>
+<tr><td><code>q</code>, <code>k_cache</code>, <code>v_cache</code>, <span class="tip"><code>block_tables</code><template><h5>Block table</h5><p>Per request, the ids of the blocks that hold its key/value (KV) cache, in order. A's is [1, 3, 4, 2]; key position p sits in block <code>table[p // block_size]</code>. The PagedAttention paper's operating-system analogy calls it a page table, and FlashAttention's code calls it <code>page_table</code>.</p><p class="tip-more"><a href="../vllm-inference/00-vllm-inference.html#block-table-read">More ›</a></p></template></span>, <code>out</code></td><td><span class="tip" data-cu-s="gmem">global<template></template></span></td><td class="n">cache: GBs</td><td>inputs and outputs outlive the kernel</td></tr>
 <tr><td><code>q_vecs[2][16]</code></td><td><span class="tip" data-cu-s="smem">shared<template></template></span></td><td class="n">256 B</td><td>read by all 64 thread groups</td></tr>
 <tr><td><code>logits[48]</code> / <code>out_smem</code></td><td><span class="tip" data-cu-s="dsmem">dynamic shared<template></template></span></td><td class="n">1,024 B</td><td>scores of all tokens, read by every thread in the softmax</td></tr>
 <tr><td><code>red_smem[8]</code></td><td>shared</td><td class="n">32 B</td><td>one value per warp for the max and sum</td></tr>
 <tr><td><code>k_vecs[16]</code>, <code>accs[8]</code>, <code>qk_max</code>, indices</td><td><span class="tip" data-cu-s="reg">registers<template></template></span></td><td class="n">40 regs / thread</td><td>used by one thread only</td></tr>
 </table>
-<doc-note tone="info"><b>Local memory</b> is the fourth level: per-thread arrays the compiler cannot keep in registers (indexed with run-time values, or too many registers needed) spill to global memory, cached in L1. <code>-Xptxas -v</code> reports "spill stores"; the 2024 kernel has none, because <code>#pragma unroll</code> makes every <code>k_vecs[j]</code> index a constant (<a href="#cb-compile">§7</a>).</doc-note>
+<doc-note tone="info"><b>Local memory</b> is the fourth level: per-thread arrays the compiler cannot keep in registers (indexed with run-time values, or too many registers needed) spill to global memory, cached in <span class="tip">L1<template><h5>L1 cache</h5><p>The cache inside one SM. It shares its space with the SM's shared memory.</p></template></span>. <code>-Xptxas -v</code> reports "spill stores"; the 2024 kernel has none, because <code>#pragma unroll</code> makes every <code>k_vecs[j]</code> index a constant (<a href="#cb-compile">§7</a>).</doc-note>
 
 <h2 id="cb-coalesce">Coalesced and vectorized loads</h2>
 <p class="lead">Global memory delivers 32-byte <span class="tip" data-cu-s="sector">sectors<template></template></span>. When the 32 lanes of a warp read neighbouring addresses, their loads merge into few sectors and every byte is used; when they are far apart, each lane costs a sector of its own. A <span class="tip" data-cu-s="vecload">vectorized load<template></template></span> moves 8 or 16 bytes per instruction.</p>
-<doc-code src="codedocs/cuda-tutorial/code/cuda_basics.cu" lines="28-41" caption="Three ways to copy the same 256 MiB." file="codedocs/cuda-tutorial/code/cuda_basics.cu" start="28" sha="62e5f0244d+w"><script type="text/plain">// ---- copy: the same bytes, read three ways.
+<doc-code src="codedocs/cuda-tutorial/code/cuda_basics.cu" lines="28-41" caption="Three ways to copy the same 256 MiB." file="codedocs/cuda-tutorial/code/cuda_basics.cu" start="28" sha="243571cde7+w"><script type="text/plain">// ---- copy: the same bytes, read three ways.
 __global__ void copy_coalesced(const float* in, float* out, size_t n) {
   size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
   if (i < n) out[i] = in[i];                     // neighbours read neighbours: 32 x 4 B = 128 B per warp
@@ -4075,7 +4076,7 @@ coalesced 16-byte loads:   0.912 ms     589 GB/s</div><!--/gen:run-basics-copy--
 
 <h2 id="cb-shuffle">Warp shuffles: adding across lanes without memory</h2>
 <p class="lead"><span class="tip" data-cu-s="shfl"><code>__shfl_xor_sync(mask, v, m)</code><template></template></span> lets each lane read <code>v</code> from lane <code>lane ^ m</code>. Five rounds with m = 16, 8, 4, 2, 1 add (or max) all 32 values, and every lane ends with the total: a "butterfly". It needs no shared memory and no barrier, because a warp's lanes run together.</p>
-<doc-code src="codedocs/cuda-tutorial/code/cuda_basics.cu" lines="43-55" caption="cuda_basics shuffle: lane i starts with i; after 5 rounds every lane holds 0 + 1 + … + 31 = 496." file="codedocs/cuda-tutorial/code/cuda_basics.cu" start="43" sha="62e5f0244d+w"><script type="text/plain">// ---- shuffle: a warp adds 32 numbers without shared memory.
+<doc-code src="codedocs/cuda-tutorial/code/cuda_basics.cu" lines="43-55" caption="cuda_basics shuffle: lane i starts with i; after 5 rounds every lane holds 0 + 1 + … + 31 = 496." file="codedocs/cuda-tutorial/code/cuda_basics.cu" start="43" sha="243571cde7+w"><script type="text/plain">// ---- shuffle: a warp adds 32 numbers without shared memory.
 __global__ void shuffle_sum() {
   const int lane = threadIdx.x;
   float v = lane;                                 // lane i holds i; the total is 0 + 1 + ... + 31 = 496
@@ -4119,11 +4120,11 @@ mask  1: lane 0 got   256 from lane  1 -&gt;   496
 mask  1: lane 1 got   240 from lane  0 -&gt;   496
 mask  1: lane 2 got   256 from lane  3 -&gt;   496
 mask  1: lane 3 got   240 from lane  2 -&gt;   496</div><!--/gen:run-basics-shuffle-->
-<p>The 2024 kernel uses the butterfly three ways: the full round for <code>block_sum</code>; rounds 16 … THREAD_GROUP_SIZE (stopping early) for the warp max, because only group leaders hold scores; and the rounds below THREAD_GROUP_SIZE (here only m = 1) inside <code>Qk_dot</code> and for the LV pairs (<a href="04-paged-attention-kernel.html#pk-softmax">page 04 §7</a>).</p>
+<p>The 2024 kernel uses the butterfly three ways: the full round for <code>block_sum</code>; rounds 16 … THREAD_GROUP_SIZE (stopping early) for the warp max, because only group leaders hold scores; and the rounds below THREAD_GROUP_SIZE (here only m = 1) inside <code>Qk_dot</code> and for the <span class="tip">LV<template><h5>LV</h5><p>The value step of the old PagedAttention kernel: softmax weights (L) times values (V), summed over the tokens. Other pages call it P × V.</p><p class="tip-more"><a href="04-paged-attention-kernel.html#pk-lv">More ›</a></p></template></span> pairs (<a href="04-paged-attention-kernel.html#pk-softmax">page 04 §7</a>).</p>
 
 <h2 id="cb-smem">Shared memory, barriers, races and bank conflicts</h2>
 <p class="lead">Warps of one thread block exchange data through shared memory, and a <span class="tip" data-cu-s="sync"><code>__syncthreads()</code><template></template></span> barrier makes sure the writes are done before anyone reads. Forget the barrier and the result depends on timing: a race. Shared memory is also split into 32 banks; lanes that hit the same bank at different addresses wait for each other.</p>
-<doc-code src="codedocs/cuda-tutorial/code/cuda_basics.cu" lines="57-66" caption="block_sum: each warp's leader writes its sum; warp 0 adds the four. SYNC = false leaves out the barrier." file="codedocs/cuda-tutorial/code/cuda_basics.cu" start="57" sha="62e5f0244d+w"><script type="text/plain">template <bool SYNC>
+<doc-code src="codedocs/cuda-tutorial/code/cuda_basics.cu" lines="57-66" caption="block_sum: each warp's leader writes its sum; warp 0 adds the four. SYNC = false leaves out the barrier." file="codedocs/cuda-tutorial/code/cuda_basics.cu" start="57" sha="243571cde7+w"><script type="text/plain">template <bool SYNC>
 __global__ void block_sum(const float* in, float* out) {
   __shared__ float red_smem[4];
   const int t = threadIdx.x, warp = t / 32, lane = t % 32;
@@ -4149,7 +4150,7 @@ stride 33 (padded)      : 1.108 ms</div><!--/gen:run-basics-bank-->
 <p>With stride 32 all 32 lanes hit bank 0 and are served one at a time: about 14× slower. Padding the row to 33 floats spreads them over all banks again. In the 2024 kernel's softmax loops, thread i reads <code>logits[i]</code>: consecutive lanes, consecutive banks, no conflict.</p>
 
 <h2 id="cb-compile">Compile-time shapes, resources and number types</h2>
-<p class="lead">The kernel is a template: head size, block size and thread count are compile-time constants, so the compiler unrolls the loops and keeps the small arrays in registers. Resources per thread and per block then decide how many warps an SM can run at once, its occupancy. The data is fp16 (or bf16 / fp8) stored as raw integers and computed in fp32 or packed fp16.</p>
+<p class="lead">The kernel is a template: head size, block size and thread count are compile-time constants, so the compiler unrolls the loops and keeps the small arrays in registers. Resources per thread and per block then decide how many warps an SM can run at once, its occupancy. The data is fp16 (or <span class="tip">bf16<template><h5>bf16</h5><p>16-bit floating point with float32's exponent range: 2 bytes per number. Most models are served in it.</p></template></span> / <span class="tip">fp8<template><h5>FP8</h5><p>8-bit floating point, 1 byte per number. Weights, activations or the key/value (KV) cache can be stored in it, with a scale factor that keeps values in range.</p><p class="tip-more"><a href="../vllm-inference/15-quantization.html#fmt-fp8">More ›</a></p></template></span>) stored as raw integers and computed in fp32 or packed fp16.</p>
 <ul>
 <li><span class="tip" data-cu-s="tmpl"><b>Template constants</b><template></template></span>: <code>template &lt;typename scalar_t, typename cache_t, int HEAD_SIZE, int BLOCK_SIZE, int NUM_THREADS, …&gt;</code> (line 86). The launcher's <code>switch (head_size)</code> picks the instance at run time (lines 738–769).</li>
 <li><span class="tip" data-cu-s="unroll"><b>#pragma unroll</b><template></template></span> on the vec loop (line 271) turns 16 iterations into 16 loads with constant indices.</li>
@@ -4158,10 +4159,60 @@ stride 33 (padded)      : 1.108 ms</div><!--/gen:run-basics-bank-->
 <li><span class="tip" data-cu-s="lb"><b>__launch_bounds__</b><template></template></span>: not used by the 2024 kernel; the demo uses <code>__launch_bounds__(128)</code>.</li>
 <li><span class="tip" data-cu-s="occ"><b>Occupancy</b><template></template></span>: 40 registers × 128 threads per block, so 12 blocks fit by registers; measured 80% on a 64 × 2,048-token batch (<a href="07-performance.html#perf-templates">page 07</a>).</li>
 <li><span class="tip" data-cu-s="fp16"><b>fp16 / bf16 / fp8</b><template></template></span>: <code>uint16_t</code> holds fp16 bits; <code>Vec&lt;uint16_t, 4&gt;::Type</code> is <code>uint2</code> (<code>csrc/attention/dtype_float16.cuh:35-50</code>); conversions use PTX such as <code>cvt.f32.f16</code>.</li>
-<li><span class="tip" data-cu-s="half2"><b>half2</b><template></template></span>: two fp16 values in one register; the LV dot product uses <code>mul.f16x2</code> and <code>add.f16x2</code> (<code>csrc/attention/dtype_float16.cuh:160-168</code>).</li>
+<li><span class="tip" data-cu-s="half2"><b>half2</b><template></template></span>: two fp16 values in one register; the <span class="tip">LV<template><h5>LV</h5><p>The value step of the old PagedAttention kernel: softmax weights (L) times values (V), summed over the tokens. Other pages call it P × V.</p><p class="tip-more"><a href="04-paged-attention-kernel.html#pk-lv">More ›</a></p></template></span> dot product uses <code>mul.f16x2</code> and <code>add.f16x2</code> (<code>csrc/attention/dtype_float16.cuh:160-168</code>).</li>
 </ul>
 <div class="example" data-label="Running example · the compiled instance"><p>HEAD_SIZE 128, BLOCK_SIZE 16, NUM_THREADS 128, fp16 with an "auto" cache: the launcher picks <code>paged_attention_v1_kernel&lt;uint16_t, uint16_t, 128, 16, 128, kAuto, false&gt;</code> and launches it with grid (32, 1, 1) and 1,024 bytes of dynamic shared memory for 37 tokens.</p></div>
 <details class="quiz"><summary>Why does the kernel need <code>static_cast&lt;int64_t&gt;</code> on the block number (line 257)?</summary><p>Element offsets are block × kv_block_stride. With 16,384 elements per block, block 131,072 already reaches 2³¹: an <code>int</code> product would overflow. Large caches have that many blocks.</p></details>
+
+<h2 id="cb-occupancy">How many thread blocks fit on one SM?</h2>
+<p class="lead">An SM runs several thread blocks at once, and more is usually better: while one block waits for memory, another computes. Three budgets limit the number: <b>threads</b>, <b>shared memory</b> and <b>registers</b>. The smallest result counts.</p>
+<div class="example" data-label="Worked fit for this GPU">
+<p>One SM has 1,536 threads, 100 KiB of shared memory for kernels and 65,536 registers. A block with 128 threads, 10 KiB of shared memory and 40 registers per thread. The driver keeps 1 KiB of shared memory per block for itself.</p>
+<p>Threads: 1,536 / 128 = <b>12</b>. Shared memory: 100 / (10 + 1) = 9.09, so <b>9</b>. Registers: 65,536 / (128 × 40) = 12.8, so <b>12</b>. The answer is the smallest: <b>9 blocks</b>, limited by shared memory.</p>
+</div>
+<p><code>fit_and_align fit</code> does not calculate, it counts: every block adds 1 to a counter for its SM, stays for a while, and subtracts 1 again. The highest value is the number of blocks that were really there together.</p>
+<div class="cu-out">$ ./fit_and_align fit
+per SM: 1536 threads, 100 KiB shared memory; the driver keeps 1024 bytes per block
+for itself
+ 128 threads,  1 KiB shared per block: at most 12 blocks on one SM
+ 128 threads,  8 KiB shared per block: at most 11 blocks on one SM
+ 128 threads, 10 KiB shared per block: at most  9 blocks on one SM
+ 128 threads, 33 KiB shared per block: at most  2 blocks on one SM
+ 128 threads, 51 KiB shared per block: at most  1 blocks on one SM
+ 256 threads,  1 KiB shared per block: at most  6 blocks on one SM
+1024 threads,  1 KiB shared per block: at most  1 blocks on one SM</div>
+<p>Every line agrees with the calculation. Look at the fifth: with 51 KiB only <b>one</b> block fits, and the other 48 KiB of the SM stay empty. At 49 KiB two would fit. A few bytes can halve the occupancy. (The 2024 kernel's own budget is on <a href="07-performance.html#perf-why">page 07</a>.)</p>
+<doc-code src="codedocs/cuda-tutorial/code/fit_and_align.cu" lines="21-31" caption="Counting neighbours on the same SM." file="codedocs/cuda-tutorial/code/fit_and_align.cu" start="21" sha="243571cde7+w"><script type="text/plain">__global__ void count_neighbours(int* running, int* most) {
+  extern __shared__ char dyn[];
+  int sm; asm volatile("mov.u32 %0, %%smid;" : "=r"(sm));
+  if (threadIdx.x == 0) {
+    ((volatile char*)dyn)[0] = 1;
+    atomicMax(&most[sm], atomicAdd(&running[sm], 1) + 1);
+    const long long t0 = clock64(); while (clock64() - t0 < 200000) {}        // stay long enough to meet the others
+    atomicAdd(&running[sm], -1);
+  }
+  __syncthreads();
+}</script>
+  <doc-pin line="23" tone="info" title="Which SM am I on?">%smid is a register with the number of the SM.</doc-pin>
+  <doc-pin line="26" tone="info" title="Count me, keep the maximum">atomicAdd returns the old value, so + 1 is the number of blocks here now.</doc-pin>
+</doc-code>
+<p>This is why bigger buffers are not free. The pipelines of <a href="09-moving-data.html#md-async">page 09</a> hold several tiles in shared memory, and each extra tile may push a block out. In <a href="../cute-tutorial/03-gemm.html#ct3-bench">CuTe tutorial 3</a> a second stage makes a matrix multiply slower, probably for this reason.</p>
+<details class="quiz"><summary>Blocks of 256 threads with 20 KiB each: how many fit, and what limits them?</summary><p>Threads: 1,536 / 256 = 6. Shared memory: 100 / 21 = 4. So 4, limited by shared memory (if they use at most 64 registers per thread).</p></details>
+
+<h2 id="cb-align">Alignment: when a 16-byte load is allowed</h2>
+<p class="lead">A load of N bytes needs an address that is divisible by N. The compiler believes your cast and does not check. A 16-byte load from an address that is not divisible by 16 stops the program.</p>
+<p>Why care? Because wide loads are fast. The same 256 MiB, read byte by byte and 16 bytes at a time:</p>
+<div class="cu-out">$ ./fit_and_align align
+1 byte per load          1.918 ms     140 GB/s  sum 268435456
+16 bytes per load        0.524 ms     513 GB/s  sum 268435456</div>
+<p>Byte loads use the same memory lines, but need 16 times as many instructions. (In an earlier run the difference was 9 times, not 4. The slow version varies a lot.)</p>
+<div class="example" data-label="A row that breaks the rule">
+<p>An 8-bit KV cache can store a row as 128 one-byte numbers plus one 4-byte scale: <b>132 bytes</b>. Row 0 starts at 0, fine. Row 1 starts at 132 = 8 × 16 + 4, <b>not</b> divisible by 16. Only every fourth row (4 × 132 = 528 = 33 × 16) can be read with 16-byte loads.</p>
+</div>
+<div class="cu-out">$ ./fit_and_align crash
+16-byte loads from address + 132: misaligned address</div>
+<p>There are three ways out: load 4 bytes at a time, because 132 is divisible by 4; pad the row to 144 bytes and pay 9% more memory; or store the scales in a separate array, so that the numbers stay aligned.</p>
+<doc-note tone="warn"><b>It can work for months.</b> The program crashes only when an unaligned row is read. A test with one row passes. The error also comes late, at the next synchronization, and does not name the line. <code>compute-sanitizer</code> does (<a href="06-lab.html#lab-sanitizer">page 06</a>).</doc-note>
 
 <!-- ═══════════════════════════════════════════════ pitfalls -->
 <h2 id="cb-pitfalls">Easy to get wrong</h2>
@@ -4171,7 +4222,7 @@ stride 33 (padded)      : 1.108 ms</div><!--/gen:run-basics-bank-->
 <tr><td><b>A missing <code>__syncthreads()</code>.</b> Warp leaders write <code>red_smem</code>, thread 0 reads it.<br><small><a href="#cb-smem">§ shared memory and barriers</a> · <a href="code/cuda_basics.cu">cuda_basics.cu</a> lines 63–65</small></td><td><code>./cuda_basics race</code> prints <code>sum of 128 ones = 128</code>: right by luck of timing. <code>compute-sanitizer --tool racecheck</code> still finds it: a race between the write on line 63 and the read on line 65, 12 hazards, <code>1 error</code> (full output below).</td><td><code>./cuda_basics smem</code> has the barrier between the write and the read: racecheck reports <code>0 errors</code>. The 2024 kernel puts one before every <code>red_smem</code> read (lines 320 and 67).</td></tr>
 <tr><td><b>More than 48 KiB of dynamic shared memory.</b> The third launch argument is capped at 49,152 bytes until the kernel is allowed more.<br><small><a href="#cb-compile">§ compile-time shapes and resources</a></small></td><td><code>&lt;&lt;&lt;1, 128, 49156&gt;&gt;&gt;</code> without <code>cudaFuncSetAttribute</code>: the launch fails with <code>invalid argument</code> and the kernel never runs. 49,152 bytes still launch. A program that skips <code>cudaGetLastError()</code> (the call that returns the launch's error) reads stale output.</td><td>First raise the kernel's limit with <code>cudaFuncSetAttribute</code> (attribute <code>MaxDynamicSharedMemorySize</code>, 65,536); then 65,536 bytes launch (<code>no error</code>). The ceiling here is 101,376 bytes (99 KiB): asking for 101,380 gives <code>invalid argument</code>. The 2024 launcher sets the attribute before every v1 launch (<code>csrc/attention/attention_kernels.cu:674-678</code>), and the demo on its line 416; the running example needs only 1,024 bytes.</td></tr>
 <tr><td><b>More threads than <code>__launch_bounds__</code>.</b> The bound is a promise to the compiler, which sizes registers for it.<br><small><a href="#cb-compile">§ compile-time shapes and resources</a></small></td><td>A <code>__launch_bounds__(128)</code> kernel launched with 256 threads: <code>invalid argument</code> at launch, nothing runs. <code>cudaFuncGetAttributes</code> reports <code>maxThreadsPerBlock</code> = 128 for it.</td><td>Derive both from one constant: the demo writes <code>__launch_bounds__(NUM_THREADS)</code> (<a href="05-demo-code-walk.html">paged_attention_demo.cu</a> line 88) and launches <code>NUM_THREADS</code> threads (set to 128 on line 406, used in the launch on line 417), so the two cannot drift apart.</td></tr>
-<tr><td><b>int32 overflow in a block offset.</b> A key's element offset starts with block × <code>kv_block_stride</code>, the elements from one cache block to the next: 8 KV heads × 128 dims × 16 slots = 16,384.<br><small><a href="#cb-compile">§ compile-time shapes (the int64 quiz)</a></small></td><td><code>int</code> × <code>int</code>: block 131,072 × 16,384 gives −2,147,483,648, block 200,000 gives −1,018,167,296 (real GPU run). A negative offset reads before the cache: another layer's data or an illegal address.</td><td>Cast first: <code>const int64_t physical_block_number = static_cast&lt;int64_t&gt;(block_table[block_idx]);</code> in the 2024 kernel for keys (<code>csrc/attention/attention_kernels.cu:257-258</code>) and values (lines 394–395) gives 2,147,483,648 and 3,276,800,000. vLLM's H100 cache has 28,108 blocks per layer: the largest offset, 28,107 × 16,384 = 460,505,088, fits in int32. It overflows from block 131,072 on, a 4 GiB fp16 key cache in one layer.</td></tr>
+<tr><td><b>int32 overflow in a block offset.</b> A key's element offset starts with block × <code>kv_block_stride</code>, the elements from one cache block to the next: 8 KV heads × 128 dims × 16 slots = 16,384.<br><small><a href="#cb-compile">§ compile-time shapes (the int64 quiz)</a></small></td><td><code>int</code> × <code>int</code>: block 131,072 × 16,384 gives −2,147,483,648, block 200,000 gives −1,018,167,296 (real GPU run). A negative offset reads before the cache: another layer's data or an illegal address.</td><td>Cast first: <code>const int64_t physical_block_number = static_cast&lt;int64_t&gt;(block_table[block_idx]);</code> in the 2024 kernel for keys (<code>csrc/attention/attention_kernels.cu:257-258</code>) and values (lines 394–395) gives 2,147,483,648 and 3,276,800,000. vLLM's <span class="tip">H100<template><h5>H100</h5><p>NVIDIA Hopper data-center GPU: 80 GB of high-bandwidth memory (HBM) at 3.35 TB/s and about 990 TFLOPS of dense bf16.</p></template></span> cache has 28,108 blocks per layer: the largest offset, 28,107 × 16,384 = 460,505,088, fits in int32. It overflows from block 131,072 on, a 4 GiB fp16 key cache in one layer.</td></tr>
 <tr><td><b>Strided instead of coalesced loads.</b> Neighbouring threads should read neighbouring addresses.<br><small><a href="#cb-coalesce">§ coalesced and vectorized loads</a> · <a href="code/cuda_basics.cu">cuda_basics.cu</a> lines 31, 35</small></td><td><code>copy_strided</code>: neighbours 128 bytes apart, 3.991 ms to move 0.54 GB (256 MiB read, 256 MiB written) = 135 GB/s, the median of nine runs.</td><td><code>copy_coalesced</code>: neighbours 4 bytes apart, 0.893 ms = 601 GB/s, 4.5× faster. The kernel's key layout <code>[…, HEAD_SIZE/x, BLOCK_SIZE, x]</code> exists so that a thread group's loads are neighbours.</td></tr>
 <tr><td><b>Reading device <code>printf</code> as a timeline.</b> Lines are collected per warp and flushed at the next synchronization.<br><small><a href="#cb-launch">§ kernels, launches, grids</a></small></td><td>"The first line is thread 0 of block 0, so it ran first." Five runs of <code>./cuda_basics ids</code> gave three different orders: run 1 began with block (1,0,0) thread 0, runs 2–5 with block (0,0,0) thread 96 (warp 3).</td><td>Put the ids in every line and sort, or print from fewer threads (the demo's <code>--trace</code> prints from head 5's thread block only and names the thread in each line). The one order that held in all five runs: a warp's lines stay together, in lane order (lane 0 before lane 31).</td></tr>
 </table></div>
@@ -4201,7 +4252,7 @@ block   28107 x 16,384: int32    460505088  int64   460505088
 block  131071 x 16,384: int32   2147467264  int64  2147467264
 <b>block  131072 x 16,384: int32  -2147483648  int64  2147483648</b>
 <b>block  200000 x 16,384: int32  -1018167296  int64  3276800000</b></div>
-<doc-code src="codedocs/cuda-tutorial/code/pitfalls.cu" lines="1-84" collapsed caption="code/pitfalls.cu: the program behind the shared-memory, launch-bounds and int32 rows. make pitfalls, then ./pitfalls for all three, or ./pitfalls smem, bounds or int32 for one." file="codedocs/cuda-tutorial/code/pitfalls.cu" start="1" sha="62e5f0244d+w"><script type="text/plain">// pitfalls.cu - three launch and integer mistakes for page 01 of the vLLM CUDA tutorial
+<doc-code src="codedocs/cuda-tutorial/code/pitfalls.cu" lines="1-84" collapsed caption="code/pitfalls.cu: the program behind the shared-memory, launch-bounds and int32 rows. make pitfalls, then ./pitfalls for all three, or ./pitfalls smem, bounds or int32 for one." file="codedocs/cuda-tutorial/code/pitfalls.cu" start="1" sha="243571cde7+w"><script type="text/plain">// pitfalls.cu - three launch and integer mistakes for page 01 of the vLLM CUDA tutorial
 // ("Easy to get wrong"). Each compiles without a warning; the output shows what goes wrong.
 //
 // Build:  nvcc -O2 -lineinfo -arch=sm_120 -o pitfalls pitfalls.cu
@@ -4316,12 +4367,16 @@ int main(int argc, char** argv) {
 <dt>bank conflict</dt><dd>Lanes of a warp hitting different words in the same shared-memory bank.</dd>
 <dt>occupancy</dt><dd>Active warps per SM ÷ maximum (48 here).</dd>
 <dt>stream</dt><dd>An ordered queue of GPU work.</dd>
+<dt>KV (keys and values)</dt><dd>The key and value vectors of attention. The KV cache keeps them, so earlier tokens are not computed again.</dd>
+<dt>LV</dt><dd>The value step of the old PagedAttention kernel: softmax weights (L) times values (V), summed over the tokens. Other pages call it P × V.</dd>
+<dt>QK</dt><dd>The multiply Q × Kᵀ that gives the attention scores.</dd>
 </dl>
 
 <h2 id="cb-read">Read the code</h2>
 <p class="lead">The demos first, then the places in the 2024 kernel that use each idea.</p>
 <ol class="read-path">
 <li><a href="code/cuda_basics.cu">code/cuda_basics.cu</a> — seven demos, ~150 lines.</li>
+<li><a href="code/fit_and_align.cu">code/fit_and_align.cu</a> — blocks per SM, and aligned loads (<a href="#cb-occupancy">§8</a>, <a href="#cb-align">§9</a>).</li>
 <li><a href="code/pitfalls.cu">code/pitfalls.cu</a> — three launch and integer mistakes of <a href="#cb-pitfalls">§ easy to get wrong</a>, 84 lines.</li>
 <li><code>csrc/attention/attention_kernels.cu:111-171</code> — indices from <code>blockIdx</code> / <code>threadIdx</code>.</li>
 <li><code>csrc/attention/attention_kernels.cu:48-82</code> — <code>block_sum</code>: shuffles, shared memory, barrier.</li>

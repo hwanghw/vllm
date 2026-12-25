@@ -1,0 +1,445 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="code-base" content="https://github.com/sgl-project/sglang/blob/bd2e0edd7747395cd614e9f96d967e03fd2a42e9/">
+<meta name="code-base-vllm" content="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/">
+<title>SGLang: Many GPUs</title>
+<link rel="stylesheet" href="runtime/htmlplan.css">
+<link rel="stylesheet" href="runtime/htmldesign.css">
+<script src="runtime/htmlplan.js" defer></script>
+<script src="runtime/htmldesign.js" defer></script>
+<style>
+.num td:not(:first-child), .num th:not(:first-child) { text-align: right; }
+.nw td:first-child { white-space: nowrap; }
+figure svg text { font-family: var(--sans, sans-serif); }
+.f-p { fill: var(--blue-soft); stroke: var(--blue); } .f-g { fill: var(--green-soft); stroke: var(--green); } .f-n { fill: none; stroke: currentColor; }
+@media (max-width: 700px) { /* phone: wide drawings and tables scroll in their own frame */
+main figure:has(> svg), .an-show { overflow-x: auto; }
+main figure > svg, .an-show svg:not(.nw) { min-width: 620px; }
+.fig-frame > svg.nw:is([width^="5"], [width^="6"], [width^="7"]) { min-width: 480px; }
+.fig-frame > svg.nw[width^="4"] { min-width: 400px; }
+figcaption, .an-show > p { position: sticky; left: 0; }
+main table:is(:has(th:nth-child(4)), :has(td:nth-child(3) code), .nw:has(th:nth-child(3))):not(.grid, .num) { display: block; overflow-x: auto; }
+main table:is(:has(th:nth-child(4)), :has(td:nth-child(3) code), .nw:has(th:nth-child(3))):not(.grid, .num) > tbody { display: table; width: 560px; }
+main table:has(th:nth-child(4)):not(.grid, .num) > tbody { width: 700px; }
+}
+</style>
+<body class="design">
+<header>
+  <p class="kicker">SGLang · page 06</p>
+  <h1>Many GPUs</h1>
+  <p class="dek">How SGLang spreads one model, or several copies of it, over GPUs: which processes run, who plans, how a request reaches every GPU, and what the GPUs send each other.</p>
+  <p class="meta">SGLang <code>bd2e0edd77</code> (2026-12-25) · vLLM <code>2cff16864d</code> (2026-12-22) · <a href="README.html">all pages</a> · previous: <a href="05-moe.html">05, mixture of experts</a> · next: <a href="06a-pd-disaggregation.html">06a, separate prefill and decode</a></p>
+</header>
+<main>
+
+<div class="overview">
+  <h4>In one screen</h4>
+  <p>SGLang starts one process per GPU. Each of them holds a <b>whole scheduler</b> and a part of the model. Nobody sends out plans. Instead, every scheduler gets the same requests in the same order, and works out the same plan for itself.</p>
+  <ol>
+    <li><b>The process layout.</b> One scheduler process per GPU, and an extra controller when there are several copies (<a href="#layout">§2</a>).</li>
+    <li><b>One rank listens</b> and passes the requests on to the others (<a href="#arrive">§3</a>). A few rules keep the plans equal (<a href="#agree">§4</a>).</li>
+    <li><b>Tensor parallelism</b> cuts every layer: 65 sums and one gather per step for Llama-3-8B (<a href="#tp">§5</a>).</li>
+    <li><b>Pipeline parallelism</b> cuts the list of layers, and keeps several batches on the way (<a href="#pp">§6</a>).</li>
+    <li><b>Data parallelism</b> comes in two kinds: whole copies, or copies of the attention only (<a href="#dp">§7</a>, <a href="#attn-dp">§8</a>).</li>
+  </ol>
+  <doc-flow id="map" stack caption="Two copies of the model, each on two GPUs. A box opens its section.">
+<script type="text/plain">
+legend: blue = plans on the CPU; green = work on the GPU; muted = passes messages on
+tok = tokenizer / text to ids [muted href=#layout]
+  note: One per server, on node 0.
+dpc = DP controller / picks a copy [blue href=#dp]
+  note: Only when there is more than one copy.
+s0 = copy 0, rank 0 / scheduler [blue href=#arrive]
+  note: Listens, and passes requests on.
+s1 = copy 0, rank 1 / scheduler [blue href=#arrive]
+  note: Same requests, same plan.
+g0 = GPU 0 / half of each layer [green href=#tp]
+g1 = GPU 1 / the other half [green href=#tp]
+| tok | dpc |
+| s0 | s1 |
+| g0 | g1 |
+tok -> dpc : ids
+dpc -> s0 : request
+s0 -> s1 : same list
+s0 -> g0 : batch
+s1 -> g1 : batch
+g0 <-> g1 : sums
+</script>
+  </doc-flow>
+</div>
+
+<div class="example" data-label="Before you read">
+  <p>The ideas behind tensor, pipeline and data parallelism are explained in <a href="../vllm-inference/05-distributed.html">the vLLM series, page 05</a>: <a href="../vllm-inference/05-distributed.html#tp">why a matrix can be cut</a>, <a href="../vllm-inference/05-distributed.html#ranks-groups-and-collectives">ranks, groups and collectives</a>, and <a href="../vllm-inference/05-distributed.html#pp">why a pipeline needs several batches</a>. This page shows what SGLang does with them. The scheduler itself is on <a href="01-scheduler-and-batching.html">page 01</a>.</p>
+</div>
+
+<h2 id="setup">What this page is based on</h2>
+<p class="lead">Our machine has one GPU, so nothing here was run on several. The page explains the code, with numbers that we worked out.</p>
+<ul>
+  <li><b>The example</b> is Llama-3-8B in 16-bit numbers, on 2 and on 4 GPUs. The model has 32 layers, a hidden size of 4,096, 32 query heads, 8 key/value heads of 128 numbers each, a feed-forward size of 14,336 and 128,256 tokens in the vocabulary. That is 8.03 billion numbers, or 16.06 GB.</li>
+  <li><b>It is the same model</b> as in <a href="../vllm-inference/05-distributed.html#data-parallelism-more-copies">vLLM's page on parallelism</a>, where it runs on 8 GPUs. The tables for 2 and 4 GPUs are new; you can use them for vLLM too.</li>
+  <li><b>What we did run,</b> on the CPU: SGLang's own functions that split the layers (<code>get_pp_indices</code>) and pick a copy (<code>DPBudget</code>). Their results are marked below.</li>
+  <li><b>No speed numbers.</b> We have none to give for several GPUs.</li>
+</ul>
+<p>One word first. A <b>rank</b> is the number of a process in a group of processes that work together. Here every rank has its own GPU. <b>TP</b>, <b>PP</b> and <b>DP</b> stand for tensor, pipeline and data parallelism.</p>
+
+<h2 id="layout">The processes</h2>
+<p class="lead">One scheduler process per GPU. The number of GPUs is copies × pipeline stages × GPUs per stage.</p>
+<figure><svg viewBox="0 0 680 330" role="img" aria-label="Process layouts for tensor, pipeline and data parallelism on four GPUs" style="width:100%;max-width:680px;height:auto" fill="currentColor">
+<text x="10" y="22" font-size="14" font-weight="600">--tp-size 4</text><text x="10" y="42" font-size="12">one stage, one copy</text>
+<rect x="200" y="8" width="470" height="60" rx="8" class="f-n" stroke-dasharray="5 4"/>
+<rect x="212" y="18" width="104" height="40" rx="6" class="f-g"/><text x="264" y="43" text-anchor="middle" font-size="13">rank 0 · ¼</text>
+<rect x="326" y="18" width="104" height="40" rx="6" class="f-g"/><text x="378" y="43" text-anchor="middle" font-size="13">rank 1 · ¼</text>
+<rect x="440" y="18" width="104" height="40" rx="6" class="f-g"/><text x="492" y="43" text-anchor="middle" font-size="13">rank 2 · ¼</text>
+<rect x="554" y="18" width="104" height="40" rx="6" class="f-g"/><text x="606" y="43" text-anchor="middle" font-size="13">rank 3 · ¼</text>
+<text x="10" y="122" font-size="14" font-weight="600">--tp-size 2 --pp-size 2</text><text x="10" y="142" font-size="12">two stages, one copy</text>
+<rect x="200" y="108" width="228" height="60" rx="8" class="f-n" stroke-dasharray="5 4"/><text x="314" y="100" text-anchor="middle" font-size="12">layers 0–15</text>
+<rect x="442" y="108" width="228" height="60" rx="8" class="f-n" stroke-dasharray="5 4"/><text x="556" y="100" text-anchor="middle" font-size="12">layers 16–31</text>
+<rect x="212" y="118" width="98" height="40" rx="6" class="f-g"/><text x="261" y="143" text-anchor="middle" font-size="13">rank 0 · ½</text>
+<rect x="318" y="118" width="98" height="40" rx="6" class="f-g"/><text x="367" y="143" text-anchor="middle" font-size="13">rank 1 · ½</text>
+<rect x="454" y="118" width="98" height="40" rx="6" class="f-g"/><text x="503" y="143" text-anchor="middle" font-size="13">rank 2 · ½</text>
+<rect x="560" y="118" width="98" height="40" rx="6" class="f-g"/><text x="609" y="143" text-anchor="middle" font-size="13">rank 3 · ½</text>
+<text x="10" y="246" font-size="14" font-weight="600">--tp-size 2 --dp-size 2</text><text x="10" y="266" font-size="12">one stage, two copies</text>
+<rect x="374" y="188" width="122" height="30" rx="6" class="f-p"/><text x="435" y="208" text-anchor="middle" font-size="13">controller</text>
+<path d="M400 218L330 250M470 218L540 250" fill="none" stroke="currentColor" stroke-width="1.4"/>
+<rect x="200" y="252" width="228" height="60" rx="8" class="f-n" stroke-dasharray="5 4"/>
+<rect x="442" y="252" width="228" height="60" rx="8" class="f-n" stroke-dasharray="5 4"/>
+<rect x="212" y="262" width="98" height="40" rx="6" class="f-g"/><text x="261" y="287" text-anchor="middle" font-size="13">rank 0 · ½</text>
+<rect x="318" y="262" width="98" height="40" rx="6" class="f-g"/><text x="367" y="287" text-anchor="middle" font-size="13">rank 1 · ½</text>
+<rect x="454" y="262" width="98" height="40" rx="6" class="f-g"/><text x="503" y="287" text-anchor="middle" font-size="13">rank 0 · ½</text>
+<rect x="560" y="262" width="98" height="40" rx="6" class="f-g"/><text x="609" y="287" text-anchor="middle" font-size="13">rank 1 · ½</text>
+</svg><figcaption>Three ways to use four GPUs. A green box is one process with one GPU; the fraction is its share of each layer it holds. A dashed frame is a tensor-parallel group. The two copies at the bottom do not know each other, so their ranks both start at 0.</figcaption></figure>
+<doc-code src="python/sglang/srt/entrypoints/engine.py" lines="954-985" hl="954,959,962,975" caption="_launch_scheduler_processes(): the two loops that start a process for every GPU of this machine.">
+  <doc-pin line="954" tone="info" title="Which ranks live here">With several machines, each starts only its own ranks. See <a href="#nodes">§9</a>.</doc-pin>
+  <doc-pin line="959" tone="info" title="Stage, then place in the stage">For 2 × 2 GPUs the order is (0,0), (0,1), (1,0), (1,1).</doc-pin>
+  <doc-pin line="962" tone="info" title="A GPU for each">Counted from <code>--base-gpu-id</code>.</doc-pin>
+  <doc-pin line="975" tone="info" title="A new process">It will run the scheduler and the model in one. The arguments follow through a pipe, so that all processes can import Python code at the same time.</doc-pin>
+</doc-code>
+<ul>
+  <li><b>The number of a rank</b> is <code>tp_size × stage + place in the stage</code> (<code>srt/runtime_context.py:106</code>). Neighbours in a stage have neighbouring numbers. The comment in <code>srt/distributed/parallel_state.py:2979</code> asks that they also sit in the same machine, because they talk the most.</li>
+  <li><b>Groups.</b> For 8 GPUs as 2 × 4, the TP groups are [0,1] [2,3] [4,5] [6,7] and the PP groups are [0,2,4,6] and [1,3,5,7] (<code>srt/distributed/parallel_state.py:2953</code>). Each group can run its own collectives.</li>
+  <li><b>Two channels per group.</b> NCCL, NVIDIA's library, moves tensors between GPUs. gloo moves small Python objects between the CPUs. Requests travel through gloo.</li>
+  <li><b>The other processes do not multiply.</b> There is still one tokenizer side and one <span class="tip">detokenizer<template><h5>Detokenizer process</h5><p>The process that turns token ids into text.</p><p class="tip-more"><a href="00-sglang-inference.html#processes">More ›</a></p></template></span> by default, as on <a href="00-sglang-inference.html">page 00</a>.</li>
+</ul>
+<div class="example" data-label="Compare">
+  <p>In vLLM the scheduler lives in a process of its own, the engine core. The GPU processes are workers that carry out its plan. SGLang has no such split: scheduler and worker are one process. <a href="#sglang-vs-vllm">The last part</a> says what follows from that.</p>
+</div>
+
+<h2 id="arrive">How a request reaches every GPU</h2>
+<p class="lead">Exactly one rank per group is connected to the outside. It collects what has arrived and hands the list to the others, before every step.</p>
+<doc-anim id="arrive-seq" caption="Two GPUs, one tensor-parallel group. One round of the loop.">
+<doc-seq>
+<script type="text/plain">
+participants: t "Tokenizer" a "Scheduler 0" b "Scheduler 1" d "Detokenizer"
+t -> a : request A, 12 ids
+a -> b : list [A]
+a -> a : plan: A 0-11
+b -> b : plan: A 0-11
+a -> b : half sums, 65 times
+b -> a : half logits
+a -> d : token 12095
+</script>
+</doc-seq>
+<script type="text/plain">
+step Request A arrives. Only rank 0 has a socket to the tokenizer.
+  msg 1
+step Rank 0 broadcasts the list of new requests over gloo. The list is often empty, and is sent all the same: rank 1 waits for it.
+  msg 2
+step Rank 0 puts A in its waiting queue and plans the step. It takes free slots 1 to 12.
+  msg 3
+step Rank 1 does the same with its own queue, its own tree and its own list of free slots. It gets the same result.
+  msg 4
+step Both run the model. Each holds half of every layer, and they add up their halves as they go.
+  msg 5
+step The logits are put together on both GPUs, and both draw the same token.
+  msg 6
+step Both add the token to their request. Only rank 0 sends it on.
+  msg 7
+</script>
+</doc-anim>
+<doc-code src="python/sglang/srt/managers/scheduler_components/request_receiver.py" lines="281-306" hl="283,286,299" caption="_broadcast_reqs_across_ranks(), the case without attention DP.">
+  <doc-pin line="283" tone="info" title="On rank 0, a list">On all other ranks <code>recv_reqs</code> is <code>None</code> up to here.</doc-pin>
+  <doc-pin line="286" tone="info" title="A shorter way">Ranks can also exchange the list through shared memory.</doc-pin>
+  <doc-pin line="299" tone="info" title="Broadcast">Rank 0 sends, the others receive. After this line all ranks hold the same list, and the call has also made them wait for each other.</doc-pin>
+</doc-code>
+<ul>
+  <li><b>Who listens:</b> the first rank of the first stage, one per attention-DP group (<code>srt/runtime_context.py:526</code>). The others get no sockets at all (<code>srt/managers/scheduler_components/ipc_channels.py:49</code>).</li>
+  <li><b>It does not wait for requests.</b> It takes what is there, possibly nothing (<code>srt/managers/scheduler_components/request_receiver.py:209</code>).</li>
+  <li><b>With a pipeline,</b> stage 1 does not get the broadcast. Its first rank receives the list from stage 0, and then broadcasts it inside stage 1 (<code>srt/managers/scheduler_components/request_receiver.py:222</code>).</li>
+  <li><b>Answers leave from the same rank</b> that listens. With a pipeline this is the <i>first</i> stage, although the token is made in the last.</li>
+</ul>
+
+<h2 id="agree">How the schedulers stay in agreement</h2>
+<p class="lead">Two equal programs with equal input give equal output. So SGLang makes sure that the input is equal, and that nothing depends on the clock or on one GPU's memory.</p>
+<p>What if they did not agree? Say rank 0 admits request B and rank 1 does not. Then rank 0 runs a batch of two rows and rank 1 a batch of one. Their next sum has two different shapes. The server hangs, or gives wrong tokens.</p>
+<table>
+  <tr><th>What could differ</th><th>How it is made equal</th></tr>
+  <tr><td>The requests and their order</td><td>One rank receives, the others get its list. Time-outs are decided on that rank too, and travel in the same list (<code>srt/managers/scheduler.py:2772</code>).</td></tr>
+  <tr><td>The size of the <span class="tip">KV pool<template><h5>KV pool</h5><p>GPU memory for the keys and values of all tokens, set aside at start-up.</p><p class="tip-more"><a href="00-sglang-inference.html#glossary">More ›</a></p></template></span></td><td>Free memory is measured on all ranks and the smallest value counts (<code>srt/distributed/bootstrap.py:233</code>). A number of <span class="tip">slots<template><h5>Slot</h5><p>The place in the KV pool for one token's key and value, in every layer.</p><p class="tip-more"><a href="00-sglang-inference.html#step-2-tensors">More ›</a></p></template></span> chosen later goes through the same rule (<code>srt/model_executor/model_runner_components/kv_pool_runtime.py:87</code>).</td></tr>
+  <tr><td>The random numbers</td><td>All ranks start with the same seed (<code>srt/managers/scheduler.py:1570</code>).</td></tr>
+  <tr><td>The token that was drawn</td><td>All ranks sample from the same full logits. With a <span class="tip">grammar<template><h5>Grammar</h5><p>The rules that say which tokens may come next, for example made from a JSON schema.</p><p class="tip-more"><a href="08-sampling-and-constrained-decoding.html#mask">More ›</a></p></template></span>, and only then by default, they also compare (see below).</td></tr>
+  <tr><td>When a slow thing is ready</td><td>For grammars, for blocks read from the host or disk, and for transfers between servers, the ranks combine their answers. A thing is ready when it is ready <a href="08-sampling-and-constrained-decoding.html#queue">everywhere</a>.</td></tr>
+</table>
+<doc-code src="python/sglang/srt/layers/sampler.py" lines="855-872" hl="858,859,870" caption="_sync_token_ids_across_tp(): comparing the drawn tokens, off by default.">
+  <doc-pin line="858" tone="warn" title="Off, unless …">The environment variable <code>SGLANG_SYNC_TOKEN_IDS_ACROSS_TP</code> is set, or some request in the batch has a grammar.</doc-pin>
+  <doc-pin line="859" tone="info" title="The reason is in the comment">It saves one all-reduce per step. It is correct as long as the last kernels give the same bits on every GPU.</doc-pin>
+  <doc-pin line="870" tone="info" title="The smallest id wins">If rank 0 drew 12095 and rank 1 drew 12089, both go on with 12089. Any rule would do, if all ranks use the same.</doc-pin>
+</doc-code>
+<div class="why"><ul>
+  <li><b>What if a bug breaks the agreement?</b> The server hangs later, at some innocent request. <a href="https://github.com/sgl-project/sglang/pull/34406">#34406</a> (August 2026) describes the problem: the request is "just a victim, not the trigger". It added a checker that compares short hashes of what the ranks did. It is for debugging: it does nothing until <code>SGLANG_ENABLE_RANK_CONSENSUS_CHECKER</code> is set (<code>srt/environ.py:462</code>).</li>
+  <li><b>Why a scheduler on each GPU at all?</b> We found no pull request or document that gives the reason. What the code shows: requests and a few small numbers cross between processes, never plans. The price is that the CPU work of planning is done once per GPU.</li>
+</ul></div>
+<details class="eli5"><summary>Like musicians who all have the score</summary>
+  <p>One way to play together is a conductor who shows every note. Another is to give each player the same score and the same start. Nobody has to be told what comes next. But if one player has a different page, nobody notices until it sounds wrong.</p>
+  <p><b>Where the picture stops being true:</b> the score here is not fixed. New requests arrive all the time, so rank 0 hands out the next lines before every step.</p>
+</details>
+<details class="quiz"><summary>GPU 0 has 20 GB free for the cache and GPU 1 has 18 GB, because another program uses it. How large is the pool on GPU 0?</summary><p>As large as on GPU 1, about 18 GB. Both schedulers must run out of slots at the same moment, or one would admit a request that the other refuses. The 2 GB stay unused.</p></details>
+
+<h2 id="tp">Tensor parallelism: a part of every layer</h2>
+<p class="lead">Each GPU holds a slice of every big matrix. The small results are added up twice per layer.</p>
+<p>Which direction is cut depends on the matrix. The first matrix of a block is cut by its <i>outputs</i>, so each GPU works out some of the heads. The second is cut by its <i>inputs</i>, so it can use those heads directly. Its result is only a part of a sum, and one all-reduce completes it.</p>
+<table>
+  <tr><th>Weight, as [outputs, inputs]</th><th>1 GPU</th><th>TP 2, each</th><th>TP 4, each</th></tr>
+  <tr><td><code>embed_tokens</code>, cut by token id</td><td>[128256, 4096]</td><td>[64128, 4096]</td><td>[32064, 4096]</td></tr>
+  <tr><td><code>qkv_proj</code>, Q, K and V in one</td><td>[6144, 4096]</td><td>[3072, 4096]</td><td>[1536, 4096]</td></tr>
+  <tr><td><code>o_proj</code></td><td>[4096, 4096]</td><td>[4096, 2048]</td><td>[4096, 1024]</td></tr>
+  <tr><td><code>gate_up_proj</code>, two in one</td><td>[28672, 4096]</td><td>[14336, 4096]</td><td>[7168, 4096]</td></tr>
+  <tr><td><code>down_proj</code></td><td>[4096, 14336]</td><td>[4096, 7168]</td><td>[4096, 3584]</td></tr>
+  <tr><td><code>lm_head</code></td><td>[128256, 4096]</td><td>[64128, 4096]</td><td>[32064, 4096]</td></tr>
+  <tr><td>Query heads, KV heads</td><td>32, 8</td><td>16, 4</td><td>8, 2</td></tr>
+  <tr><td>K of one layer, per slot</td><td>[8, 128]</td><td>[4, 128]</td><td>[2, 128]</td></tr>
+  <tr><td><b>Weights per GPU</b></td><td>16.06 GB</td><td>8.03 GB</td><td>4.02 GB</td></tr>
+  <tr><td><b>KV per token and GPU</b></td><td>128 KiB</td><td>64 KiB</td><td>32 KiB</td></tr>
+</table>
+<p>Where 6,144 comes from: 32 query heads and 8 + 8 key and value heads make 48 heads, times 128. The KV of a token: 2 (K and V) × 8 heads × 128 numbers × 2 bytes × 32 layers = 131,072 bytes. The normalization weights are not cut; every GPU has them all.</p>
+<doc-code src="python/sglang/srt/layers/linear.py" lines="1149-1158" hl="1149,1150,1154" caption="QKVParallelLinear: how many heads this GPU gets.">
+  <doc-pin line="1149" tone="info" title="Query heads">32 / 4 = 8. A model whose heads cannot be divided evenly is refused.</doc-pin>
+  <doc-pin line="1150" tone="warn" title="More GPUs than KV heads">With 16 GPUs and 8 KV heads each GPU keeps one, so every head exists twice. Then the KV per GPU stops getting smaller.</doc-pin>
+  <doc-pin line="1154" tone="info" title="The normal case">8 / 4 = 2 KV heads per GPU.</doc-pin>
+</doc-code>
+<h3 id="collectives">The collective calls of one step</h3>
+<p>A <b>collective</b> is a call that all ranks of a group make together. An <b>all-reduce</b> adds up one tensor per GPU and leaves the sum on every GPU. An <b>all-gather</b> puts the pieces side by side. For our 32 layers and a decode batch of 64 requests:</p>
+<table>
+  <tr><th>Where</th><th>Call</th><th>How often</th><th>Shape on each GPU (TP 2)</th></tr>
+  <tr><td>After the embedding: each GPU knows half of the tokens, and puts zeros for the others (<code>srt/layers/vocab_parallel_embedding.py:548</code>)</td><td>all-reduce</td><td>1</td><td>[64, 4096]</td></tr>
+  <tr><td>After <code>o_proj</code></td><td>all-reduce</td><td>32</td><td>[64, 4096]</td></tr>
+  <tr><td>After <code>down_proj</code></td><td>all-reduce</td><td>32</td><td>[64, 4096]</td></tr>
+  <tr><td>After <code>lm_head</code> (<code>srt/layers/logits_processor.py:1964</code>)</td><td>all-gather</td><td>1</td><td>[64, 64128] → [64, 128256]</td></tr>
+</table>
+<p>One all-reduce carries 64 × 4,096 × 2 bytes = 512 KiB. All 65 together carry 32.5 MiB per step. In a prefill of 2,048 tokens each one is 32 times larger, 16 MiB.</p>
+<h3 id="owed">A sum that is still owed</h3>
+<p>In SGLang the linear layer does not add up its own result. Llama builds <code>o_proj</code> and <code>down_proj</code> so that they do not (<code>reduce_results</code> is off, <code>srt/models/llama.py:375</code>). They return the partial result, together with a note that says how to finish it. The code between two layers then completes the sum.</p>
+<doc-code src="python/sglang/srt/layers/layer_boundary/output.py" lines="90-96" hl="96" caption="UnreducedOutput.complete(): paying what is owed.">
+  <doc-pin line="92" tone="info" title="A special way to add">Some fast backend that was chosen earlier.</doc-pin>
+  <doc-pin line="94" tone="info" title="Attention DP">Here the sum also moves tokens back to their owner, see <a href="#attn-dp">§8</a>.</doc-pin>
+  <doc-pin line="96" tone="info" title="Our Llama">A plain all-reduce in the TP group.</doc-pin>
+</doc-code>
+<p>The gain: the next thing after the sum is always "add to the residual, then normalize". Whoever holds the unfinished sum can do all three in one kernel. <a href="../vllm-inference/06-distributed-vllm.html">vLLM's page</a> shows such a fused kernel. In SGLang it is behind <code>--flashinfer-allreduce-fusion-backend</code> (<code>srt/arg_groups/fields/exec_.py:927</code>).</p>
+<p>Which program does the all-reduce? The group asks a list of faster ways, in order, if they are switched on and can take this message. Otherwise it is NCCL, in place (<code>srt/distributed/parallel_state.py:1123</code>). vLLM has <a href="../vllm-inference/06-distributed-vllm.html#communicators-picking-the-fastest-all-reduce">the same kind of list</a>.</p>
+<details class="quiz"><summary>TP 4, a prefill of 1,000 tokens. What goes into one all-reduce on each GPU?</summary><p>[1000, 4096] in 16-bit numbers, about 7.8 MiB. It is the full hidden size on every GPU, not a quarter: each GPU has a part of the <i>sum</i>, not a part of the vector. So more GPUs do not make the message smaller.</p></details>
+
+<h2 id="pp">Pipeline parallelism: a part of the layers</h2>
+<p class="lead">Each stage holds some whole layers and passes its result on. To keep all stages busy, several batches are under way at the same time.</p>
+<table>
+  <tr><th></th><th>Layers</th><th>Weights per GPU</th><th>KV per token</th></tr>
+  <tr><td>PP 2, stage 0</td><td>0–15, and the embedding</td><td>8.03 GB</td><td>64 KiB</td></tr>
+  <tr><td>PP 2, stage 1</td><td>16–31, last norm, <code>lm_head</code></td><td>8.03 GB</td><td>64 KiB</td></tr>
+  <tr><td>PP 4, stage 0</td><td>0–7, and the embedding</td><td>4.54 GB</td><td>32 KiB</td></tr>
+  <tr><td>PP 4, stages 1 and 2</td><td>8–15, 16–23</td><td>3.49 GB</td><td>32 KiB</td></tr>
+  <tr><td>PP 4, stage 3</td><td>24–31, last norm, <code>lm_head</code></td><td>4.54 GB</td><td>32 KiB</td></tr>
+</table>
+<p>The layer ranges are the output of SGLang's own function. When the number does not divide evenly, the <i>last</i> stages get one more: 30 layers on 4 stages become 7, 7, 8, 8 (<code>srt/distributed/utils.py:186</code>). vLLM would make it <a href="../vllm-inference/06-distributed-vllm.html#pp">7, 8, 8, 7</a>, to spare the first and last stage, which also hold the embedding and the head. You can set the numbers yourself with <code>SGLANG_PP_LAYER_PARTITION</code>.</p>
+<h3 id="pp-loop">Micro-batches</h3>
+<p>If stage 1 waited for stage 0 and the other way round, half of the GPUs would always be idle. So the running requests are divided into as many <b>micro-batches</b> as there are stages. While stage 1 works on micro-batch 0, stage 0 works on micro-batch 1.</p>
+<doc-anim id="pp-steps" caption="Two stages, requests A to D, two micro-batches. Blue = working on a decode token. All requests have finished their prompts. The first frames fill the pipeline.">
+  <div data-step="Turn 1. Stage 0 runs its layers 0–15 for micro-batch 0. Stage 1 has nothing yet.">
+    <div class="tok-row"><span class="tok-label">stage 0</span><span class="tok hit">A</span><span class="tok hit">B</span></div>
+    <div class="tok-row"><span class="tok-label">stage 1</span><span class="tok free">·</span></div>
+    <p class="frame-note">Stage 0 will send two tensors of shape [2, 4096]: the hidden states and the residual.</p>
+  </div>
+  <div data-step="Turn 2. Stage 1 finishes A and B. Stage 0 already runs micro-batch 1.">
+    <div class="tok-row"><span class="tok-label">stage 0</span><span class="tok hit">C</span><span class="tok hit">D</span></div>
+    <div class="tok-row"><span class="tok-label">stage 1</span><span class="tok hit">A</span><span class="tok hit">B</span></div>
+    <p class="frame-note">Stage 1 draws the next tokens of A and B, and sends them to stage 0.</p>
+  </div>
+  <div data-step="Turn 3. Stage 0 has the new tokens of A and B and runs micro-batch 0 again. Stage 1 finishes C and D.">
+    <div class="tok-row"><span class="tok-label">stage 0</span><span class="tok hit">A</span><span class="tok hit">B</span></div>
+    <div class="tok-row"><span class="tok-label">stage 1</span><span class="tok hit">C</span><span class="tok hit">D</span></div>
+    <p class="frame-note">From now on both stages are busy. Each request gets a token every two turns.</p>
+  </div>
+</doc-anim>
+<doc-code src="python/sglang/srt/managers/scheduler_pp_mixin.py" lines="261-288" hl="261,263,271,276,281" caption="event_loop_pp(): every stage goes round the micro-batches in the same order.">
+  <doc-pin line="261" tone="info" title="How many">Stages + <code>--pp-async-batch-depth</code>, which is 0 by default (<code>srt/managers/scheduler_pp_mixin.py:1068</code>).</doc-pin>
+  <doc-pin line="263" tone="info" title="A running batch for each">What is <code>running_batch</code> on <a href="01-scheduler-and-batching.html#lists">page 01</a> is a list of batches here. The waiting queue is shared.</doc-pin>
+  <doc-pin line="271" tone="info" title="Get requests">From the tokenizer in stage 0, from the stage before in all others.</doc-pin>
+  <doc-pin line="276" tone="info" title="Pass them on">Before planning. The next stage can plan while this one computes.</doc-pin>
+  <doc-pin line="283" tone="info" title="Plan">The same function as with one GPU. Each stage runs it for itself.</doc-pin>
+</doc-code>
+<ul>
+  <li><b>Three things travel</b> from a stage to the next: the requests, the hidden states with the residual (<code>srt/layers/layer_boundary/residual/batch.py:269</code>), and the drawn tokens. The tokens start at the last stage and go round to stage 0, so that every stage can update its requests.</li>
+  <li><b>For 64 requests</b> the two tensors are 64 × 4,096 × 2 bytes × 2 = 1 MiB per border and step. Tensor parallelism needed 32.5 MiB. This is why a slow network between two machines is a place for a pipeline.</li>
+  <li><b>With TP inside a stage,</b> each GPU sends only its share of the tensor, and the receiving stage gathers the parts (<code>srt/managers/scheduler_pp_mixin.py:1478</code>).</li>
+  <li><b>The limit per micro-batch</b> is <code>--max-running-requests</code> divided by the number of stages, if you do not set it (<code>srt/managers/scheduler.py:1545</code>).</li>
+  <li><b>The overlap scheduler is not used.</b> A pipeline has a loop of its own (<code>srt/managers/scheduler.py:8513</code>). <code>--pp-async-batch-depth 1</code> adds a batch in the queue, to hide CPU time in a similar way (<a href="https://github.com/sgl-project/sglang/pull/11852">#11852</a>). <a href="09-overlap-scheduler.html">Page 09</a> has the normal case.</li>
+</ul>
+
+<h2 id="dp">Data parallelism: several copies</h2>
+<p class="lead">With <code>--dp-size 2</code> there are two full models with two schedulers and two caches. One more process, the controller, decides who gets a request.</p>
+<p>Each copy is a world of its own, with its own port for NCCL (<code>srt/managers/data_parallel_controller.py:474</code>). The copies never wait for each other. Llama-3-8B with <code>--dp-size 2</code> uses 2 × 16.06 GB for weights, and a prefix that copy 0 has cached is unknown to copy 1.</p>
+<table>
+  <tr><th><code>--load-balance-method</code></th><th>Who gets the request</th></tr>
+  <tr><td><code>round_robin</code></td><td>The next one in turn. The default for a normal server and for a decode server.</td></tr>
+  <tr><td><code>total_requests</code></td><td>The copy with the fewest requests, running and waiting.</td></tr>
+  <tr><td><code>total_tokens</code></td><td>The copy with the fewest tokens; with equal tokens, the fewest requests.</td></tr>
+  <tr><td><code>follow_bootstrap_room</code></td><td>A number in the request decides. The default for a prefill server; <a href="06a-pd-disaggregation.html#handshake">page 06a</a> explains it.</td></tr>
+</table>
+<p>The default <code>auto</code> stands for one of these (<code>srt/arg_groups/serving_hook.py:232</code>). A request can also name its copy with <code>routed_dp_rank</code>; then the method is not asked.</p>
+<p>We gave four requests to <code>DPBudget</code>, the class behind the two middle rows. The first is long:</p>
+<table class="num">
+  <tr><th>Prompt tokens</th><th>6000</th><th>100</th><th>100</th><th>100</th><th>At the end</th></tr>
+  <tr><td><code>total_requests</code></td><td>copy 0</td><td>copy 1</td><td>copy 0</td><td>copy 1</td><td>6,100 and 200 tokens</td></tr>
+  <tr><td><code>total_tokens</code></td><td>copy 0</td><td>copy 1</td><td>copy 1</td><td>copy 1</td><td>6,000 and 300 tokens</td></tr>
+</table>
+<doc-code src="python/sglang/srt/managers/data_parallel_controller.py" lines="140-155" hl="142,145,153" caption="DPBudget.dispatch(): pick the least loaded, then assume it got heavier.">
+  <doc-pin line="142" tone="info" title="Fewest requests">With a tie, the lower number wins.</doc-pin>
+  <doc-pin line="145" tone="info" title="Fewest tokens">Prompt tokens of the new request, plus what the scheduler last reported.</doc-pin>
+  <doc-pin line="153" tone="info" title="A guess in between">The real load is read from shared memory. Until the next report the controller counts for itself.</doc-pin>
+</doc-code>
+<div class="why"><ul>
+  <li><b>Why the reports are read at most every 20 ms.</b> The comment in <code>srt/managers/data_parallel_controller.py:393</code> explains it. Reading for every request would overwrite the controller's own counts with an old report. Then a burst of requests would all go to the same copy.</li>
+  <li><b>No method looks at the prefix cache.</b> For that, start separate servers and put <code>sgl-router</code> in front. The router is the subject of <a href="12-router-and-frontend.html#cache-aware">page 12</a>.</li>
+</ul></div>
+
+<h2 id="attn-dp">Attention DP and the expert groups</h2>
+<p class="lead">Large MoE models use a mixed form. The attention is copied, and the <span class="tip">experts<template><h5>Experts</h5><p>Many small feed-forward networks in one layer; each token uses only a few of them.</p><p class="tip-more"><a href="05-moe.html#layer">More ›</a></p></template></span> are spread over all GPUs. This page shows only the layout.</p>
+<p>With <code>--tp-size 8 --attn-dp-size 4</code> all 8 GPUs are one TP group. For the attention, the group is divided into 4 small groups of 2 GPUs. Each small group has its own requests, its own scheduler state and its own KV cache. For the feed-forward part, the 8 GPUs work together again.</p>
+<table>
+  <tr><th></th><th>GPUs 0, 1</th><th>GPUs 2, 3</th><th>GPUs 4, 5</th><th>GPUs 6, 7</th></tr>
+  <tr><td>Requests and KV cache</td><td>group 0</td><td>group 1</td><td>group 2</td><td>group 3</td></tr>
+  <tr><td>Attention weights</td><td>½ each</td><td>½ each</td><td>½ each</td><td>½ each</td></tr>
+  <tr><td>Experts, for example 256</td><td colspan="4">one set over all 8 GPUs, 32 on each when <code>--ep-size</code> is 8</td></tr>
+</table>
+<ul>
+  <li><b>The groups must step together,</b> because the experts need all 8 GPUs. Before each step they exchange a row of numbers: how many tokens each has, whether it is a prefill, and more (<code>srt/managers/scheduler_components/dp_attn.py:739</code>).</li>
+  <li><b>A group without work runs an idle batch</b> if any other group has some (<code>srt/managers/scheduler_components/dp_attn.py:914</code>). Otherwise the others would wait for it for ever.</li>
+  <li><b>Requests</b> stay inside their small group. Control messages, such as "flush the cache", go to all 8 (<code>srt/managers/scheduler_components/request_receiver.py:245</code>).</li>
+</ul>
+<div class="why"><ul>
+  <li><b>Two flags with similar names.</b> <code>--dp-size</code> used to mean both kinds, depending on <code>--enable-dp-attention</code>. <a href="https://github.com/sgl-project/sglang/pull/41818">#41818</a> (September 2026) gave each its own flag, so that a reader does not have to look at two flags to know the meaning. The old spelling still works, with a warning. The two kinds cannot be combined.</li>
+</ul></div>
+<p>What happens to a token on its way to an expert, and how experts are moved when some are busier, belongs to <a href="05-moe.html#gpus">page 05</a>. vLLM's version is <a href="../vllm-inference/06-distributed-vllm.html#dp">data parallelism with waves</a>.</p>
+
+<h2 id="nodes">Several machines</h2>
+<p class="lead">Start the same command on every machine and change only the node number. Each machine starts its own part of the ranks.</p>
+<pre><code># machine 0; it also takes the HTTP requests
+python -m sglang.launch_server --model-path meta-llama/Meta-Llama-3.1-405B-Instruct \
+  --tp-size 16 --nnodes 2 --node-rank 0 --dist-init-addr 172.16.4.52:20000
+# machine 1
+python -m sglang.launch_server --model-path meta-llama/Meta-Llama-3.1-405B-Instruct \
+  --tp-size 16 --nnodes 2 --node-rank 1 --dist-init-addr 172.16.4.52:20000</code></pre>
+<ol>
+  <li><b>Who starts what.</b> Two machines with 8 GPUs and TP 16: machine 0 starts ranks 0–7, machine 1 ranks 8–15. With <code>--tp-size 8 --pp-size 2</code> each machine gets one whole stage (<code>srt/utils/device.py:921</code>).</li>
+  <li><b>Meeting.</b> All ranks connect to the address in <code>--dist-init-addr</code>, which is on machine 0. There they build the groups.</li>
+  <li><b>Only machine 0 has an HTTP server</b> and a tokenizer. The other machines wait until their schedulers are ready, and then just keep them alive (<code>srt/entrypoints/engine.py:1359</code>).</li>
+  <li><b>In operation</b> nothing changes. The list of requests is broadcast over the network, and so are the sums.</li>
+  <li><b>Stopping.</b> A signal to machine 1 does not stop it at once. It waits until rank 0 sends the order to all (<code>srt/entrypoints/engine.py:1197</code>). Stop machine 0.</li>
+</ol>
+
+<h2 id="sglang-vs-vllm">SGLang vs vLLM</h2>
+<p class="lead">The mathematics is the same, and so are the sizes in the tables above. What differs is where the plan is made.</p>
+<h3 id="vs-example">The same example, side by side</h3>
+<p>Llama-3-8B on 4 GPUs. The vLLM column is read from its code and from <a href="../vllm-inference/06-distributed-vllm.html">page 06 of that series</a>; we did not run it.</p>
+<table>
+  <tr><th></th><th>SGLang</th><th>vLLM</th></tr>
+  <tr><td>TP 4: schedulers</td><td>4, one in each GPU process</td><td>1, in the engine core</td></tr>
+  <tr><td>TP 4: sent to the GPUs before a step</td><td>the new requests</td><td>the plan (<code>SchedulerOutput</code>), through shared memory (<code>vllm/v1/executor/multiproc_executor.py:195</code>)</td></tr>
+  <tr><td>TP 4: weights and KV per GPU</td><td>4.02 GB, 32 KiB per token</td><td>the same</td></tr>
+  <tr><td>TP 2, PP 2: who sends the token out</td><td>rank 0, first stage; the token goes round the ring first</td><td>rank 2, the first of the last stage (<code>vllm/v1/executor/multiproc_executor.py:728</code>)</td></tr>
+  <tr><td>PP 2: batches under way</td><td>2</td><td>3 with asynchronous scheduling at depth 2 (<code>vllm/config/vllm.py:694</code>)</td></tr>
+  <tr><td>30 layers on 4 stages</td><td>7, 7, 8, 8</td><td>7, 8, 8, 7</td></tr>
+</table>
+<h3 id="vs-same">What is the same</h3>
+<ul>
+  <li>The way every matrix is cut, the copies of KV heads when there are too many GPUs, and the number of sums per layer.</li>
+  <li>The collectives run through NCCL, with faster ways for some messages.</li>
+  <li>Copies of the model are independent for ordinary models, and step together for MoE models with attention DP.</li>
+</ul>
+<h3 id="vs-differs">What differs, and why</h3>
+<table>
+  <tr><th></th><th>SGLang</th><th>vLLM</th><th>What it means</th></tr>
+  <tr><td>Who plans</td><td>every rank, for itself</td><td>one engine core per copy</td><td>SGLang must keep the ranks equal. vLLM must send the plan to them.</td></tr>
+  <tr><td>If ranks disagree</td><td>possible after a bug; there is a checker to find it</td><td>there is only one plan</td><td>In SGLang, look for things that differ between GPUs: memory, clocks, random numbers.</td></tr>
+  <tr><td>End of a sum</td><td>left open, and completed between the layers</td><td>inside the linear layer, unless a fusion takes it out</td><td>Two ways to the same fused kernels.</td></tr>
+  <tr><td>Pipeline and overlap</td><td>a loop of its own; depth 0 by default</td><td>the normal loop, with more batches under way</td><td>Compare them with the same number of batches.</td></tr>
+  <tr><td>Choosing a copy</td><td>in turn, by default</td><td>by load: requests, and the cache's fill level when there is a queue (<code>vllm/v1/engine/core_client.py:1938</code>)</td><td>With requests of very different length, try <code>total_tokens</code> in SGLang.</td></tr>
+</table>
+<h3 id="vs-flags">Flags and defaults</h3>
+<table class="nw">
+  <tr><th>Purpose</th><th>SGLang</th><th>vLLM</th></tr>
+  <tr><td>TP</td><td><code>--tp-size</code>, 1 (<code>srt/arg_groups/fields/parallel.py:50</code>)</td><td><code>--tensor-parallel-size</code>, 1</td></tr>
+  <tr><td>PP</td><td><code>--pp-size</code>, 1; <code>--pp-async-batch-depth</code>, 0</td><td><code>--pipeline-parallel-size</code>, 1</td></tr>
+  <tr><td>Whole copies</td><td><code>--dp-size</code>, 1; <code>--load-balance-method auto</code></td><td><code>--data-parallel-size</code>, 1</td></tr>
+  <tr><td>Attention DP</td><td><code>--attn-dp-size</code>, 1</td><td>the same <code>--data-parallel-size</code>, with <code>--enable-expert-parallel</code></td></tr>
+  <tr><td>Layers per stage</td><td><code>SGLANG_PP_LAYER_PARTITION</code></td><td><code>VLLM_PP_LAYER_PARTITION</code></td></tr>
+  <tr><td>Machines</td><td><code>--nnodes</code>, <code>--node-rank</code>, <code>--dist-init-addr</code></td><td><code>--nnodes</code>, <code>--node-rank</code>, <code>--master-addr</code>, and <code>--headless</code> on the others</td></tr>
+</table>
+<h3 id="vs-when">When it matters</h3>
+<ul>
+  <li><b>The model fits on one GPU.</b> Prefer copies to TP in both engines: no sums at all. Remember that the caches are separate.</li>
+  <li><b>A slow network between the machines.</b> Use TP inside a machine and PP between them.</li>
+  <li><b>You move a start script</b> from vLLM to SGLang for a MoE model: data parallelism there means <code>--attn-dp-size</code> here, not <code>--dp-size</code>. And SGLang counts <code>--tp-size</code> as <i>all</i> GPUs of a stage. vLLM's DP 8 × TP 1 is <code>--tp-size 8 --attn-dp-size 8 --ep-size 8</code>.</li>
+  <li><b>You extend the scheduler.</b> In SGLang your code runs on every rank. Do not read the clock or a file there without sharing the result.</li>
+</ul>
+
+<h2 id="pitfalls">Easy to get wrong</h2>
+<p class="lead">Mostly names, and things that have to be equal.</p>
+<ul>
+  <li><b><code>--dp-size</code> is not attention DP.</b> Old guides combine it with <code>--enable-dp-attention</code>.</li>
+  <li><b>"Rank 0 schedules" is wrong</b> for SGLang. Rank 0 receives. All ranks schedule.</li>
+  <li><b>An all-reduce does not get smaller</b> with more GPUs. Only the matrix work does.</li>
+  <li><b>TP has a limit for the KV cache.</b> Above 8 GPUs, Llama-3-8B keeps copies of its KV heads.</li>
+  <li><b>One busy GPU shrinks all pools.</b> The smallest free memory counts for every rank.</li>
+  <li><b>The consensus checker is not what keeps the ranks equal.</b> It only reports, and it is off by default.</li>
+  <li><b>A hang is often the first sign</b> that two ranks disagreed, a good while after they did.</li>
+</ul>
+
+<h2 id="glossary">Glossary</h2>
+<p class="lead">The words of this page, in the sense used here.</p>
+<dl class="glossary">
+  <dt>all-gather</dt><dd>A collective that puts the pieces of all ranks side by side on every rank.</dd>
+  <dt>all-reduce</dt><dd>A collective that adds up one tensor per rank and leaves the sum on every rank.</dd>
+  <dt>attention DP</dt><dd>The attention runs as several independent copies, while the feed-forward part is shared by all GPUs.</dd>
+  <dt>collective</dt><dd>A call that all ranks of a group must make together, in the same order.</dd>
+  <dt>controller</dt><dd>The process that hands requests to the copies: <code>DataParallelController</code>.</dd>
+  <dt>gloo, NCCL</dt><dd>Libraries for messages between processes: gloo for the CPU side, NCCL for tensors on NVIDIA GPUs.</dd>
+  <dt>idle batch</dt><dd>An empty batch that a group runs only to take part in the collectives.</dd>
+  <dt>micro-batch</dt><dd>One of several batches that are in the pipeline at the same time.</dd>
+  <dt>node</dt><dd>One machine.</dd>
+  <dt>owed sum</dt><dd>A partial result whose all-reduce has not been done yet.</dd>
+  <dt>rank</dt><dd>The number of a process in its group. Here, one process has one GPU.</dd>
+  <dt>stage</dt><dd>The GPUs that hold the same range of layers in a pipeline.</dd>
+</dl>
+
+<h2 id="read-path">Read the code</h2>
+<p class="lead">From starting the processes to one sum.</p>
+<ol class="read-path">
+  <li><code>srt/entrypoints/engine.py:915</code>: <code>_launch_scheduler_processes()</code>.</li>
+  <li><code>srt/distributed/parallel_state.py:2925</code>: <code>initialize_model_parallel()</code>. Its description draws all groups.</li>
+  <li><code>srt/managers/scheduler_components/request_receiver.py:191</code>: receive, then broadcast.</li>
+  <li><code>srt/layers/linear.py:1085</code>: <code>QKVParallelLinear</code>, then <code>RowParallelLinear</code> at line 1555.</li>
+  <li><code>srt/layers/layer_boundary/output.py:59</code>: the owed sum.</li>
+  <li><code>srt/managers/scheduler_pp_mixin.py:234</code>: the pipeline loop, with a plan of the order at the top.</li>
+  <li><code>srt/managers/data_parallel_controller.py:158</code>: the controller.</li>
+  <li>In vLLM: <code>vllm/v1/executor/multiproc_executor.py:470</code>, the call that sends one plan to all workers.</li>
+</ol>
+
+<h2 id="references">References</h2>
+<p class="lead">The code at the two commits above wins where a text disagrees.</p>
+<ul>
+  <li>SGLang documentation: <a href="https://docs.sglang.io/docs/advanced_features/pipeline_parallelism">Pipeline Parallelism</a>, <a href="https://docs.sglang.io/docs/references/multi_node_deployment/multi_node">Multi-Node Deployment</a>, <a href="https://docs.sglang.io/docs/advanced_features/dp_dpa_router_guide">DP, attention DP and the router</a>.</li>
+  <li>codedocs: <a href="../vllm-inference/05-distributed.html">parallelism from the ground up</a>, <a href="../vllm-inference/06-distributed-vllm.html">the same subject in vLLM</a>.</li>
+  <li>Pull requests in <code>sgl-project/sglang</code>: <a href="https://github.com/sgl-project/sglang/pull/5724">#5724</a> and <a href="https://github.com/sgl-project/sglang/pull/11852">#11852</a> (pipeline), <a href="https://github.com/sgl-project/sglang/pull/34406">#34406</a> (consensus checker), <a href="https://github.com/sgl-project/sglang/pull/41818">#41818</a> (<code>--attn-dp-size</code>), <a href="https://github.com/sgl-project/sglang/pull/16110">#16110</a> and <a href="https://github.com/sgl-project/sglang/pull/16258">#16258</a> (load balancing).</li>
+</ul>
+</main>
+</body>
+</html>

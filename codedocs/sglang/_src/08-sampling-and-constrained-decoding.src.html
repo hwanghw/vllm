@@ -1,0 +1,385 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="code-base" content="https://github.com/sgl-project/sglang/blob/bd2e0edd7747395cd614e9f96d967e03fd2a42e9/">
+<meta name="code-base-vllm" content="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/">
+<title>SGLang: Sampling and Constrained Decoding</title>
+<link rel="stylesheet" href="runtime/htmlplan.css">
+<link rel="stylesheet" href="runtime/htmldesign.css">
+<script src="runtime/htmlplan.js" defer></script>
+<script src="runtime/htmldesign.js" defer></script>
+<style>
+.grid td, .grid th { text-align: center; padding: 4px 7px; font-size: 14px; }
+.grid td:first-child, .grid th:first-child { text-align: left; white-space: nowrap; }
+.g-p { background: var(--green-soft); } .g-d { background: var(--blue-soft); } .g-w { color: var(--ink-3); font-style: italic; } .g-x { background: var(--red-soft); }
+.nw td:first-child code { white-space: nowrap; }
+.num td:not(:first-child), .num th:not(:first-child) { text-align: right; }
+.key span { padding: 1px 8px; margin-right: 4px; border-radius: 4px; }
+@media (max-width: 700px) { /* phone: wide drawings and tables scroll in their own frame */
+main figure:has(> svg), .an-show { overflow-x: auto; }
+main figure > svg, .an-show svg:not(.nw) { min-width: 620px; }
+.fig-frame > svg.nw:is([width^="5"], [width^="6"], [width^="7"]) { min-width: 480px; }
+.fig-frame > svg.nw[width^="4"] { min-width: 400px; }
+figcaption, .an-show > p { position: sticky; left: 0; }
+main table:is(:has(th:nth-child(4)), :has(td:nth-child(3) code), .nw:has(th:nth-child(3))):not(.grid, .num) { display: block; overflow-x: auto; }
+main table:is(:has(th:nth-child(4)), :has(td:nth-child(3) code), .nw:has(th:nth-child(3))):not(.grid, .num) > tbody { display: table; width: 560px; }
+main table:has(th:nth-child(4)):not(.grid, .num) > tbody { width: 700px; }
+}
+</style>
+<body class="design">
+<header>
+  <p class="kicker">SGLang · page 08</p>
+  <h1>Sampling and Constrained Decoding</h1>
+  <p class="dek">How a row of 151,936 scores becomes one token, and how a JSON schema or a regular expression can forbid most of them.</p>
+  <p class="meta">SGLang <code>bd2e0edd77</code> (2026-12-25) · vLLM <code>2cff16864d</code> (2026-12-22) · <a href="README.html">all pages</a> · previous: <a href="07-speculative-decoding.html">07, speculative decoding</a> · next: <a href="09-overlap-scheduler.html">09, overlap scheduler</a></p>
+</header>
+<main>
+
+<div class="overview">
+  <h4>In one screen</h4>
+  <p>The model ends with one number for every token in the vocabulary, the <b>logits</b>. Everything on this page happens between that row and the single token that is added to the text. First some numbers are changed or forbidden. Then the row becomes probabilities, the unlikely ones are cut off, and one token is drawn.</p>
+  <ol>
+    <li><b>Six request settings</b> shape the draw. We follow two tokens of a real run through all of them (<a href="#one-token">§2</a>).</li>
+    <li><b>A grammar</b> is compiled once on the CPU, outside the main loop, and cached (<a href="#queue">§4</a>).</li>
+    <li><b>In every step</b> it gives a mask with one bit per token. Forbidden tokens get minus infinity (<a href="#mask">§5</a>, <a href="#json">§6</a>).</li>
+    <li><b>With the overlap scheduler</b> the mask has to wait for the previous token; the model does not (<a href="#overlap">§7</a>).</li>
+    <li><b>Jump-forward decoding</b>, famous from the SGLang paper, was removed in March 2025 (<a href="#jump">§8</a>).</li>
+  </ol>
+  <doc-flow id="map" stack dashed="one step later" caption="One step, for one request. A box opens its section.">
+<script type="text/plain">
+legend: green = on the GPU; blue = on the CPU; muted = data
+log = logits / one per token [muted href=#one-token]
+  note: Shape [requests, 151936].
+pen = penalties / then the mask [green href=#penalties]
+  note: Both change the logits.
+fil = temperature, cuts / top-k, top-p, min-p [green href=#filters]
+  note: Now they are probabilities.
+drw = draw / one token id [green href=#draw]
+  note: Random, or the best one.
+gra = grammar / where are we? [blue href=#queue]
+  note: Moves on with each token.
+msk = bit mask / 4,748 numbers [blue href=#mask]
+  note: One bit per token.
+| log | . |
+| pen | msk |
+| fil | gra |
+| drw | . |
+log -> pen
+gra -> msk : allowed?
+msk -> pen : copy
+pen -> fil
+fil -> drw
+drw --> gra : token
+</script>
+  </doc-flow>
+</div>
+
+<div class="example" data-label="Before you read">
+  <p>What logits, softmax and temperature are, from zero: <a href="../vllm-inference/08-sampling.html#one-row">vLLM's sampling page</a>. How SGLang runs one step ahead: <a href="09-overlap-scheduler.html">page 09</a>.</p>
+</div>
+
+<h2 id="setup">The runs behind this page</h2>
+<p class="lead">Qwen3-0.6B on one RTX 5070 Ti Laptop GPU under WSL2. All numbers on this page were recorded there, unless we say so.</p>
+<ul>
+  <li><b>Sampling run.</b> Prompt <code>The cat sat on</code>, 8 new tokens, <code>temperature 0.8</code>, <code>top_k 5</code>, <code>top_p 0.9</code>, <code>min_p 0.1</code>, <code>frequency_penalty 0.5</code>, <code>presence_penalty 0.3</code>, <code>repetition_penalty 1.2</code>, <code>sampling_seed 42</code>. Answer: <code> the floor. The cat is on a</code>. We saved the logits, repeated SGLang's own filter and draw on them, and got the same 8 tokens.</li>
+  <li><b>Grammar runs.</b> A JSON schema, a regular expression, and a broken expression, all greedy, with the default backend. The JSON request ran together with an ordinary one.</li>
+  <li><b>Not run:</b> several GPUs, the other two grammar backends, vLLM.</li>
+</ul>
+
+<h2 id="one-token">From logits to a token <span class="eli5-tag">ELI5</span></h2>
+<p class="lead">The order of the stages is fixed, and it is written in one place. First everything that works on logits, then everything that works on probabilities.</p>
+<details class="eli5"><summary>Like choosing a restaurant with friends.</summary>
+  <p>Everyone gives points. You take points away from places you visited last week (penalties). You cross out the ones that are closed (grammar mask). Then you keep only the best few (top-k, top-p, min-p) and throw a dice that favours those with more points.</p>
+  <p><b>Where the picture stops being true:</b> a token that was used may well come again. The penalties only make it less likely.</p>
+</details>
+<doc-code src="python/sglang/srt/sampling/sampling_pipeline.py" lines="1-10" hl="4-5" caption="The order, from the head of the file.">
+  <doc-pin line="4" tone="info" title="All on logits">logit_bias adds a number of your choice to certain tokens. The watermark and custom processors are optional.</doc-pin>
+  <doc-pin line="5" tone="info" title="The sampler">Temperature, top-k, top-p, min-p and the draw. "accept" is for speculative decoding. "commit" tells the penalties about the new token.</doc-pin>
+</doc-code>
+
+<h3 id="penalties">Penalties: step 8</h3>
+<p>The text so far is <code>The cat sat on the floor. The cat is on</code>. The model likes <code> the</code> best. But <code> the</code> is already in the output, once.</p>
+<table class="num">
+  <tr><th>Token</th><th>Logit from the model</th><th>− frequency (0.5 × count)</th><th>− presence (0.3)</th><th>÷ repetition (1.2)</th></tr>
+  <tr><td><code> the</code>, used once</td><td><b>20.5</b></td><td>20.0</td><td>19.7</td><td>16.42</td></tr>
+  <tr><td><code> a</code>, not used</td><td>18.25</td><td>18.25</td><td>18.25</td><td><b>18.25</b></td></tr>
+</table>
+<p>So <code> a</code> takes the lead, and it is what the run drew. Three details from <code>srt/sampling/penalties.py:562</code>:</p>
+<ul>
+  <li><b>Subtract first, then scale.</b> A positive number is divided by 1.2, a negative one is multiplied. In step 4 the full stop had −0.55 and became (−0.55 − 0.8) × 1.2 = −1.63. Both ways lead down.</li>
+  <li><b>Only output tokens count.</b> <code> cat</code> stood in the prompt, and its logit was not touched until the model wrote it.</li>
+  <li><b>The counts live on the GPU,</b> one row per request. The new token is added there, so no copy to the CPU is needed.</li>
+</ul>
+
+<h3 id="filters">Temperature, top-k, top-p, min-p: step 7</h3>
+<p>One step earlier, after <code>… The cat is</code>. Dividing the logits by 0.8 and taking the softmax gives the first column of numbers. Then three rules remove tokens:</p>
+<table class="num nw">
+  <tr><th>Token</th><th>Probability</th><th>Sum of those before</th><th>top-k 5: among the best 5?</th><th>top-p 0.9: sum ≤ 0.9?</th><th>min-p 0.1: ≥ 0.0386?</th><th>Left, scaled to 1</th></tr>
+  <tr><td><code> on</code></td><td>0.3861</td><td>0</td><td>yes</td><td>yes</td><td>yes</td><td>0.487</td></tr>
+  <tr><td><code> a</code></td><td>0.2825</td><td>0.3861</td><td>yes</td><td>yes</td><td>yes</td><td>0.356</td></tr>
+  <tr><td><code> sitting</code></td><td>0.0809</td><td>0.6686</td><td>yes</td><td>yes</td><td>yes</td><td>0.102</td></tr>
+  <tr><td><code> in</code></td><td>0.0433</td><td>0.7495</td><td>yes</td><td>yes</td><td>yes</td><td>0.055</td></tr>
+  <tr><td><code> not</code></td><td>0.0317</td><td>0.7928</td><td>yes</td><td>yes</td><td class="g-x">no</td><td>–</td></tr>
+  <tr><td><code> sleeping</code></td><td>0.0157</td><td>0.8245</td><td class="g-x">no</td><td>yes</td><td class="g-x">no</td><td>–</td></tr>
+</table>
+<ul>
+  <li><b>top-k</b> counts tokens: the best five.</li>
+  <li><b>top-p</b> counts probability. The sum runs over the whole vocabulary, also over tokens that top-k will remove.</li>
+  <li><b>min-p</b> compares with the best token: 0.1 × 0.3861 = 0.0386. When the model is sure, it cuts a lot; when it is unsure, little.</li>
+</ul>
+<doc-code src="python/sglang/srt/layers/sampler.py" lines="938-952" hl="942,947,952" caption="The PyTorch filter that a request with a seed goes through. probs_sort is sorted, best first.">
+  <doc-pin line="938" tone="info" title="Before anything is cut">So top-p sees the original probabilities.</doc-pin>
+  <doc-pin line="942" tone="info" title="top-k">Rank 5 and later become zero.</doc-pin>
+  <doc-pin line="946" tone="info" title="Sum of the ones before">Subtracting the token itself. The best token has 0 before it, so it always stays.</doc-pin>
+  <doc-pin line="952" tone="info" title="min-p">0.0317 is below 0.0386, so " not" goes.</doc-pin>
+</doc-code>
+
+<h3 id="draw">The draw</h3>
+<p>With a seed, SGLang draws by the <b>Gumbel trick</b>: add a random number to each token's log-probability and take the largest sum. It gives each token exactly its share. <a href="../vllm-inference/08-sampling.html#gumbel">vLLM's page</a> explains why. The random number comes from a hash of the seed, the position in the text, and the token's rank.</p>
+<table class="num">
+  <tr><th>Step 7</th><th>log(probability)</th><th>+ noise</th><th>= score</th></tr>
+  <tr><td><code> on</code></td><td>−0.952</td><td>1.510</td><td><b>0.558</b></td></tr>
+  <tr><td><code> a</code></td><td>−1.264</td><td>1.730</td><td>0.466</td></tr>
+  <tr><td><code> sitting</code></td><td>−2.515</td><td>1.021</td><td>−1.494</td></tr>
+  <tr><td><code> in</code></td><td>−3.140</td><td>1.044</td><td>−2.096</td></tr>
+</table>
+<p>There are three ways through the sampler (<code>srt/layers/sampler.py:206</code>, <code>:377</code>):</p>
+<ul>
+  <li><b>All requests greedy:</b> the largest logit wins; no softmax. <code>temperature 0</code> is turned into <code>top_k 1</code> when the request comes in (<code>srt/sampling/sampling_params.py:348</code>).</li>
+  <li><b>No seed:</b> FlashInfer's combined kernel cuts and draws without sorting the vocabulary. See <a href="../flashinfer-tutorial/04-build-and-choose.html#fb-sampling">FlashInfer's sampling kernels</a>.</li>
+  <li><b>A seed anywhere in the batch:</b> the PyTorch code above. The comment gives the reason: a seeded draw must not depend on the request's place in the batch, and with FlashInfer's seeds it does.</li>
+</ul>
+<h4 id="same-seed">The same seed, a different answer</h4>
+<p>We sent the same request again, with the same seed. The text changed at the seventh token: <code> … The cat is <b>a small</b></code> instead of <code> … The cat is <b>on a</b></code>. The random numbers were identical. The logits were not. In the second run <code> on</code> had 0.349 instead of 0.386, so its score fell to 0.458, and <code> a</code> won with 0.522.</p>
+<p>The likely cause: the first run computed four prompt tokens at once; the second found three in the <a href="02-prefix-cache.html">prefix cache</a> and computed one. Another shape of the work gives other rounding, and with 16-bit numbers that is visible. (The two sets of first-token logits differed by up to 0.19. That the shape is the reason is our conclusion.) A seed fixes the dice, not the model.</p>
+
+<h3 id="logprobs">Logprobs</h3>
+<p>If a request asks for logprobs, it gets the logarithm of the probability <i>after</i> penalties, mask and temperature, but <i>before</i> top-k, top-p and min-p. In step 1, <code> the</code> had 0.727 at temperature 1 and 0.809 at 0.8. The answer said −0.2123, which is the logarithm of 0.809. A greedy request has no temperature: there it was −0.2839. The environment variable <code>SGLANG_RETURN_ORIGINAL_LOGPROB</code> leaves the temperature out (<code>srt/layers/sampler.py:93</code>).</p>
+<details class="quiz"><summary>In step 8, <code> the</code> has 0.0857 after the temperature, and <code> a</code> has 0.8478. Does <code> the</code> survive min-p 0.1?</summary><p>Just so. The limit is 0.1 × 0.8478 = 0.0848. It is the only other token left, with a share of 0.09.</p></details>
+
+<h2 id="grammar">Constrained decoding: the idea</h2>
+<p class="lead">A prompt can ask for JSON; only a constraint can guarantee it. Before each draw, SGLang removes every token that would break the form.</p>
+<p>A request may carry exactly one of four constraints: <code>json_schema</code>, <code>regex</code>, <code>ebnf</code> (a full grammar), or <code>structural_tag</code> (free text in which certain parts must follow a schema, used for tool calls). A library compiles it into a machine with states. In each state the machine knows which tokens may come next.</p>
+<table>
+  <tr><th><code>--grammar-backend</code></th><th>Can do</th><th>Mask</th></tr>
+  <tr><td><code>xgrammar</code>, the <b>default</b></td><td>all four</td><td>one bit per token, made on the CPU</td></tr>
+  <tr><td><code>llguidance</code></td><td>all four</td><td>one bit per token, made on the CPU</td></tr>
+  <tr><td><code>outlines</code></td><td>JSON and regex</td><td>one byte per token, made on the GPU</td></tr>
+  <tr><td><code>none</code></td><td>such requests are refused</td><td></td></tr>
+</table>
+<p>The choice holds for the whole server (<code>srt/arg_groups/serving_hook.py:254</code>). XGrammar became the default with <a href="https://github.com/sgl-project/sglang/pull/4386">#4386</a> in March 2025. The pull request gives no reason. The <a href="https://docs.sglang.io/docs/advanced_features/structured_outputs">documentation</a> recommends it "for its better performance and utility". If XGrammar cannot read the model's tokenizer, the server starts <i>without</i> a grammar backend and only warns (<code>srt/constrained/base_grammar_backend.py:446</code>).</p>
+
+<h2 id="queue">The grammar queue and its cache</h2>
+<p class="lead">Compiling can take long for a big schema. So it runs in another thread, and the request waits in a queue of its own. The main loop goes on with the others.</p>
+<doc-seq id="queue-seq" caption="A request with a new schema. Our small one took 2.4 ms to compile.">
+<script type="text/plain">
+participants: s "Scheduler" q "Grammar queue" t "Compile thread"
+note over s: new request, schema not in the cache
+s -> t : compile
+s -> q : put request
+s -> q : any ready?
+q --> s : not yet
+note over s: other requests go on
+t --> q : grammar
+s -> q : any ready?
+q --> s : this one
+note over s: waiting queue, then prefill
+</script>
+</doc-seq>
+<doc-code src="python/sglang/srt/constrained/base_grammar_backend.py" lines="335-345" hl="341,344" caption="One lookup, two outcomes.">
+  <doc-pin line="338" tone="info" title="The key">The kind and the text itself: ("json", "{...}"). One more space in the schema makes it a new key.</doc-pin>
+  <doc-pin line="341" tone="info" title="A copy per request">The compiled part is shared. The position in it belongs to the request.</doc-pin>
+  <doc-pin line="344" tone="info" title="Not found">A thread starts to compile. The request gets a placeholder and goes to the grammar queue.</doc-pin>
+</doc-code>
+<ul>
+  <li><b>Picking up.</b> When the scheduler wants to build a prefill batch, it asks the queue for finished grammars. It waits up to 5 ms for them (<code>srt/constrained/grammar_manager.py:329</code>). After 10,000 such rounds a request fails.</li>
+  <li><b>Several GPUs.</b> Each rank compiles for itself. A request goes on when <i>all</i> ranks are ready, and fails if it failed on <i>any</i> of them (<code>srt/constrained/grammar_manager.py:309</code>).</li>
+  <li><b>The cache</b> holds up to 1 GiB by the backend's own count. The grammar that was unused longest goes first (<code>srt/constrained/base_grammar_backend.py:372</code>). Our schema counted 23,000 bytes, our regex 1,772.</li>
+  <li><b>The second time</b> the same schema did not enter the queue at all.</li>
+  <li><b>Errors are cached too.</b> <code>[0-9</code> failed with "Failed to compile regex grammar: … Unclosed '['". Sent again, the refusal came straight from the cache.</li>
+</ul>
+
+<h2 id="mask">How the mask is built and applied</h2>
+<p class="lead">One bit per token: 1 allowed, 0 forbidden. For 151,936 tokens that is 4,748 numbers of 32 bits, 19 KB per request and step.</p>
+<p>Take the regular expression <code>[0-2][0-9]:[0-5][0-9]</code>, a time of day. The first character must be 0, 1 or 2. In Qwen's vocabulary these are the tokens 15, 16 and 17. All three have their bit in the first number of the row:</p>
+<div class="tok-row"><span class="tok-label">bits 14 … 18</span><span class="tok free">14: 0</span><span class="tok hit">15: 1</span><span class="tok hit">16: 1</span><span class="tok hit">17: 1</span><span class="tok free">18: 0</span></div>
+<p>As a number: 2<sup>15</sup> + 2<sup>16</sup> + 2<sup>17</sup> = 229,376. That is the value we recorded. The other 4,747 numbers are 0.</p>
+<doc-code src="python/sglang/srt/sampling/grammar_mask.py" lines="51-82" hl="53,64,79,81" caption="build_grammar_mask(): one row per request, on the CPU, then a copy to the GPU.">
+  <doc-pin line="53" tone="info" title="All ones">XGrammar's buffer starts with −1 everywhere: 32 ones per number, everything allowed. It lies in pinned memory, so the copy need not block.</doc-pin>
+  <doc-pin line="64" tone="info" title="Only rows with a live grammar">An ordinary request in the same batch keeps its ones. In our run its row was all −1.</doc-pin>
+  <doc-pin line="79" tone="info" title="Ask each grammar">With 16 rows or more, XGrammar fills them with up to four threads.</doc-pin>
+  <doc-pin line="81" tone="info" title="To the GPU">Our mask: [2, 4748], 38 KB.</doc-pin>
+</doc-code>
+<p>On the GPU a small Triton kernel unpacks the bits and writes minus infinity wherever one is 0 (<code>python/sglang/kernels/ops/grammar/bitmask_ops.py:14</code>). After the softmax such a token has probability 0, so no setting can bring it back. Because the mask comes <b>before</b> top-k and top-p, these count only among allowed tokens. In our run, building the mask took 0.04 to 0.12 ms per step.</p>
+
+<h2 id="json">A small schema, token by token</h2>
+<p class="lead">The model wants to write something else, and the mask turns it into valid JSON.</p>
+<p>The prompt ends with <code>Answer in JSON with keys ok and n: </code>, and the schema asks for <code>ok</code> (true or false) and <code>n</code> (a whole number), both required. Greedy, so the best allowed token always wins.</p>
+<doc-anim id="json-anim" caption="The recorded masks and tokens. The number is how many of the 151,936 tokens were allowed.">
+  <div data-step="An object must begin. 7 tokens are allowed: { with or without a quote, space or line break after it. The model preferred 1.">
+    <div class="tok-row"><span class="tok-label">7 allowed</span><span class="tok new">{"</span></div>
+    <p class="frame-note">"1" had the logit 21.0 and was removed. The winner had 7.0.</p>
+  </div>
+  <div data-step="Only a key may follow, and the first key is ok. Two tokens fit: o and ok.">
+    <div class="tok-row"><span class="tok-label">2 allowed</span><span class="tok">{"</span><span class="tok new">ok</span></div>
+    <p class="frame-note">The keys come in the order of the schema.</p>
+  </div>
+  <div data-step="End of the key. 12 tokens: a quote, with or without a colon and spaces.">
+    <div class="tok-row"><span class="tok-label">12 allowed</span><span class="tok">{"</span><span class="tok">ok</span><span class="tok new">":</span></div>
+    <p class="frame-note">One token may cover several characters of the grammar.</p>
+  </div>
+  <div data-step="A value: true, false, or any amount of white space first. 443 tokens. The model wanted 1 and took a space, twice.">
+    <div class="tok-row"><span class="tok-label">443 allowed</span><span class="tok">{"</span><span class="tok">ok</span><span class="tok">":</span><span class="tok new">␣</span><span class="tok new">␣</span></div>
+    <p class="frame-note">"1" 26.4 removed; space 13.4; " true" 11.9. White space tokens make up most of the 443.</p>
+  </div>
+  <div data-step="Then true, and a comma: the second key is still missing, so the object may not end here.">
+    <div class="tok-row"><span class="tok-label">443, then 435</span><span class="tok">{"</span><span class="tok">ok</span><span class="tok">":</span><span class="tok">␣</span><span class="tok">␣</span><span class="tok new">␣true</span><span class="tok new">,</span></div>
+    <p class="frame-note">A closing brace was not in the mask.</p>
+  </div>
+  <div data-step="The second key. After the quote, exactly one token is allowed: n.">
+    <div class="tok-row"><span class="tok-label">424, then 1</span><span class="tok">… ␣true</span><span class="tok">,</span><span class="tok new">␣"</span><span class="tok new">n</span></div>
+    <p class="frame-note">The model was run although there was nothing to choose. Jump-forward decoding (§8) used to skip such steps.</p>
+  </div>
+  <div data-step="Colon, two spaces, 4, and the closing brace.">
+    <div class="tok-row"><span class="tok-label">13, 434 × 4</span><span class="tok">… n</span><span class="tok new">":</span><span class="tok new">␣</span><span class="tok new">␣</span><span class="tok new">4</span><span class="tok new">}</span></div>
+    <p class="frame-note">After 4, a second digit would also have been allowed.</p>
+  </div>
+  <div data-step="Only the two end tokens are left. The request stops.">
+    <div class="tok-row"><span class="tok-label">2 allowed</span><span class="tok">… 4</span><span class="tok">}</span><span class="tok acc">&lt;|endoftext|&gt;</span></div>
+    <p class="frame-note">Result: {"ok":   true, "n":  4}</p>
+  </div>
+</doc-anim>
+<p>The answer is valid, and the extra spaces come from the default: between the parts of a JSON text any white space is allowed. <code>--constrained-json-disable-any-whitespace</code> forbids it, and <code>--constrained-json-max-whitespace-cnt</code> sets a limit (<code>srt/arg_groups/fields/serving.py:307</code>). Such a limit also protects you from a model that writes spaces until the token limit.</p>
+<p>The regular expression, with the prompt <code>The train leaves at </code>:</p>
+<table class="grid">
+  <tr><th>Step</th><td>1</td><td>2</td><td>3</td><td>4</td><td>5</td><td>6</td></tr>
+  <tr><th>Allowed</th><td>3: 0 1 2</td><td>10 digits</td><td>1: the colon</td><td>6: 0 … 5</td><td>10 digits</td><td>2 end tokens</td></tr>
+  <tr><th>Chosen</th><td>1</td><td>0</td><td>:</td><td>0</td><td>0</td><td>&lt;|im_end|&gt;</td></tr>
+</table>
+<p>Both forms are correct, but look at the first range again: <code>[0-2][0-9]</code> also allows 29:59. The mask enforces what you wrote, not what you meant.</p>
+
+<h2 id="overlap">With the overlap scheduler</h2>
+<p class="lead">The mask for step N + 1 depends on the token of step N. The <span class="tip">overlap scheduler<template><h5>Overlap scheduler</h5><p>Plans the next step while the GPU runs this one. vLLM: async scheduling.</p><p class="tip-more"><a href="09-overlap-scheduler.html#timeline">More ›</a></p></template></span> starts step N + 1 before the CPU has seen that token. So it starts only the model, and holds back the draw.</p>
+<ol>
+  <li>The CPU launches the model part of step N + 1. The logits do not depend on the grammar.</li>
+  <li>At the <b>sampling barrier</b> it waits until the ids of step N have arrived, and moves each grammar on by one token (<code>srt/managers/scheduler.py:2723</code>).</li>
+  <li>It builds the mask and launches the draw.</li>
+</ol>
+<p>The barrier is used only if the batch has decode rows and at least one grammar (or a custom processor that reads the output). In our run that was every decode step, never the prefill. <a href="09-overlap-scheduler.html#grammar">Page 09</a> has the code and the timing. The method is from <a href="https://github.com/sgl-project/sglang/pull/2095">#2095</a>, November 2024.</p>
+<p>The step after the end is wasted here as well. When <code>&lt;|endoftext|&gt;</code> was read, one more step was already under way. The finished grammar no longer filled its row, so everything was allowed. The model wrote <code>Question</code>, and SGLang threw it away.</p>
+<p>With tensor parallelism all ranks must agree on the token. If any request has a grammar, SGLang takes the smallest id that the ranks propose (<code>srt/layers/sampler.py:855</code>). Without a grammar it skips this, unless an environment variable asks for it.</p>
+
+<h2 id="jump">Jump-forward decoding: removed</h2>
+<p class="lead">The SGLang paper and its early articles present this trick. The code at our commit no longer has it.</p>
+<p>The idea: if the grammar leaves only one way to go on, do not ask the model. In our schema, after <code>true</code> the text <code>, "n":</code> is nearly fixed. A jump would add it in one move and save several steps.</p>
+<p>What makes it hard is the tokenizer. The jump adds <i>characters</i>, but the model works on <i>tokens</i>, and the same characters can be cut in several ways. So the text had to be tokenized again, which could change tokens that were already in the KV cache. The request then had to go back and continue with a new prompt.</p>
+<ul>
+  <li><b>When.</b> <a href="https://github.com/sgl-project/sglang/pull/4032">#4032</a>, 3 March 2025: "Remove jump forward to simplify the code maintenance". That is the whole reason given.</li>
+  <li><b>What is left.</b> A few empty methods in the grammar of one model family (<code>srt/constrained/inkling2_grammar.py:229</code>).</li>
+  <li><b>Today</b> each of those tokens takes a normal step, like <code>n</code> in the run above.</li>
+</ul>
+
+<h2 id="pointers">Tool calls and reasoning</h2>
+<p class="lead">Two features build on the same machinery. Only pointers here.</p>
+<ul>
+  <li><b>Tool calls.</b> A <i>parser</i> per model family finds the calls in the finished text (<code>--tool-call-parser</code>). If a request demands a call, SGLang also builds a constraint, so that the arguments fit the schema. See the <a href="https://docs.sglang.io/docs/advanced_features/tool_parser">documentation</a>.</li>
+  <li><b>Reasoning.</b> A model that thinks first must not be forced into JSON while it thinks. With <code>--reasoning-parser</code> the grammar backend is wrapped, and the grammar starts only after the end-of-thinking token (<code>srt/constrained/base_grammar_backend.py:474</code>). See <a href="https://docs.sglang.io/docs/advanced_features/structured_outputs_for_reasoning_models">the documentation</a>.</li>
+</ul>
+
+<h2 id="sglang-vs-vllm">SGLang vs vLLM</h2>
+<p class="lead">The settings have the same names, and both use XGrammar first. But the order of the stages differs in three places, so the same settings can allow different tokens.</p>
+<h3 id="vs-example">The same example, side by side</h3>
+<p>Our two steps. The vLLM column is worked out by hand from its code and our recorded logits, not run.</p>
+<table>
+  <tr><th></th><th>SGLang</th><th>vLLM</th></tr>
+  <tr><td>Step 8, <code> the</code> after the penalties</td><td>(20.5 − 0.8) ÷ 1.2 = <b>16.42</b></td><td>20.5 ÷ 1.2 − 0.8 = <b>16.28</b></td></tr>
+  <tr><td>Step 7, order of the cuts</td><td>top-k and top-p on the full row, then min-p</td><td>min-p, then top-k, then top-p on what is left</td></tr>
+  <tr><td>Step 7, tokens left</td><td>4: on, a, sitting, in</td><td>3: on, a, sitting. Together they already reach 0.9 of the rest.</td></tr>
+  <tr><td>Step 1, logprob of <code> the</code></td><td>−0.21, with temperature 0.8</td><td>−0.32, from the untouched logits</td></tr>
+</table>
+<h3 id="vs-same">What is the same</h3>
+<ul>
+  <li>Both compile grammars in a pool of threads while the request waits, and keep the results in a cache.</li>
+  <li>Both make the mask on the CPU, one bit per token, and apply it on the GPU.</li>
+  <li>Both run the model ahead and delay only the draw when a grammar needs the last token.</li>
+  <li>Both have a combined FlashInfer sampler for random draws, and leave it when a request brings a seed.</li>
+  <li>Neither has jump-forward decoding.</li>
+</ul>
+<h3 id="vs-differs">What differs, and why</h3>
+<table>
+  <tr><th></th><th>SGLang</th><th>vLLM</th><th>What it means</th></tr>
+  <tr><td>Repetition penalty</td><td>output tokens only; after the other two</td><td><a href="../vllm-inference/08-sampling.html#processors">prompt and output</a>; before the other two (<code>vllm/v1/worker/gpu/sample/penalties.py:178</code>)</td><td>vLLM's punishes words from the question too.</td></tr>
+  <tr><td>top-p counts</td><td>the whole vocabulary</td><td><a href="../vllm-inference/08-sampling.html#topk-topp">what top-k left</a></td><td>With both set, vLLM cuts more.</td></tr>
+  <tr><td>Logprobs</td><td>after penalties, mask and temperature</td><td><a href="../vllm-inference/08-sampling.html#logprobs">before all of them</a> (<code>vllm/config/model.py:330</code>)</td><td>Do not compare them directly. vLLM has a setting for the other kind.</td></tr>
+  <tr><td>Grammar backend</td><td>one for the server</td><td><code>auto</code>: per request, XGrammar first, then guidance or outlines</td><td>vLLM can still serve a schema that XGrammar cannot; SGLang fails that request.</td></tr>
+  <tr><td>Who makes the mask</td><td>each scheduler process, next to its GPU</td><td>the engine core, which <a href="../vllm-inference/09-cpu-gpu-overlap.html#uva-mask">sends</a> it to all workers (<code>vllm/v1/engine/core.py:816</code>)</td><td>vLLM does the work once; SGLang sends no mask.</td></tr>
+  <tr><td>Waiting for the compile</td><td>a separate queue, asked for up to 5 ms per turn</td><td>a <a href="../vllm-inference/09-cpu-gpu-overlap.html#structured-output">status</a> of the request (<code>vllm/v1/request.py:130</code>)</td><td>In SGLang other requests may wait those few ms.</td></tr>
+</table>
+<h3 id="vs-flags">Flags and defaults</h3>
+<table>
+  <tr><th>Purpose</th><th>SGLang</th><th>vLLM</th></tr>
+  <tr><td>Grammar backend</td><td><code>--grammar-backend</code>: <code>xgrammar</code>. <code>srt/arg_groups/fields/exec_.py:325</code></td><td><code>backend</code> in <code>--structured-outputs-config</code>: <code>auto</code>. <code>vllm/config/structured_outputs.py:10</code></td></tr>
+  <tr><td>Compact JSON</td><td><code>--constrained-json-disable-any-whitespace</code>: off</td><td><code>disable_any_whitespace</code>: off</td></tr>
+  <tr><td>Grammar cache</td><td>1 GiB, no flag</td><td><code>VLLM_XGRAMMAR_CACHE_MB</code>: 512</td></tr>
+  <tr><td>Logprobs</td><td><code>SGLANG_RETURN_ORIGINAL_LOGPROB</code>: off</td><td><code>logprobs_mode</code>: <code>raw_logprobs</code></td></tr>
+  <tr><td>In a request</td><td><code>json_schema</code>, <code>regex</code>, <code>ebnf</code>, <code>structural_tag</code></td><td><code>structured_outputs</code> with <code>json</code>, <code>regex</code>, <code>grammar</code>, <code>choice</code>, <code>structural_tag</code></td></tr>
+</table>
+<h3 id="vs-when">When it matters</h3>
+<ul>
+  <li><b>Moving settings from one engine to the other.</b> With only one of top-k, top-p and min-p, the tokens left are the same. With several, or with a repetition penalty, test again.</li>
+  <li><b>Many different schemas.</b> Each new one costs a compile. Keep the text of a schema identical, also in its spaces.</li>
+  <li><b>Unusual schemas.</b> If XGrammar refuses one, start SGLang with <code>llguidance</code>. vLLM tries it by itself.</li>
+  <li><b>Comparing with the paper.</b> Its speed-up for JSON includes jump-forward. The version read here does not have it.</li>
+</ul>
+
+<h2 id="pitfalls">Easy to get wrong</h2>
+<p class="lead">Small things that cost time.</p>
+<ul>
+  <li><b>Valid is not correct.</b> The schema forces a number into <code>n</code>, not the right number.</li>
+  <li><b>Tell the model too.</b> Our model wanted <code>1</code> where the grammar demanded <code>{</code>. The further the mask pushes a model from its own plan, the worse the text can get. Describe the format in the prompt as well.</li>
+  <li><b><code>max_new_tokens</code> still counts.</b> If it is reached in the middle, the JSON is cut off.</li>
+  <li><b>A seed does not promise the same text</b> (<a href="#same-seed">see above</a>). <code>--enable-deterministic-inference</code> is meant for that.</li>
+  <li><b>One seeded request changes the path of the whole batch,</b> from FlashInfer's kernel to the PyTorch code, which sorts.</li>
+  <li><b>A missing grammar backend is only a warning at start-up.</b> The error comes with the first JSON request.</li>
+</ul>
+
+<h2 id="glossary">Glossary</h2>
+<p class="lead">The words of this page, in the sense used here.</p>
+<dl class="glossary">
+  <dt>bit mask</dt><dd>One bit per token of the vocabulary: 1 may be drawn, 0 may not.</dd>
+  <dt>constrained decoding</dt><dd>Drawing only tokens that keep the text in a given form. Also: structured outputs.</dd>
+  <dt>EBNF</dt><dd>A notation for grammars, more powerful than regular expressions: it can nest.</dd>
+  <dt>grammar</dt><dd>Here: any compiled constraint, also a JSON schema or a regular expression.</dd>
+  <dt>greedy</dt><dd>Always take the most likely token.</dd>
+  <dt>Gumbel noise</dt><dd>Random numbers of a certain shape. Adding them to log-probabilities and taking the maximum is a fair draw.</dd>
+  <dt>logits</dt><dd>The model's raw scores, one per token.</dd>
+  <dt>logprob</dt><dd>The logarithm of a probability; 0 means certain.</dd>
+  <dt>sampling barrier</dt><dd>The point where the CPU waits for the last token before it draws the next.</dd>
+  <dt>top-k, top-p, min-p</dt><dd>Three ways to cut off unlikely tokens: by count, by sum, by distance from the best.</dd>
+</dl>
+
+<h2 id="read-path">Read the code</h2>
+<p class="lead">From the logits to the token, then the grammar.</p>
+<ol class="read-path">
+  <li><code>srt/sampling/sampling_pipeline.py:80</code>: <code>sample()</code>, all stages in order.</li>
+  <li><code>srt/sampling/penalties.py:562</code>: the penalties in 35 lines.</li>
+  <li><code>srt/layers/sampler.py:928</code>: the three cuts, and line 1116, the seeded draw.</li>
+  <li><code>srt/constrained/grammar_manager.py:233</code>: from a request to a compiled grammar; line 299, picking up the finished ones.</li>
+  <li><code>srt/sampling/grammar_mask.py:41</code>: the mask of one step.</li>
+  <li><code>srt/constrained/xgrammar_backend.py:107</code>: XGrammar behind SGLang's interface.</li>
+  <li><code>srt/managers/scheduler_components/batch_result_processor.py:1178</code>: the grammar moves on by the new token.</li>
+  <li>In vLLM: <code>vllm/v1/structured_output/__init__.py:52</code>, the manager, and <a href="../vllm-inference/08-sampling.html#where-order">its sampler</a>.</li>
+</ol>
+
+<h2 id="references">References</h2>
+<p class="lead">The code at the two commits above wins where a text disagrees.</p>
+<ul>
+  <li>SGLang documentation: <a href="https://docs.sglang.io/docs/advanced_features/structured_outputs">Structured Outputs</a>.</li>
+  <li>The SGLang paper: <a href="https://arxiv.org/abs/2312.07104">SGLang: Efficient Execution of Structured Language Model Programs</a>, with jump-forward decoding as the "compressed finite state machine".</li>
+  <li><a href="https://github.com/mlc-ai/xgrammar">XGrammar</a> (SGLang pins 0.2.9) and its paper, <a href="https://arxiv.org/abs/2411.15100">arXiv 2411.15100</a>.</li>
+  <li>codedocs: <a href="../vllm-inference/08-sampling.html">sampling in vLLM</a>, <a href="../vllm-inference/09-cpu-gpu-overlap.html#structured-output">grammar masks in vLLM</a>.</li>
+  <li>Pull requests in <code>sgl-project/sglang</code>: <a href="https://github.com/sgl-project/sglang/pull/2095">#2095</a> (grammar with overlap), <a href="https://github.com/sgl-project/sglang/pull/4032">#4032</a> (jump-forward removed), <a href="https://github.com/sgl-project/sglang/pull/4386">#4386</a> (XGrammar as default).</li>
+</ul>
+</main>
+</body>
+</html>

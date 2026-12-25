@@ -30,7 +30,7 @@ HiSparse, Mamba runtime state.
 - Every page: overview, ELI5 where hard, diagrams + sequence charts, animations, real code with pins,
   line-by-line code walks with `bubble` (generator `scratchpad/walks/lib.cjs` style), git-history bugs
   with issue + commit-diff links, references from the web, glossary, read-the-code list.
-- Hover cards: add new terms to `terms/dict.cjs`, register the page in `terms/apply.cjs` (DIR map), then run `node terms/apply.cjs`. It is idempotent, and it refreshes every script-made card from the dictionary, so changing a card text or its More link updates all pages.
+- Hover cards: add new terms to `terms/dict.cjs`, register the page in `terms/apply.cjs` (DIR map), then run `node terms/apply.cjs --write` (without --write it only reports). It is idempotent, and it refreshes every script-made card from the dictionary, so changing a card text or its More link updates all pages.
 - Deep dive 11 has two parts, 11A and 11B (kickers "deep dive 11A of 15", "11B of 15"); the series count stays 15. Page-nav: 10 → 11A → 11B → 12. A further split of one topic should follow the same pattern instead of renumbering.
 - Each new deep dive: bump every page's kicker ("deep dive N of M"), the hub's "… deep dives follow" count, both hub reading lists, and the previous page's page-nav.
 - Link the new page from the hub (`vllm-inference.src.html`) and the related deep dives; keep terms

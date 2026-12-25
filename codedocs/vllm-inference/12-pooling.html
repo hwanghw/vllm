@@ -1,7 +1,7 @@
 <!doctype html>
 <html data-htmlplan-packed lang="en">
 <meta charset="utf-8">
-<meta name="code-base" content="https://github.com/vllm-project/vllm/blob/6d779a4ff1f8d1e5dd4c7990bb8c314f40b9cba5/">
+<meta name="code-base" content="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/">
 <title>Pooling and Embedding Models in vLLM</title>
 <style data-htmlplan>
 /* htmlplan — one stylesheet for every coding artifact.
@@ -3846,7 +3846,7 @@ window.addEventListener('hashchange', () => { const hid = decodeURIComponent(loc
   <p class="kicker">vLLM inference · deep dive 12 of 15</p>
   <h1>Pooling and Embedding Models in vLLM</h1>
   <p class="dek">Not every request wants text back. Embedding, classification and reranking models read a prompt once and return a vector or scores. vLLM serves them with the same scheduler, batches and kernels, but replaces sampling with "pooling": picking or averaging hidden states and passing them through a small head.</p>
-  <p class="meta">Code as of <code>b2c69fecae</code> · <code>vllm/model_executor/layers/pooler/</code>, <code>vllm/v1/worker/gpu/pool/</code>, <code>vllm/v1/pool/</code> · part of <a href="00-vllm-inference.html">How vLLM Does Inference</a></p>
+  <p class="meta">Code as of <code>2cff16864d</code> · <code>vllm/model_executor/layers/pooler/</code>, <code>vllm/v1/worker/gpu/pool/</code>, <code>vllm/v1/pool/</code> · part of <a href="00-vllm-inference.html">How vLLM Does Inference</a></p>
 </header>
 
 <main>
@@ -3858,7 +3858,7 @@ window.addEventListener('hashchange', () => { const hid = decodeURIComponent(loc
     <li><b>Same batch</b> — prompts are packed into a <span class="tip">ragged batch<template><h5>Ragged batch</h5><p>All scheduled tokens laid end to end with no padding between requests. Engine step 3's batch is 8 rows: A 1, B 1, C 6. Offsets mark where each request starts.</p><p class="tip-more"><a href="01-continuous-batching.html#prefill-decode">More ›</a></p></template></span> and run through the model as usual (§2).</li>
     <li><b>Pool</b> — a pooling method picks rows of the final <span class="tip">hidden states<template><h5>Hidden state</h5><p>The vector that carries one token through the layers: 4,096 numbers for Llama-3-8B. Each layer reads it and adds its result back.</p><p class="tip-more"><a href="03-model-execution.html#hidden-states-and-the-kv-cache-across-the-layers">More ›</a></p></template></span>: the last token, the first (CLS), or the mean (§3).</li>
     <li><b>Head</b> — an embedding head normalizes (and may project); a classifier head scores classes (§4).</li>
-    <li><b>Done</b> — the request finishes when its prompt is computed. No <span class="tip">decode<template><h5>Decode</h5><p>Generating one new token per request per step, attending to all the request's cached keys and values (K/V).</p><p class="tip-more"><a href="01-continuous-batching.html#prefill-decode">More ›</a></p></template></span> steps, no sampling, and its KV blocks are freed (§5).</li>
+    <li><b>Done</b> — the request finishes when its prompt is computed. No <span class="tip">decode<template><h5>Decode</h5><p>Generating one new token per request per step, attending to all the request's cached keys and values (K/V).</p><p class="tip-more"><a href="01-continuous-batching.html#prefill-decode">More ›</a></p></template></span> steps, no sampling, and its <span class="tip">KV<template><h5>KV (keys and values)</h5><p>The key and value vectors of attention. The KV cache keeps them, so earlier tokens are not computed again.</p><p class="tip-more"><a href="../attention-tutorial/01-attention-tutorial.html#kvwhy">More ›</a></p></template></span> blocks are freed (§5).</li>
   </ol>
   <doc-flow id="po-flow" caption="One step of a pooling model. Only the end differs from generation.">
 <script type="text/plain">
@@ -3882,6 +3882,7 @@ head -> out
 <!-- ═════════════════════ 1 ═════════════════════ -->
 <h2 id="tasks">What pooling models are for <span class="eli5-tag">ELI5</span></h2>
 <p class="lead">vLLM has four main pooling tasks, plus <code>plugin</code> and the combined <code>embed&amp;token_classify</code> (<code>vllm/tasks.py:10</code>). Each maps to an API and to a kind of scoring: comparing two embeddings, scoring a pair directly, or comparing token by token.</p>
+<p>vLLM's user guide lists the tasks and the endpoint for each: <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/models/pooling_models/README.md">Pooling Models</a> (<a href="https://docs.vllm.ai/en/latest/models/pooling_models//">web version</a>).</p>
 <details class="eli5"><summary>Like a library card catalogue</summary>
   <p>A generative model writes a new book. An <span class="tip">embedding model<template><h5>Embedding model</h5><p>A model that turns a text into one fixed-size vector; similar texts get vectors with a large dot product.</p><p class="tip-more"><a href="#tasks">More ›</a></p></template></span> writes a catalogue card for a book: a short fixed-size summary that lets you find books on the same subject by comparing cards. A classifier just stamps a label on the cover.</p>
   <p>Where the picture stops being true: the "card" is a list of numbers such as 1,024 floats, and "same subject" means a large dot product between two cards.</p>
@@ -3937,7 +3938,7 @@ head -> out
   <tr><td><code>CLS</code></td><td>the first token</td><td>BERT-style encoders</td><td>no</td></tr>
   <tr><td><code>MEAN</code></td><td>the average of all tokens</td><td>Sentence-Transformers models</td><td>no: all rows are needed in one step</td></tr>
 </table>
-<p>Bidirectional encoders (BERT, RoBERTa) cannot chunk at all: every token attends to every other, including later ones. A causal model with CLS or MEAN pooling could compute chunks, but the pooler would see only one chunk's rows. <code>ModelConfig.is_chunked_prefill_supported</code> encodes these rules (<code>vllm/config/model.py:2427</code>).</p>
+<p>Bidirectional encoders (BERT, RoBERTa) cannot chunk at all: every token attends to every other, including later ones. A causal model with CLS or MEAN pooling could compute chunks, but the pooler would see only one chunk's rows. <code>ModelConfig.is_chunked_prefill_supported</code> encodes these rules (<code>vllm/config/model.py:2504</code>).</p>
 <h3 id="chunked-last">A long prompt with LAST pooling</h3>
 <p>Take one 20,000-token document for Qwen3-Embedding with the <span class="tip">H100<template><h5>H100</h5><p>NVIDIA Hopper data-center GPU: 80 GB of high-bandwidth memory (HBM) at 3.35 TB/s and about 990 TFLOPS of dense bf16.</p></template></span> <span class="tip">token budget<template><h5>Token budget (max_num_batched_tokens)</h5><p>The most tokens one step may process across all requests: 8,192 by default for <code>vllm serve</code> on an H100. Decodes take 1 each; prefill chunks take the rest.</p><p class="tip-more"><a href="01-continuous-batching.html#the-budget-in-real-numbers">More ›</a></p></template></span> of 8,192. It runs in three chunks. The pooler runs every step, but the cursor's finished mask keeps only the vector from the last one (<code>vllm/v1/pool/metadata.py:174-175</code>).</p>
 <doc-anim id="po-chunk" caption="Press play: one 20,000-token document over three engine steps of its own (its steps 1–3, not the running example's).">
@@ -3971,7 +3972,7 @@ head -> out
     <tr><td>q1 [1, 0]</td><td>0.6</td><td>1.0</td><td>0</td><td class="hi">1.0</td></tr>
     <tr><td>q2 [0, 1]</td><td>0.8</td><td>0</td><td>−1.0</td><td class="hi">0.8</td></tr>
   </table>
-  <p>Score = 1.0 + 0.8 = 1.8: the row-wise maximum of q · dᵀ, summed over query tokens (<code>vllm/entrypoints/pooling/scoring/utils.py:101-116</code>).</p>
+  <p>Score = 1.0 + 0.8 = 1.8: the row-wise maximum of q · dᵀ, summed over query tokens (<code>vllm/entrypoints/pooling/scoring/utils.py:102-117</code>).</p>
 </div>
 <p>The model's pooler is built as <code>SequencePooler(pooling, head)</code> (<code>vllm/model_executor/layers/pooler/seqwise/poolers.py:44</code>). <code>pooler_for_embed()</code> and <code>pooler_for_classify()</code> pick the method from <code>PoolerConfig</code>, which can be overridden with <code>--pooler-config</code>.</p>
 
@@ -3994,7 +3995,7 @@ head -> out
 <table class="po-tab">
   <tr><th>#</th><th>bug</th><th>fix</th></tr>
   <tr><td>1</td><td>Chunked embeddings could not truncate above max_model_len</td><td><a href="https://github.com/vllm-project/vllm/pull/68852">#68852</a> · <a href="https://github.com/vllm-project/vllm/commit/92b9817e02aba90461e0e7ec4e8d0d2543f5ada3">92b9817e02</a></td></tr>
-  <tr><td>2</td><td>MEAN pooling was not reproducible in batch-invariant mode</td><td><a href="https://github.com/vllm-project/vllm/pull/60035">#60035</a> · <a href="https://github.com/vllm-project/vllm/commit/3bc0f430883c575d4076280d8d10d77cd4bfc07c">3bc0f43088</a></td></tr>
+  <tr><td>2</td><td>MEAN pooling was not reproducible in <span class="tip">batch-invariant<template><h5>Batch invariance</h5><p>A token gets exactly the same bits whatever else is in the batch.</p><p class="tip-more"><a href="../flashinfer-tutorial/05-whats-new.html#fw-bits">More ›</a></p></template></span> mode</td><td><a href="https://github.com/vllm-project/vllm/pull/60035">#60035</a> · <a href="https://github.com/vllm-project/vllm/commit/3bc0f430883c575d4076280d8d10d77cd4bfc07c">3bc0f43088</a></td></tr>
   <tr><td>3</td><td>Rerankers ignored the activation Sentence Transformers saved</td><td><a href="https://github.com/vllm-project/vllm/pull/62785">#62785</a> · <a href="https://github.com/vllm-project/vllm/commit/3d3f440f4bcdbb03f4d1eee98d531a47496f5bf9">3d3f440f4b</a></td></tr>
   <tr><td>4</td><td>One scoring request could fan out without limit</td><td><a href="https://github.com/vllm-project/vllm/pull/53473">#53473</a> · <a href="https://github.com/vllm-project/vllm/commit/468d10ae51ed432ff0612a7e3a57ec308439846c">468d10ae51</a></td></tr>
 </table>
@@ -4012,16 +4013,16 @@ head -> out
 <p class="lead">The walks follow Q, D1 and D2 (5, 8 and 8 tokens) through Qwen3-Embedding-0.6B, plus a BERT-style MEAN-pooling model for P4.</p>
 <doc-calls title="One pooling step" caption="Tap a row to see its code.">
 <script type="text/plain">
-  GPUModelRunner.execute_model()              @ vllm/v1/worker/gpu/model_runner.py:1865
-  GPUModelRunner.pool()                       @ vllm/v1/worker/gpu/model_runner.py:2503  -- P1
-    PoolingRunner.pool()                      @ vllm/v1/worker/gpu/pool/pooling_runner.py:135  -- P2
+  GPUModelRunner.execute_model()              @ vllm/v1/worker/gpu/model_runner.py:1963
+  GPUModelRunner.pool()                       @ vllm/v1/worker/gpu/model_runner.py:2659  -- P1
+    PoolingRunner.pool()                      @ vllm/v1/worker/gpu/pool/pooling_runner.py:142  -- P2
       PoolingMetadata.build_pooling_cursor()  @ vllm/v1/pool/metadata.py:127  -- P3
       SequencePooler.forward()                @ vllm/model_executor/layers/pooler/seqwise/poolers.py:87
         LastPool.forward() / MeanPool.forward() @ vllm/model_executor/layers/pooler/seqwise/methods.py:51  -- P4
         EmbeddingPoolerHead.forward()         @ vllm/model_executor/layers/pooler/seqwise/heads.py:59
 </script>
 
-<script type="text/plain" data-excerpt="vllm/v1/worker/gpu/model_runner.py:1865" data-start="1859" data-sha="6d779a4ff1">
+<script type="text/plain" data-excerpt="vllm/v1/worker/gpu/model_runner.py:1963" data-start="1957" data-sha="2cff16864d">
         return ModelRunnerOutput.with_ec_conn_output(
             output,
             self.ec_connector.no_forward(scheduler_output).ec_connector_output,
@@ -4036,14 +4037,14 @@ head -> out
         skip_attn_for_dummy_run: bool = False,
         is_profile: bool = False,
 </script>
-<script type="text/plain" data-excerpt="vllm/v1/worker/gpu/model_runner.py:2503" data-start="2497" data-sha="6d779a4ff1">
+<script type="text/plain" data-excerpt="vllm/v1/worker/gpu/model_runner.py:2659" data-start="2653" data-sha="2cff16864d">
 
     def take_draft_token_ids(self) -> DraftTokenIds | None:
         return self.draft_tokens_handler.get_draft_tokens()
 
     @torch.inference_mode()
     @step_eplb_after()
-    def pool(self) -> AsyncPoolingOutput | ModelRunnerOutput | None:
+    def pool(self) -> AsyncModelRunnerOutput | ModelRunnerOutput | None:
         if self.execute_model_state is None:
             # The prior execute_model call must have failed.
             return None
@@ -4051,7 +4052,7 @@ head -> out
         input_batch = self.execute_model_state.input_batch
         hidden_states = self.execute_model_state.hidden_states
 </script>
-<script type="text/plain" data-excerpt="vllm/v1/worker/gpu/pool/pooling_runner.py:135" data-start="129" data-sha="6d779a4ff1">
+<script type="text/plain" data-excerpt="vllm/v1/worker/gpu/pool/pooling_runner.py:142" data-start="136" data-sha="2cff16864d">
             prompt_token_ids=None,
             prompt_token_ids_cpu=prompt_token_ids_cpu,
             pooling_params=pooling_params,
@@ -4066,7 +4067,7 @@ head -> out
     ) -> tuple[PoolerOutput, list[bool]]:
         hidden_states = hidden_states[: input_batch.num_tokens]
 </script>
-<script type="text/plain" data-excerpt="vllm/v1/pool/metadata.py:127" data-start="121" data-sha="6d779a4ff1">
+<script type="text/plain" data-excerpt="vllm/v1/pool/metadata.py:127" data-start="121" data-sha="2cff16864d">
                 "pooling_cursor has not been initialized. "
                 "Call `build_pooling_cursor` before accessing it"
             )
@@ -4081,7 +4082,7 @@ head -> out
         query_start_loc_gpu: torch.Tensor | None = None,
     ) -> None:
 </script>
-<script type="text/plain" data-excerpt="vllm/model_executor/layers/pooler/seqwise/poolers.py:87" data-start="81" data-sha="6d779a4ff1">
+<script type="text/plain" data-excerpt="vllm/model_executor/layers/pooler/seqwise/poolers.py:87" data-start="81" data-sha="2cff16864d">
 
         if isinstance(self.pooling, SequencePoolingMethod):
             updates |= self.pooling.get_pooling_updates(task)
@@ -4096,7 +4097,7 @@ head -> out
         pooled_data = self.pooling(hidden_states, pooling_metadata)
         pooled_data = self.head(pooled_data, pooling_metadata)
 </script>
-<script type="text/plain" data-excerpt="vllm/model_executor/layers/pooler/seqwise/methods.py:51" data-start="45" data-sha="6d779a4ff1">
+<script type="text/plain" data-excerpt="vllm/model_executor/layers/pooler/seqwise/methods.py:51" data-start="45" data-sha="2cff16864d">
         if pooling_cursor.is_partial_prefill():
             raise RuntimeError("partial prefill is not supported with CLS pooling")
 
@@ -4111,7 +4112,7 @@ class LastPool(SequencePoolingMethod):
     ) -> SequencePoolingMethodOutput:
         pooling_cursor = pooling_metadata.get_pooling_cursor()
 </script>
-<script type="text/plain" data-excerpt="vllm/model_executor/layers/pooler/seqwise/heads.py:59" data-start="53" data-sha="6d779a4ff1">
+<script type="text/plain" data-excerpt="vllm/model_executor/layers/pooler/seqwise/heads.py:59" data-start="53" data-sha="2cff16864d">
             attrs.append(f"activation={self.activation.__class__.__name__}")
         return ", ".join(attrs)
 
@@ -4128,7 +4129,7 @@ class LastPool(SequencePoolingMethod):
 </script></doc-calls>
 <h3 id="pow-pool">P1 · <code>GPUModelRunner.pool()</code></h3>
 <doc-anim id="pow-pool-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): GPUModelRunner.pool(): instead of sampling, turn hidden states into vectors.">
-<doc-code src="vllm/v1/worker/gpu/model_runner.py" lines="2503-2542" file="vllm/v1/worker/gpu/model_runner.py" start="2503" sha="6d779a4ff1"><script type="text/plain">    def pool(self) -> AsyncPoolingOutput | ModelRunnerOutput | None:
+<doc-code src="vllm/v1/worker/gpu/model_runner.py" lines="2659-2701" file="vllm/v1/worker/gpu/model_runner.py" start="2659" sha="2cff16864d"><script type="text/plain">    def pool(self) -> AsyncModelRunnerOutput | ModelRunnerOutput | None:
         if self.execute_model_state is None:
             # The prior execute_model call must have failed.
             return None
@@ -4137,6 +4138,7 @@ class LastPool(SequencePoolingMethod):
         hidden_states = self.execute_model_state.hidden_states
         finished_req_ids = self.execute_model_state.finished_req_ids
         ec_connector_output = self.execute_model_state.ec_connector_output
+        cudagraph_stats = self.execute_model_state.cudagraph_stats
         self.execute_model_state = None
 
         # Post-step KV connector related operations.
@@ -4145,7 +4147,8 @@ class LastPool(SequencePoolingMethod):
         if not self.is_last_pp_rank:
             self.postprocess_num_computed_tokens(input_batch)
             output = ModelRunnerOutput.with_kv_conn_output_only(kv_connector_output)
-            return ModelRunnerOutput.with_ec_conn_output(output, ec_connector_output)
+            output = ModelRunnerOutput.with_ec_conn_output(output, ec_connector_output)
+            return self.kv_connector.add_kv_checksums(output)
 
         assert self.pooling_runner is not None
         pooler_output, finished_mask = self.pooling_runner.pool(
@@ -4157,6 +4160,7 @@ class LastPool(SequencePoolingMethod):
             req_ids=input_batch.req_ids,
             kv_connector_output=kv_connector_output,
             ec_connector_output=ec_connector_output,
+            cudagraph_stats=cudagraph_stats,
         )
         async_output = AsyncPoolingOutput(
             model_runner_output=model_runner_output,
@@ -4167,18 +4171,19 @@ class LastPool(SequencePoolingMethod):
         )
 
         self.postprocess_num_computed_tokens(input_batch)
-        return async_output</script></doc-code>
-  <div data-line="2503-2506" data-step="Called where a generative model would call sample_tokens()."></div>
-  <div data-line="2508-2512" data-step="Take what execute_model() kept: the batch and all 21 hidden-state rows."><div class="walk-vars"><span class="tok acc">hidden [21, 1024]</span></div></div>
-  <div data-line="2515" data-step="KV connector work, as for any step."></div>
-  <div data-line="2517-2520" data-step="Only the last pipeline stage has final hidden states."></div>
-  <div data-line="2523-2525" data-step="Pool them (next walk)."><div class="walk-vars"><span class="tok acc">[3, 1024]</span></div></div>
-  <div data-line="2528-2539" data-step="Copy the vectors to the CPU on the side stream, as with sampled tokens."><div class="walk-vars"><span class="tok">AsyncPoolingOutput</span></div></div>
-  <div data-line="2541" data-step="Advance num_computed_tokens past the prompt. The scheduler then finishes the requests whose prompt is done."></div>
+        return self.kv_connector.add_kv_checksums(async_output)</script></doc-code>
+  <div data-line="2659-2662" data-step="Called where a generative model would call sample_tokens()."></div>
+  <div data-line="2664-2669" data-step="Take what execute_model() kept: the batch and all 21 hidden-state rows."><div class="walk-vars"><span class="tok acc">hidden [21, 1024]</span></div></div>
+  <div data-line="2672" data-step="KV connector work, as for any step."></div>
+  <div data-line="2674-2678" data-step="Only the last pipeline stage has final hidden states."></div>
+  <div data-line="2681-2683" data-step="Pool them (next walk)."><div class="walk-vars"><span class="tok acc">[3, 1024]</span></div></div>
+  <div data-line="2686-2698" data-step="Copy the vectors to the CPU on the side stream, as with sampled tokens. The output also carries the CUDA graph statistics of the step."><div class="walk-vars"><span class="tok">AsyncPoolingOutput</span></div></div>
+  <div data-line="2700" data-step="Advance num_computed_tokens past the prompt. The scheduler then finishes the requests whose prompt is done."></div>
+  <div data-line="2701" data-step="Hand the output back; a KV connector may add checksums of the KV blocks it moved."></div>
 </doc-anim>
 <h3 id="pow-runner">P2 · <code>PoolingRunner.pool()</code></h3>
 <doc-anim id="pow-runner-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): PoolingRunner.pool(): find each request's rows, then call the model's pooler.">
-<doc-code src="vllm/v1/worker/gpu/pool/pooling_runner.py" lines="141-162" file="vllm/v1/worker/gpu/pool/pooling_runner.py" start="141" sha="6d779a4ff1"><script type="text/plain">        hidden_states = hidden_states[: input_batch.num_tokens]
+<doc-code src="vllm/v1/worker/gpu/pool/pooling_runner.py" lines="148-169" file="vllm/v1/worker/gpu/pool/pooling_runner.py" start="148" sha="2cff16864d"><script type="text/plain">        hidden_states = hidden_states[: input_batch.num_tokens]
         pooling_metadata = self._get_pooling_metadata(
             input_batch, req_states, hidden_states.device
         )
@@ -4200,17 +4205,17 @@ class LastPool(SequencePoolingMethod):
             finished_mask=finished_mask,
         )
         return pooler_output, finished_mask</script></doc-code>
-  <div data-line="141" data-step="Drop padding rows."><div class="walk-vars"><span class="tok">21 rows</span></div></div>
-  <div data-line="142-144" data-step="Gather each request's pooling settings and prompt length."><div class="walk-vars"><span class="tok">prompt_lens [5, 8, 8]</span></div></div>
-  <div data-line="147" data-step="No drafts in pooling, so the CPU's length bound is exact."></div>
-  <div data-line="148-153" data-step="Build the cursor: first and last row of each request in the ragged batch."><div class="walk-vars"><span class="tok acc">first [0, 5, 13]</span><span class="tok">last [4, 12, 20]</span></div></div>
-  <div data-line="154" data-step="Run the pooler: method then head (§3, §4)."><div class="walk-vars"><span class="tok acc">Q, D1, D2 → 3 vectors</span></div></div>
-  <div data-line="155" data-step="Which requests have their whole prompt done; a chunked one produces no vector until its last chunk."><div class="walk-vars"><span class="tok">finished [T, T, T]</span></div></div>
-  <div data-line="156-162" data-step="Late-interaction models keep per-token vectors; then return."></div>
+  <div data-line="148" data-step="Drop padding rows."><div class="walk-vars"><span class="tok">21 rows</span></div></div>
+  <div data-line="149-151" data-step="Gather each request's pooling settings and prompt length."><div class="walk-vars"><span class="tok">prompt_lens [5, 8, 8]</span></div></div>
+  <div data-line="154" data-step="No drafts in pooling, so the CPU's length bound is exact."></div>
+  <div data-line="155-160" data-step="Build the cursor: first and last row of each request in the ragged batch."><div class="walk-vars"><span class="tok acc">first [0, 5, 13]</span><span class="tok">last [4, 12, 20]</span></div></div>
+  <div data-line="161" data-step="Run the pooler: method then head (§3, §4)."><div class="walk-vars"><span class="tok acc">Q, D1, D2 → 3 vectors</span></div></div>
+  <div data-line="162" data-step="Which requests have their whole prompt done; a chunked one produces no vector until its last chunk."><div class="walk-vars"><span class="tok">finished [T, T, T]</span></div></div>
+  <div data-line="163-169" data-step="Late-interaction models keep per-token vectors; then return."></div>
 </doc-anim>
 <h3 id="pow-cursor">P3 · The pooling cursor</h3>
 <doc-anim id="pow-cursor-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): PoolingMetadata.build_pooling_cursor(): rows from query_start_loc.">
-<doc-code src="vllm/v1/pool/metadata.py" lines="127-175" file="vllm/v1/pool/metadata.py" start="127" sha="6d779a4ff1"><script type="text/plain">    def build_pooling_cursor(
+<doc-code src="vllm/v1/pool/metadata.py" lines="127-175" file="vllm/v1/pool/metadata.py" start="127" sha="2cff16864d"><script type="text/plain">    def build_pooling_cursor(
         self,
         num_scheduled_tokens_np: np.ndarray,
         seq_lens_cpu: torch.Tensor,
@@ -4269,7 +4274,7 @@ class LastPool(SequencePoolingMethod):
 </doc-anim>
 <h3 id="pow-mean">P4 · MEAN pooling</h3>
 <doc-anim id="pow-mean-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): MeanPool.forward(): average each request's rows (BERT-style models).">
-<doc-code src="vllm/model_executor/layers/pooler/seqwise/methods.py" lines="61-110" file="vllm/model_executor/layers/pooler/seqwise/methods.py" start="61" sha="6d779a4ff1"><script type="text/plain">class MeanPool(SequencePoolingMethod):
+<doc-code src="vllm/model_executor/layers/pooler/seqwise/methods.py" lines="61-110" file="vllm/model_executor/layers/pooler/seqwise/methods.py" start="61" sha="2cff16864d"><script type="text/plain">class MeanPool(SequencePoolingMethod):
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -4328,7 +4333,7 @@ class LastPool(SequencePoolingMethod):
 </doc-anim>
 <h3 id="pow-chunk">P5 · Which pooling models may chunk</h3>
 <doc-anim id="pow-chunk-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): ModelConfig.is_chunked_prefill_supported: which pooling models may split a prompt.">
-<doc-code src="vllm/config/model.py" lines="2427-2462" file="vllm/config/model.py" start="2427" sha="6d779a4ff1"><script type="text/plain">    def is_chunked_prefill_supported(self) -> bool:
+<doc-code src="vllm/config/model.py" lines="2504-2539" file="vllm/config/model.py" start="2504" sha="2cff16864d"><script type="text/plain">    def is_chunked_prefill_supported(self) -> bool:
         attn_type = self.attn_type
 
         if pooler_config := self.pooler_config:
@@ -4364,11 +4369,11 @@ class LastPool(SequencePoolingMethod):
             # vllm currently does not have pooling models using hybrid,
             # attention_free or encoder_decoder attn types.
             return attn_type != "encoder_decoder"</script></doc-code>
-  <div data-line="2430" data-step="Only pooling models are decided here."></div>
-  <div data-line="2432-2437" data-step="Bidirectional (encoder-only, BERT-like): every token attends to every other, so the prompt cannot be split."><div class="walk-vars"><span class="tok acc">BERT: no</span></div></div>
-  <div data-line="2439-2450" data-step="Causal with MEAN or CLS pooling: all rows (or the first) are needed in one step, so no."><div class="walk-vars"><span class="tok">MEAN/CLS: no</span></div></div>
-  <div data-line="2451-2458" data-step="Causal with LAST pooling: only the final chunk's last row matters, so chunking is fine."><div class="walk-vars"><span class="tok acc">Qwen3-Embedding: yes</span></div></div>
-  <div data-line="2462" data-step="Other attention types: only encoder-decoder models cannot chunk."></div>
+  <div data-line="2507" data-step="Only pooling models are decided here."></div>
+  <div data-line="2509-2514" data-step="Bidirectional (encoder-only, BERT-like): every token attends to every other, so the prompt cannot be split."><div class="walk-vars"><span class="tok acc">BERT: no</span></div></div>
+  <div data-line="2516-2527" data-step="Causal with MEAN or CLS pooling: all rows (or the first) are needed in one step, so no."><div class="walk-vars"><span class="tok">MEAN/CLS: no</span></div></div>
+  <div data-line="2528-2535" data-step="Causal with LAST pooling: only the final chunk's last row matters, so chunking is fine."><div class="walk-vars"><span class="tok acc">Qwen3-Embedding: yes</span></div></div>
+  <div data-line="2539" data-step="Other attention types: only encoder-decoder models cannot chunk."></div>
 </doc-anim>
 
 <!-- ═════════════════════ refs ═════════════════════ -->
@@ -4380,6 +4385,7 @@ class LastPool(SequencePoolingMethod):
   <li>Kusupati et al., <a href="https://arxiv.org/abs/2205.13147">Matryoshka Representation Learning</a> (2022): truncatable embeddings.</li>
   <li>In this repo: <code>docs/models/pooling_models/</code> and the pooling examples under <code>examples/</code>.</li>
   <li>The fixes in §6: <a href="https://github.com/vllm-project/vllm/pull/68852">#68852</a>, <a href="https://github.com/vllm-project/vllm/pull/60035">#60035</a>, <a href="https://github.com/vllm-project/vllm/pull/62785">#62785</a>, <a href="https://github.com/vllm-project/vllm/pull/53473">#53473</a>.</li>
+  <li>vLLM's own docs: <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/models/pooling_models/README.md">Pooling Models</a> (<a href="https://docs.vllm.ai/en/latest/models/pooling_models//">web version</a>).</li>
 </ul>
 
 <!-- ═════════════════════ glossary ═════════════════════ -->
@@ -4391,14 +4397,15 @@ class LastPool(SequencePoolingMethod):
   <dt>pooling cursor</dt><dd>The per-step record of each request's first and last row in the ragged batch.</dd>
   <dt>pooler head</dt><dd>The layer after pooling: normalize, project or classify.</dd>
   <dt>late interaction</dt><dd>Scoring with per-token vectors: each query token's best match, summed (MaxSim).</dd>
+<dt>KV (keys and values)</dt><dd>The key and value vectors of attention. The KV cache keeps them, so earlier tokens are not computed again.</dd>
 </dl>
 
 <!-- ═════════════════════ read the code ═════════════════════ -->
 <h2>Read the code</h2>
 <ol class="read-path">
   <li><code>vllm/tasks.py</code> — the pooling tasks and score types.</li>
-  <li><code>vllm/v1/worker/gpu/model_runner.py:2503</code> — <code>pool()</code>.</li>
-  <li><code>vllm/v1/worker/gpu/pool/pooling_runner.py:25</code> — <code>PoolingRunner</code>.</li>
+  <li><code>vllm/v1/worker/gpu/model_runner.py:2659</code> — <code>pool()</code>.</li>
+  <li><code>vllm/v1/worker/gpu/pool/pooling_runner.py:32</code> — <code>PoolingRunner</code>.</li>
   <li><code>vllm/model_executor/layers/pooler/seqwise/</code> — methods, heads and poolers.</li>
   <li><code>vllm/model_executor/models/adapters.py:279</code> — turning a generative model into an embedder.</li>
   <li><code>vllm/config/pooler.py</code> — <code>PoolerConfig</code>.</li>

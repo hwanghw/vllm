@@ -1,7 +1,7 @@
 <!doctype html>
 <html data-htmlplan-packed lang="en">
 <meta charset="utf-8">
-<meta name="code-base" content="https://github.com/vllm-project/vllm/blob/6d779a4ff1f8d1e5dd4c7990bb8c314f40b9cba5/">
+<meta name="code-base" content="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/">
 <title>FlashAttention-2 Explained</title>
 <style data-htmlplan>
 /* htmlplan — one stylesheet for every coding artifact.
@@ -3983,7 +3983,7 @@ table.fa2-hwt td:first-child { font-weight: 600; white-space: nowrap; }
   <p class="kicker">Paper tutorials · FlashAttention-2 (2023)</p>
   <h1>FlashAttention-2 Explained: The Same Math, a Better Split of the Work</h1>
   <p class="dek">FlashAttention-1 fixed attention's memory traffic but left most of an A100's math units idle. FlashAttention-2 keeps the algorithm and changes who does which part of the work, which makes it about twice as fast.</p>
-  <p class="meta">Paper: Tri Dao, <a href="https://arxiv.org/abs/2307.08691">arXiv 2307.08691</a> (2023) · <a href="FlashAttention-2.pdf">local PDF</a> · vLLM code as of <code>b2c69fecae</code> · read first: <a href="05-flashattention-1-explained.html">FlashAttention-1 Explained</a> · <b>dotted text</b> = hover or tap for a worked example</p>
+  <p class="meta">Paper: Tri Dao, <a href="https://arxiv.org/abs/2307.08691">arXiv 2307.08691</a> (2023) · <a href="FlashAttention-2.pdf">local PDF</a> · vLLM code as of <code>2cff16864d</code> · read first: <a href="05-flashattention-1-explained.html">FlashAttention-1 Explained</a> · <b>dotted text</b> = hover or tap for a worked example</p>
   <nav class="pt-series" aria-label="Paper tutorials">Paper tutorials: <a href="05-flashattention-1-explained.html">FlashAttention-1</a> · <b>FlashAttention-2</b> · <a href="07-flashattention-3-explained.html">FlashAttention-3</a> · <a href="08-flashattention-4-explained.html">FlashAttention-4</a> · <a href="09-pagedattention-explained.html">PagedAttention</a> · <a href="10-vllm-blog-2023-explained.html">vLLM launch blog</a> · <a href="11-radixattention-explained.html">RadixAttention</a> · Slides: <a href="02-native-attention-slides.html">Native attention, slide by slide</a> · <a href="04-flash-attention-slides.html">FlashAttention, slide by slide</a></nav>
 </header>
 
@@ -3991,10 +3991,10 @@ table.fa2-hwt td:first-child { font-weight: 600; white-space: nowrap; }
 
 <div class="overview">
   <h4>In one screen</h4>
-  <p><b>The problem:</b> FlashAttention-1 already moves few bytes, yet it reaches only 25–40% of the A100's peak FLOP rate. A good matrix multiply reaches 80–90%. <b>The key idea:</b> keep FlashAttention-1's tiles and online softmax, but reorganize the work. Do fewer non-matmul operations, give every Q tile its own <span class="tip">thread block<template><h5>Thread block</h5><p>A group of up to 1,024 threads that runs on one streaming multiprocessor (SM) and shares a slice of its shared memory. A kernel launches a grid of them; the cache-write kernel launches one per new token. CUTLASS and the FlashAttention-3/4 papers call it a CTA (cooperative thread array); CUDA code often says just "block". Not a block of the key/value (KV) cache.</p></template></span>, and split each tile between <span class="tip">warps<template><h5>Warp</h5><p>32 GPU threads that execute the same instruction together. Kernels often hand out work per warp, for example one warp per key/value (KV) head.</p></template></span> so they never have to exchange partial sums.</p>
+  <p><b>The problem:</b> FlashAttention-1 already moves few bytes, yet it reaches only 25–40% of the <span class="tip">A100<template><h5>A100</h5><p>NVIDIA Ampere data-center GPU (2020), compute capability 8.0: 108 SMs, 40 or 80 GB of HBM.</p></template></span>'s peak <span class="tip">FLOP<template><h5>FLOP</h5><p>A floating-point operation; a multiply-add counts as 2. TFLOP/s is 10¹² per second, PFLOP/s is 10¹⁵.</p></template></span> rate. A good matrix multiply reaches 80–90%. <b>The key idea:</b> keep FlashAttention-1's tiles and online softmax, but reorganize the work. Do fewer non-matmul operations, give every Q tile its own <span class="tip">thread block<template><h5>Thread block</h5><p>A group of up to 1,024 threads that runs on one streaming multiprocessor (SM) and shares a slice of its shared memory. A kernel launches a grid of them; the cache-write kernel launches one per new token. CUTLASS and the FlashAttention-3/4 papers call it a CTA (cooperative thread array); CUDA code often says just "block". Not a block of the key/value (KV) cache.</p></template></span>, and split each tile between <span class="tip">warps<template><h5>Warp</h5><p>32 GPU threads that execute the same instruction together. Kernels often hand out work per warp, for example one warp per key/value (KV) head.</p></template></span> so they never have to exchange partial sums.</p>
   <ol>
-    <li><b>Why FlashAttention-1 was slow</b> — non-matmul FLOPs cost 16× more, few thread blocks for long sequences, warps talking through shared memory (§1). Then the <a href="#fa2-hw">A100 features underneath</a>: tensor cores, ldmatrix, cp.async, shared memory, occupancy, warp shuffles, each with the kernel's real numbers.</li>
-    <li><b>Change 1: fewer non-matmul FLOPs</b> — keep the output unnormalized, divide once at the end, save one <span class="tip" data-fa2-s="LSE">logsumexp<template></template></span> (log-sum-exp, LSE) per row; worked on the FA1 running example (§2).</li>
+    <li><b>Why FlashAttention-1 was slow</b> — non-matmul FLOPs cost 16× more, few thread blocks for long sequences, warps talking through shared memory (§1). Then the <a href="#fa2-hw">A100 features underneath</a>: tensor cores, ldmatrix, <span class="tip">cp.async<template><h5>cp.async</h5><p>An instruction, since Ampere, that copies 16 bytes from HBM to shared memory in the background.</p><p class="tip-more"><a href="../cuda-tutorial/09-moving-data.html#md-async">More ›</a></p></template></span>, shared memory, occupancy, warp shuffles, each with the kernel's real numbers.</li>
+    <li><b>Change 1: fewer non-matmul FLOPs</b> — keep the output unnormalized, divide once at the end, save one <span class="tip" data-fa2-s="LSE">logsumexp<template></template></span> (log-sum-exp, <span class="tip">LSE<template><h5>LSE (log-sum-exp)</h5><p>log Σ exp(score) over the keys a split saw. It lets partial attention results be merged exactly.</p><p class="tip-more"><a href="01-attention-tutorial.html#online-softmax">More ›</a></p></template></span>) per row; worked on the FA1 running example (§2).</li>
     <li><b>Change 2: parallel over the sequence</b> — swap the loops: <span class="tip" data-fa2-s="Q">Q<template></template></span> tiles outside, one thread block each. <a href="#fa2-e2e">End-to-end example</a>: FlashAttention-1's 4 × 6 inputs on two thread blocks, every number and shape shown (§3).</li>
     <li><b>Change 3: split Q between warps, not <span class="tip" data-fa2-s="K">K<template></template></span></b> — no cross-warp reduction (§4).</li>
     <li><b>Causal masking</b> — skip tiles above the diagonal, about 2× less work (§5).</li>
@@ -4028,7 +4028,7 @@ c3 -> fa2
 
 <p>Once the bytes are gone, speed depends on how the work is spread over the GPU. The paper uses three levels of the CUDA <b>execution model</b> (§2.1):</p>
 <ul>
-  <li>A <b>thread block</b> runs on one <b>SM</b> (streaming multiprocessor). An A100 has <span class="tip" data-fa2-s="SMs">108 SMs<template></template></span>.</li>
+  <li>A <b>thread block</b> runs on one <b><span class="tip">SM<template><h5>SM (streaming multiprocessor)</h5><p>One of the GPU's compute units: an H100 has 132. Each SM runs several thread blocks at once and has its own shared memory.</p><p class="tip-more"><a href="03-flash-attention-in-vllm.html#the-gpu-words-you-need">More ›</a></p></template></span></b> (streaming multiprocessor). An A100 has <span class="tip" data-fa2-s="SMs">108 SMs<template></template></span>.</li>
   <li>A thread block is made of <b>warps</b>, groups of 32 threads. FlashAttention uses 4 or 8 warps per block.</li>
   <li>Warps of one block talk through <b>shared memory</b> (the paper's SRAM). Threads of one warp can exchange values directly with fast shuffle instructions.</li>
 </ul>
@@ -4036,7 +4036,7 @@ c3 -> fa2
 <p>The paper names three reasons why FlashAttention-1 wasted the hardware:</p>
 <table>
   <tr><th>Cause</th><th>The number behind it</th><th>Fixed by</th></tr>
-  <tr><td><b>Non-matmul FLOPs are expensive.</b> Exponentials, maxima, rescaling and division do not run on tensor cores.</td><td>A100: 312 TFLOP/s for fp16/bf16 matmul, 19.5 TFLOP/s for other fp32 math. One non-matmul FLOP costs as much time as <b>16</b> matmul FLOPs.</td><td>§2</td></tr>
+  <tr><td><b>Non-matmul FLOPs are expensive.</b> Exponentials, maxima, rescaling and division do not run on tensor cores.</td><td>A100: 312 <span class="tip">TFLOP<template><h5>FLOP</h5><p>A floating-point operation; a multiply-add counts as 2. TFLOP/s is 10¹² per second, PFLOP/s is 10¹⁵.</p></template></span>/s for fp16/bf16 matmul, 19.5 TFLOP/s for other fp32 math. One non-matmul FLOP costs as much time as <b>16</b> matmul FLOPs.</td><td>§2</td></tr>
   <tr><td><b>Too few thread blocks.</b> One block per (sequence, head) pair.</td><td>Fine when <span class="tip" data-fa2-s="BH">batch × heads<template></template></span> ≥ about 80. A long prompt with batch 1 and 16 heads gives 16 blocks for <span class="tip" data-fa2-s="SMs">108 SMs<template></template></span>.</td><td>§3</td></tr>
   <tr><td><b>Warps exchange partial results.</b> The "split-K" layout inside a block.</td><td>Every warp writes a partial output to shared memory, waits for the others, then they are added up.</td><td>§4</td></tr>
 </table>
@@ -4114,16 +4114,16 @@ c3 -> fa2
 </figure>
 <ol class="fa2-panels">
   <li><b>Tensor cores</b> multiply 16 × 16 by 16 × 8 tiles with <code>mma.sync</code> (<a href="#fa2-hw-mma">below</a>).</li>
-  <li><b>ldmatrix</b> moves tiles from shared memory into the registers each MMA needs (<a href="#fa2-hw-ldsm">below</a>).</li>
-  <li><b>cp.async</b> copies HBM to shared memory without passing through registers (<a href="#fa2-hw-cpasync">below</a>).</li>
+  <li><b>ldmatrix</b> moves tiles from shared memory into the registers each <span class="tip">MMA<template><h5>MMA (matrix multiply-accumulate)</h5><p>A tensor-core instruction: D = A × B + D on a small tile of numbers.</p><p class="tip-more"><a href="../cuda-tutorial/10-tensor-cores.html#tc-example">More ›</a></p></template></span> needs (<a href="#fa2-hw-ldsm">below</a>).</li>
+  <li><b><span class="tip">cp.async<template><h5>cp.async</h5><p>An instruction, since Ampere, that copies 16 bytes from HBM to shared memory in the background.</p><p class="tip-more"><a href="../cuda-tutorial/09-moving-data.html#md-async">More ›</a></p></template></span></b> copies HBM to shared memory without passing through registers (<a href="#fa2-hw-cpasync">below</a>).</li>
   <li><b>Shared memory per SM</b> limits the tile sizes (<a href="#fa2-hw-smem">below</a>).</li>
   <li><b>SMs and occupancy:</b> 108 SMs, each holding two of these blocks (<a href="#fa2-hw-occ">below</a>).</li>
   <li><b>Warp shuffles</b> compute row maxes register to register (<a href="#fa2-hw-shfl">below</a>).</li>
 </ol>
 <table class="fa2-hwt">
-  <tr><th>Feature</th><th>Instruction (PTX → SASS)</th><th>Per <span class="tip" data-fa2-s="KV">K/V<template></template></span> tile at <span class="tip" data-fa2-s="d">d<template></template></span> = 128</th><th>What it buys</th></tr>
-  <tr><td>① Tensor cores</td><td><code>mma.sync…m16n8k16</code> → <code>HMMA.16816.F32</code></td><td>256 per warp</td><td>matmul at 16× the FP32 rate; the reason for change 1</td></tr>
-  <tr><td>② ldmatrix, swizzle</td><td><code>ldmatrix…x4</code> (and <code>.trans</code>) → <code>LDSM.16.M88.4</code>, <code>LDSM.16.MT88.4</code></td><td>48 + 32 per warp</td><td>feeds ① from shared memory without bank conflicts</td></tr>
+  <tr><th>Feature</th><th>Instruction (<span class="tip">PTX<template><h5>PTX</h5><p>NVIDIA's portable GPU assembly. The compiler or the driver turns it into machine code (SASS) for one GPU type.</p><p class="tip-more"><a href="../cuda-tutorial/10-tensor-cores.html#tc-targets">More ›</a></p></template></span> → <span class="tip">SASS<template><h5>SASS</h5><p>The real machine code of one GPU generation, produced from PTX.</p><p class="tip-more"><a href="../cuda-tutorial/10-tensor-cores.html#tc-targets">More ›</a></p></template></span>)</th><th>Per <span class="tip" data-fa2-s="KV">K/V<template></template></span> tile at <span class="tip" data-fa2-s="d">d<template></template></span> = 128</th><th>What it buys</th></tr>
+  <tr><td>① Tensor cores</td><td><code>mma.sync…m16n8k16</code> → <code>HMMA.16816.F32</code></td><td>256 per warp</td><td>matmul at 16× the <span class="tip">FP32<template><h5>FP32</h5><p>Ordinary 32-bit floating point, 4 bytes per number.</p></template></span> rate; the reason for change 1</td></tr>
+  <tr><td>② ldmatrix, <span class="tip">swizzle<template><h5>Swizzle</h5><p>Mix row bits into the shared-memory column address, so that threads that read one column hit different memory banks.</p><p class="tip-more"><a href="../cute-tutorial/01-layouts.html#ct1-swizzle">More ›</a></p></template></span></td><td><code>ldmatrix…x4</code> (and <code>.trans</code>) → <code>LDSM.16.M88.4</code>, <code>LDSM.16.MT88.4</code></td><td>48 + 32 per warp</td><td>feeds ① from shared memory without bank conflicts</td></tr>
   <tr><td>③ cp.async</td><td><code>cp.async.cg.shared.global</code> → <code>LDGSTS.E.BYPASS.LTC128B.128</code></td><td>16 per thread (<span class="tip" data-fa2-s="K">K<template></template></span> 8, <span class="tip" data-fa2-s="V">V<template></template></span> 8)</td><td>loads hide behind ①; no registers spent</td></tr>
   <tr><td>④ Shared memory</td><td>up to 164 KiB per SM</td><td>64 KiB per block</td><td>sets <span class="tip" data-fa2-s="Br">B_r<template></template></span> and <span class="tip" data-fa2-s="Bc">B_c<template></template></span>; 2 blocks fit per SM</td></tr>
   <tr><td>⑤ SMs, occupancy</td><td><span class="tip" data-fa2-s="SMs">108 SMs<template></template></span>, 64 warp slots each</td><td>2 blocks = 8 warps per SM</td><td>change 2 fills every SM</td></tr>
@@ -4216,7 +4216,7 @@ struct SM80_16x8x16_F32F16F16F32_TN
 <p><b>ELI5:</b> shared memory has 32 counters. If every thread queues at the same counter, they are served one by one. ldmatrix lets a warp pick up whole 8 × 8 tiles at once, and the swizzle spreads each tile's rows over different counters.</p>
 <p><b>Precisely.</b> <code>ldmatrix.sync.aligned.x4.m8n8.shared.b16</code> loads four 8 × 8 tiles of 16-bit values from shared memory. Each thread passes the address of one 16-byte row, and each receives 4 registers already in the MMA fragment layout. The <code>.trans</code> form transposes on the way; that is how V reaches the second <span class="tip">GEMM<template><h5>GEMM</h5><p>General matrix multiply, C = A × B. Every linear layer is one: Llama-3-8B's <code>qkv_proj</code> is [tokens, 4096] × [4096, 6144].</p></template></span> (<code>SM75_U16x8_LDSM_T</code>).</p>
 <p>Shared memory has 32 banks of 4 bytes<sup>†</sup>. A warp's request takes one pass per distinct address it hits in the same bank. A row of 64 fp16 values is 128 bytes, so in a plain layout every row starts in bank 0. The 8 rows of an 8 × 8 tile then share 4 banks: an 8-way conflict, 8 passes instead of 1.</p>
-<p>The kernel lays tiles out with <code>Swizzle&lt;3, 3, 3&gt;</code> over 8 × 64 atoms (<code>kernel_traits.h:79–83</code>). It XORs the 16-byte chunk index with the row index: chunk k of row r is stored at chunk k ⊕ r. A column of 8 rows lands on 8 different chunks, so on all 32 banks.</p>
+<p>The kernel lays tiles out with <code>Swizzle&lt;3, 3, 3&gt;</code> over 8 × 64 atoms (<code>kernel_traits.h:79–83</code>). It <span class="tip">XORs<template><h5>XOR</h5><p>Bitwise exclusive or: a result bit is 1 when the two input bits differ.</p></template></span> the 16-byte chunk index with the row index: chunk k of row r is stored at chunk k ⊕ r. A column of 8 rows lands on 8 different chunks, so on all 32 banks.</p>
 <figure class="fa2-fig" id="fa2-hw-swz">
 <svg class="fa2-svg fa2-svg-mid" viewBox="0 0 700 324" role="img" aria-label="Where chunk 0 of rows 0 to 7 lands in shared memory: without swizzle all in the same column of banks, with Swizzle 3 3 3 on a diagonal">
   <text x="70" y="20" class="fa2-h">Plain row-major</text><text x="70" y="40" class="fa2-n">chunk 0 of every row: banks 0–3</text><text x="62" y="73" text-anchor="end" class="fa2-n">row 0</text><rect x="70" y="56" width="26" height="26" class="fa2-hwa"/><text x="83" y="73" text-anchor="middle" class="fa2-hwv">0</text><rect x="96" y="56" width="26" height="26" class="fa2-hwpad"/><rect x="122" y="56" width="26" height="26" class="fa2-hwpad"/><rect x="148" y="56" width="26" height="26" class="fa2-hwpad"/><rect x="174" y="56" width="26" height="26" class="fa2-hwpad"/><rect x="200" y="56" width="26" height="26" class="fa2-hwpad"/><rect x="226" y="56" width="26" height="26" class="fa2-hwpad"/><rect x="252" y="56" width="26" height="26" class="fa2-hwpad"/><text x="62" y="99" text-anchor="end" class="fa2-n">row 1</text><rect x="70" y="82" width="26" height="26" class="fa2-hwa"/><text x="83" y="99" text-anchor="middle" class="fa2-hwv">0</text><rect x="96" y="82" width="26" height="26" class="fa2-hwpad"/><rect x="122" y="82" width="26" height="26" class="fa2-hwpad"/><rect x="148" y="82" width="26" height="26" class="fa2-hwpad"/><rect x="174" y="82" width="26" height="26" class="fa2-hwpad"/><rect x="200" y="82" width="26" height="26" class="fa2-hwpad"/><rect x="226" y="82" width="26" height="26" class="fa2-hwpad"/><rect x="252" y="82" width="26" height="26" class="fa2-hwpad"/><text x="62" y="125" text-anchor="end" class="fa2-n">row 2</text><rect x="70" y="108" width="26" height="26" class="fa2-hwa"/><text x="83" y="125" text-anchor="middle" class="fa2-hwv">0</text><rect x="96" y="108" width="26" height="26" class="fa2-hwpad"/><rect x="122" y="108" width="26" height="26" class="fa2-hwpad"/><rect x="148" y="108" width="26" height="26" class="fa2-hwpad"/><rect x="174" y="108" width="26" height="26" class="fa2-hwpad"/><rect x="200" y="108" width="26" height="26" class="fa2-hwpad"/><rect x="226" y="108" width="26" height="26" class="fa2-hwpad"/><rect x="252" y="108" width="26" height="26" class="fa2-hwpad"/><text x="62" y="151" text-anchor="end" class="fa2-n">row 3</text><rect x="70" y="134" width="26" height="26" class="fa2-hwa"/><text x="83" y="151" text-anchor="middle" class="fa2-hwv">0</text><rect x="96" y="134" width="26" height="26" class="fa2-hwpad"/><rect x="122" y="134" width="26" height="26" class="fa2-hwpad"/><rect x="148" y="134" width="26" height="26" class="fa2-hwpad"/><rect x="174" y="134" width="26" height="26" class="fa2-hwpad"/><rect x="200" y="134" width="26" height="26" class="fa2-hwpad"/><rect x="226" y="134" width="26" height="26" class="fa2-hwpad"/><rect x="252" y="134" width="26" height="26" class="fa2-hwpad"/><text x="62" y="177" text-anchor="end" class="fa2-n">row 4</text><rect x="70" y="160" width="26" height="26" class="fa2-hwa"/><text x="83" y="177" text-anchor="middle" class="fa2-hwv">0</text><rect x="96" y="160" width="26" height="26" class="fa2-hwpad"/><rect x="122" y="160" width="26" height="26" class="fa2-hwpad"/><rect x="148" y="160" width="26" height="26" class="fa2-hwpad"/><rect x="174" y="160" width="26" height="26" class="fa2-hwpad"/><rect x="200" y="160" width="26" height="26" class="fa2-hwpad"/><rect x="226" y="160" width="26" height="26" class="fa2-hwpad"/><rect x="252" y="160" width="26" height="26" class="fa2-hwpad"/><text x="62" y="203" text-anchor="end" class="fa2-n">row 5</text><rect x="70" y="186" width="26" height="26" class="fa2-hwa"/><text x="83" y="203" text-anchor="middle" class="fa2-hwv">0</text><rect x="96" y="186" width="26" height="26" class="fa2-hwpad"/><rect x="122" y="186" width="26" height="26" class="fa2-hwpad"/><rect x="148" y="186" width="26" height="26" class="fa2-hwpad"/><rect x="174" y="186" width="26" height="26" class="fa2-hwpad"/><rect x="200" y="186" width="26" height="26" class="fa2-hwpad"/><rect x="226" y="186" width="26" height="26" class="fa2-hwpad"/><rect x="252" y="186" width="26" height="26" class="fa2-hwpad"/><text x="62" y="229" text-anchor="end" class="fa2-n">row 6</text><rect x="70" y="212" width="26" height="26" class="fa2-hwa"/><text x="83" y="229" text-anchor="middle" class="fa2-hwv">0</text><rect x="96" y="212" width="26" height="26" class="fa2-hwpad"/><rect x="122" y="212" width="26" height="26" class="fa2-hwpad"/><rect x="148" y="212" width="26" height="26" class="fa2-hwpad"/><rect x="174" y="212" width="26" height="26" class="fa2-hwpad"/><rect x="200" y="212" width="26" height="26" class="fa2-hwpad"/><rect x="226" y="212" width="26" height="26" class="fa2-hwpad"/><rect x="252" y="212" width="26" height="26" class="fa2-hwpad"/><text x="62" y="255" text-anchor="end" class="fa2-n">row 7</text><rect x="70" y="238" width="26" height="26" class="fa2-hwa"/><text x="83" y="255" text-anchor="middle" class="fa2-hwv">0</text><rect x="96" y="238" width="26" height="26" class="fa2-hwpad"/><rect x="122" y="238" width="26" height="26" class="fa2-hwpad"/><rect x="148" y="238" width="26" height="26" class="fa2-hwpad"/><rect x="174" y="238" width="26" height="26" class="fa2-hwpad"/><rect x="200" y="238" width="26" height="26" class="fa2-hwpad"/><rect x="226" y="238" width="26" height="26" class="fa2-hwpad"/><rect x="252" y="238" width="26" height="26" class="fa2-hwpad"/><text x="83" y="280" text-anchor="middle" class="fa2-hwv">0</text><text x="109" y="280" text-anchor="middle" class="fa2-hwv">4</text><text x="135" y="280" text-anchor="middle" class="fa2-hwv">8</text><text x="161" y="280" text-anchor="middle" class="fa2-hwv">12</text><text x="187" y="280" text-anchor="middle" class="fa2-hwv">16</text><text x="213" y="280" text-anchor="middle" class="fa2-hwv">20</text><text x="239" y="280" text-anchor="middle" class="fa2-hwv">24</text><text x="265" y="280" text-anchor="middle" class="fa2-hwv">28</text>
@@ -4282,7 +4282,7 @@ struct SM75_U32x4_LDSM_N
 <h3 id="fa2-hw-cpasync">③ cp.async: copies that skip the registers</h3>
 <p><b>ELI5:</b> hand the porter a list of boxes to carry from the warehouse to your shelf, and keep working. Before you open a box, ask whether that batch has arrived.</p>
 <p><b>Precisely.</b> <code>cp.async.cg.shared.global.L2::128B [smem], [gmem], 16</code> copies 16 bytes from global memory straight into shared memory. The data never sits in the thread's registers, and the thread does not wait. <code>cp.async.commit_group</code> closes a batch, and <code>cp.async.wait_group N</code> waits until at most N batches are in flight. A <code>__syncthreads</code> then makes every thread's copies visible.</p>
-<p><code>.cg</code> caches the data in L2 only, not in L1; the code's comment says that is slightly faster here (<code>kernel_traits.h:123–124</code>).</p>
+<p><code>.cg</code> caches the data in <span class="tip">L2<template><h5>L2 cache</h5><p>The GPU-wide cache between the SMs and HBM (50 MB on an H100).</p></template></span> only, not in <span class="tip">L1<template><h5>L1 cache</h5><p>The cache inside one SM. It shares its space with the SM's shared memory.</p></template></span>; the code's comment says that is slightly faster here (<code>kernel_traits.h:123–124</code>).</p>
 <p><b>Without it.</b> Before Ampere, a copy into shared memory takes two instructions: a global load into registers, then a shared store. The data holds 4 registers per 16 bytes while it travels, and the store waits for the load. The fallback is still in the code: <code>AutoVectorizingCopyWithAssumedAlignment</code> when <code>Has_cp_async</code> is false (<code>kernel_traits.h:125–129</code>).</p>
 <p><b>Does FlashAttention-2 double-buffer K and V?</b> No. The forward kernel has one K slot and one V slot: <code>kSmemKVSize</code> is one K tile plus one V tile (<code>kernel_traits.h:108–108</code>). It staggers the loads instead. <span class="tip" data-fa2-s="Vj">V_j<template></template></span> loads while <span class="tip" data-fa2-s="Qi">Q_i<template></template></span>·<span class="tip" data-fa2-s="Kj">K_j<template></template></span>ᵀ runs. Once that GEMM is done the K slot is free, and the next K tile loads during the softmax and P̃·V_j.</p>
 <p>The kernel walks the <span class="tip" data-fa2-s="KV">K/V<template></template></span> tiles from last to first: <code>n_block</code> counts down from <code>n_block_max − 1</code> (<code>flash_fwd_kernel.h:274–274</code>). The online softmax gives the same result in any order. With a causal mask only the last tiles need masking, so they are handled first.</p>
@@ -4402,7 +4402,7 @@ using GmemTiledCopyQKV = decltype(
   <tr><td>256</td><td>128 × 64, 8</td><td>64 KiB</td><td>64 KiB</td><td>128 KiB</td><td>1 · 1 → <b>1</b></td></tr>
 </table>
 <p class="fa2-note">Tiles from <code>flash_fwd_launch_template.h</code> lines 210, 262 and 316. Registers: every variant compiled here uses 254–255 per thread, allocated as 256, so a 4-warp block takes 32,768 of the SM's 65,536 (tuning guide). Registers go out per warp in units of 256 (CUDA 13.1's <code>cuda_occupancy.h</code>).</p>
-<p><b>Without it.</b> On a V100 (96 KiB per SM, tuning guide) the 64 KiB tile would fit once, not twice. Smaller Ampere chips show the trade in the code. On sm86/sm89 the d = 128 kernel uses 128 × 32 tiles, 48 KiB, “since we get 2 CTAs per SM” (<code>flash_fwd_launch_template.h:253–257</code>). For d = 256 the code asks the device for its limits and picks the tile from them (below).</p>
+<p><b>Without it.</b> On a V100 (96 KiB per SM, tuning guide) the 64 KiB tile would fit once, not twice. Smaller Ampere chips show the trade in the code. On sm86/sm89 the d = 128 kernel uses 128 × 32 tiles, 48 KiB, “since we get 2 <span class="tip">CTAs<template><h5>CTA (cooperative thread array)</h5><p>NVIDIA's other name for a thread block: threads that run on one SM and share its shared memory.</p><p class="tip-more"><a href="../cuda-tutorial/01-cuda-basics.html#cb-launch">More ›</a></p></template></span> per SM” (<code>flash_fwd_launch_template.h:253–257</code>). For d = 256 the code asks the device for its limits and picks the tile from them (below).</p>
 <div class="example" data-label="Worked example · bytes per tile">
   <ul>
     <li><b>Real, <span class="tip" data-fa2-s="d">d<template></template></span> = 128:</b> <span class="tip" data-fa2-s="Qi">Q_i<template></template></span> 128 × 128 = 16,384 values, 32 KiB; <span class="tip" data-fa2-s="Kj">K_j<template></template></span> and <span class="tip" data-fa2-s="Vj">V_j<template></template></span> 64 × 128 each, 16 KiB each. Total 64 KiB; two blocks use 128 of the 164 KiB.</li>
@@ -4456,7 +4456,7 @@ kernel<<<grid, Kernel_traits::kNThreads, smem_size, stream>>>(params);
     <li><b>Layout:</b> each thread holds 4 rows of <span class="tip" data-fa2-s="accs"><code>acc_s</code><template></template></span> (2 per 16-row slab, 2 slabs) and 16 values per row: 64 scores.</li>
     <li><b>Row max:</b> 15 local maxes per row, then 2 shuffles: <b>8 SHFL.BFLY</b> per thread per tile.</li>
     <li><b>Row sum:</b> kept per thread through the whole loop; the 4 lanes are added once at the end (<code>softmax.h:163–165</code>). So the kernel has 8 + 8 + 8 = 24 shuffles: two loop bodies and the end.</li>
-    <li><b>Exps:</b> 64 per thread per tile, plus 4 for <span class="tip" data-fa2-s="alpha">α<template></template></span>: 68 <code>MUFU.EX2</code> in the main loop body. For the block, 8,192 exps on the multi-function unit (MUFU), at 16 per clock per SM<sup>†</sup>, take 512 clocks, a quarter of the 2,048 MMA clocks.</li>
+    <li><b>Exps:</b> 64 per thread per tile, plus 4 for <span class="tip" data-fa2-s="alpha">α<template></template></span>: 68 <code>MUFU.EX2</code> in the main loop body. For the block, 8,192 exps on the multi-function unit (<span class="tip">MUFU<template><h5>MUFU</h5><p>NVIDIA's name for the instructions of the special-function unit: exp, sin, 1/x and the like. An SM does few of them per clock.</p></template></span>), at 16 per clock per SM<sup>†</sup>, take 512 clocks, a quarter of the 2,048 MMA clocks.</li>
   </ul>
 </div>
 <doc-anim id="fa2-hw-shfl-anim" caption="The row max of S₁₁ (2×3) inside one warp. Rows 1–2 of the 16 × 8 accumulator live in lanes 0–7; padding columns are −∞. Lanes 8–31 hold padding rows.">
@@ -4513,7 +4513,7 @@ __device__ __forceinline__ void reduce_(Tensor<Engine0, Layout0> const& tensor, 
 <h3 id="fa2-hw-next">What Ampere lacked, and where FlashAttention-3 goes next</h3>
 <ul>
   <li><b>Synchronous MMAs.</b> mma.sync makes the issuing warp wait for its results. A warp cannot run its softmax while its own MMAs run; only other warps fill the gap. Hopper's wgmma is asynchronous, which FlashAttention-3 exploits (<a href="07-flashattention-3-explained.html#fa3-problem">the problem it solves</a>).</li>
-  <li><b>No TMA.</b> Every thread computes addresses and issues its own 16-byte cp.async: 16 per thread, 2,048 per block, per K/V tile. Hopper's TMA copies a whole tile from one instruction, so one producer warp can do all the loads (<a href="07-flashattention-3-explained.html#fa3-ws">warp specialization</a>).</li>
+  <li><b>No <span class="tip">TMA<template><h5>TMA (Tensor Memory Accelerator)</h5><p>A Hopper hardware unit that copies a whole tile between high-bandwidth memory (HBM) and shared memory from one instruction, freeing threads for math.</p></template></span>.</b> Every thread computes addresses and issues its own 16-byte cp.async: 16 per thread, 2,048 per block, per K/V tile. Hopper's TMA copies a whole tile from one instruction, so one producer warp can do all the loads (<a href="07-flashattention-3-explained.html#fa3-ws">warp specialization</a>).</li>
   <li><b>Accumulators in registers.</b> <span class="tip" data-fa2-s="acco"><code>acc_o</code><template></template></span> and <span class="tip" data-fa2-s="accs"><code>acc_s</code><template></template></span> take 192 of 255 registers per thread at d = 128, which caps the tile size. FlashAttention-3 must budget registers carefully (<a href="07-flashattention-3-explained.html#fa3-regs">the price: registers</a>). Blackwell moves them into <a href="08-flashattention-4-explained.html#fa4-hw-tmem">tensor memory</a>.</li>
 </ul>
 <p>The <a href="08-flashattention-4-explained.html#fa4-hw-gens">FlashAttention-4 page's table</a> puts Ampere, Hopper and Blackwell side by side.</p>
@@ -4777,7 +4777,7 @@ chip -> hbm : write O_i = acc / ℓ (B_r × d_v) and L_i (B_r)
 </doc-anim>
 
 <p>The swap moves the repeated reads. FlashAttention-1 reads <span class="tip" data-fa2-s="K">K<template></template></span> and <span class="tip" data-fa2-s="V">V<template></template></span> once but reads Q, and reads and writes <span class="tip" data-fa2-s="O">O<template></template></span>, once per K/V tile. FlashAttention-2 reads Q once and writes O once, but every thread block reads all of K and V. The paper credits the swapped order and the sequence-parallel launch to Phil Tillet's Triton implementation (§3.2).</p>
-<doc-note tone="info">The paper does not redo the IO analysis for the swapped loop. Both orders move the same order of bytes: one operand set is re-read once per tile of the other. Blocks running at the same time read the same <span class="tip" data-fa2-s="KV">K/V<template></template></span> tiles. So many of those reads may come from the L2 cache rather than HBM. That is our remark, not a measurement from the paper.</doc-note>
+<doc-note tone="info">The paper does not redo the <span class="tip">IO<template><h5>IO</h5><p>Input and output of the chip: the bytes a kernel moves between the GPU’s main memory (HBM) and on-chip memory.</p><p class="tip-more"><a href="05-flashattention-1-explained.html#fa1-io-aware">More ›</a></p></template></span> analysis for the swapped loop. Both orders move the same order of bytes: one operand set is re-read once per tile of the other. Blocks running at the same time read the same <span class="tip" data-fa2-s="KV">K/V<template></template></span> tiles. So many of those reads may come from the L2 cache rather than HBM. That is our remark, not a measurement from the paper.</doc-note>
 
 <!-- fa2-e2e -->
 <h3 id="fa2-e2e">End to end: the 4 × 6 example on two thread blocks</h3>
@@ -4986,7 +4986,7 @@ standard: Q,K,V 38 + <span class="tip" data-fa2-s="S">S<template></template></sp
 <p>Try batch 1 with 16 heads, the paper's setting for sequence length 16k and head size 128. FlashAttention-1 keeps 15% of the SMs busy. Then try batch 32 at <span class="tip" data-fa2-s="N">N<template></template></span> = 512: both are fine, which is why FlashAttention-1 looked good on short-sequence training with large batches. The paper says the old scheme works when batch × heads is at least about 80.</p>
 
 <h3>The backward pass</h3>
-<p>The backward pass (Algorithm 2) keeps FlashAttention-1's order: K/V tiles outside, Q tiles inside. Each worker owns one K/V tile (panel 3 above), so it can add up <code>dK_j</code> and <code>dV_j</code> in its own SRAM. Only <code>dQ_i</code> collects pieces from every column, and those go to HBM with atomic adds. With the stored logsumexp, each weight is rebuilt as <code>P = e^(S − L)</code> (Algorithm 2, line 11).</p>
+<p>The backward pass (Algorithm 2) keeps FlashAttention-1's order: K/V tiles outside, Q tiles inside. Each worker owns one K/V tile (panel 3 above), so it can add up <code>dK_j</code> and <code>dV_j</code> in its own <span class="tip">SRAM<template><h5>SRAM (shared memory)</h5><p>The FlashAttention papers' name for the small, fast on-chip memory inside each streaming multiprocessor, or SM (228 KiB on an H100). CUDA calls the part a thread block uses shared memory (SMEM). FlashAttention keeps its tiles here so they never travel back to high-bandwidth memory (HBM).</p><p class="tip-more"><a href="03-flash-attention-in-vllm.html#the-gpu-words-you-need">More ›</a></p></template></span>. Only <code>dQ_i</code> collects pieces from every column, and those go to HBM with atomic adds. With the stored logsumexp, each weight is rebuilt as <code>P = e^(S − L)</code> (Algorithm 2, line 11).</p>
 <p>Per tile, Algorithm 2 (lines 10–16) does five small matmuls. Here <span class="tip" data-fa2-s="dO">dO<template></template></span> is the gradient of the output (<span class="tip" data-fa2-s="Nq">N_q<template></template></span> × <span class="tip" data-fa2-s="dv">d_v<template></template></span>). <span class="tip" data-fa2-s="D">D_i<template></template></span> = rowsum(dO_i ∘ <span class="tip" data-fa2-s="Oi">O_i<template></template></span>) is one number per row, computed before the loop.</p>
 <ul>
   <li><code>S = Q_i·K_jᵀ</code>: (<span class="tip" data-fa2-s="Br">B_r<template></template></span> × <span class="tip" data-fa2-s="d">d<template></template></span>)·(d × <span class="tip" data-fa2-s="Bc">B_c<template></template></span>) → B_r × B_c, then <code>P = e^(S − L_i)</code>, also B_r × B_c.</li>
@@ -5016,13 +5016,13 @@ w1 -> hbm : write dK₁, dV₁ once, at the end
 w2 -> hbm : write dK₂, dV₂ once, at the end
 </script>
 </doc-seq>
-<p>The paper also handles <b>multi-query and grouped-query attention</b> (MQA, <span class="tip">GQA<template><h5>GQA (grouped-query attention)</h5><p>Several query heads share one key/value (KV) head. Llama-3-8B has 32 query heads and 8 KV heads, so its KV cache is 4 times smaller.</p><p class="tip-more"><a href="01-attention-tutorial.html#multi-head-attention">More ›</a></p></template></span>) inside the kernel. Several query heads read the same K/V head by index, instead of copying K and V. In the backward pass the gradients of the shared heads are summed.</p>
+<p>The paper also handles <b>multi-query and grouped-query attention</b> (<span class="tip">MQA<template><h5>MQA (multi-query attention)</h5><p>All query heads share one key/value head, the extreme case of GQA.</p><p class="tip-more"><a href="01-attention-tutorial.html#multi-head-attention">More ›</a></p></template></span>, <span class="tip">GQA<template><h5>GQA (grouped-query attention)</h5><p>Several query heads share one key/value (KV) head. Llama-3-8B has 32 query heads and 8 KV heads, so its KV cache is 4 times smaller.</p><p class="tip-more"><a href="01-attention-tutorial.html#multi-head-attention">More ›</a></p></template></span>) inside the kernel. Several query heads read the same K/V head by index, instead of copying K and V. In the backward pass the gradients of the shared heads are summed.</p>
 
 <details class="quiz"><summary>Why can the forward pass split rows across workers with no communication, while the backward pass needs atomic adds?</summary><p>In the forward pass each output row depends only on its own query row and all keys, so rows are independent. In the backward pass a worker that owns a K/V tile produces a piece of every row's <span class="tip" data-fa2-s="dQ">dQ<template></template></span>. Several workers then write to the same dQ rows, so the adds must be atomic.</p></details>
 
 <!-- ═════════════════════ 4 ═════════════════════ -->
 <h2 id="fa2-warps">Change 3: split Q between warps, not K <span class="eli5-tag">ELI5</span></h2>
-<p class="lead">Inside one thread block, FlashAttention-1 gave each warp a slice of the keys ("split-K"; not the split-KV of decode kernels, which splits keys across thread blocks). Every warp then held a partial result for every query row, and the warps had to add them up through shared memory. FlashAttention-2 gives each warp a slice of the query rows instead ("split-Q"). Each warp finishes its own rows, and nothing is exchanged.</p>
+<p class="lead">Inside one thread block, FlashAttention-1 gave each warp a slice of the keys ("split-K"; not the <span class="tip">split-KV<template><h5>Split-KV</h5><p>Several thread blocks share one query tile's keys. Each writes a partial result, and a second kernel merges them.</p><p class="tip-more"><a href="03-flash-attention-in-vllm.html#fa-kv-split">More ›</a></p></template></span> of decode kernels, which splits keys across thread blocks). Every warp then held a partial result for every query row, and the warps had to add them up through shared memory. FlashAttention-2 gives each warp a slice of the query rows instead ("split-Q"). Each warp finishes its own rows, and nothing is exchanged.</p>
 
 <details class="eli5"><summary>Like four clerks adding up a stack of receipts</summary>
   <p>Split-K: each clerk adds up one column of every receipt, so nobody has a complete total. They must meet, compare notes and add the four partial totals. Split-Q: each clerk takes a quarter of the receipts and adds them up completely. Nobody needs to meet.</p>
@@ -5144,7 +5144,7 @@ w2 -> hbm : write dK₂, dV₂ once, at the end
 </doc-anim>
 
 <div class="example" data-label="Size of the exchange · a 128-row Q tile, d = 128, 4 warps">
-  <p>With split-K, each warp holds a partial output for all 128 rows: <code>B_r × d_v = 128 × 128</code> fp32 values = <b>64 KiB</b>. Four warps write 256 KiB to shared memory and read it back, for every <span class="tip" data-fa2-s="KV">K/V<template></template></span> tile. That is more than the 192 KiB an A100 SM has, so in practice it is done in pieces, with more barriers. Our illustrative count; the paper only says these reads and writes slowed FlashAttention-1 down.</p>
+  <p>With split-K, each warp holds a partial output for all 128 rows: <code>B_r × d_v = 128 × 128</code> fp32 values = <b>64 KiB</b>. Four warps write 256 KiB to shared memory and read it back, for every <span class="tip" data-fa2-s="KV">K/V<template></template></span> tile. That is more than the 192 KiB an A100 <span class="tip">SM<template><h5>SM (streaming multiprocessor)</h5><p>One of the GPU's compute units: an H100 has 132. Each SM runs several thread blocks at once and has its own shared memory.</p><p class="tip-more"><a href="03-flash-attention-in-vllm.html#the-gpu-words-you-need">More ›</a></p></template></span> has, so in practice it is done in pieces, with more barriers. Our illustrative count; the paper only says these reads and writes slowed FlashAttention-1 down.</p>
   <p>With split-Q, each warp holds 32 rows × 128 (a 32 × <span class="tip" data-fa2-s="dv">d_v<template></template></span> slice) = 16 KiB of output in its own registers, and nothing is exchanged.</p>
 </div>
 
@@ -5184,13 +5184,13 @@ w2 -> hbm : write dK₂, dV₂ once, at the end
   <p>In general it computes <span class="tip" data-fa2-s="Tcnt"><code>T(T+1)/2</code><template></template></span> of <code>T²</code> tiles, so the bound is <code>2T/(T+1)</code>, which tends to 2× for long sequences. The paper measures about <b>1.7–1.8×</b> over the unmasked kernel.</p>
 </div>
 
-<doc-note tone="info">FlashAttention-1 could already skip masked tiles (see its <a href="05-flashattention-1-explained.html#fa1-sparse">block-sparse section</a>). What changes is the work per worker: in panel 2 of Figure 2, worker 5 does 5 tiles and worker 1 does one. The GPU's block scheduler hands the next waiting thread block to whichever SM frees up first, which evens this out when there are many blocks.</doc-note>
+<doc-note tone="info">FlashAttention-1 could already skip masked tiles (see its <a href="05-flashattention-1-explained.html#fa1-sparse">block-sparse section</a>). What changes is the work per worker: in panel 2 of Figure 2, worker 5 does 5 tiles and worker 1 does one. The GPU's block scheduler hands the next waiting thread block to whichever <span class="tip">SM<template><h5>SM (streaming multiprocessor)</h5><p>One of the GPU's compute units: an H100 has 132. Each SM runs several thread blocks at once and has its own shared memory.</p><p class="tip-more"><a href="03-flash-attention-in-vllm.html#the-gpu-words-you-need">More ›</a></p></template></span> frees up first, which evens this out when there are many blocks.</doc-note>
 
 <!-- ═════════════════════ 6 ═════════════════════ -->
 <h2 id="fa2-results">What the paper reports</h2>
 <p class="lead">On an A100, FlashAttention-2 is 1.7–3.0× faster than FlashAttention-1 and up to 10× faster than PyTorch attention. Its forward pass reaches up to 230 TFLOP/s, 73% of peak. End to end, GPT-style training runs up to 1.3× faster than with FlashAttention-1, at up to 225 TFLOP/s per GPU.</p>
 
-<p>The benchmark setting (§4.1): A100 80 GB SXM4, sequence lengths 512 to 16k, and a batch size that gives 16k tokens per run. Hidden size is 2048, with head size 64 (32 heads) or 128 (16 heads). FLOPs are counted as <code>4 · N² · d · heads</code> for the forward pass, halved with a causal mask, and × 2.5 for the backward pass.</p>
+<p>The benchmark setting (§4.1): A100 80 GB <span class="tip">SXM4<template><h5>SXM</h5><p>NVIDIA's socket form for data-center GPUs. SXM boards have NVLink and a higher power limit than PCIe cards.</p></template></span>, sequence lengths 512 to 16k, and a batch size that gives 16k tokens per run. Hidden size is 2048, with head size 64 (32 heads) or 128 (16 heads). FLOPs are counted as <code>4 · N² · d · heads</code> for the forward pass, halved with a causal mask, and × 2.5 for the backward pass.</p>
 
 <figure class="fa2-fig" id="fa2-bars">
 <svg viewBox="0 0 760 310" class="fa2-svg" role="img" aria-label="Grouped bars, forward plus backward speed at sequence length 2k on A100, in TFLOP/s. Head size 64 no mask: PyTorch 43, FlashAttention-1 104, FlashAttention-2 162. Head size 128 no mask: 76, 76, 187. Head size 64 causal: 17, 77, 140. Head size 128 causal: 32, 69, 155. A dashed line marks the 312 TFLOP/s peak.">
@@ -5245,7 +5245,7 @@ w2 -> hbm : write dK₂, dV₂ once, at the end
 <h3>What it means in practice</h3>
 <ul>
   <li><b>The gain grows with head size and sequence length.</b> At <span class="tip" data-fa2-s="d">d<template></template></span> = 128 FlashAttention-1's forward pass was stuck near 70 TFLOP/s; FlashAttention-2 roughly triples it. Larger tiles amplify the warp-exchange cost that split-Q removes.</li>
-  <li><b>End to end, attention is only part of the model.</b> At 2k context the MLPs dominate, so the training gain is 4–8%. At 8k context attention matters more, and the gain is 1.3×.</li>
+  <li><b>End to end, attention is only part of the model.</b> At 2k context the <span class="tip">MLPs<template><h5>MLP</h5><p>The feed-forward block of each layer: project up, activation, project down. It works on each token alone.</p></template></span> dominate, so the training gain is 4–8%. At 8k context attention matters more, and the gain is 1.3×.</li>
   <li><b>Same cost, twice the context.</b> The paper's own summary: training a 16k-context model now costs about what an 8k one did.</li>
   <li><b>Still exact.</b> Like FlashAttention-1, the output is the same as standard attention up to floating-point rounding.</li>
 </ul>
@@ -5261,45 +5261,46 @@ w2 -> hbm : write dK₂, dV₂ once, at the end
 </ul>
 <table>
   <tr><th>In this series</th><th>What changes</th></tr>
-  <tr><td><a href="05-flashattention-1-explained.html">FlashAttention-1</a> (2022)</td><td>Tiling, online softmax, recomputation: the IO-aware base.</td></tr>
+  <tr><td><a href="05-flashattention-1-explained.html">FlashAttention-1</a> (2022)</td><td>Tiling, online softmax, recomputation: the <span class="tip">IO-aware<template><h5>IO-aware</h5><p>Designed around memory traffic: keep the work in on-chip tiles and count what goes to HBM.</p><p class="tip-more"><a href="05-flashattention-1-explained.html#fa1-io-aware">More ›</a></p></template></span> base.</td></tr>
   <tr><td><b>FlashAttention-2</b> (2023)</td><td>This page: loop order, sequence parallelism, split-Q warps.</td></tr>
   <tr><td><a href="07-flashattention-3-explained.html">FlashAttention-3</a> (2024)</td><td>Hopper: asynchronous copies, warp specialization, FP8.</td></tr>
   <tr><td><a href="08-flashattention-4-explained.html">FlashAttention-4</a> (2026)</td><td>Blackwell: tensor memory and new pipelining.</td></tr>
-  <tr><td><a href="09-pagedattention-explained.html">PagedAttention</a> (2023)</td><td>The KV cache in fixed-size blocks for serving.</td></tr>
+  <tr><td><a href="09-pagedattention-explained.html">PagedAttention</a> (2023)</td><td>The <span class="tip">KV<template><h5>KV (keys and values)</h5><p>The key and value vectors of attention. The KV cache keeps them, so earlier tokens are not computed again.</p><p class="tip-more"><a href="01-attention-tutorial.html#kvwhy">More ›</a></p></template></span> cache in fixed-size blocks for serving.</td></tr>
   <tr><td><a href="10-vllm-blog-2023-explained.html">The vLLM launch blog</a> (2023)</td><td><span class="tip">PagedAttention<template><h5>PagedAttention</h5><p>Storing each request's key/value (KV) cache in fixed-size blocks anywhere in GPU memory, found through a block table (Kwon et al., SOSP 2023, the Symposium on Operating Systems Principles). Today it names the cache layout, not a separate kernel.</p><p class="tip-more"><a href="03-flash-attention-in-vllm.html#pagedattention-vs-flashattention-not-alternative">More ›</a></p></template></span> in a serving system.</td></tr>
 </table>
 
 <!-- ═════════════════════ 8 ═════════════════════ -->
 <h2 id="fa2-vllm">Where this lives in vLLM</h2>
 <p class="lead">On NVIDIA GPUs before Hopper, vLLM's FlashAttention backend calls the FlashAttention-2 <span class="tip">CUDA kernel<template><h5>Kernel (GPU)</h5><p>A function that runs on the GPU across thousands of threads at once. One forward pass of Llama-3-8B launches several hundred of them.</p></template></span>. vLLM's own Triton attention kernel uses FlashAttention-2's loop order and its divide-once accumulator, and skips causal tiles the same way.</p>
+<p>Which backend a GPU gets, and what each one supports, is tabulated in vLLM's <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/design/attention_backends.md">Attention Backend Feature Support</a> (<a href="https://docs.vllm.ai/en/latest/design/attention_backends/">web version</a>).</p>
 
 <h3>Which FlashAttention version runs</h3>
-<p><code>get_flash_attn_version()</code> at <code>vllm/v1/attention/backends/fa_utils.py:70</code> picks the default at lines 92–100: FA3 on compute capability 9 (Hopper), FA4 on 10 (datacenter Blackwell), and FA2 for everything else. FA2 itself requires compute capability 8.0 or newer (<code>vllm/vllm_flash_attn/flash_attn_interface.py:52</code>). So FA2 is the default on Ampere and Ada, and also on consumer Blackwell (compute capability 12.x), which matches neither 9 nor 10.</p>
-<div class="example" id="fa2-which-gpu" data-label="Examples · the default FlashAttention version per GPU (lines 92–100)">
+<p><code>get_flash_attn_version()</code> at <code>vllm/v1/attention/backends/fa_utils.py:75</code> picks the default at lines 99–107: FA3 on compute capability 9 (Hopper), FA4 on 10 (datacenter Blackwell), and FA2 for everything else. FA2 itself requires compute capability 8.0 or newer (<code>vllm/vllm_flash_attn/flash_attn_interface.py:52</code>). So FA2 is the default on Ampere and Ada, and also on consumer Blackwell (compute capability 12.x), which matches neither 9 nor 10.</p>
+<div class="example" id="fa2-which-gpu" data-label="Examples · the default FlashAttention version per GPU (lines 99–107)">
   <table>
     <tr><th>GPU</th><th>compute capability</th><th>default</th><th>why</th></tr>
     <tr><td>A100</td><td>8.0</td><td>FA2</td><td>major 8: the else branch</td></tr>
-    <tr><td>L40S, RTX 4090</td><td>8.9</td><td>FA2</td><td>major 8</td></tr>
-    <tr><td>H100, H200</td><td>9.0</td><td>FA3</td><td>major 9, if the FA3 extension is built</td></tr>
-    <tr><td>B200</td><td>10.0</td><td>FA4</td><td>major 10, if the CuTe-DSL sources are present</td></tr>
+    <tr><td><span class="tip">L40S<template><h5>L40S</h5><p>NVIDIA Ada Lovelace data-center GPU, compute capability 8.9, 48 GB of GDDR6.</p></template></span>, RTX 4090</td><td>8.9</td><td>FA2</td><td>major 8</td></tr>
+    <tr><td>H100, <span class="tip">H200<template><h5>H200</h5><p>NVIDIA Hopper GPU (SM90) like the H100, with 141 GB of faster HBM3e.</p></template></span></td><td>9.0</td><td>FA3</td><td>major 9, if the FA3 extension is built</td></tr>
+    <tr><td><span class="tip">B200<template><h5>B200</h5><p>NVIDIA Blackwell data-center GPU, compute capability 10.0 (SM100).</p><p class="tip-more"><a href="08-flashattention-4-explained.html#fa4-hw">More ›</a></p></template></span></td><td>10.0</td><td>FA4</td><td>major 10, if the <span class="tip">CuTe-DSL<template><h5>CuTe DSL</h5><p>CUTLASS's Python front end for writing kernels. FlashAttention-4 is written in it.</p><p class="tip-more"><a href="../cute-tutorial/01-layouts.html#ct1-what">More ›</a></p></template></span> sources are present</td></tr>
     <tr><td>RTX 5090, RTX 5070 Ti</td><td>12.0</td><td>FA2</td><td>major 12 matches neither 9 nor 10</td></tr>
     <tr><td>V100, T4</td><td>7.0, 7.5</td><td>none</td><td>FA2 needs 8.0 (line 52 of the interface)</td></tr>
   </table>
   <p>This picks the kernel inside the FlashAttention backend. On a B200, the backend itself usually loses to <span class="tip">FlashInfer<template><h5>FlashInfer</h5><p>A library of attention and sampling kernels, and one of vLLM's attention backends (<code>--attention-backend FLASHINFER</code>).</p></template></span> for causal decoder attention (<a href="08-flashattention-4-explained.html#fa4-vllm">FlashAttention-4 page, §12</a>).</p>
 </div>
-<p>Later rules can still fall back to FA2: ALiBi with FA3 or FA4 (lines 120 and 126), batch invariance with FA4 (line 164), and large head sizes on Blackwell FA4 (line 172). The config field <code>flash_attn_version</code> overrides the default (line 106).</p>
+<p>Later rules can still fall back to FA2: ALiBi with FA3 or FA4 (lines 127 and 133), <span class="tip">batch invariance<template><h5>Batch invariance</h5><p>A token gets exactly the same bits whatever else is in the batch.</p><p class="tip-more"><a href="../flashinfer-tutorial/05-whats-new.html#fw-bits">More ›</a></p></template></span> with FA4 (line 183), and large head sizes on Blackwell FA4 (line 191). The config field <code>flash_attn_version</code> overrides the default (line 113).</p>
 
 <doc-calls title="From the attention layer to the FA2 kernel" caption="Tap a row to see its code. Despite its name, the FA4DenseAttentionKernel wrapper forwards every FA version to flash_attn_varlen_func.">
 <script type="text/plain">
-  FlashAttentionImpl.__init__()                  @ vllm/v1/attention/backends/flash_attn.py:1196  -- get_flash_attn_version() picks 2, 3 or 4
-  FlashAttentionImpl.forward()                   @ vllm/v1/attention/backends/flash_attn.py:1284
-    FA4DenseAttentionKernel.__call__()           @ vllm/v1/attention/backends/flash_attn.py:1496  -- fa_version=self.vllm_flash_attn_version
-      FA4DenseAttentionKernel.kernel()           @ vllm/v1/attention/backends/flash_attn.py:122
+  FlashAttentionImpl.__init__()                  @ vllm/v1/attention/backends/flash_attn.py:1290  -- get_flash_attn_version() picks 2, 3 or 4
+  FlashAttentionImpl.forward()                   @ vllm/v1/attention/backends/flash_attn.py:1383
+    FA4DenseAttentionKernel.__call__()           @ vllm/v1/attention/backends/flash_attn.py:1599  -- fa_version=self.vllm_flash_attn_version
+      FA4DenseAttentionKernel.kernel()           @ vllm/v1/attention/backends/flash_attn.py:130
         flash_attn_varlen_func()                 @ vllm/vllm_flash_attn/flash_attn_interface.py:176
-          torch.ops._vllm_fa2_C.varlen_fwd       @ vllm/vllm_flash_attn/flash_attn_interface.py:377  -- the FA2 CUDA kernel
+          torch.ops._vllm_fa2_C.varlen_fwd       @ vllm/vllm_flash_attn/flash_attn_interface.py:380  -- the FA2 CUDA kernel
 </script>
 
-<script type="text/plain" data-excerpt="vllm/v1/attention/backends/flash_attn.py:1196" data-start="1190" data-sha="6d779a4ff1">
+<script type="text/plain" data-excerpt="vllm/v1/attention/backends/flash_attn.py:1290" data-start="1284" data-sha="2cff16864d">
         self.kv_sharing_target_layer_name = kv_sharing_target_layer_name
 
         self.num_queries_per_kv = self.num_heads // self.num_kv_heads
@@ -5310,11 +5311,11 @@ w2 -> hbm : write dK₂, dV₂ once, at the end
             requires_alibi=alibi_slopes is not None,
             head_size=head_size,
             has_sinks=sinks is not None,
+            requires_softcap=bool(self.logits_soft_cap),
+            fp8_kv_cache=self.kv_quant_mode == KVQuantMode.FP8_PER_TENSOR,
         )
-        logger.info_once(
-            "Using FlashAttention version %s",
 </script>
-<script type="text/plain" data-excerpt="vllm/v1/attention/backends/flash_attn.py:1284" data-start="1278" data-sha="6d779a4ff1">
+<script type="text/plain" data-excerpt="vllm/v1/attention/backends/flash_attn.py:1383" data-start="1377" data-sha="2cff16864d">
             return None
         # A (1, 1) expanded view (one sequence, one KV head per rank) counts
         # as contiguous, so FA4 skips its copy and its CuTe layout check then
@@ -5329,7 +5330,7 @@ w2 -> hbm : write dK₂, dV₂ once, at the end
         value: torch.Tensor,
         kv_cache: torch.Tensor,
 </script>
-<script type="text/plain" data-excerpt="vllm/v1/attention/backends/flash_attn.py:1496" data-start="1490" data-sha="6d779a4ff1">
+<script type="text/plain" data-excerpt="vllm/v1/attention/backends/flash_attn.py:1599" data-start="1593" data-sha="2cff16864d">
                 dynamic_causal = causal
                 has_window = (
                     sliding_window_size is not None and sliding_window_size[1] >= 0
@@ -5344,11 +5345,11 @@ w2 -> hbm : write dK₂, dV₂ once, at the end
                 cu_seqlens_q=cu_seqlens_q,
                 max_seqlen_q=max_seqlen_q,
 </script>
-<script type="text/plain" data-excerpt="vllm/v1/attention/backends/flash_attn.py:122" data-start="116" data-sha="6d779a4ff1">
-        is_static_persistent: bool
-        use_batch_lookup: bool
+<script type="text/plain" data-excerpt="vllm/v1/attention/backends/flash_attn.py:130" data-start="124" data-sha="2cff16864d">
         variant: str
         seqlen_k_capacity: int
+        # "causal", or "noncausal" or "dynamic" for document-range segments.
+        mask: str = "causal"
 
     @staticmethod
     def kernel(*args: Any, **kwargs: Any) -> Any:
@@ -5359,7 +5360,7 @@ w2 -> hbm : write dK₂, dV₂ once, at the end
         self,
         *,
 </script>
-<script type="text/plain" data-excerpt="vllm/vllm_flash_attn/flash_attn_interface.py:176" data-start="170" data-sha="6d779a4ff1">
+<script type="text/plain" data-excerpt="vllm/vllm_flash_attn/flash_attn_interface.py:176" data-start="170" data-sha="2cff16864d">
         sm_margin,
     )
 
@@ -5374,7 +5375,7 @@ def flash_attn_varlen_func(
     cu_seqlens_q,
     max_seqlen_k,
 </script>
-<script type="text/plain" data-excerpt="vllm/vllm_flash_attn/flash_attn_interface.py:377" data-start="371" data-sha="6d779a4ff1">
+<script type="text/plain" data-excerpt="vllm/vllm_flash_attn/flash_attn_interface.py:380" data-start="374" data-sha="2cff16864d">
         if num_splits > 1:
             raise NotImplementedError("FA2 does not support num_splits > 1")
         if mask_mod is not None:
@@ -5390,22 +5391,22 @@ def flash_attn_varlen_func(
             # cu_seqlens_k not used since we use seqused_k, but flash_api.cpp
 </script></doc-calls>
 
-<doc-note tone="info">The FA2 branch rejects <code>num_splits &gt; 1</code> (<code>flash_attn_interface.py:371</code>), so vLLM does not use FA2's own key-splitting mode. The kernel's main loop, in CUDA, is shown in <a href="03-flash-attention-in-vllm.html#s7">FlashAttention in vLLM, §7</a>.</doc-note>
+<doc-note tone="info">The FA2 branch rejects <code>num_splits &gt; 1</code> (<code>flash_attn_interface.py:374</code>), so vLLM does not use FA2's own key-splitting mode. The kernel's main loop, in CUDA, is shown in <a href="03-flash-attention-in-vllm.html#s7">FlashAttention in vLLM, §7</a>.</doc-note>
 
 <h3>The Triton kernel uses FlashAttention-2's loop order</h3>
-<p><code>kernel_unified_attention</code> (<code>vllm/v1/attention/ops/triton_unified_attention.py:296</code>) is launched with the grid <code>(total_num_q_blocks, num_kv_heads)</code> at line 1461. That is change 2: one program per (<span class="tip" data-fa2-s="Q">Q<template></template></span> tile, <span class="tip">KV head<template><h5>KV head</h5><p>A key/value head. With grouped-query attention (GQA) there are fewer KV heads than query heads: Llama-3-8B stores 8 KV heads of 128 numbers per token per layer.</p></template></span>), not one per head. Inside, a single loop walks <span class="tip" data-fa2-s="KV">K/V<template></template></span> tiles and the output is divided once.</p>
+<p><code>kernel_unified_attention</code> (<code>vllm/v1/attention/ops/triton_unified_attention.py:296</code>) is launched with the grid <code>(total_num_q_blocks, num_kv_heads)</code> at line 1677. That is change 2: one program per (<span class="tip" data-fa2-s="Q">Q<template></template></span> tile, <span class="tip">KV head<template><h5>KV head</h5><p>A key/value head. With grouped-query attention (GQA) there are fewer KV heads than query heads: Llama-3-8B stores 8 KV heads of 128 numbers per token per layer.</p></template></span>), not one per head. Inside, a single loop walks <span class="tip" data-fa2-s="KV">K/V<template></template></span> tiles and the output is divided once.</p>
 
 <div class="example" data-label="Mapping the paper's Algorithm 1 to the Triton kernel">
   <table>
     <tr><th>FlashAttention-2, Algorithm 1</th><th>vLLM Triton kernel</th></tr>
-    <tr><td>line 3: outer loop over <span class="tip" data-fa2-s="Q">Q<template></template></span> tiles, one thread block each</td><td>launch grid, line 1461; <code>tl.program_id(0)</code>, line 443</td></tr>
-    <tr><td>line 4: load <span class="tip" data-fa2-s="Qi">Q_i<template></template></span> once</td><td><code>Q = tl.load(...)</code>, line 510</td></tr>
-    <tr><td>line 5: <span class="tip" data-fa2-s="m">m<template></template></span> = −∞, <span class="tip" data-fa2-s="ell">ℓ<template></template></span> = 0, <span class="tip" data-fa2-s="O">O<template></template></span> = 0 on chip</td><td><span class="tip" data-fa2-s="Mtr"><code>M</code><template></template></span>, <span class="tip" data-fa2-s="Ltr"><code>L</code><template></template></span>, <span class="tip" data-fa2-s="acc"><code>acc</code><template></template></span>, lines 518–523 (L starts at 1.0)</td></tr>
-    <tr><td>line 6: inner loop over <span class="tip" data-fa2-s="KV">K/V<template></template></span> tiles</td><td><code>for j in range(loop_lo, loop_hi)</code>, line 567</td></tr>
-    <tr><td>line 8: <span class="tip" data-fa2-s="S">S<template></template></span> = Q_i·<span class="tip" data-fa2-s="Kj">K_j<template></template></span>ᵀ</td><td>line 689</td></tr>
-    <tr><td>line 9: m, <span class="tip" data-fa2-s="Pt">P̃<template></template></span> = exp(S − <span class="tip" data-fa2-s="mnew">m_new<template></template></span>), ℓ</td><td><code>softmax_step(S, M, L)</code>, line 708</td></tr>
-    <tr><td>line 10: rescale, add <span class="tip" data-fa2-s="PtV">P̃·V_j<template></template></span>, no division</td><td><code>acc * alpha</code> line 709; <code>acc += tl.dot(...)</code> line 739</td></tr>
-    <tr><td>line 12: divide by ℓ once</td><td><code>acc = acc / L[:, None]</code>, line 799</td></tr>
+    <tr><td>line 3: outer loop over <span class="tip" data-fa2-s="Q">Q<template></template></span> tiles, one thread block each</td><td><span class="tip">launch grid<template><h5>Launch grid</h5><p>How many copies of a kernel one launch starts, along up to three axes: thread blocks in CUDA, programs in Triton.</p><p class="tip-more"><a href="03d-triton-attn-in-vllm.html#tn-first">More ›</a></p></template></span>, line 1677; <code>tl.program_id(0)</code>, line 453</td></tr>
+    <tr><td>line 4: load <span class="tip" data-fa2-s="Qi">Q_i<template></template></span> once</td><td><code>Q = tl.load(...)</code>, line 520</td></tr>
+    <tr><td>line 5: <span class="tip" data-fa2-s="m">m<template></template></span> = −∞, <span class="tip" data-fa2-s="ell">ℓ<template></template></span> = 0, <span class="tip" data-fa2-s="O">O<template></template></span> = 0 on chip</td><td><span class="tip" data-fa2-s="Mtr"><code>M</code><template></template></span>, <span class="tip" data-fa2-s="Ltr"><code>L</code><template></template></span>, <span class="tip" data-fa2-s="acc"><code>acc</code><template></template></span>, lines 528–533 (L starts at 1.0)</td></tr>
+    <tr><td>line 6: inner loop over <span class="tip" data-fa2-s="KV">K/V<template></template></span> tiles</td><td><code>for j in range(loop_lo, loop_hi)</code>, line 577</td></tr>
+    <tr><td>line 8: <span class="tip" data-fa2-s="S">S<template></template></span> = Q_i·<span class="tip" data-fa2-s="Kj">K_j<template></template></span>ᵀ</td><td>line 706</td></tr>
+    <tr><td>line 9: m, <span class="tip" data-fa2-s="Pt">P̃<template></template></span> = exp(S − <span class="tip" data-fa2-s="mnew">m_new<template></template></span>), ℓ</td><td><code>softmax_step(S, M, L)</code>, line 725</td></tr>
+    <tr><td>line 10: rescale, add <span class="tip" data-fa2-s="PtV">P̃·V_j<template></template></span>, no division</td><td><code>acc * alpha</code> line 726; <code>acc += tl.dot(...)</code> line 756</td></tr>
+    <tr><td>line 12: divide by ℓ once</td><td><code>acc = acc / L[:, None]</code>, line 816</td></tr>
     <tr><td>causal: skip tiles above the diagonal</td><td><code>compute_tile_loop_bounds()</code> sets <span class="tip" data-fa2-s="loop"><code>loop_hi</code><template></template></span></td></tr>
   </table>
 </div>
@@ -5451,11 +5452,11 @@ tl.store(output_ptr + output_offset, acc, mask=...)           # L832
   <div data-line="15" data-step="Divide once, after the loop: change 1 of the paper."><div class="walk-vars"><span class="tok new"><span class="tip" data-fa2-s="acc">acc<template></template></span> [0.306, 1.441]</span></div></div>
   <div data-line="16" data-step="Write the output tile to HBM once. Same numbers as the paper's algorithm and as plain softmax."><div class="walk-vars"><span class="tok new"><span class="tip" data-fa2-s="O">O<template></template></span>[q1] = [0.306, 1.441]</span></div></div>
 </doc-anim>
-<doc-note tone="info">The excerpt is trimmed: the real loop body also loads paged <span class="tip" data-fa2-s="KV">K/V<template></template></span> through the <span class="tip">block table<template><h5>Block table</h5><p>Per request, the ids of the blocks that hold its key/value (KV) cache, in order. A's is [1, 3, 4, 2]; key position p sits in block <code>table[p // block_size]</code>. The PagedAttention paper's operating-system analogy calls it a page table, and FlashAttention's code calls it <code>page_table</code>.</p><p class="tip-more"><a href="../vllm-inference/00-vllm-inference.html#block-table-read">More ›</a></p></template></span>, applies masks, ALiBi, soft-capping and FP8 scales. The 2D path shown here writes no logsumexp; the 3D path stores <span class="tip" data-fa2-s="Mtr"><code>M</code><template></template></span> and <span class="tip" data-fa2-s="Ltr"><code>L</code><template></template></span> per segment instead and merges them in <code>reduce_segments</code>, as walked through on the <a href="05-flashattention-1-explained.html#fa1-vllm">FlashAttention-1 page</a>.</doc-note>
+<doc-note tone="info">The excerpt is trimmed: the real loop body also loads paged <span class="tip" data-fa2-s="KV">K/V<template></template></span> through the <span class="tip">block table<template><h5>Block table</h5><p>Per request, the ids of the blocks that hold its key/value (KV) cache, in order. A's is [1, 3, 4, 2]; key position p sits in block <code>table[p // block_size]</code>. The PagedAttention paper's operating-system analogy calls it a page table, and FlashAttention's code calls it <code>page_table</code>.</p><p class="tip-more"><a href="../vllm-inference/00-vllm-inference.html#block-table-read">More ›</a></p></template></span>, applies masks, ALiBi, soft-capping and FP8 scales. The 2D path shown here writes no logsumexp; the 3D path stores <span class="tip" data-fa2-s="Mtr"><code>M</code><template></template></span> and <span class="tip" data-fa2-s="Ltr"><code>L</code><template></template></span> per segment instead and merges them in <span class="tip"><code>reduce_segments</code><template><h5>reduce_segments</h5><p>The second Triton kernel of a split-KV launch: it merges the partial attention results of the key segments.</p><p class="tip-more"><a href="03d-triton-attn-in-vllm.html#tn-reduce">More ›</a></p></template></span>, as walked through on the <a href="05-flashattention-1-explained.html#fa1-vllm">FlashAttention-1 page</a>.</doc-note>
 
 <h3>Causal tile skipping in the Triton kernel</h3>
 <p><code>compute_tile_loop_bounds()</code> computes how far into the sequence the last query of this Q tile can see, and turns that into a tile count. Tiles past it are never visited: the §5 skip.</p>
-<doc-code src="vllm/v1/attention/ops/triton_attention_helpers.py" lines="221-239" caption="The causal bound. Tiles after num_tiles are above the diagonal for every row of this Q tile." file="vllm/v1/attention/ops/triton_attention_helpers.py" start="221" sha="6d779a4ff1"><script type="text/plain">    # compute the length of the longest sequence prefix spanned by any
+<doc-code src="vllm/v1/attention/ops/triton_attention_helpers.py" lines="221-239" caption="The causal bound. Tiles after num_tiles are above the diagonal for every row of this Q tile." file="vllm/v1/attention/ops/triton_attention_helpers.py" start="221" sha="2cff16864d"><script type="text/plain">    # compute the length of the longest sequence prefix spanned by any
     # query token in the current q_block (q_block_local_idx)
     max_seq_prefix_len = (
         context_len
@@ -5502,6 +5503,21 @@ tl.store(output_ptr + output_offset, acc, mask=...)           # L832
   <dt>atomic add</dt><dd>An add to memory that is safe when many thread blocks update the same address; used for <span class="tip" data-fa2-s="dQ">dQ<template></template></span>.</dd>
   <dt>B_r, B_c / T_r, T_c</dt><dd>Rows per Q tile and per K/V tile / number of Q tiles and of K/V tiles.</dd>
   <dt>MQA / GQA</dt><dd>Multi-query and grouped-query attention: several query heads share one K/V head.</dd>
+<dt>cp.async</dt><dd>An instruction, since Ampere, that copies 16 bytes from HBM to shared memory in the background.</dd>
+<dt>CTA (cooperative thread array)</dt><dd>NVIDIA's other name for a thread block: threads that run on one SM and share its shared memory.</dd>
+<dt>CuTe DSL</dt><dd>CUTLASS's Python front end for writing kernels. FlashAttention-4 is written in it.</dd>
+<dt>FP8</dt><dd>8-bit floating point, 1 byte per number, with a scale factor that keeps the values in range.</dd>
+<dt>GEMM</dt><dd>General matrix multiply, C = A × B. Every linear layer is one.</dd>
+<dt>HBM (high-bandwidth memory)</dt><dd>The GPU's main memory, 80 GB on an H100, read at about 3.35 TB/s. Weights, activations and the KV cache live here.</dd>
+<dt>IO-aware</dt><dd>Designed around memory traffic: keep the work in on-chip tiles and count what goes to HBM.</dd>
+<dt>IO</dt><dd>Input and output of the chip: the bytes a kernel moves between the GPU’s main memory (HBM) and on-chip memory.</dd>
+<dt>KV (keys and values)</dt><dd>The key and value vectors of attention. The KV cache keeps them, so earlier tokens are not computed again.</dd>
+<dt>MLP</dt><dd>The feed-forward block of each layer: project up, activation, project down. It works on each token alone.</dd>
+<dt>MMA (matrix multiply-accumulate)</dt><dd>A tensor-core instruction: D = A × B + D on a small tile of numbers.</dd>
+<dt>MUFU</dt><dd>NVIDIA's name for the instructions of the special-function unit: exp, sin, 1/x and the like. An SM does few of them per clock.</dd>
+<dt>Split-KV</dt><dd>Several thread blocks share one query tile's keys. Each writes a partial result, and a second kernel merges them.</dd>
+<dt>Swizzle</dt><dd>Mix row bits into the shared-memory column address, so that threads that read one column hit different memory banks.</dd>
+<dt>TMA (Tensor Memory Accelerator)</dt><dd>A hardware unit, since Hopper, that copies a whole tile between HBM and shared memory from one instruction.</dd>
 </dl>
 <!-- fa2-sym:table -->
 <h3 id="fa2-symbols">Symbols</h3>
@@ -5594,12 +5610,12 @@ tl.store(output_ptr + output_offset, acc, mask=...)           # L832
 <h2>Read the code</h2>
 <p class="lead">Start with the Triton kernel, which shows FlashAttention-2's structure in Python-like code. Then follow how vLLM chooses and calls the CUDA FA2 kernel.</p>
 <ol class="read-path">
-  <li><code>vllm/v1/attention/ops/triton_unified_attention.py:1461</code> — the launch grid: one program per (Q tile, KV head).</li>
-  <li><code>vllm/v1/attention/ops/triton_unified_attention.py:518</code> — <code>M</code>, <code>L</code>, <code>acc</code>; the K/V loop at line 567; the single division at line 799.</li>
+  <li><code>vllm/v1/attention/ops/triton_unified_attention.py:1677</code> — the launch grid: one program per (Q tile, KV head).</li>
+  <li><code>vllm/v1/attention/ops/triton_unified_attention.py:528</code> — <code>M</code>, <code>L</code>, <code>acc</code>; the K/V loop at line 577; the single division at line 816.</li>
   <li><code>vllm/v1/attention/ops/triton_attention_helpers.py:176</code> — <code>compute_tile_loop_bounds()</code>: causal and sliding-window tile skipping.</li>
   <li><code>vllm/v1/attention/ops/triton_attention_helpers.py:496</code> — <code>softmax_step()</code>: the max, alpha and sum update.</li>
-  <li><code>vllm/v1/attention/backends/fa_utils.py:70</code> — <code>get_flash_attn_version()</code>: FA2 as the default outside Hopper and datacenter Blackwell.</li>
-  <li><code>vllm/vllm_flash_attn/flash_attn_interface.py:358</code> — the FA2 branch of <code>flash_attn_varlen_func</code> and its unsupported options.</li>
+  <li><code>vllm/v1/attention/backends/fa_utils.py:75</code> — <code>get_flash_attn_version()</code>: FA2 as the default outside Hopper and datacenter Blackwell.</li>
+  <li><code>vllm/vllm_flash_attn/flash_attn_interface.py:361</code> — the FA2 branch of <code>flash_attn_varlen_func</code> and its unsupported options.</li>
 </ol>
 
 <h3>References and related pages</h3>
@@ -5609,6 +5625,7 @@ tl.store(output_ptr + output_offset, acc, mask=...)           # L832
   <li><a href="01-attention-tutorial.html">Attention, From Zero</a> — Q, K, V, softmax and the KV cache.</li>
   <li><a href="03-flash-attention-in-vllm.html">FlashAttention in vLLM</a> — the paged Triton kernel line by line and the FA2/3/4 CUDA kernels.</li>
   <li><a href="../vllm-inference/00-vllm-inference.html">How vLLM Does Inference</a> and its deep dives: <a href="../vllm-inference/02-kv-cache-manager.html">the KV cache manager</a>, <a href="../vllm-inference/03-model-execution.html">model execution</a>.</li>
+  <li>vLLM's own docs: <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/design/attention_backends.md">Attention Backend Feature Support</a> (<a href="https://docs.vllm.ai/en/latest/design/attention_backends/">web version</a>).</li>
 </ul>
 
 <nav class="chapters"><a href="05-flashattention-1-explained.html">← Previous: FlashAttention-1</a><a href="07-flashattention-3-explained.html">Next: FlashAttention-3 →</a></nav>
