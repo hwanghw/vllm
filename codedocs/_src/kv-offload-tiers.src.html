@@ -1,0 +1,733 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="code-base" content="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/">
+<title>KV Cache Offloading, Part E: Tiers Beyond the CPU</title>
+<link rel="stylesheet" href="/home/wangh/.claude/skills/html-design/runtime/htmlplan.css">
+<link rel="stylesheet" href="/home/wangh/.claude/skills/html-design/runtime/htmldesign.css">
+<script src="/home/wangh/.claude/skills/html-design/runtime/htmlplan.js" defer></script>
+<script src="/home/wangh/.claude/skills/html-design/runtime/htmldesign.js" defer></script>
+<style>
+.ko-tab td, .ko-tab th { font-size: 14px; }
+.ko-tab td.num { font-family: var(--mono); text-align: right; white-space: nowrap; }
+.ko-tab code { font-size: 13px; }
+.ko-tab td.win { background: color-mix(in srgb, var(--accent-soft) 55%, transparent); }
+.ko-mem { font: 13px var(--mono); margin: 6px 0; }
+.ko-mem .row { display: flex; flex-wrap: wrap; gap: 3px; align-items: center; margin: 3px 0; }
+.ko-mem .lab { min-width: 9.5em; color: var(--ink-3); }
+.ko-mem .c { border: 1px solid var(--line); border-radius: 4px; padding: 2px 6px; min-width: 3.4em; text-align: center; }
+.ko-mem .c.a { background: var(--accent-soft); border-color: var(--accent); font-weight: 600; }
+.ko-mem .c.n { color: var(--ink-3); border-style: dashed; }
+.ko-mem .c.g { background: color-mix(in srgb, var(--accent-soft) 40%, transparent); }
+.ko-mem .c.s { background: var(--blue-soft); border-color: var(--blue); }
+.ko-mem .c.w { background: var(--amber-soft); border-color: var(--amber); }
+.ko-mem .c.p { background: var(--green-soft); border-color: var(--green); }
+.kb-planned { color: var(--ink-3); border-bottom: 1px dashed var(--line); white-space: nowrap; }
+.kc-tl { overflow-x: auto; margin: 10px 0 4px; }
+.kc-tl table { border-collapse: separate; border-spacing: 3px; min-width: 560px; width: 100%; font-size: 13px; table-layout: fixed; }
+.kc-tl th { font-weight: 600; text-align: left; color: var(--ink-2); padding: 3px 6px; }
+.kc-tl td { border: 1px solid var(--line); border-radius: 5px; padding: 4px 6px; vertical-align: top; }
+.kc-tl td.e { border-style: dashed; color: var(--ink-3); }
+.kc-tl td.a { background: var(--accent-soft); border-color: var(--accent); }
+.kc-tl td.b { background: var(--blue-soft); border-color: var(--blue); }
+.kc-tl td.g { background: var(--green-soft); border-color: var(--green); }
+.kc-tl td.w { background: var(--amber-soft); border-color: var(--amber); }
+.kc-tl code { font-size: 12px; }
+.kd-map svg { width: 100%; height: auto; display: block; }
+.kd-map text { font: 12px var(--mono); fill: var(--ink-2); }
+.kd-map .t { font: 600 12px var(--sans, sans-serif); fill: var(--ink); }
+.kd-map rect.b { fill: var(--surface, transparent); stroke: var(--line); }
+.kd-map rect.a { fill: var(--accent-soft); stroke: var(--accent); }
+.kd-map rect.s { fill: var(--blue-soft); stroke: var(--blue); }
+.kd-map rect.w { fill: var(--amber-soft); stroke: var(--amber); }
+.kd-map rect.p { fill: var(--green-soft); stroke: var(--green); }
+.kd-map path.l { stroke: var(--ink-3); fill: none; stroke-width: 1.2; }
+.kd-map path.h { stroke: var(--accent); fill: none; stroke-width: 1.6; }
+.kt-lad svg { width: 100%; height: auto; display: block; }
+.kt-lad text { font: 12px var(--mono); fill: var(--ink-2); }
+.kt-lad .t { font: 600 12.5px var(--sans, sans-serif); fill: var(--ink); }
+.kt-lad rect.b { fill: var(--surface, transparent); stroke: var(--line); }
+.kt-lad rect.a { fill: var(--accent-soft); stroke: var(--accent); }
+.kt-lad rect.s { fill: var(--blue-soft); stroke: var(--blue); }
+.kt-lad rect.w { fill: var(--amber-soft); stroke: var(--amber); }
+.kt-lad rect.p { fill: var(--green-soft); stroke: var(--green); }
+.kt-lad path.l { stroke: var(--ink-3); fill: none; stroke-width: 1.2; }
+.kt-lad path.d { stroke: var(--ink-3); fill: none; stroke-width: 1.2; stroke-dasharray: 4 3; }
+.kt-lad path.h { stroke: var(--accent); fill: none; stroke-width: 1.8; }
+</style>
+<body class="design">
+
+<header>
+  <p class="kicker">vLLM inference · deep dive 11E of 15</p>
+  <h1>KV Cache Offloading, Part E: Tiers Beyond the CPU</h1>
+  <p class="dek">The CPU tier of parts B–D is the only tier that touches the GPU. Behind it, <code>TieringOffloadingSpec</code> chains secondary tiers: files (<code>fs</code>), object stores (S3, Azure Blob, Infinia through NIXL), other vLLM instances (<code>p2p</code> over NIXL RDMA) and an external KVCR service. Beside it, <code>FSOffloadingSpec</code> moves blocks straight between GPU memory and files with NVIDIA GPUDirect Storage. This page takes the series example down that ladder: A's 512 chunks written through to each tier, and B's 4 GiB prefix found there and brought back, line by line, with the copies and I/O operations each tier costs.</p>
+  <p class="meta">vLLM code as of <code>2cff1686</code> (2026-12-22) · <code>vllm/v1/kv_offload/tiering/</code> (spec, manager, base, factory, <code>fs/</code>, <code>obj/</code>, <code>p2p/</code>, <code>kvcr/</code>, backpressure), <code>vllm/v1/kv_offload/fs/</code> (direct storage, <code>gds/</code>), <code>file_mapper.py</code>, <code>async_lookup.py</code>, <code>csrc/fs_io.cpp</code> · NVIDIA GPUs (CUDA) only; the AMD hipFile backend is not covered · part of <a href="00-vllm-inference.html">How vLLM Does Inference</a> · simpler first read: <a href="11b-kv-offloading_legacy.html#tiers">the tiers at <code>6d779a4f</code> (legacy page)</a> · vLLM's own docs: <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/features/kv_offloading_usage.md#multi-tier-setup">Multi-Tier Setup</a>, <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/features/kv_offloading_usage.md#secondary-tiers">Secondary Tiers</a>, <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/features/kv_offloading_usage.md#direct-storage-setup">Direct Storage Setup</a> (<a href="https://docs.vllm.ai/en/latest/features/kv_offloading_usage.html">docs.vllm.ai</a>)</p>
+  <p class="meta">The series: <a href="11a-kv-offloading-simple.html">11A simple CPU connector</a> · <a href="11b-kv-offloading.html">11B architecture</a> · <a href="11c-kv-offload-flow.html">11C one request through the offload path</a> · <a href="11d-kv-offload-worker.html">11D worker and copy engines</a> · <b>11E tiers beyond the CPU (this page)</b> · <a href="11f-kv-offload-performance.html">11F performance and tuning</a></p>
+</header>
+
+<main>
+
+<div class="overview">
+  <h4>In one screen</h4>
+  <p>A <span class="tip">secondary tier<template><h5>Secondary tier</h5><p>A <code>SecondaryTierManager</code> behind the CPU tier. It never sees GPU memory: it reads and writes rows of the CPU tier's region, chunk by chunk. Built-in types: <code>fs</code>, <code>obj</code>, <code>p2p</code>, <code>kvcr</code>, <code>example</code> (<code>tiering/factory.py:156-184</code>).</p><p class="tip-more"><a href="#ladder">More ›</a></p></template></span> holds a copy of chunks that the CPU tier holds or held. Bytes never skip the CPU tier: a store goes GPU → CPU → tier, a hit comes back tier → CPU → GPU. Only <code>FSOffloadingSpec</code> leaves the CPU out, and then it has no CPU tier at all.</p>
+  <ol>
+    <li><b>One process, one region</b> (§2): every secondary tier runs inside the engine-core process, beside the scheduler, and reaches the CPU tier's 64 GiB <code>/dev/shm</code> region through a second mapping. That is why secondary tiers refuse engines whose workers span nodes.</li>
+    <li><b>Store = write-through</b> (§4): when a GPU → CPU store job finishes, <code>complete_store()</code> pins the same chunks again and hands them to each tier that accepts writes. A's 4 jobs of 128 chunks become 4 tier jobs, 512 files or objects of 8 MiB. Nothing is written when the CPU tier evicts.</li>
+    <li><b>Hit = promotion</b> (§5): a chunk found only in a tier is promoted into the CPU tier when the request commits to it, all 512 or none, then loaded like a CPU hit: 4 GiB move twice (tier → CPU, CPU → GPU).</li>
+    <li><b>Per tier</b> (§6–§10): <code>fs</code> writes one file per chunk on 16 + 16 threads; <code>obj</code> sends one NIXL transfer per job; <code>p2p</code> asks a peer, which writes into our CPU rows over RDMA; GDS reads files into GPU memory with <code>cuFileRead</code>, 16,384 reads of 256 KiB for B, with no CPU copy.</li>
+    <li><b>Around it</b> (§11–§14): one file for every TP size (canonical layout), the example down the ladder in one table, the external connectors that do this outside the offloading stack, and what is not supported.</li>
+  </ol>
+  <doc-flow id="kt-flow" caption="The ladder at 2cff1686 for the series example (one H100, TP 1). Solid edges carry KV bytes; dashed edges are the other spec. Hover a box for its role; click it for its section." dashed="FSOffloadingSpec (no CPU tier)">
+<script type="text/plain">
+legend: blue = GPU worker process; accent = engine-core process (scheduler side); db = where KV bytes rest; muted = outside this vLLM instance
+gpu   = GPU KV cache / 80 GB HBM [db href=11d-kv-offload-worker.html#example]
+  note: B needs blocks for 512 chunks × 64 tokens of prefix D.
+wk    = CPUOffloadingWorker / per GPU worker [blue href=11d-kv-offload-worker.html#layers]
+  note: The only code that copies between GPU and CPU: 16,384 DMA page copies for B.
+cpu   = CPU tier / 64 GiB in /dev/shm [db href=#where]
+  note: 8,192 rows of 8 MiB, mapped by the worker (pinned) and by the engine core.
+tm    = Tiering manager / scheduler side [accent href=#promotion]
+  note: Write-through on store, promotion on commit; one lock for all tiers.
+fs    = fs tier / files [accent href=#fs]
+  note: On NVMe or a shared file system: 512 files of 8 MiB, 16 + 16 threads.
+obj   = obj tier / object stores [muted href=#obj]
+  note: S3, Azure Blob or Infinia: 512 objects of 8 MiB, one NIXL transfer per job.
+peer  = p2p tier / a peer's CPU tier [muted href=#p2p]
+  note: The peer writes 512 rows into our CPU tier over NIXL RDMA.
+gds   = FSOffloadingSpec / GDS, no CPU tier [blue href=#gds]
+  note: GPU ↔ file with cuFile; same file names as the fs tier.
+| gpu  | wk  | cpu  |
+| gds  | tm  | fs   |
+| .    | obj | peer |
+gpu -> wk : DMA
+wk -> cpu : 4 GiB
+tm -> cpu : pins, promotes
+cpu -> fs : write-through
+cpu -> obj : NIXL OBJ
+peer -> cpu : NIXL WRITE
+gpu --> gds : cuFile
+gds --> fs : same files
+</script>
+  </doc-flow>
+</div>
+
+<!-- ═════════════════════ ladder ═════════════════════ -->
+<h2 id="ladder">The ladder, tier by tier</h2>
+<p class="lead">Two specs give two ladders. <code>TieringOffloadingSpec</code> puts the CPU tier first and any number of secondary tiers behind it, consulted in list order. <code>FSOffloadingSpec</code> has a single rung: files, read and written by the GPU worker itself. The default <code>CPUOffloadingSpec</code> of parts B–D is the CPU rung alone.</p>
+<table class="ko-tab">
+  <tr><th>rung</th><th>spec, <code>type</code></th><th>what it holds, where</th><th>name of one chunk</th><th>runs in</th><th>main keys (default, where set)</th></tr>
+  <tr><td>CPU tier</td><td>all Tiering configs; <code>CPUOffloadingSpec</code> alone</td><td>8 MiB rows of one pinned <code>/dev/shm</code> region, 8,192 rows for 64 GiB</td><td>a row index (chunk id), from an in-memory hash → slot map</td><td>manager: engine core; copies: each GPU worker</td><td><code>cpu_bytes_to_use</code>, <code>eviction_policy</code> (<a href="11b-kv-offloading.html#config">11B §9</a>)</td></tr>
+  <tr><td><a href="#fs">fs</a></td><td>Tiering, <code>"fs"</code></td><td>one file per chunk under <code>root_dir</code>: local NVMe, or a shared file system mounted on every instance</td><td><code>&lt;root&gt;/&lt;model&gt;_&lt;digest&gt;_r0/&lt;hhh&gt;/&lt;hh&gt;_g0/&lt;hash&gt;.bin</code></td><td>engine core: 16 read + 16 write threads, 1 lookup thread</td><td><code>root_dir</code> (required), <code>n_read_threads</code> 16, <code>n_write_threads</code> 16 (<code>tiering/fs/manager.py:100-102</code>)</td></tr>
+  <tr><td><a href="#obj">obj</a></td><td>Tiering, <code>"obj"</code></td><td>one object per chunk in a bucket or container: S3-compatible, Azure Blob, DDN Infinia</td><td>the same path as fs, rooted at <code>prefix/</code></td><td>engine core: one NIXL agent (<code>ObjAgent</code>), 4 I/O threads</td><td><code>client</code> <code>"nixl-obj"</code>, <code>store_config</code> (required), <code>prefix</code> <code>""</code>, <code>io_threads</code> 4 (<code>tiering/obj/manager.py:148-161</code>)</td></tr>
+  <tr><td><a href="#p2p">p2p</a></td><td>Tiering, <code>"p2p"</code> on both instances</td><td>nothing of its own: it serves and fetches rows of the CPU tiers of two instances</td><td>the chunk's hash key, sent in control messages</td><td>engine core: ZMQ control socket, NIXL agent (UCX), tier-poll thread</td><td><code>host</code> <code>$VLLM_P2P_SIDE_CHANNEL_HOST</code> (localhost), <code>port</code> 5710 + DP index, <code>backends</code> <code>["UCX"]</code>, <code>num_threads</code> 4, <code>unbound_store_timeout_s</code> 60 (<code>tiering/p2p/manager.py:255-262</code>, <code>:58</code>)</td></tr>
+  <tr><td><a href="#kvcr">kvcr</a></td><td>Tiering, <code>"kvcr"</code></td><td>whatever the external KVCR service holds; the adapter imports a <code>kvcr</code> package that vLLM does not ship</td><td>KVCR block keys</td><td>engine core</td><td>see <code>tiering/kvcr/manager.py</code>; not in the usage guide</td></tr>
+  <tr><td><a href="#gds">direct files</a></td><td><code>FSOffloadingSpec</code>, <code>fs_backend</code> <code>"gds"</code></td><td>one file per chunk per rank under <code>root_dir</code>, no CPU tier</td><td>the same path as fs (<code>fs/spec.py:69-76</code>)</td><td>index: engine core; I/O: each GPU worker, 32 threads</td><td><code>root_dir</code> (required), <code>fs_backend</code> <code>"gds"</code> (<code>fs/factory.py:65</code>), <code>fs_index_size</code> 100,000 (<code>fs/manager.py:32</code>), <code>gds_max_io_threads</code> 32 (<code>fs/gds/worker.py:59</code>)</td></tr>
+</table>
+<p>Tiering adds three keys of its own (<code>tiering/spec.py:115-119</code>): <code>secondary_tiers</code> (the list), <code>tier_poll_interval_s</code> (0.001 s, <code>tiering/manager.py:78</code>, for the p2p poll thread) and <code>backpressure</code> (off unless set). Each tier entry also takes <code>access_mode</code> (<code>read</code>, <code>write</code>, <code>readwrite</code>), <code>enable_kv_events</code> and <code>locality</code>. A <code>type</code> that is not registered is imported from <code>module_path</code> (<code>tiering/factory.py:110-153</code>).</p>
+<div class="why"><ul>
+  <li><b>Why does no tier skip the CPU?</b> The tiering base class states the rule: "Secondary tiers cannot directly access GPU memory. All data transfers must go through the CPU (primary) tier", store as a cascade, load as a promotion (<code>tiering/base.py:286-289</code>). One component owns GPU copies (the worker of <a href="11d-kv-offload-worker.html">11D</a>); a tier only needs a byte range in host memory, so a new tier is a few hundred lines that never deal with CUDA streams, events or block tables. <code>ARCHITECTURE.md</code> lists the secondary tiers as "all via the CPU primary".</li>
+  <li><b>Why then a separate GDS spec?</b> For storage that can DMA into GPU memory, host memory is one copy too many. PR #66805 (2026-11-26): "GDS enables direct transfer from GPU to disk … we are seeing more than x2 throughput improvement when loading the kv cache from fs using GDS" (inference-perf, Llama-3.1-8B, 8× H100, a shared file system). <code>FSOffloadingSpec</code> is that other design point: no CPU tier, no promotion, the GPU worker reads the files itself (§7).</li>
+</ul></div>
+<doc-note tone="info">vLLM's guide documents every key: <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/features/kv_offloading_usage.md#kv_connector_extra_config-reference"><code>kv_connector_extra_config</code> reference</a> and <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/features/kv_offloading_usage.md#secondary-tiers">Secondary Tiers</a>. Where the guide and the code differ, this page follows the code and says so.</doc-note>
+
+<!-- ═════════════════════ where ═════════════════════ -->
+<h2 id="where">Who runs where: one engine-core process, one CPU region</h2>
+<p class="lead">A secondary tier is not a worker-side component. <code>TieringOffloadingSpec.get_manager()</code> builds every tier inside the engine-core process, where the scheduler runs, and gives them the CPU tier's bytes through a second mapping of the same <code>/dev/shm</code> files. The GPU worker never learns that tiers exist.</p>
+<figure class="kt-lad">
+<svg viewBox="0 0 760 300" role="img" aria-label="Two processes share one region: the engine-core process runs the scheduler, the tiering manager and all secondary tiers; the GPU worker process runs the CPU offloading worker; both map the same 64 GiB region in /dev/shm.">
+  <rect class="a" x="10" y="10" width="420" height="200" rx="8"/>
+  <text class="t" x="22" y="30">Engine-core process (EngineCore, scheduler side)</text>
+  <rect class="b" x="22" y="42" width="190" height="44" rx="5"/><text x="30" y="60">scheduler thread</text><text x="30" y="76">holds the manager lock</text>
+  <rect class="b" x="226" y="42" width="194" height="44" rx="5"/><text x="234" y="60">TieringOffloadingManager</text><text x="234" y="76">+ CPU primary manager</text>
+  <rect class="b" x="22" y="96" width="122" height="52" rx="5"/><text x="30" y="114">fs tier</text><text x="30" y="130">16 + 16 threads</text><text x="30" y="144">1 lookup thread</text>
+  <rect class="b" x="152" y="96" width="122" height="52" rx="5"/><text x="160" y="114">obj tier</text><text x="160" y="130">NIXL ObjAgent</text><text x="160" y="144">4 I/O threads</text>
+  <rect class="b" x="282" y="96" width="138" height="52" rx="5"/><text x="290" y="114">p2p tier</text><text x="290" y="130">ZMQ + NIXL (UCX)</text><text x="290" y="144">tier-poll thread</text>
+  <rect class="w" x="22" y="158" width="398" height="40" rx="5"/><text x="30" y="176">kv_view: memoryview (8,192, 8,388,608) over</text><text x="30" y="191">a 2nd mapping: rank=None, join_only, no populate</text>
+  <rect class="s" x="470" y="10" width="280" height="120" rx="8"/>
+  <text class="t" x="482" y="30">GPU worker process (one per GPU)</text>
+  <rect class="b" x="482" y="42" width="256" height="34" rx="5"/><text x="490" y="64">CPUOffloadingWorker (11D)</text>
+  <rect class="w" x="482" y="84" width="256" height="36" rx="5"/><text x="490" y="100">worker mapping, rank 0,</text><text x="490" y="114">pinned with cudaHostRegister</text>
+  <rect class="p" x="250" y="240" width="300" height="50" rx="8"/>
+  <text class="t" x="262" y="260">/dev/shm: 32 files of 2 GiB = 64 GiB</text><text x="262" y="278">one region, 8,192 rows of 8 MiB</text>
+  <path class="h" d="M220 198 L330 240"/><path class="h" d="M610 120 L470 240"/>
+  <rect class="b" x="560" y="160" width="190" height="50" rx="8"/><text class="t" x="572" y="180">GPU HBM</text><text x="572" y="198">KV cache, 32 layers</text>
+  <path class="l" d="M610 130 L640 160"/>
+  <text x="590" y="225">DMA copies only here</text>
+</svg>
+<figcaption>Where the code of the ladder runs, for the series example (TP 1). Both processes map the same files; only the worker's mapping is pinned for the GPU. The secondary tiers touch host bytes only.</figcaption>
+</figure>
+<doc-code src="vllm/v1/kv_offload/tiering/spec.py" lines="470-526" collapsed caption="get_manager(): a second mapping for the scheduler, the CPU primary manager, one ParentContext for all tiers, then the tiering manager.">
+  <doc-pin line="474" tone="info" title="Only with secondary tiers">_scheduler_maps_region is bool(secondary_tier_configs) or per_rank_engine (lines 677-680). The plain CPU spec never maps the region in the scheduler.</doc-pin>
+  <doc-pin line="478" tone="info" title="rank=None">The scheduler maps the whole row, every rank's bytes, not one rank's slot.</doc-pin>
+  <doc-pin line="486" tone="ok" title="unlink_owner=True">With tiers, the scheduler removes the /dev/shm paths once mapped; the worker passes unlink_owner=False (line 654). PR #53073 made this choice explicit.</doc-pin>
+  <doc-pin line="487" tone="info" title="join_only">The workers created the files; the scheduler only attaches. populate=False: it does not pre-fault 64 GiB a second time.</doc-pin>
+  <doc-pin line="502" tone="info" title="One lock, one view">Every tier gets the same threading.Lock and the same memoryview. Tier methods run under that lock.</doc-pin>
+  <doc-pin line="505" tone="info" title="List order">Tier 0 is asked first on lookup; every writable tier gets every store.</doc-pin>
+</doc-code>
+<p>A tier addresses chunk <i>c</i> as <code>view[c]</code>. The view comes from <code>create_kv_memoryview()</code> (<code>cpu/shared_offload_region.py:589-602</code>): shape <code>(num_chunks, row_stride)</code>, zero-copy over the mapping, with an assert that numpy did not copy. Each tier reads its unit size from it: <code>block_size_bytes = strides[0]</code> (<code>tiering/base.py:372</code>) = 8,388,608 in the example, one row. So chunk 300's bytes are <code>view[300]</code>, at offset 300 × 8,388,608 = 2,516,582,400 from the region start, and every tier moves whole rows: one file, one object or one RDMA descriptor per chunk.</p>
+<div class="example" data-label="Two mappings of one row, the series example">
+<p>The worker writes chunk 300 of request A with 32 DMA copies of 262,144 B, one per layer, into its mapping at R<sub>w</sub> + 300 × 8 MiB + l × 256 KiB (<a href="11d-kv-offload-worker.html#host-region">11D §3</a>). The scheduler sees the same physical pages at R<sub>s</sub> + 300 × 8 MiB, a different virtual address in a different process. The fs tier then writes those 8,388,608 bytes to one file with one <code>write()</code>. Same pages, no copy between the two processes.</p>
+</div>
+<p id="multinode">This design has one hard limit. A worker on another node writes into <em>its</em> node's <code>/dev/shm</code>, which the engine core cannot map. <code>create_worker()</code> therefore calls <code>_reject_workers_across_nodes()</code> when secondary tiers are configured and the world size is above 1 (<code>tiering/spec.py:634-635</code>):</p>
+<doc-code src="vllm/v1/kv_offload/tiering/spec.py" lines="721-746" caption="Secondary tiers on an engine whose workers span nodes fail at startup.">
+  <doc-pin line="724" tone="warn" title="The reason">"Secondary tiers run in the engine core and read only its node's CPU region, which lacks the slots of workers on other nodes (#54415)."</doc-pin>
+  <doc-pin line="737" tone="info" title="Every rank joins">in_the_same_node_as is a collective; each rank checks its TP, PP and PCP groups before any rank raises, so no rank hangs in a collective.</doc-pin>
+  <doc-pin line="743" tone="warn" title="NotImplementedError">The engine does not start. The CPU tier alone (CPUOffloadingSpec) has no such limit, since only workers touch its rows.</doc-pin>
+</doc-code>
+<details class="quiz"><summary>TP 8 on one node with an fs tier: how many files does one chunk become?</summary><p>One. The scheduler's mapping has <code>rank=None</code>, so its row holds the bytes of all 8 ranks, and the fs tier writes that row as one file under <code>_r0</code>. PR #72259 says it plainly: "The tiering FS tier writes one rank-0 file per chunk from the scheduler." The direct <code>FSOffloadingSpec</code> is different: each worker writes its own file under <code>_r&lt;rank&gt;</code>, 8 files per chunk, and a disk hit needs all 8 (<code>fs/lookup.py</code>, <code>all_ranks=True</code>).</p></details>
+
+<!-- ═════════════════════ config ═════════════════════ -->
+<h2 id="config">Configuring the ladder</h2>
+<p class="lead">The series example, extended (variants T2 and T4 of <a href="11b-kv-offloading.html#ex-tiers">11B §6</a>): the same 64 GiB CPU tier, a file tier on a local NVMe mount, and an S3 bucket behind it. One <code>--kv-transfer-config</code> carries all of it. The short flag <code>--kv-offloading-size</code> only fills in the connector and <code>cpu_bytes_to_use</code> (<code>vllm/config/vllm.py:1340-1348</code>); the spec name and the tiers have to be in <code>kv_connector_extra_config</code>.</p>
+<pre><code>vllm serve meta-llama/Llama-3.1-8B-Instruct \
+  --kv-transfer-config '{
+    "kv_connector": "OffloadingConnector",
+    "kv_role": "kv_both",
+    "kv_connector_extra_config": {
+      "spec_name": "TieringOffloadingSpec",
+      "cpu_bytes_to_use": 68719476736,
+      "block_size": 64,
+      "secondary_tiers": [
+        {"type": "fs", "root_dir": "/mnt/nvme/kv"},
+        {"type": "obj", "client": "nixl-obj", "prefix": "kv",
+         "store_config": {"bucket": "kv-cache", "endpoint_override": "s3.example:9000"}}
+      ]
+    }
+  }'</code></pre>
+<table class="ko-tab">
+  <tr><th>key</th><th>value here</th><th>what it does</th></tr>
+  <tr><td><code>cpu_bytes_to_use</code></td><td class="num">68,719,476,736</td><td>64 GiB ÷ 8,388,608 B per chunk = 8,192 CPU rows, exactly as in T1.</td></tr>
+  <tr><td><code>secondary_tiers[0]</code></td><td><code>fs</code></td><td>Asked first on lookup. Gets every finished store. Files under <code>/mnt/nvme/kv</code>, 16 read and 16 write threads by default.</td></tr>
+  <tr><td><code>secondary_tiers[1]</code></td><td><code>obj</code></td><td>Asked when fs misses. Also gets every finished store: the cascade is "every writable tier", not "the next rung". Both copies are written in parallel from the same CPU rows.</td></tr>
+  <tr><td><code>store_config</code></td><td>bucket, endpoint</td><td><code>bucket</code> and <code>endpoint_override</code> are required; <code>scheme</code> defaults to <code>http</code>; empty credentials fall back to the AWS default chain (usage guide, S3-Compatible Storage).</td></tr>
+</table>
+<p>The spec refuses or changes a few things when tiers are present:</p>
+<ul>
+  <li><b>Only the on-compute store trigger</b>: <code>STORE_TRIGGERS_ALLOWED = (StoreTrigger.ON_COMPUTE,)</code> (<code>tiering/spec.py:114</code>). The plain CPU spec also allows the preemption trigger (<a href="11c-kv-offload-flow.html#store-preemption">11C §5</a>).</li>
+  <li><b>No <code>store_threshold</code></b>: a value of 2 or more raises <code>ValueError</code> (<code>tiering/spec.py:465-468</code>).</li>
+  <li><b><code>async_init</code> may be turned off</b>: if any configured tier cannot start before the CPU region is ready (<code>allows_deferred_primary</code> False; KVCR, or an out-of-tree tier), the spec logs a warning and sets up synchronously (<code>tiering/spec.py:396-405</code>). fs, obj and p2p allow it.</li>
+  <li><b>A warning about parallel layouts</b>: unless the layout is replicated or canonical and parallelism-agnostic, the spec logs "Secondary-tier KV is only valid for engines with the same parallel configuration" (<code>tiering/spec.py:561-573</code>); see §11.</li>
+  <li><b>Backpressure is opt-in</b>: a top-level <code>backpressure</code> dict and a per-tier one are merged field by field, the tier's fields winning (<code>tiering/spec.py:414-438</code>). Without either, every store is written.</li>
+</ul>
+<details class="quiz"><summary>With <code>backpressure: {}</code> on the fs tier, when are stores dropped?</summary><p>The empty dict turns on an <code>EMABackpressureDetector</code> with the fs defaults: an exponential moving average of seconds per MiB written, under pressure above 0.010 s/MiB and back to normal below 0.002 s/MiB, or after 3 consecutive failed stores (<code>tiering/backpressure.py:240-254</code>). For an 8 MiB chunk, 0.010 s/MiB is 80 ms per chunk, 100 MiB/s. While under pressure, <code>_should_store_to_tier()</code> skips the tier for that store (<code>tiering/manager.py:917-928</code>); the chunk stays in the CPU tier only. The class docstring still quotes older marks (0.005/0.001) "derived from fio benchmarks on the WDC H100 cluster"; the constants are what runs.</p></details>
+
+<!-- ═════════════════════ cascade ═════════════════════ -->
+<h2 id="cascade">Store: the write-through cascade</h2>
+<p class="lead">Secondary tiers are written through, not on eviction. The moment a GPU → CPU store job is reported done, the tiering manager pins the same CPU rows a second time and hands them to every writable tier. When the CPU tier later evicts those rows, nothing needs to be written: the copies already exist.</p>
+<p>Request A's prompt is stored in four jobs of 128 chunks (<a href="11c-kv-offload-flow.html#store-on-compute">11C §3</a>). Take job 0, chunks 0–127, with the config of §3 (fs then obj). Its 4,096 DMA copies finish on the worker; the worker reports the job in its step output; the connector's scheduler side calls <code>complete_store()</code> on the tiering manager with 128 keys.</p>
+<doc-seq id="kt-store-seq" caption="Job 0 of request A cascades to the fs and obj tiers. Tiering = TieringOffloadingManager, CPU = its primary tier, fs and obj = the secondary tiers, Pool = an fs write thread. All calls up to 'submit' run on the scheduler thread under the manager lock.">
+<script type="text/plain">
+participants: t "Tiering" cpu "CPU" fs "fs tier" pool "Pool" obj "obj tier"
+--- engine step n: the worker reported job 0 done ---
+note over t: the connector calls complete_store(128 keys, trigger=ON_COMPUTE)
+t -> cpu : complete_store: rows 0–127 readable (ref_cnt 0)
+t -> t : fs: can write, no backpressure
+t -> cpu : prepare_read(128 keys): ref_cnt 0 → 1
+t -> fs : submit_store(job 7: keys, chunk_ids 0–127)
+fs -> pool : enqueue_store: 1 task
+t -> cpu : prepare_read(128 keys) for obj: ref_cnt 1 → 2
+t -> obj : submit_store(job 8)
+obj -> obj : one NIXL WRITE, 128 descriptors
+--- during the next forward passes ---
+pool -> pool : 128 × (access, mkdir, open tmp, write 8 MiB, close, rename)
+--- a later step: prepare_store / commit_hits / on_schedule_end poll ---
+t -> fs : get_finished_jobs()
+fs --> t : job 7 done, 128 blocks; mark_present(128 keys)
+t -> cpu : complete_read(128 keys): ref_cnt 2 → 1
+t -> obj : get_finished_jobs()
+obj --> t : job 8 done
+t -> cpu : complete_read: ref_cnt 1 → 0, evictable again
+</script>
+</doc-seq>
+<p>The job ids 7 and 8 are illustrative; the manager numbers jobs with one counter for all kinds. Line by line, the entry point:</p>
+<doc-code src="vllm/v1/kv_offload/tiering/manager.py" lines="1807-1866" collapsed caption="complete_store(): finish the CPU store, then cascade to every secondary tier that accepts this request and passes back-pressure.">
+  <doc-pin line="1840" tone="info" title="Step 1: the CPU rows become readable">The primary tier flips ref_cnt −1 → 0 for chunks 0–127. A key invalidated meanwhile comes back in dropped_keys and is not cascaded.</doc-pin>
+  <doc-pin line="1844" tone="info" title="Pins for waiting plans">If a waiting request's load plan named any of these keys, they are pinned for it now.</doc-pin>
+  <doc-pin line="1853" tone="info" title="Per-request opt-out">skip_cascade_tiers comes from on_new_request(): a tier that declined this request (p2p without a role, a tier still warming up under async_init) is skipped.</doc-pin>
+  <doc-pin line="1858" tone="warn" title="Access mode and back-pressure">_should_store_to_tier(): a read-only tier is skipped here, before any pin is taken; an opted-in detector may drop the store.</doc-pin>
+  <doc-pin line="1862" tone="ok" title="One job per tier">_store_to_tier() → _claim(kind=STORE, promote=False) pins the rows with prepare_read() and calls tier.submit_store() (lines 930-942).</doc-pin>
+</doc-code>
+<doc-code src="vllm/v1/kv_offload/tiering/fs/manager.py" lines="194-212" caption="The fs tier's submit_store(): 128 paths, 128 row offsets, one task.">
+  <doc-pin line="200" tone="info" title="Paths on the scheduler thread">FileMapper.get_file_name() per key: chunk 0 → /mnt/nvme/kv/meta-llama_Llama-3.1-8B-Instruct_&lt;digest&gt;_r0/&lt;hhh&gt;/&lt;hh&gt;_g0/&lt;hash&gt;.bin.</doc-pin>
+  <doc-pin line="201" tone="info" title="Offsets into the view">chunk id × 8,388,608: 0, 8,388,608, …, 127 × 8,388,608 = 1,065,353,216.</doc-pin>
+  <doc-pin line="212" tone="warn" title="One task for 128 files">enqueue_store(job_id, 1, [store_task]): the whole job runs on one write thread, file after file. Sixteen write threads help only when sixteen jobs are queued.</doc-pin>
+</doc-code>
+<p>On the write thread, <code>batch_store_block()</code> (<code>tiering/fs/io.py:185-212</code>) passes the 128 paths and row slices to the C extension <code>vllm.fs_io_C</code>, which releases the GIL and loops over the files (<code>csrc/fs_io.cpp:49-92</code> per file). The Python fallback does the same per file in <code>_store_block()</code>:</p>
+<doc-code src="vllm/v1/kv_offload/tiering/fs/io.py" lines="90-149" collapsed caption="One chunk, one file: skip if present, write a temp file, rename it into place.">
+  <doc-pin line="104" tone="ok" title="Already there: skip">File names are content hashes, so an existing file already holds these bytes. Another instance that shares root_dir pays nothing to store the same prefix.</doc-pin>
+  <doc-pin line="114" tone="info" title="O_DIRECT">Bypasses the page cache when the file system allows it; probe_o_direct() decided once at startup (lines 41-66). Rows start at multiples of the page size, which O_DIRECT needs.</doc-pin>
+  <doc-pin line="118" tone="info" title="O_EXCL temp file">The temp name ends in a per-thread UUID (PR #59573), so two writers never share a temp file.</doc-pin>
+  <doc-pin line="123" tone="info" title="One write of 8 MiB">os.write(fd, view_slice): the row goes from the shared mapping straight to the file. No intermediate buffer.</doc-pin>
+  <doc-pin line="135" tone="ok" title="Atomic publish">os.replace(): a reader sees either no file or a whole one. EEXIST from a shared FS means another writer won; the block is stored.</doc-pin>
+</doc-code>
+<table class="ko-tab">
+  <tr><th>tier</th><th>A's job 0 (128 chunks, 1 GiB)</th><th>all of A (4 jobs, 512 chunks, 4 GiB)</th><th>CPU rows pinned until</th></tr>
+  <tr><td>fs</td><td>1 task on 1 write thread; 128 × (<code>access</code>, <code>mkdir</code> as needed, <code>open</code> temp, <code>write</code> 8 MiB, <code>close</code>, <code>rename</code>)</td><td>4 tasks, up to 4 threads at once; 512 files, 4 GiB written</td><td>the task's last rename, then the next poll</td></tr>
+  <tr><td>obj</td><td>1 NIXL WRITE transfer, 128 object descriptors of 8 MiB, registered for this job</td><td>4 transfers, 512 objects, 4 GiB uploaded</td><td>NIXL reports the transfer <code>DONE</code></td></tr>
+  <tr><td>p2p (P/D producer)</td><td>parked: rows stay pinned until the decoder's <code>FetchMsg</code>, then 1 NIXL WRITE to the decoder</td><td>512 rows parked</td><td>fetch done, or 60 s (<code>unbound_store_timeout_s</code>)</td></tr>
+  <tr><td>p2p (symmetric)</td><td>nothing written; a peer pulls later from the CPU tier</td><td>nothing</td><td>pinned only while a peer fetches (PR #74689)</td></tr>
+</table>
+<div class="why"><ul>
+  <li><b>Why write through instead of writing on eviction?</b> Eviction runs inside <code>prepare_store()</code> when the CPU tier needs room for a new store; a write-back there would make that store wait for a disk or a network. Writing through moves the slow write off the eviction path, and an evicted row is just dropped. The price is that every stored chunk is written to every writable tier, even chunks never reused.</li>
+  <li><b>Why pin the CPU rows during the write?</b> The tier reads the row in place, from the shared mapping, with no copy. If the CPU tier evicted and reused the row mid-write, the file would get another chunk's bytes. The read pin (ref_cnt) keeps the row from being chosen as a victim until <code>complete_read()</code>.</li>
+  <li><b>Why does a draining request keep going?</b> PR #75630: with a read-write secondary tier, "a request larger than the primary tier [would] fill primary with its own prefix, refuse later drain offers, and store only part of the request". Since 2026-12-20 the manager passes <code>drain=drain and not cascades</code>: a prefix already on its way to a tier may leave the CPU tier.</li>
+</ul></div>
+
+<!-- ═════════════════════ promotion ═════════════════════ -->
+<h2 id="promotion">A secondary hit: discover, commit, promote <span class="eli5-tag">ELI5</span></h2>
+<p class="lead">Variant T2: A's 512 chunks reached the CPU tier and the fs files, then the CPU tier evicted them for other requests. Request B arrives with the same 32,768-token prefix D. The walk finds D only on disk, the commit admits 512 promotions, one read thread copies 512 files into fresh CPU rows, and only then does B load from the CPU tier as in T1. <a href="11c-kv-offload-flow.html#secondary-hit">11C §11</a> follows the connector's side; this section follows the tier's.</p>
+<details class="eli5"><summary>Like a library with a reading room and a warehouse</summary><p>You may only read books at the reading-room desk (the GPU), and books reach the desk only from the reading-room shelves (the CPU tier). Every new book is shelved there and a copy is sent to the warehouse at once (write-through).</p><p>When the shelves are full, old books are thrown out: the warehouse has a copy. Ask for a thrown-out book and the clerk first checks the warehouse catalogue (one step later), then makes sure the shelves have room for your whole order, and only then sends a runner to fetch it all. You wait at the door, not at a desk, until every volume is back on the shelf.</p></details>
+<doc-seq id="kt-promo-seq" caption="B's prefix found on disk. Conn = connector scheduler side, Tiering = TieringOffloadingManager, CPU = its primary tier, fs = the fs tier, Read = one fs read thread. Step numbers are relative: k is the first step that considers B.">
+<script type="text/plain">
+participants: cs "Conn" t "Tiering" cpu "CPU" fs "fs tier" rd "Read"
+--- engine step k: first walk ---
+cs -> t : lookup(key 0 … 511)
+t -> cpu : MISS (rows evicted)
+t -> fs : lookup: not cached, queue key
+fs --> t : None → RETRY
+t --> cs : RETRY × 512: B deferred, no blocks
+t -> fs : on_schedule_end: flush 512 keys
+note over fs: lookup thread: 512 × access(path), all exist
+--- engine step k+1: second walk ---
+cs -> t : lookup × 512
+t -> fs : lookup: cached True → HIT
+t --> cs : HIT_PENDING × 512
+cs -> t : commit_hits(512 keys)
+t -> t : admit: 512 + 0 + queued ≤ free rows
+t --> cs : committed, readable=False
+t -> fs : on_schedule_end: submit_load(1 job, 512 keys, lazy)
+fs -> rd : enqueue_load: 1 task
+--- on the read thread, while the engine runs ---
+rd -> t : take the manager lock, materialize()
+t -> cpu : prepare_write(512): 512 rows, ref_cnt −1
+rd -> rd : 512 × (open, read 8 MiB into view[c], close)
+--- engine step k+m: poll ---
+t -> fs : get_finished_jobs: job done, 512 blocks
+t -> cpu : complete_write(512): readable, pinned for B
+cs -> t : commit_hits(same plan): readable=True
+cs -> cpu : walk again: HIT × 512, load as in T1
+</script>
+</doc-seq>
+<doc-anim id="kt-promo-anim" caption="Press play: D's 512 chunks through a promotion from the fs tier. ref_cnt −1 = being written, 0 = readable, 1 = pinned for B's load. Rows r₀ … r₅₁₁ are whatever free rows the CPU tier hands out.">
+  <div data-step="Before step k. The CPU tier holds other requests' chunks in all 8,192 rows; D's were evicted long ago. 512 files of 8,388,608 B sit under /mnt/nvme/kv/…_r0/.">
+    <div class="ko-mem"><div class="row"><span class="lab">CPU rows for D</span><span class="c n">none</span></div>
+    <div class="row"><span class="lab">files for D</span><span class="c p">512 × 8 MiB on disk</span></div></div>
+  </div>
+  <div data-step="Step k: the connector asks for all 512 keys. The fs tier has never seen them: each lookup queues the key and answers None, which the manager turns into RETRY. The connector keeps scanning on RETRY, so all 512 get queued, then defers B.">
+    <div class="ko-mem"><div class="row"><span class="lab">lookup state</span><span class="c w">512 × PENDING</span></div>
+    <div class="row"><span class="lab">B</span><span class="c n">skipped, 0 GPU blocks</span></div></div>
+    <p class="frame-note">async_lookup.py:147-168 · tiering/manager.py:1067-1079</p>
+  </div>
+  <div data-step="End of step k: on_schedule_end() posts the 512 keys to the tier's lookup thread in one batch. While the GPU runs the forward pass, the thread checks 512 paths with access(2), in C with the GIL released.">
+    <div class="ko-mem"><div class="row"><span class="lab">lookup thread</span><span class="c s">512 × access(path) → 512 × True</span></div></div>
+    <p class="frame-note">async_lookup.py:170-192 flush · fs/lookup.py batch_lookup</p>
+  </div>
+  <div data-step="Step k+1: the walk drains the results: 512 × HIT from fs, which the manager reports as HIT_PENDING (present, not readable). commit_hits() checks room: 512 promotions + 0 evictable residents + promotions queued by others must fit in the free rows. They fit; 512 promotions are queued, nothing is allocated.">
+    <div class="ko-mem"><div class="row"><span class="lab">plan</span><span class="c a">512 keys, source DISK</span><span class="c">readable False</span></div>
+    <div class="row"><span class="lab">CPU rows</span><span class="c n">not allocated yet</span></div></div>
+    <p class="frame-note">tiering/manager.py:1143-1158 · _admit_promotions 1289-1306</p>
+  </div>
+  <div data-step="End of step k+1: _flush_pending_promotions() makes one TieringTransferJob(kind=PROMOTION) for (fs, B) with 512 keys and an allocation function instead of chunk ids. fs.submit_load() queues one task on the read queue.">
+    <div class="ko-mem"><div class="row"><span class="lab">job</span><span class="c s">PROMOTION · 512 keys · chunk_ids: lazy</span></div></div>
+    <p class="frame-note">tiering/manager.py:1508-1522 · tiering/fs/manager.py:264</p>
+  </div>
+  <div data-step="On a read thread: _materialize_under_lock() takes the manager lock and calls materialize() → _promotion_allocation() → prepare_write(512 keys). 512 rows now exist for D, write-pending. The lock is released; the reads run without it.">
+    <div class="ko-mem"><div class="row"><span class="lab">CPU rows</span><span class="c w">r₀ … r₅₁₁: ref_cnt −1</span></div>
+    <div class="row"><span class="lab">read thread</span><span class="c s">open → read 8 MiB into view[r] → close, × 512</span></div></div>
+    <p class="frame-note">tiering/fs/manager.py:219-264, 335-349 · tiering/manager.py:1207-1242</p>
+  </div>
+  <div data-step="Step k+m: a poll sees the job finished with 512 blocks. _complete_promotion() calls complete_write(512, True): the rows become readable, and since B's plan names them, _pin_for_plans() pins them at once so nothing can evict them before B loads.">
+    <div class="ko-mem"><div class="row"><span class="lab">CPU rows</span><span class="c a">r₀ … r₅₁₁: ref_cnt 1 (B's plan)</span></div></div>
+    <p class="frame-note">tiering/manager.py:818-825</p>
+  </div>
+  <div data-step="The re-commit of B's plan returns readable=True; the connector walks once more (512 × HIT) and loads exactly as in T1: 16,384 DMA copies of 262,144 B, CPU → GPU. D's 4 GiB moved twice: disk → CPU, then CPU → GPU.">
+    <div class="ko-mem"><div class="row"><span class="lab">GPU</span><span class="c g">512 blocks of B filled</span></div>
+    <div class="row"><span class="lab">bytes moved</span><span class="c">4 GiB disk → DRAM</span><span class="c">4 GiB DRAM → HBM</span></div></div>
+    <p class="frame-note">load path: 11D §11</p>
+  </div>
+</doc-anim>
+<p>The functions, in call order:</p>
+<doc-code src="vllm/v1/kv_offload/tiering/manager.py" lines="1043-1080" collapsed caption="lookup(), after the CPU tier missed: ask each readable secondary tier in list order.">
+  <doc-pin line="1053" tone="info" title="Tier order">tier.lookup() for fs first, then obj; a write-only tier or one excluded by the request's kv_load_tiers filter is not asked.</doc-pin>
+  <doc-pin line="1066" tone="ok" title="HIT becomes HIT_PENDING">Present but not readable: it must be promoted first. A request whose promotion failed before gets MISS instead, so it recomputes rather than looping.</doc-pin>
+  <doc-pin line="1078" tone="warn" title="RETRY if any tier is unsure">One tier still looking up keeps the key undecided, even if another tier missed.</doc-pin>
+</doc-code>
+<doc-code src="vllm/v1/kv_offload/tiering/manager.py" lines="1082-1159" collapsed caption="commit_hits(): all or nothing, admitted against the CPU rows every queued promotion will need.">
+  <doc-pin line="1131" tone="info" title="Locate every key again">A key can be evicted between the walk and the commit; _locate() says where each key is now.</doc-pin>
+  <doc-pin line="1143" tone="warn" title="Admission">If the 512 promotions plus earlier unallocated ones do not fit, the whole plan is released and None is returned: B recomputes D.</doc-pin>
+  <doc-pin line="1149" tone="info" title="Queue, do not submit">_queue_promotion() records the key; the job is built at on_schedule_end().</doc-pin>
+  <doc-pin line="1158" tone="info" title="readable">False while any key is still being promoted.</doc-pin>
+</doc-code>
+<doc-code src="vllm/v1/kv_offload/tiering/manager.py" lines="1289-1306" caption="Admission counts the room every queued promotion will claim, not only this request's.">
+  <doc-pin line="1305" tone="info" title="The example">num_needed = 512 + 0 + (keys other requests queued but not yet allocated). Admitted if that is at most get_num_available_chunks(): free rows plus evictable ones.</doc-pin>
+</doc-code>
+<doc-code src="vllm/v1/kv_offload/tiering/fs/manager.py" lines="214-264" collapsed caption="The fs tier's submit_load(): one task that allocates its CPU rows when it starts, then reads every file.">
+  <doc-pin line="221" tone="info" title="Lazy allocation">The rows are taken on the read thread, under the manager lock, only when the task starts (PR #60128).</doc-pin>
+  <doc-pin line="239" tone="info" title="512 files, one thread">batch_load_block(): per file open (O_DIRECT), one read of 8,388,608 B into view[r], close (csrc/fs_io.cpp:101-127). A short file is deleted, so it is a miss next time.</doc-pin>
+  <doc-pin line="252" tone="ok" title="Partial success">The blocks before the first failure are kept (successful_keys); only the rest are marked missing and recomputed.</doc-pin>
+  <doc-pin line="264" tone="warn" title="One task">Like the store, the whole promotion runs on one of the 16 read threads.</doc-pin>
+</doc-code>
+<doc-code src="vllm/v1/kv_offload/tiering/fs/manager.py" lines="335-349" caption="A tier thread may allocate CPU rows only under the manager lock.">
+  <doc-pin line="345" tone="info" title="Wait for the lock">acquire(timeout=0.5) in a loop, giving up only if the tier is draining. The usage guide: the scheduler thread "holds the lock for the length of one engine step".</doc-pin>
+  <doc-pin line="347" tone="info" title="materialize()">Calls the allocation function: _promotion_allocation() pins B's readable plan keys, then prepare_write() for the 512 keys (tiering/manager.py:1207-1242).</doc-pin>
+</doc-code>
+<doc-code src="vllm/v1/kv_offload/tiering/manager.py" lines="781-843" collapsed caption="_complete_promotion(): readable keys are written into the CPU tier and pinned for the plans waiting on them.">
+  <doc-pin line="803" tone="info" title="All 512 succeeded">successful_keys = every key of the job.</doc-pin>
+  <doc-pin line="819" tone="ok" title="complete_write">ref_cnt −1 → 0: the rows are readable, then _pin_for_plans() (line 825) pins them for B.</doc-pin>
+</doc-code>
+<div class="why"><ul>
+  <li><b>Why allocate CPU rows so late?</b> PR #60128 (2026-12-06): allocating at queue time meant "reserving / locking the CPU cache space for long periods of time unnecessarily … when the FS tier has only N threads, we'd only need to allocate space for N jobs". With lazy allocation, gpt-oss-120b on 2× H100 (25 GB CPU cache, 64 concurrent multi-turn conversations, 4 read/write threads) went from 138K to 181K total tokens/s, mean TTFT 14.6 → 11.2 s.</li>
+  <li><b>Why promote at commit, and all or nothing?</b> PR #73187: lookup "used to start a promotion whenever it found a key only on a secondary tier, even for keys the request would never commit". PR #74371: per-request budgets "over-count within a request" and "under-count across requests"; now "Two requests can no longer be admitted for the same primary room." Details and the re-commit (PR #74307): <a href="11c-kv-offload-flow.html#secondary-hit">11C §11</a>.</li>
+  <li><b>Why an asynchronous lookup with RETRY?</b> A scheduler step must not wait for a disk. The fs and obj tiers answer from a cache and look missing keys up on their own thread during the forward pass, one batch per step (<code>async_lookup.py:170-192</code>). The cost is one extra step before the first hit. Issue #49176 was a livelock: a failed secondary-tier load left the key a cached hit, so the request retried the same doomed promotion forever. A failed load now calls <code>mark_miss()</code> (<code>async_lookup.py:229-239</code>), and PR #59096 keeps <code>mark_miss()</code> from flipping a probe still pending or in flight.</li>
+</ul></div>
+<details class="quiz"><summary>What if only 300 free rows exist when B commits?</summary><p><code>_admit_promotions()</code> returns False (512 &gt; 300), <code>commit_hits()</code> releases the plan and returns None, and B recomputes all of D. The commit is all or nothing: B never loads 300 chunks and recomputes 212. If the rows were found at admission but another allocation took them before the read thread materialized the job, <code>prepare_write()</code> returns None, the job fails without reading, and B's request is marked promotion-failed: later lookups for it return MISS (<code>tiering/manager.py:1064-1065</code>).</p></details>
+
+<!-- ═════════════════════ fs ═════════════════════ -->
+<h2 id="fs">The fs tier: one file per chunk</h2>
+<p class="lead"><code>FileSystemTierManager</code> stores each chunk as one file named by the chunk's content hash. The name alone says whether a chunk is on disk, so the tier keeps no index: a lookup is an <code>access()</code> call, and two instances that share <code>root_dir</code> share every file.</p>
+<doc-code src="vllm/v1/kv_offload/file_mapper.py" lines="127-166" caption="From a key to a path. Used by the fs tier, the obj tier (as object keys), the direct FSOffloadingSpec, and the p2p handshake.">
+  <doc-pin line="146" tone="info" title="_r0">The rank. The fs tier passes parallel_agnostic=True, which for a parallelism-agnostic layout forces TP, PP, PCP and DCP to 1 and the rank to 0 (lines 48-50). Series example: _r0.</doc-pin>
+  <doc-pin line="147" tone="info" title="Sharding">First 3 hex digits, then the next 2 plus the KV cache group: at most 4,096 first-level and 256 second-level folders per group, so no folder holds millions of files.</doc-pin>
+  <doc-pin line="162" tone="info" title="Digest">The first 12 hex digits of a SHA-256 over the run fields: model, tokens per hash, blocks per file, parallel sizes, dtype, KV cache groups, engine, and the KV cache layout (or the canonical format id, §11).</doc-pin>
+  <doc-pin line="165" tone="info" title="Readable folder name">meta-llama/Llama-3.1-8B-Instruct → meta-llama_Llama-3.1-8B-Instruct, so the HF id does not nest.</doc-pin>
+</doc-code>
+<div class="example" data-label="Chunk 0 of D on disk, the series example">
+<p><code>/mnt/nvme/kv/meta-llama_Llama-3.1-8B-Instruct_&lt;digest&gt;/config.json</code> is written once, at startup, by a writable tier (<code>tiering/fs/manager.py:150-161</code>): the run fields as JSON, for a human to check. The chunk itself: <code>/mnt/nvme/kv/meta-llama_Llama-3.1-8B-Instruct_&lt;digest&gt;_r0/&lt;hhh&gt;/&lt;hh&gt;_g0/&lt;hash&gt;.bin</code>, 8,388,608 bytes: the CPU row byte for byte, 32 layers of 262,144 B in layer order (layer l at offset l × 262,144). The digest depends on fields this page cannot fix (layer names, resolved layout), so it stays symbolic.</p>
+</div>
+<table class="ko-tab">
+  <tr><th>part</th><th>what it does at <code>2cff1686</code></th><th>where</th></tr>
+  <tr><td>threads</td><td><code>DualQueueThreadPool</code>: 16 read-priority and 16 write-priority threads, named <code>vllm_kv_py_fs*</code>. Each group takes from its own queue first and steals from the other when idle. One job = one task: a 512-chunk promotion runs on one thread.</td><td><code>tiering/fs/manager.py:177-181</code>, <code>tiering/fs/thread_pool.py</code></td></tr>
+  <tr><td>O_DIRECT</td><td>Probed once with a page-sized write in the config folder; on failure (overlayfs, some NFS) a warning and buffered I/O for every block.</td><td><code>tiering/fs/manager.py:168-175</code>, <code>tiering/fs/io.py:41-66</code></td></tr>
+  <tr><td>lookup</td><td><code>FsAsyncLookupManager</code>: one thread per tier, one batch of <code>access()</code> per step in C with the GIL released; first answer <code>RETRY</code>, then a cached True/False. A successful store calls <code>mark_present()</code>, a failed load <code>mark_miss()</code>.</td><td><code>tiering/fs/manager.py:183-192</code>, <code>fs/lookup.py</code>, <code>async_lookup.py</code></td></tr>
+  <tr><td>store</td><td>Skip if the file exists; temp file, one <code>write()</code>, <code>rename()</code>.</td><td><code>tiering/fs/io.py:90-149</code></td></tr>
+  <tr><td>load</td><td>Rows allocated on the read thread under the lock; one <code>read()</code> per file; a short file is deleted; the blocks before a failure are kept.</td><td><code>tiering/fs/manager.py:214-264</code>, <code>tiering/fs/io.py:152-182</code></td></tr>
+  <tr><td>capacity</td><td>None. The tier never deletes a file except a short one; there is no size limit, no eviction, no TTL.</td><td>no code: that is the point</td></tr>
+</table>
+<div class="why"><ul>
+  <li><b>Why put the KV layout in the folder name?</b> PR #55907 (2026-12-16): two runs sharing <code>root_dir</code> under different KV cache layouts "can map the same prefix to the same file even though the stored bytes are not interchangeable. The size check still passes, causing silent incorrect output." Now every layout gets its own digest, and the change "intentionally supersedes existing direct-path namespaces once".</li>
+  <li><b>Why a per-thread UUID in the temp name?</b> PR #59573: with the same engine seed, two writer threads produced the same temp name (<code>_7106521602475165645.tmp</code> in the PR's test); the fix caches a UUID per thread "independent of Python's seeded random generator".</li>
+  <li><b>Why measure store latency on the thread?</b> PR #73152: the back-pressure detector timed a store "to the moment the manager polled its completion". On an NVIDIA L4 the disk wrote at about 0.0012 s/MiB, "the detector recorded about 0.032 s/MiB (LOCAL high-water mark: 0.010), back-pressure turned on, and about 175 of the stores were dropped per run". The fs tier now reports <code>finished_at</code> from the thread.</li>
+</ul></div>
+<doc-note tone="warn">The guide's tuning tip "prefer more read threads when prefill hit rates are high" holds across requests only. One request's promotion is one task, so B's 512 files are read one after another by one thread whatever <code>n_read_threads</code> is (<code>tiering/fs/manager.py:264</code>).</doc-note>
+<details class="quiz"><summary>Two instances share <code>/mnt/shared/kv</code> and both compute D. How many copies of D's chunk 0 end up on disk?</summary><p>One. Both build the same path (same run fields, same content hash; <code>NONE_HASH</code> comes from a fixed default seed unless <code>PYTHONHASHSEED</code> is set, usage guide, Cross-Process Sharing). The second writer sees the file and skips it; if both pass the existence check at the same time, both write temp files and the second <code>rename()</code> replaces the first with identical bytes, or fails with <code>EEXIST</code> on some shared file systems, which counts as stored. With <code>--prefix-caching-hash-algo</code> <code>xxhash</code> or <code>xxhash_cbor</code> the seed is random per process and the instances never share a file unless both set the same <code>PYTHONHASHSEED</code>.</p></details>
+
+<!-- ═════════════════════ gds ═════════════════════ -->
+<h2 id="gds">Direct storage: GPUDirect Storage without a CPU tier</h2>
+<p class="lead"><code>FSOffloadingSpec</code> (variant T3) has no CPU tier. The GPU worker itself reads and writes files with NVIDIA cuFile, the API of <span class="tip">GPUDirect Storage<template><h5>GPUDirect Storage (GDS)</h5><p>NVIDIA: GDS "enables a direct data path for direct memory access (DMA) transfers between GPU memory and storage, which avoids a bounce buffer through the CPU." Needs <code>libcufile</code>, an NVIDIA GPU and a supported file system: local NVMe, NVMe-oF, and distributed file systems such as DDN EXAScaler (Lustre), WekaFS, IBM Spectrum Scale or VAST NFS.</p><p class="tip-more"><a href="https://docs.nvidia.com/gpudirect-storage/overview-guide/index.html">NVIDIA GDS overview guide</a></p></template></span>, so the bytes of a chunk go from the storage device to GPU memory by DMA without passing through host memory. The scheduler side only keeps an index of what is on disk.</p>
+<table class="ko-tab">
+  <tr><th></th><th>fs tier (T2)</th><th>direct files with GDS (T3)</th></tr>
+  <tr><td>spec</td><td><code>TieringOffloadingSpec</code> + <code>{"type": "fs"}</code></td><td><code>FSOffloadingSpec</code>, <code>fs_backend</code> <code>"gds"</code> (default)</td></tr>
+  <tr><td>CPU tier</td><td>yes, 64 GiB; files are a second copy</td><td>none</td></tr>
+  <tr><td>who does the I/O</td><td>engine core, from the shared CPU region</td><td>each GPU worker, from and to GPU memory</td></tr>
+  <tr><td>files per chunk</td><td>1 (the whole row, all ranks)</td><td>1 per rank (<code>_r&lt;rank&gt;</code>); a hit needs every rank's file</td></tr>
+  <tr><td>I/O unit</td><td>1 <code>write()</code>/<code>read()</code> of 8 MiB per file</td><td>32 <code>cuFileWrite</code>/<code>cuFileRead</code> of 256 KiB per file, one per layer</td></tr>
+  <tr><td>threads</td><td>1 per job (of 16 + 16)</td><td>1 per file, up to <code>gds_max_io_threads</code> 32</td></tr>
+  <tr><td>B's 4 GiB hit</td><td>disk → DRAM (512 reads), DRAM → HBM (16,384 DMA): 2 copies</td><td>disk → HBM (16,384 <code>cuFileRead</code>): 1 copy</td></tr>
+  <tr><td>file layout</td><td colspan="2">identical names and bytes at TP 1: layer l of the chunk at offset l × 262,144 (<code>fs/spec.py:69-76</code>: "either can read the other's files")</td></tr>
+</table>
+<p>For each store or load job the worker builds one list of <code>FileOp(device_ptr, size_bytes, file_offset)</code> per file, from the same GPU pointers the CPU worker uses (<a href="11d-kv-offload-worker.html#descriptors">11D §4</a>):</p>
+<doc-code src="vllm/v1/kv_offload/fs/worker.py" lines="192-239" collapsed caption="_submit_io(): per chunk (file), one op per layer; then one task per file on the I/O pool.">
+  <doc-pin line="214" tone="info" title="Per layer">n_data_refs = 32 layers: 32 ops per file in the example.</doc-pin>
+  <doc-pin line="219" tone="info" title="File offset">(d × blocks_per_file + block) × 262,144: layer d at d × 262,144, the same offsets as a CPU row.</doc-pin>
+  <doc-pin line="237" tone="warn" title="Ready event">Recorded on the current CUDA stream; each I/O thread calls event.synchronize() before its cuFile calls (line 314), so a store never reads KV the forward pass has not written yet.</doc-pin>
+</doc-code>
+<doc-code src="vllm/v1/kv_offload/fs/gds/worker.py" lines="26-84" collapsed caption="The GDS backend: six hooks around cuFile, compat mode off.">
+  <doc-pin line="52" tone="warn" title="NVIDIA only">Raises on non-CUDA platforms.</doc-pin>
+  <doc-pin line="59" tone="info" title="32 threads">gds_max_io_threads: up to 32 files in flight, each on its own thread.</doc-pin>
+  <doc-pin line="66" tone="warn" title="No compat mode">CUFILE_PARAM_PROPERTIES_ALLOW_COMPAT_MODE = False before cuFileDriverOpen(). NVIDIA's compat mode would fall back to POSIX pread/pwrite through system memory; vLLM wants a hard failure instead.</doc-pin>
+  <doc-pin line="84" tone="info" title="Synchronous reads">cuFileRead(handle, device_ptr, 262,144, file_offset). NVIDIA: "This is a synchronous call and blocks until the IO is complete." Hence the thread pool.</doc-pin>
+</doc-code>
+<p>Per file, the shared <code>DirectIOFSWorker</code> (<code>fs/worker.py:331-485</code>) opens with <code>O_DIRECT</code>, registers the descriptor with <code>cuFileHandleRegister</code>, runs the 32 ops, deregisters and closes. Writes go to a temp file renamed into place, as in the fs tier. At startup it round-trips block 0 of the first KV tensor through a temp file under <code>root_dir</code> (<code>_probe_direct_path</code>, lines 418-446) and refuses to start if that fails: "Run <code>gdscheck -p</code> to check that GDS is supported for this filesystem and GPU."</p>
+<div class="example" data-label="B's 4 GiB from files, T3">
+<p>512 chunks → 512 files (TP 1, one rank). Per file: <code>open(O_DIRECT)</code>, <code>cuFileHandleRegister</code>, 32 × <code>cuFileRead</code> of 262,144 B into the 32 layer pages of B's block, <code>cuFileHandleDeregister</code>, <code>close</code>. In total 512 × 32 = 16,384 reads of 256 KiB, 4,294,967,296 B, on up to 32 threads; the same count as the 16,384 DMA copies of the CPU tier, but from storage. No byte lands in host memory. A's stores: the same with <code>cuFileWrite</code>, 16,384 writes into 512 new files.</p>
+</div>
+<ul>
+  <li><b>Alignment.</b> NVIDIA's cuFile "works correctly for unaligned offsets and any data size", but "performance might not match the performance of aligned reads". Here every op is 262,144 B at a multiple of 262,144, so offsets and sizes are 4 KiB aligned. vLLM checks a 4,096-byte multiple only in the AMD hipFile backend (<code>fs/hipfile/worker.py:27</code>); the GDS backend has no such check.</li>
+  <li><b>Buffer registration.</b> <code>cufile_bindings.py</code> defines <code>cuFileBufRegister</code>, but the GDS worker never calls it. NVIDIA: "If this API is not called, an internal registered memory is used if required."</li>
+  <li><b>A flush waits on the host.</b> When a GPU block with a pending store is reused, <code>make_compute_wait()</code> blocks the host until the files are written (<code>fs/worker.py:82-86</code>: "The I/O runs on host threads, so the host waits out the copies"). The CPU tier instead makes the compute stream wait (<a href="11d-kv-offload-worker.html#fences">11D §9</a>).</li>
+  <li><b>Scheduler side.</b> <code>FSOffloadingManager</code> keeps an LRU index of up to <code>fs_index_size</code> = 100,000 keys known to be on disk, asks the disk (all ranks' files) for the rest, and reports hits as <code>DISK</code> (<code>fs/manager.py:59-111</code>). It never evicts: <code>prepare_store()</code> just skips keys already indexed or being stored.</li>
+</ul>
+<div class="why"><ul>
+  <li><b>Why GDS, and why write through a tier but read with GDS?</b> PR #66805 (2026-11-26) measured "more than x2 throughput improvement when loading the kv cache from fs using GDS" (inference-perf, Llama-3.1-8B, 8× H100, shared file system) and recommended a <code>MultiConnector</code> with a Tiering fs tier in <code>access_mode</code> <code>write</code> for stores and the GDS spec in <code>read</code> mode for loads, plus <code>VLLM_KV_CACHE_LAYOUT=BLHNC</code>. The PR's example still uses the names <code>GDSOffloadingSpec</code> and <code>gds_root_dir</code>; at <code>2cff1686</code> they are <code>FSOffloadingSpec</code> and <code>root_dir</code>.</li>
+  <li><b>Why turn compat mode off?</b> The usage guide: both backends "disable their library's compatibility mode and, at startup, round-trip one KV block through <code>root_dir</code>, so the engine fails to start rather than silently falling back to POSIX I/O through a host bounce buffer". A GDS setup that silently bounces through host memory would look like it works and lose the reason to use it.</li>
+  <li><b>Why delete a short file?</b> PR #74075: "one block file that is too short fails every later request that loads it, also after a restart, until someone deletes the file by hand." The worker now removes a file that ends before the last byte a load needs. PR #72259 added the all-ranks rule: "When another rank's file is missing … the scheduler reports a HIT, rank N's read fails, and this repeats after every restart."</li>
+</ul></div>
+<doc-note tone="info">vLLM docs: <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/features/kv_offloading_usage.md#direct-storage-setup">Direct Storage Setup</a>. NVIDIA: <a href="https://docs.nvidia.com/gpudirect-storage/overview-guide/index.html">GDS overview guide</a>, <a href="https://docs.nvidia.com/gpudirect-storage/api-reference-guide/index.html">cuFile API reference</a> (compatibility mode, <code>cuFileRead</code>, <code>cuFileBufRegister</code>), <a href="https://docs.nvidia.com/gpudirect-storage/configuration-guide/index.html">configuration guide</a>.</doc-note>
+
+<!-- ═════════════════════ obj ═════════════════════ -->
+<h2 id="obj">Object storage: S3, Azure Blob and Infinia through NIXL</h2>
+<p class="lead">The <code>obj</code> tier (variant T4) stores one object per chunk through <span class="tip">NIXL<template><h5>NIXL</h5><p>NVIDIA Inference Xfer Library, from the ai-dynamo project: one API for moving memory between DRAM, GPU memory, files, object stores and remote agents, with backend plugins (UCX, OBJ, AZURE_BLOB, INFINIA, GDS, …). Pinned at <code>nixl == 1.6.0</code> in <code>requirements/kv_connectors.txt</code>.</p><p class="tip-more"><a href="https://github.com/ai-dynamo/nixl">github.com/ai-dynamo/nixl</a></p></template></span>, which turns a list of (CPU address, object key) pairs into uploads or downloads. The tier registers the whole CPU region with its NIXL agent once, so a transfer needs no copy into a staging buffer: NIXL reads and writes the rows in place.</p>
+<table class="ko-tab">
+  <tr><th><code>client</code></th><th>NIXL backend</th><th>required <code>store_config</code></th><th>added</th></tr>
+  <tr><td><code>nixl-obj</code> (default)</td><td><code>OBJ</code>: S3-compatible</td><td><code>bucket</code>, <code>endpoint_override</code>; <code>scheme</code> http; credentials optional (AWS default chain)</td><td>before <code>6d779a4f</code></td></tr>
+  <tr><td><code>nixl-azure-blob</code></td><td><code>AZURE_BLOB</code></td><td><code>container_name</code>, plus <code>account_url</code> or <code>connection_string</code></td><td>PR #71646, 2026-12-08</td></tr>
+  <tr><td><code>nixl-infinia</code></td><td><code>INFINIA</code>: DDN Infinia</td><td><code>cluster</code>, <code>tenant</code>, <code>subtenant</code>, <code>dataset</code></td><td>PR #71244, 2026-12-09</td></tr>
+</table>
+<p>The table is <code>_CLIENTS</code> (<code>tiering/obj/manager.py:65-71</code>); each config class names its backend (<code>tiering/obj/config.py:40, 99, 139</code>). PR #71244 describes a separate tier type <code>"infinia"</code>; at <code>2cff1686</code> Infinia is <code>type</code> <code>"obj"</code> with <code>client</code> <code>"nixl-infinia"</code>, and the factory has no <code>"infinia"</code> entry.</p>
+<doc-code src="vllm/v1/kv_offload/tiering/obj/manager.py" lines="80-103" caption="The CPU region is registered with NIXL in pieces of at most 4 GiB − 64 KiB.">
+  <doc-pin line="91" tone="info" title="511 rows per piece">(4,294,967,296 − 65,536) ÷ 8,388,608 = 511.99…, so 511 rows (4,286,578,688 B) per registration. 8,192 rows → 16 pieces of 511 rows and one of 16 rows: 17 registrations.</doc-pin>
+</doc-code>
+<p>The limit is <code>_CUOBJ_MAX_MEMORY_REG_SIZE_BYTES</code> (line 62). <code>_register_primary_region()</code> (lines 229-257) first probes connectivity with a lookup of <code>__nixl_probe__/connectivity_test</code>, then registers the 17 pieces as DRAM and prepares a descriptor list with one entry per row (8,192 entries of 8,388,608 B), so a transfer only picks row indices. With <code>async_init</code> this runs on a background thread named <code>vllm_offload_tier_setup</code> after the workers report ready (<code>tiering/deferred_setup.py:33-58</code>, PR #69997).</p>
+<doc-code src="vllm/v1/kv_offload/tiering/obj/manager.py" lines="284-348" collapsed caption="_submit_transfer(): one NIXL transfer per job, store (WRITE) or promotion (READ).">
+  <doc-pin line="306" tone="info" title="Objects as descriptors">register_memory(…, "OBJ"): one descriptor per key, (0, 8,388,608, dev_id, key); each key gets a fresh dev_id.</doc-pin>
+  <doc-pin line="314" tone="info" title="Rows by index">make_prepped_xfer(op, the prepped DRAM list, chunk_ids, the object list, 0…n−1): row chunk_ids[i] ↔ object i.</doc-pin>
+  <doc-pin line="324" tone="ok" title="Asynchronous">transfer() returns at once; _poll_active_transfers() checks check_xfer_state() at each poll (lines 395-458).</doc-pin>
+  <doc-pin line="327" tone="warn" title="Failure releases everything">Any exception or error sentinel releases the handles in reverse order and reports a failed job (PR #73333), so the CPU pins are dropped.</doc-pin>
+</doc-code>
+<div class="example" data-label="D in the bucket, T4 with prefix &quot;kv&quot;">
+<p>Object key for chunk 0: the fs path with <code>root_dir</code> = <code>"kv/"</code> (line 216). <code>FileMapper</code> joins it with another <code>/</code> (<code>file_mapper.py:166</code>), so the key is <code>kv//meta-llama_Llama-3.1-8B-Instruct_&lt;digest&gt;_r0/&lt;hhh&gt;/&lt;hh&gt;_g0/&lt;hash&gt;.bin</code>, with a double slash; with the default empty prefix it starts with <code>/</code>. The class docstring's <code>{prefix}/{hash_shard}/{hash}.bin</code> is older than the code.</p>
+<p>A's stores: 4 WRITE transfers of 128 objects. B's promotion: <code>submit_load()</code> materializes 512 rows on the scheduler thread (it runs under the lock), then one READ transfer of 512 descriptors, 4 GiB; then 16,384 DMA copies to the GPU.</p>
+</div>
+<p>Lookups work like the fs tier's, one batch per step on a lookup thread, but the batch is one <code>query_memory()</code> call with 512 probe descriptors (<code>ObjAsyncLookupManager</code>, lines 106-136). A request that arrived while the tier was still registering memory gets <code>MISS</code> and has its stores declined, even after registration ends (PR #69997: "Each warming tier declines stores at admission and returns a lookup miss for that request").</p>
+<div class="why"><ul>
+  <li><b>Why one tier class for three stores?</b> PR #71646 (Azure Blob) "reuse[s] existing transfer logic and route[s] lookups through the selected backend"; PR #71244 (Infinia) adds a backend "without duplicating the manager". The difference between the stores lives in NIXL plugins; vLLM only maps a <code>client</code> name to a config class.</li>
+  <li><b>Why register the region in the background?</b> PR #69997 (2026-12-06): "With <code>async_init</code>, the engine can serve during CPU setup, and the P2P and object storage tiers register primary memory after all worker ranks report ready." If registration hangs at shutdown, each tier waits up to five seconds, measured as 5.002 s and 5.001 s on an RTX 2080 in the PR.</li>
+  <li><b>Why the 4 GiB − 64 KiB piece size?</b> The constant's name, <code>_CUOBJ_MAX_MEMORY_REG_SIZE_BYTES</code>, ties it to the cuObject (S3 over RDMA) registration limit; the code raises <code>ValueError</code> if a single row were larger (lines 86-90). No PR text at this pin explains the number further.</li>
+</ul></div>
+<doc-note tone="info">vLLM docs: <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/features/kv_offloading_usage.md#object-store">Object Store</a> (S3-Compatible, Azure Blob, Infinia). The guide's <code>backend_params</code> example <code>{"accelerated": true, "type": "dell"}</code> selects a vendor's S3-over-RDMA engine in the NIXL OBJ plugin (NIXL 1.5.2).</doc-note>
+
+<!-- ═════════════════════ p2p ═════════════════════ -->
+<h2 id="p2p">P2P: another instance's CPU tier over RDMA</h2>
+<p class="lead">The <code>p2p</code> tier (variant T5) stores nothing of its own. It lets one vLLM instance pull chunks out of another instance's CPU tier: the consumer allocates rows in its own CPU tier, and the producer writes its rows into them with a one-sided NIXL WRITE (UCX by default, RDMA where the network has it). A router decides who pulls from whom; the tier only moves the bytes.</p>
+<p>Roles are per request, set by the router in <code>kv_transfer_params</code> (usage guide, Orchestration-Layer Protocol): <code>remote_decoder</code> on a prefill producer, <code>remote_prefiller</code> on a decode consumer (classic P/D, no lookup phase), <code>remote_kv_source</code> on a consumer that pulls whatever a peer holds (symmetric P2P). The example: B runs on instance 2 with <code>remote_kv_source</code> = instance 1, which ran A and still holds D's 512 chunks in its CPU tier.</p>
+<doc-seq id="kt-p2p-seq" caption="B on instance 2 pulls D from instance 1's CPU tier (symmetric P2P). Tier2 = the p2p tier on the consumer, Srv1 = the producer's session server, Tiering1 = the producer's tiering manager. Control messages go over ZMQ; the data over NIXL.">
+<script type="text/plain">
+participants: t2 "Tiering2" p2 "Tier2" s1 "Srv1" t1 "Tiering1" nx "NIXL"
+--- consumer step k ---
+t2 -> p2 : lookup × 512: register keys
+p2 --> t2 : RETRY × 512
+p2 -> s1 : on_schedule_end: LookupMsg(kv_request_id, 512 hashes)
+s1 -> t1 : lookup × 512 (no pins)
+s1 --> p2 : LookupRespMsg(512 hits)
+p2 -> t2 : refresh_request(B) on the tier-poll thread (PR #74382)
+--- consumer re-runs B's lookup ---
+t2 -> p2 : lookup: HIT
+t2 -> t2 : HIT_PENDING, commit_hits admits 512 promotions
+t2 -> p2 : submit_load: materialize 512 rows (consumer)
+p2 -> s1 : FetchMsg(512 hashes, 512 consumer row indexes)
+s1 -> t1 : claim_hits(512 keys): pin producer rows (PR #74689)
+s1 -> nx : WRITE 512 × 8 MiB, producer DRAM → consumer DRAM
+nx --> s1 : done
+s1 -> p2 : TransferDoneMsg(success)
+s1 -> t1 : release the claim
+p2 --> t2 : job finished: complete promotion
+t2 -> t2 : re-commit readable, load 16,384 DMA to the GPU
+</script>
+</doc-seq>
+<doc-code src="vllm/v1/kv_offload/tiering/p2p/session/server.py" lines="543-586" collapsed caption="The producer pins its rows only when the fetch arrives, then starts the NIXL WRITE.">
+  <doc-pin line="551" tone="warn" title="Deadline">A fetch that waited too long fails as a whole; the consumer recomputes.</doc-pin>
+  <doc-pin line="559" tone="info" title="A synthetic request">The fetch gets its own ReqContext, p2p:&lt;peer&gt;:&lt;kv_request_id&gt;:fetch&lt;n&gt;, so the producer's manager tracks its pins like a request's.</doc-pin>
+  <doc-pin line="567" tone="ok" title="claim_hits">Pins the 512 resident rows (prepare_read). A key only in one of the producer's own secondary tiers is promoted first and the fetch waits for it.</doc-pin>
+  <doc-pin line="572" tone="warn" title="All or nothing">Any missing or rejected key fails the round: TransferDoneMsg cannot report partial success.</doc-pin>
+  <doc-pin line="585" tone="info" title="One WRITE">_submit_transfer() → transport.write_blocks(): one make_prepped_xfer("WRITE", …) for the 512 row pairs (p2p/data/nixl.py:524-560).</doc-pin>
+</doc-code>
+<table class="ko-tab">
+  <tr><th>message</th><th>direction</th><th>carries</th></tr>
+  <tr><td><code>ConnectMsg</code> / <code>ConnectAckMsg</code></td><td>both</td><td>NIXL agent metadata and compatibility fields: hash seed, file-mapper fingerprint (same model, layout, parallel config), UCX error mode. A mismatch rejects the peer.</td></tr>
+  <tr><td><code>LookupMsg</code> / <code>LookupRespMsg</code></td><td>consumer → producer → consumer</td><td>the request's block hashes, once per request per step; the hits. Skipped in classic P/D.</td></tr>
+  <tr><td><code>FetchMsg</code></td><td>consumer → producer</td><td>hashes and the consumer's destination row indexes (<code>session/protocol.py:185-222</code>). An empty fetch means "request finished".</td></tr>
+  <tr><td><code>TransferDoneMsg</code></td><td>producer → consumer</td><td>success or failure of the round.</td></tr>
+  <tr><td><code>AbortFetchMsg</code> / <code>AbortAckMsg</code></td><td>consumer → producer → consumer</td><td>cancel a pending fetch round; the producer acknowledges.</td></tr>
+  <tr><td><code>DisconnectMsg</code></td><td>both</td><td>end of session.</td></tr>
+</table>
+<p>Because a peer's lookup or fetch must not wait for the producer's next engine step, the p2p tier sets <code>tolerates_off_thread_polling</code> (<code>tiering/p2p/manager.py:249</code>) and the tiering manager runs a tier-poll thread every <code>tier_poll_interval_s</code> = 1 ms that polls it and lets it serve peers, under the manager lock (usage guide, Threading model). Its registration of the CPU region with NIXL runs in the background under <code>async_init</code>, like the obj tier's.</p>
+<div class="example" data-label="B's 4 GiB from a peer, T5">
+<p>Control: 1 <code>LookupMsg</code> with 512 hashes, 1 <code>LookupRespMsg</code>, 1 <code>FetchMsg</code> with 512 hashes and 512 row indexes, 1 <code>TransferDoneMsg</code>. Data: 1 NIXL WRITE of 512 descriptors of 8,388,608 B, producer DRAM → consumer DRAM, 4 GiB over the network; then 16,384 DMA copies CPU → GPU on the consumer. Producer side: 512 rows pinned from <code>FetchMsg</code> to <code>TransferDoneMsg</code>, not from the lookup.</p>
+</div>
+<div class="why"><ul>
+  <li><b>Why pin only at fetch?</b> PR #74689 (2026-12-20): "P2P lookup pins every hit and can wait 5s for blocks beyond the prefix the consumer needs." Qwen3-0.6B, 2× H200, 4,097 input tokens: with a 1 GiB CPU cache per peer, consumer throughput at batch 8 went from 2.94 to 26.74 req/s; "26/30 runs hit the lookup deadline before the patch and 0/30 after". With 16 GiB per peer the gain was 2–8% and median TTFT fell 42–48% at batches 8–32.</li>
+  <li><b>Why refresh off the scheduler step?</b> PR #74382 (2026-12-16): a consumer that got <code>RETRY</code> re-ran its lookup "only … at the next scheduler step … On a busy consumer, the fetch therefore waited behind model execution even though the peer had already answered." Now the <code>LookupRespMsg</code> triggers <code>refresh_request()</code>. The PR's claim is structural; it includes no serving benchmark.</li>
+  <li><b>Why release a prefiller's parked stores early?</b> PR #70052: in P/D, a decoder that finds the prefix in its own cache now sends the terminal fetch at once instead of leaving the prefiller's rows pinned for the 60 s <code>unbound_store_timeout_s</code>. On an NVIDIA GB10 the prefiller's read-pinned CPU share went from 100% to 0% and allocation failures from 4 to 0.</li>
+  <li><b>Why pin host memory on Grace?</b> PR #73113 (2026-12-09): on GB200, UCX's <code>ucx.conf</code> section for Grace CPUs registers host memory with on-demand paging, "which makes P2P pulls on GB200 about 24x slower": 3.7 GB/s against 90 GB/s with <code>UCX_REG_NONBLOCK_MEM_TYPES</code> empty. The tier now sets <code>REG_NONBLOCK_MEM_TYPES=</code> in its UCX engine config (<code>tiering/p2p/data/nixl.py:78</code>). The PR says itself that the 3.7 vs 90 GB/s figures were measured with the environment variable, not with the branch.</li>
+</ul></div>
+<doc-note tone="info">vLLM docs: <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/features/kv_offloading_usage.md#p2p-including-pd">P2P (Including P/D)</a> and <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/features/kv_offloading_usage.md#orchestration-layer-protocol">Orchestration-Layer Protocol</a>. For P/D with GPU-to-GPU transfer instead of CPU tiers, see the NIXL connector (§13) and deep dive <a href="06a-pd-disaggregation.html">6A · disaggregated prefill</a>.</doc-note>
+
+<!-- ═════════════════════ kvcr ═════════════════════ -->
+<h2 id="kvcr">KVCR, the example tier and out-of-tree tiers</h2>
+<p class="lead">Two more tiers are registered, and any other can be plugged in without a fork.</p>
+<ul>
+  <li><b><code>kvcr</code></b> (<code>tiering/kvcr/manager.py</code>, 764 lines) is an adapter for an external KV cache service. It imports a <code>kvcr</code> Python package at module load (line 14); vLLM's requirements do not list it and the usage guide has no section on it, so this page describes only the adapter. Visible from the adapter: it does not tolerate off-thread polling (line 290: the KVCR library "is not yet verified to tolerate" it), and it keeps the base class's <code>allows_deferred_primary = False</code>, so a config with a KVCR tier turns <code>async_init</code> off (§3).</li>
+  <li><b><code>kvcr</code>, recent fixes.</b> The tier can also serve claims to peers; PR #76257 (2026-12-22) stopped those claims from feeding the store back-pressure detector, because "in the KVCR tier a claim lasts until the peer releases its pin, so a long hold puts the tier under pressure and drops its real stores" (the PR's test: EMA 66 s/MiB → 126,482 s/MiB after a 5 s hold). PR #76171 turns a failed <code>KVCR.deposit()</code> into a failed job instead of an exception that "kills the engine".</li>
+  <li><b><code>example</code></b> (<code>tiering/example/manager.py</code>): "a minimal secondary tier that stores chunks in memory (using a dictionary) with immediate completion. It serves as a reference for writing new tiers." Every job finishes in the call that submits it.</li>
+  <li><b>Out-of-tree</b>: any <code>type</code> that is not registered is imported from the entry's <code>module_path</code> and must subclass <code>SecondaryTierManager</code> (<code>tiering/factory.py:110-153</code>). The contract (<code>tiering/base.py:283-650</code>): <code>lookup()</code> returns <code>HIT</code>, <code>MISS</code> or <code>RETRY</code> without blocking; <code>submit_store()</code> and <code>submit_load()</code> start asynchronous jobs and report failures as a failed <code>JobResult</code>, never by raising; <code>get_finished_jobs()</code> is polled. A promotion job arrives unmaterialized: the tier must call <code>job.materialize()</code> under the manager lock before it reads <code>keys</code> or <code>chunk_ids</code>, and a <code>False</code> return means the CPU tier had no room.</li>
+</ul>
+<doc-code src="vllm/v1/kv_offload/tiering/factory.py" lines="156-184" collapsed caption="The built-in registry: five names, loaded lazily.">
+  <doc-pin line="163" tone="info" title="fs">FileSystemTierManager.</doc-pin>
+  <doc-pin line="175" tone="info" title="obj">ObjectStoreSecondaryTierManager: S3, Azure Blob and Infinia through the client key.</doc-pin>
+  <doc-pin line="181" tone="warn" title="kvcr">Importing it needs the external kvcr package.</doc-pin>
+</doc-code>
+
+<!-- ═════════════════════ canonical ═════════════════════ -->
+<h2 id="canonical">Canonical layout: one file for every TP size</h2>
+<p class="lead">A file written by a TP 1 engine holds one GPU worker's page bytes; a TP 2 engine holds each chunk as two half-pages in two workers. With <code>"canonical_layout": true</code>, every worker scatters its slice into one fixed, parallelism-free byte layout on the way into the CPU tier, so a file or object means the same thing to every TP size. Only <code>TieringOffloadingSpec</code> accepts the flag (PR #70637); the series example (TP 1) does not use it.</p>
+<div class="example" data-label="Variant: Llama-3.1-8B at TP 2 with canonical_layout">
+<p>Llama-3.1-8B has 8 KV heads. At TP 2 each worker holds 4: its page for one layer of one 64-token block is 4 × 64 × (128 + 128) × 2 B = 131,072 B. The canonical page is the TP 1 page, 262,144 B: rank 0's heads 0–3 and rank 1's heads 4–7 land at fixed offsets inside it.</p>
+<p>A canonical row is still 32 × 262,144 B = 8 MiB per chunk, and the fs tier writes it as one file in a folder whose digest names the canonical format (<code>canonical_format_id()</code>, e.g. <code>v2-hnd</code>, <code>offloading/canonical_mapping.py:34-43</code>) instead of the KV layout, with the rank collapsed to <code>_r0</code>. A TP 4 engine with the flag computes the same path and reads the same bytes.</p>
+</div>
+<ol>
+  <li><b>Startup</b>: <code>derive_canonical_mappings()</code> (<code>offloading/canonical_mapping.py:402-453</code>), "the only place in the offloading stack that reasons about parallelism", gives each layer of each worker a <code>CanonicalPageMapping</code>: byte runs from its local page into the canonical page, plus <code>num_writers</code> and <code>writer_index</code> (<code>v1/kv_offload/base.py:752-776</code>). <code>_validate_canonical_refs()</code> (<code>tiering/spec.py:682-718</code>) refuses to start if a layer cannot be mapped: "Fails loudly rather than persist direct-layout bytes under a canonical format identity."</li>
+  <li><b>Region</b>: the workers map one shared canonical area instead of one slot per rank (<code>create_next_canonical_view()</code>, <code>cpu/shared_offload_region.py:544</code>).</li>
+  <li><b>Copies</b>: the CPU worker's <code>_fill_canonical_ops()</code> (<code>cpu/worker.py:259-345</code>) turns each block into one descriptor per run instead of one per page. How many runs a 131,072-byte slice needs depends on the page layout: one or two when heads are outermost, up to one per token and K/V half when tokens are outermost (<code>_packed_kv_regions</code>, <code>_split_kv_regions</code>, <code>offloading/canonical_mapping.py:154-246</code>). That is the "scatter/gather overhead" the usage guide warns about.</li>
+  <li><b>Replicated heads</b>: when ranks hold identical bytes (MLA, or GQA with fewer KV heads than TP ranks), only one rank stores each block: <code>is_writer(block_id)</code> is <code>block_id % num_writers == writer_index</code>, rotating by block so the writes spread over the ranks; <code>_num_kv_copies()</code> divides the row size by the number of replicas (<code>tiering/spec.py:628-630</code>).</li>
+</ol>
+<div class="why"><ul>
+  <li><b>Why only Tiering?</b> PR #70637 (2026-12-03): before it, <code>FSOffloadingSpec</code> accepted the flag "and at TP ≥ 2 every rank wrote its local KV to the same file, so ranks silently loaded each other's heads". Every other spec now fails at startup with the flag.</li>
+  <li><b>Why count unique copies?</b> PR #62160 (2026-12-01): with TP larger than the KV head count, canonical rows were sized per rank, and a TP 1 → TP 2 round trip failed with "Short read: expected 65536 bytes, read 32768" in the PR's test. Canonical storage now "counts unique KV-head copies rather than physical TP ranks".</li>
+</ul></div>
+<doc-note tone="warn">Requirements from the usage guide (<a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/features/kv_offloading_usage.md#canonical-layout">Canonical Layout</a>): tensor parallelism only (no PP, PCP or DCP), offload workers exactly the TP group, no packed or cross-layer KV layouts, and the flag on <em>every</em> instance that shares a tier: canonical and direct-layout blocks live in different namespaces and never see each other.</doc-note>
+
+<!-- ═════════════════════ ex-ladder ═════════════════════ -->
+<h2 id="ex-ladder">The series example down the ladder</h2>
+<p class="lead">The same 4 GiB on every rung. Prefix D is 32,768 tokens = 512 blocks of 64 tokens = 512 chunks of 8,388,608 B = 4,294,967,296 B; one chunk is 32 pages of 262,144 B, one per layer (<a href="11b-kv-offloading.html#example">11B §6</a>). The table counts what moves and how many operations it takes, from the code; how long each takes depends on the hardware and is worked out in <a href="11f-kv-offload-performance.html#ex-load">11F §1</a>.</p>
+<div class="example" data-label="D down the ladder: A stores it, B finds it" id="ladder-table">
+<table class="ko-tab">
+  <tr><th>variant</th><th>A's stores beyond the GPU</th><th>B finds D by</th><th>B's 4 GiB comes back by</th><th>times 4 GiB moves for B</th></tr>
+  <tr><td>T1 CPU</td><td>4 jobs × 4,096 = 16,384 DMA page copies GPU → CPU rows</td><td>512 CPU <code>HIT</code>, same step</td><td>16,384 DMA copies of 256 KiB, CPU → GPU</td><td class="num">1</td></tr>
+  <tr><td>T2 CPU + fs</td><td>T1, then 4 tier jobs: 512 files, each <code>access</code>, <code>open</code>, 1 <code>write</code> of 8 MiB, <code>close</code>, <code>rename</code> (+ <code>mkdir</code> for new folders)</td><td>step k: 512 <code>RETRY</code>, a batch of 512 <code>access()</code>; step k+1: 512 <code>HIT_PENDING</code>, commit</td><td>1 promotion task on 1 thread: 512 × (<code>open</code>, 1 <code>read</code> of 8 MiB, <code>close</code>) into CPU rows; then 16,384 DMA copies</td><td class="num">2</td></tr>
+  <tr><td>T3 GDS</td><td>no CPU tier: 512 files, each <code>open</code>, <code>cuFileHandleRegister</code>, 32 <code>cuFileWrite</code> of 256 KiB, <code>close</code>, <code>rename</code>: 16,384 writes</td><td>index, or one step of <code>RETRY</code> and 512 <code>access()</code></td><td>512 files on up to 32 threads, 32 <code>cuFileRead</code> of 256 KiB each: 16,384 reads, file → GPU</td><td class="num">1</td></tr>
+  <tr><td>T4 CPU + obj</td><td>T1, then 4 NIXL WRITE transfers of 128 objects of 8 MiB</td><td>step k: 512 <code>RETRY</code>, one <code>query_memory()</code> of 512 probes; step k+1: commit</td><td>1 NIXL READ of 512 objects into CPU rows; then 16,384 DMA copies</td><td class="num">2</td></tr>
+  <tr><td>T5 peer</td><td>on the producer: T1 only (symmetric P2P writes nothing more)</td><td><code>LookupMsg</code> (512 hashes) → <code>LookupRespMsg</code>; refresh off the step</td><td><code>FetchMsg</code>, 1 NIXL WRITE of 512 rows of 8 MiB producer → consumer DRAM, <code>TransferDoneMsg</code>; then 16,384 DMA copies</td><td class="num">2</td></tr>
+</table>
+</div>
+<p>Three things the table shows:</p>
+<ul>
+  <li><b>The transfer unit changes down the ladder.</b> GPU ↔ CPU copies are 256 KiB pages, because the GPU cache keeps each layer in its own tensor (<a href="11d-kv-offload-worker.html#descriptors">11D §4</a>). Behind the CPU tier the unit is the whole 8 MiB row: one file, one object, one RDMA descriptor. GDS keeps the 256 KiB unit because it reads into GPU pages directly.</li>
+  <li><b>A secondary hit costs at least one extra engine step</b> before the promotion even starts (the asynchronous lookup), and B holds no GPU blocks while it waits. P/D with <code>remote_prefiller</code> skips the lookup and fetches at once.</li>
+  <li><b>Every rung behind the CPU moves 4 GiB twice</b>: storage or network into DRAM, then DRAM into HBM over PCIe. Only GDS moves it once, at the price of 16,384 small synchronous reads instead of 512 large ones.</li>
+</ul>
+<doc-note tone="info">The quantities that <a href="11f-kv-offload-performance.html#ex-load">11F</a> times per rung: the 8 MiB file write and read (fs, 512 files, one thread per job), 16,384 × 256 KiB <code>cuFileRead</code> on 32 threads (GDS), one NIXL transfer of 512 × 8 MiB (obj, p2p), and the 16,384 × 256 KiB DMA copies of the CPU tier that all but GDS add at the end. The series' only throughput number so far is the vLLM blog's 50 GB/s GPU ↔ CPU on H100 with 2 MB blocks (<a href="11b-kv-offloading.html#example">11B</a>), not a measurement of this page; <a href="11f-kv-offload-performance.html#laptop">11F §3</a> adds laptop measurements.</doc-note>
+
+<!-- ═════════════════════ external ═════════════════════ -->
+<h2 id="external">External connectors: LMCache, Mooncake, NIXL P/D</h2>
+<p class="lead">The offloading stack of this series is one KV connector among many. Others move KV to CPU memory, storage or other instances with their own engines and their own stores. Only their in-tree adapter files are read here; what happens inside the external libraries is not covered.</p>
+<table class="ko-tab">
+  <tr><th>connector</th><th>what moves, between what</th><th>who owns the store</th><th>needs</th><th>reach for it when</th></tr>
+  <tr><td><code>OffloadingConnector</code> + <code>TieringOffloadingSpec</code> (this page)</td><td>GPU pages ↔ CPU rows (worker, DMA); CPU rows ↔ files, objects, peer CPU rows (engine core)</td><td>vLLM: CPU tier in <code>/dev/shm</code>, files under <code>root_dir</code>, objects in your bucket</td><td>nothing extra for fs; NIXL for obj and p2p</td><td>one node per engine, prefix reuse beyond HBM, in-tree and inspectable</td></tr>
+  <tr><td><code>OffloadingConnector</code> + <code>FSOffloadingSpec</code></td><td>GPU pages ↔ files with cuFile, per worker</td><td>vLLM: files under <code>root_dir</code></td><td><code>libcufile</code>, a GDS-capable file system</td><td>fast shared storage and no CPU tier wanted; often paired with a Tiering writer (PR #66805)</td></tr>
+  <tr><td><code>LMCacheConnectorV1</code>, <code>LMCacheMPConnector</code></td><td>GPU KV ↔ the LMCache engine; with <code>use_layerwise</code>, layer by layer (then CUDA graphs must be piecewise, <code>lmcache_connector.py:75-82</code>)</td><td>LMCache: its own CPU, disk and remote backends; in MP mode a standalone LMCache server process</td><td>the <code>lmcache</code> package (0.5.8 in <code>requirements/kv_connectors.txt</code>) or the in-tree copy with <code>use_native</code> (<code>lmcache_connector.py:94-113</code>)</td><td>a cache shared by many engines and managed outside vLLM; <code>--kv-offloading-backend lmcache</code> selects the MP connector (<code>vllm/config/vllm.py:1349-1355</code>)</td></tr>
+  <tr><td><code>MooncakeStoreConnector</code></td><td>GPU KV ↔ a distributed pool: the worker registers the GPU KV buffers (<code>mooncake_store/worker.py:2488</code>) and puts and gets straight from those addresses (<code>batch_put_from_multi_buffers</code>, <code>batch_get_into_multi_buffers</code>, <code>mooncake_store/store_service.py:35-55</code>)</td><td>Mooncake: a <code>mooncake_master</code> and the store's memory or disk</td><td><code>mooncake-transfer-engine</code> (0.3.14), a running master</td><td>a shared pool across instances and nodes, deduplicated by hash</td></tr>
+  <tr><td><code>NixlConnector</code> (= <code>NixlPullConnector</code>), <code>NixlPushConnector</code></td><td>GPU KV of a prefiller → GPU KV of a decoder, READ (pull) or WRITE (push) over NIXL</td><td>nobody: it is a hand-off, not a cache</td><td>NIXL (1.6.0), UCX or another transport</td><td>disaggregated prefill/decode with GPU-to-GPU transfer; see <a href="06a-pd-disaggregation.html#connector-worker">6A, §7</a></td></tr>
+  <tr><td><code>MooncakeConnector</code></td><td>prefiller GPU → decoder GPU over the Mooncake transfer engine</td><td>nobody</td><td><code>mooncake-transfer-engine</code></td><td>P/D on a Mooncake stack</td></tr>
+  <tr><td><code>SimpleCPUOffloadConnector</code></td><td>GPU blocks ↔ a CPU pool, no secondary tiers</td><td>vLLM</td><td>nothing</td><td>the simplest CPU offload (<a href="11a-kv-offloading-simple.html">11A</a>)</td></tr>
+</table>
+<p>The factory registers more (<code>HF3FSKVConnector</code>, <code>UMBPStoreConnector</code>, <code>FlexKVConnectorV1</code>, <code>HiSparseConnector</code>, <code>MultiConnector</code>, …; <code>kv_connector/factory.py:185-297</code>). <code>MultiConnector</code> runs several connectors at once, which is how PR #66805 combines a Tiering writer with a GDS reader.</p>
+<div class="why"><ul>
+  <li><b>p2p tier or NixlConnector for P/D?</b> Both use NIXL. The NIXL connector moves GPU KV to GPU KV per request and keeps nothing; the p2p tier moves CPU rows to CPU rows, so the decoder also gains a CPU cache and a prefill can be served from whatever any peer still holds (<code>remote_kv_source</code>). The price is the extra CPU → GPU copy on the decoder (§12, T5).</li>
+  <li><b>Why does the in-tree stack not scale across nodes?</b> Its tiers read the CPU region through one process's mapping (§2). External stores keep their own process or server and address the GPU buffers directly, so this particular limit is theirs to handle; check each project's documentation for its multi-node support.</li>
+</ul></div>
+<doc-note tone="info">vLLM docs: <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/features/nixl_connector_usage.md">NixlConnector usage</a>, <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/features/mooncake_store_connector_usage.md">MooncakeStoreConnector usage</a>, <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/features/mooncake_connector_usage.md">MooncakeConnector usage</a>, <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/features/disagg_prefill.md">Disaggregated prefilling</a>.</doc-note>
+
+<!-- ═════════════════════ limits ═════════════════════ -->
+<h2 id="limits">What is not supported</h2>
+<p class="lead">At <code>2cff1686</code>, on NVIDIA GPUs, these do not exist or fail at startup.</p>
+<table class="ko-tab">
+  <tr><th>not supported</th><th>what happens</th><th>where</th></tr>
+  <tr><td>secondary tiers on an engine whose TP, PP or PCP workers span nodes</td><td><code>NotImplementedError</code> at worker creation (§2)</td><td><code>tiering/spec.py:721-746</code>; usage guide, Multi-Tier Setup</td></tr>
+  <tr><td>a CPU tier on another node</td><td>a NIXL copy engine for remote rows exists (<code>cpu/engines/nixl/</code>, PR #72819) but is not registered, and the remote endpoint that would use it is not in the tree yet</td><td><a href="11d-kv-offload-worker.html#endpoint">11D §2</a></td></tr>
+  <tr><td>capacity limits, eviction or expiry in a secondary tier</td><td>none: files and objects stay until someone deletes them; only a provably short file is removed</td><td>no such code in <code>tiering/fs/</code>, <code>tiering/obj/</code></td></tr>
+  <tr><td>sharing tier data across TP sizes without <code>canonical_layout</code></td><td>different digests, so different folders; with it: TP only, no PP, PCP, DCP</td><td>§11; <code>tiering/spec.py:561-573</code></td></tr>
+  <tr><td><code>canonical_layout</code> with <code>CPUOffloadingSpec</code> or <code>FSOffloadingSpec</code></td><td>startup error (PR #70637)</td><td>usage guide, Canonical Layout</td></tr>
+  <tr><td>the preemption store trigger, or <code>store_threshold</code> ≥ 2, with Tiering</td><td>rejected</td><td><code>tiering/spec.py:114</code>, <code>:465-468</code></td></tr>
+  <tr><td>GDS through a host bounce buffer (cuFile compat mode)</td><td>disabled on purpose; the startup probe fails instead</td><td><code>fs/gds/worker.py:62-69</code></td></tr>
+  <tr><td>peer discovery for p2p</td><td>none: the router must name the peer and the role in <code>kv_transfer_params</code></td><td>usage guide, Orchestration-Layer Protocol</td></tr>
+  <tr><td>KVCR without the external <code>kvcr</code> package</td><td>import error when the tier is configured</td><td><code>tiering/kvcr/manager.py:14</code></td></tr>
+</table>
+<p>Out of scope here though present in the tree: the AMD hipFile backend of <code>FSOffloadingSpec</code> (PR #71409, <code>fs/hipfile/</code>) and other non-CUDA platforms.</p>
+
+<!-- ═════════════════════ why ═════════════════════ -->
+<h2 id="why">Why tiering is built this way</h2>
+<p class="lead">Most of the tier code at <code>2cff1686</code> changed between 2026-11-30 (the legacy page's commit, <code>6d779a4f</code>) and 2026-12-22. The reasons, from the PR descriptions, with the numbers and hardware they report:</p>
+<table class="ko-tab">
+  <tr><th>choice</th><th>before</th><th>PR, date</th><th>evidence (hardware as reported)</th></tr>
+  <tr><td>allocate CPU rows for a promotion when the tier starts reading</td><td>at queue time, held while queued</td><td>#60128, 2026-12-06</td><td>gpt-oss-120b, 2× H100: 138K → 181K total tokens/s, mean TTFT 14.6 → 11.2 s (4 read/write threads)</td></tr>
+  <tr><td>promote at commit, all or nothing, against shared room</td><td>promotions started in the walk, per-request budget</td><td>#73187 2026-12-14, #74371 2026-12-17</td><td>correctness: no promotion for keys never loaded; two requests cannot be admitted for the same room</td></tr>
+  <tr><td>re-commit a waiting plan instead of re-walking</td><td>walk every step</td><td>#74307, 2026-12-22</td><td>11.0 → 2.30 ms scheduler time per waiting request per step, 4,096-chunk prompt, H100 node (<a href="11c-kv-offload-flow.html#secondary-hit">11C</a>)</td></tr>
+  <tr><td>register tier memory in the background</td><td>synchronous at startup</td><td>#69997, 2026-12-06</td><td>correctness and startup; tests on an RTX 2080 (NVIDIA, consumer)</td></tr>
+  <tr><td>scheduler unlinks the region when tiers map it</td><td>creator-gated unlink</td><td>#53073, 2026-12-17</td><td>no leaked <code>/dev/shm</code> paths on failed startups</td></tr>
+  <tr><td>KV layout in the file namespace</td><td>layout not recorded</td><td>#55907, 2026-12-16</td><td>"silent incorrect output" when two layouts shared <code>root_dir</code></td></tr>
+  <tr><td>measure store latency where it finishes</td><td>measured to the next poll</td><td>#73152, 2026-12-10</td><td>NVIDIA L4: 0.0012 s/MiB real vs 0.032 s/MiB recorded; about 175 stores dropped per run</td></tr>
+  <tr><td>p2p: pin peer rows only at fetch</td><td>pinned at lookup</td><td>#74689, 2026-12-20</td><td>Qwen3-0.6B, 2× H200, 1 GiB cache per peer: 2.94 → 26.74 req/s at batch 8</td></tr>
+  <tr><td>p2p: refresh a deferred lookup when the peer answers</td><td>next scheduler step</td><td>#74382, 2026-12-16</td><td>structural; no serving benchmark in the PR</td></tr>
+  <tr><td>p2p: pinned host memory on Grace CPUs</td><td>on-demand paging via UCX's Grace defaults</td><td>#73113, 2026-12-09</td><td>GB200: 3.7 vs 90 GB/s, measured with the environment variable, not the branch (draft list in the PR)</td></tr>
+  <tr><td>direct GDS spec</td><td>files only through the CPU tier</td><td>#66805, 2026-11-26</td><td>"more than x2 throughput" loading from a shared FS, Llama-3.1-8B, 8× H100</td></tr>
+  <tr><td>object stores: Azure Blob, Infinia clients</td><td>S3 only</td><td>#71646 2026-12-08, #71244 2026-12-09</td><td>mock-NIXL unit tests only</td></tr>
+</table>
+<p>Not NVIDIA, flagged and not used for conclusions: PR #71409 (hipFile backend) targets AMD GPUs; PR #72425 (UCX backend parameters on the p2p tier) measured on H200 and found no change ("−0.9% (noise)" at 8,192 tokens), and mentions a 13% gain reported for the NIXL connector on AMD MI355X.</p>
+<div class="why"><ul>
+  <li><b>Then and now, in one line each.</b> At <code>6d779a4f</code> a lookup in a secondary tier started the promotion and answered <code>RETRY</code> until it landed (<a href="11b-kv-offloading_legacy.html#lookup-seq">legacy sequence</a>), and CPU rows were reserved when the promotion was queued. At <code>2cff1686</code> the lookup only discovers, the commit promotes all or nothing, rows are claimed when the tier starts reading, and a p2p producer pins only what a peer fetches.</li>
+  <li><b>The constant: everything goes through the CPU tier.</b> None of these PRs changed that rule for Tiering. It keeps CUDA out of every tier and lets the fs, obj and p2p tiers share one memoryview, one lock, one promotion path. GDS is the deliberate exception, as a separate spec.</li>
+</ul></div>
+
+<!-- ═════════════════════ pitfalls ═════════════════════ -->
+<h2 id="pitfalls">Easy to get wrong</h2>
+<p class="lead">Most mistakes with tiers come from assuming a secondary tier behaves like a bigger CPU tier. It does not: it is written through, promoted all at once, and never cleaned up.</p>
+<ul>
+  <li><b>"More read threads make my prefix load faster."</b> Not for one request: a promotion is one task on one thread, file after file (<code>tiering/fs/manager.py:264</code>). Threads help only across concurrent requests. GDS is different: one thread per file, up to 32.</li>
+  <li><b>"The disk tier holds what the CPU tier evicted."</b> It holds everything ever stored, written through at store time, whether reused or not, and it never deletes. Plan disk space and cleanup yourself.</li>
+  <li><b>"A disk hit is as good as a CPU hit."</b> It costs at least one extra engine step (asynchronous lookup), an admission check that can fail and send the request to recompute, and a second copy of every byte (disk → DRAM, then DRAM → HBM).</li>
+  <li><b>"A big enough disk tier makes a small CPU tier fine."</b> Every promotion must fit in the CPU tier, all at once: B needs 512 free or evictable rows at commit time, or it recomputes all of D.</li>
+  <li><b>"Secondary tiers work with any parallel setup."</b> An engine whose workers span nodes fails at startup; sharing files across TP sizes needs <code>canonical_layout</code> on every instance, TP only.</li>
+  <li><b>"Two instances on the same shared folder always share files."</b> Only with identical run fields (model, block size, dtype, parallel layout, KV layout) and the same hash seed: with <code>xxhash</code> or <code>xxhash_cbor</code>, set the same <code>PYTHONHASHSEED</code> everywhere.</li>
+  <li><b>"Object keys are <code>{prefix}/{hash_shard}/{hash}.bin</code>."</b> That is the obj class docstring. The code uses the fs path under <code>prefix/</code>, which gives <code>kv//meta-llama_…</code> for prefix <code>kv</code> and a leading <code>/</code> for no prefix (§8).</li>
+  <li><b>"GDS falls back to POSIX if the file system is not supported."</b> vLLM turns cuFile's compatibility mode off and probes at startup; the engine does not start. Run <code>gdscheck -p</code>.</li>
+  <li><b>"A GDS store never blocks the host."</b> When a GPU block with a pending store is reused, <code>make_compute_wait()</code> waits on the host for the file writes (<code>fs/worker.py:82-86</code>).</li>
+  <li><b>"<code>access_mode: read</code> never writes."</b> The fs tier's <code>O_DIRECT</code> probe still writes and removes one small file in the tier folder at startup (comment at <code>tiering/fs/manager.py:163-167</code>).</li>
+  <li><b>"p2p works across hosts out of the box."</b> The control socket binds <code>localhost</code> unless <code>host</code> or <code>VLLM_P2P_SIDE_CHANNEL_HOST</code> is set to a routable address.</li>
+  <li><b>Docs that lag the code at this pin</b>: the back-pressure docstring's water marks (0.005/0.001 s/MiB vs constants 0.010/0.002), PR #71244's <code>"infinia"</code> tier type (now a <code>client</code>), PR #66805's <code>GDSOffloadingSpec</code>/<code>gds_root_dir</code> (now <code>FSOffloadingSpec</code>/<code>root_dir</code>). The code wins.</li>
+</ul>
+
+<!-- ═════════════════════ references ═════════════════════ -->
+<h2 id="references">References</h2>
+<p class="lead">vLLM docs and code at <code>2cff1686</code>, the PRs quoted above, and NVIDIA's documentation.</p>
+<ul>
+  <li>vLLM docs: <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/features/kv_offloading_usage.md">KV offloading usage guide</a> (<a href="https://docs.vllm.ai/en/latest/features/kv_offloading_usage.html">docs.vllm.ai</a>): <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/features/kv_offloading_usage.md#multi-tier-setup">Multi-Tier Setup</a>, <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/features/kv_offloading_usage.md#background-initialization">Background initialization</a>, <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/features/kv_offloading_usage.md#direct-storage-setup">Direct Storage Setup</a>, <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/features/kv_offloading_usage.md#canonical-layout">Canonical Layout</a>, <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/features/kv_offloading_usage.md#secondary-tiers">Secondary Tiers</a> (Threading model, Filesystem, Object Store, P2P, Out-of-Tree), <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/features/kv_offloading_usage.md#tuning-tips">Tuning Tips</a>.</li>
+  <li>vLLM connector docs: <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/features/nixl_connector_usage.md">NixlConnector</a>, <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/features/mooncake_store_connector_usage.md">MooncakeStoreConnector</a>, <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/features/disagg_prefill.md">Disaggregated prefilling</a>.</li>
+  <li>In-tree design notes: <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/kv_offload/ARCHITECTURE.md">vllm/v1/kv_offload/ARCHITECTURE.md</a> (layer map, roles, threading boundaries).</li>
+  <li>NVIDIA GPUDirect Storage: <a href="https://docs.nvidia.com/gpudirect-storage/overview-guide/index.html">overview guide</a> (direct DMA path, no CPU bounce buffer), <a href="https://docs.nvidia.com/gpudirect-storage/api-reference-guide/index.html">cuFile API reference</a> (compatibility mode, <code>cuFileHandleRegister</code>, <code>cuFileRead</code>/<code>cuFileWrite</code> synchronous, <code>cuFileBufRegister</code> optional, alignment), <a href="https://docs.nvidia.com/gpudirect-storage/configuration-guide/index.html">configuration guide</a>.</li>
+  <li>NIXL: <a href="https://github.com/ai-dynamo/nixl">github.com/ai-dynamo/nixl</a> (OBJ, AZURE_BLOB, INFINIA and UCX backends).</li>
+  <li>PRs: <a href="https://github.com/vllm-project/vllm/pull/60128">#60128</a> lazy promotion allocation · <a href="https://github.com/vllm-project/vllm/pull/73187">#73187</a> promotion in commit_hits · <a href="https://github.com/vllm-project/vllm/pull/74371">#74371</a> read-only lookup, shared room · <a href="https://github.com/vllm-project/vllm/pull/74307">#74307</a> re-commit · <a href="https://github.com/vllm-project/vllm/pull/69997">#69997</a> background tier init · <a href="https://github.com/vllm-project/vllm/pull/53073">#53073</a> region ownership · <a href="https://github.com/vllm-project/vllm/pull/55907">#55907</a> layout in namespace · <a href="https://github.com/vllm-project/vllm/pull/59573">#59573</a> temp names · <a href="https://github.com/vllm-project/vllm/pull/73152">#73152</a> store latency · <a href="https://github.com/vllm-project/vllm/pull/75630">#75630</a> drain with cascades · <a href="https://github.com/vllm-project/vllm/pull/59096">#59096</a> mark_miss · <a href="https://github.com/vllm-project/vllm/issues/49176">#49176</a> livelock (issue) · <a href="https://github.com/vllm-project/vllm/pull/66805">#66805</a> GDS · <a href="https://github.com/vllm-project/vllm/pull/72259">#72259</a> all ranks' files · <a href="https://github.com/vllm-project/vllm/pull/74075">#74075</a> short files · <a href="https://github.com/vllm-project/vllm/pull/71646">#71646</a> Azure Blob · <a href="https://github.com/vllm-project/vllm/pull/71244">#71244</a> Infinia · <a href="https://github.com/vllm-project/vllm/pull/73333">#73333</a> NIXL handle release · <a href="https://github.com/vllm-project/vllm/pull/74689">#74689</a> pin at fetch · <a href="https://github.com/vllm-project/vllm/pull/74382">#74382</a> refresh off-step · <a href="https://github.com/vllm-project/vllm/pull/70052">#70052</a> release parked stores · <a href="https://github.com/vllm-project/vllm/pull/73113">#73113</a> Grace pinning · <a href="https://github.com/vllm-project/vllm/pull/72425">#72425</a> UCX params · <a href="https://github.com/vllm-project/vllm/pull/76257">#76257</a> serve claims · <a href="https://github.com/vllm-project/vllm/pull/76171">#76171</a> failed store submissions · <a href="https://github.com/vllm-project/vllm/pull/70637">#70637</a> canonical only for Tiering · <a href="https://github.com/vllm-project/vllm/pull/62160">#62160</a> replicated heads · <a href="https://github.com/vllm-project/vllm/pull/72819">#72819</a> NIXL copy engine · <a href="https://github.com/vllm-project/vllm/pull/71409">#71409</a> hipFile (AMD).</li>
+  <li>This series: <a href="11b-kv-offloading_legacy.html#tiers">the tiers at <code>6d779a4f</code></a> and <a href="11b-kv-offloading_legacy.html#fs-gds">fs and GDS then</a> (legacy page) · <a href="11b-kv-offloading.html">11B architecture</a> · <a href="11c-kv-offload-flow.html">11C one request</a> · <a href="11d-kv-offload-worker.html">11D worker</a>.</li>
+</ul>
+
+<!-- ═════════════════════ glossary ═════════════════════ -->
+<h2 id="glossary">Glossary</h2>
+<dl class="glossary">
+  <dt>primary tier / CPU tier</dt><dd>The pinned <code>/dev/shm</code> region of 8 MiB rows; the only tier the GPU worker copies to and from.</dd>
+  <dt>secondary tier</dt><dd>A <code>SecondaryTierManager</code> behind the CPU tier: fs, obj, p2p, kvcr, example, or out-of-tree.</dd>
+  <dt>row / chunk</dt><dd>One CPU-tier slot, 8,388,608 B in the example; also the unit of one file, one object or one RDMA descriptor.</dd>
+  <dt>page</dt><dd>One layer of one GPU block, 262,144 B; the unit of a GPU ↔ CPU copy and of one cuFile op.</dd>
+  <dt>cascade / write-through</dt><dd>Copying chunks to every writable secondary tier as soon as their GPU → CPU store completes.</dd>
+  <dt>promotion</dt><dd>Copying chunks from a secondary tier into fresh CPU rows so that they can be loaded to the GPU.</dd>
+  <dt>materialize</dt><dd>A promotion job's moment of taking its CPU rows, through an allocation function, under the manager lock.</dd>
+  <dt>HIT_PENDING</dt><dd>Present but not readable yet: in a secondary tier, or a store or promotion is in flight.</dd>
+  <dt>RETRY</dt><dd>The tier does not know yet (asynchronous lookup in flight); asked again next step.</dd>
+  <dt>FileMapper</dt><dd>Turns a chunk key into <code>&lt;root&gt;/&lt;model&gt;_&lt;digest&gt;_r&lt;rank&gt;/&lt;hhh&gt;/&lt;hh&gt;_g&lt;group&gt;/&lt;hash&gt;.bin</code>.</dd>
+  <dt>GDS, cuFile</dt><dd>NVIDIA GPUDirect Storage and its API: DMA between storage and GPU memory without a CPU bounce buffer.</dd>
+  <dt>compat mode</dt><dd>cuFile's fallback to POSIX I/O through system memory; vLLM disables it.</dd>
+  <dt>NIXL</dt><dd>NVIDIA Inference Xfer Library: transfers between DRAM, files, object stores and remote agents through backend plugins.</dd>
+  <dt>canonical layout</dt><dd>A parallelism-free byte layout of a chunk, so tier data can be shared across TP sizes.</dd>
+  <dt>back-pressure</dt><dd>Opt-in dropping of stores to a tier whose write latency (s/MiB, EMA) is above a high-water mark.</dd>
+</dl>
+
+<!-- ═════════════════════ read-code ═════════════════════ -->
+<h2 id="read-code">Read the code</h2>
+<ol class="read-path">
+  <li><code>vllm/v1/kv_offload/ARCHITECTURE.md</code> — the layer map: secondary tiers "all via the CPU primary", the direct path "no CPU staging".</li>
+  <li><code>vllm/v1/kv_offload/tiering/base.py:283-650</code> — <code>SecondaryTierManager</code>: the contract every tier implements.</li>
+  <li><code>vllm/v1/kv_offload/tiering/spec.py:450-575</code> — <code>get_manager()</code>: scheduler mapping, primary, tiers, manager.</li>
+  <li><code>vllm/v1/kv_offload/tiering/manager.py:1807-1866</code> — <code>complete_store()</code>: the cascade.</li>
+  <li><code>vllm/v1/kv_offload/tiering/manager.py:1082-1159</code>, <code>:1289-1337</code>, <code>:1467-1548</code> — commit, admission, queued and flushed promotions.</li>
+  <li><code>vllm/v1/kv_offload/tiering/manager.py:781-901</code> — finished jobs: promotions completed, store pins released.</li>
+  <li><code>vllm/v1/kv_offload/tiering/fs/manager.py</code>, <code>fs/io.py</code>, <code>csrc/fs_io.cpp</code> — the fs tier end to end.</li>
+  <li><code>vllm/v1/kv_offload/file_mapper.py:127-166</code> — file and object names.</li>
+  <li><code>vllm/v1/kv_offload/async_lookup.py:147-240</code> — lookups off the scheduler thread.</li>
+  <li><code>vllm/v1/kv_offload/tiering/obj/manager.py:80-103</code>, <code>:229-348</code> — NIXL registration and transfers.</li>
+  <li><code>vllm/v1/kv_offload/tiering/p2p/session/server.py:529-586</code> — the producer's lookup and fetch.</li>
+  <li><code>vllm/v1/kv_offload/fs/worker.py:192-239</code>, <code>:331-485</code>, <code>fs/gds/worker.py</code> — direct storage with cuFile.</li>
+</ol>
+
+<p class="page-nav">← Previous: <a href="11d-kv-offload-worker.html">11D · KV cache offloading, Part D: the worker and its copy engines</a> · Next: <a href="11f-kv-offload-performance.html">11F · KV cache offloading, Part F: performance and tuning</a> → · After the series: <a href="12-pooling.html">12 · Pooling and embedding models</a> · Simpler first read: <a href="11b-kv-offloading_legacy.html#tiers">the tiers at <code>6d779a4f</code></a></p>
+
+</main>
+</body>
+</html>

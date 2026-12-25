@@ -1,0 +1,830 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="code-base" content="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/">
+<title>KV Cache Offloading, Part C: One Request Through the Offload Path</title>
+<link rel="stylesheet" href="/home/wangh/.claude/skills/html-design/runtime/htmlplan.css">
+<link rel="stylesheet" href="/home/wangh/.claude/skills/html-design/runtime/htmldesign.css">
+<script src="/home/wangh/.claude/skills/html-design/runtime/htmlplan.js" defer></script>
+<script src="/home/wangh/.claude/skills/html-design/runtime/htmldesign.js" defer></script>
+<style>
+.ko-tab td, .ko-tab th { font-size: 14px; }
+.ko-tab td.num { font-family: var(--mono); text-align: right; white-space: nowrap; }
+.ko-tab code { font-size: 13px; }
+.ko-tab td.win { background: color-mix(in srgb, var(--accent-soft) 55%, transparent); }
+.ko-mem { font: 13px var(--mono); margin: 6px 0; }
+.ko-mem .row { display: flex; flex-wrap: wrap; gap: 3px; align-items: center; margin: 3px 0; }
+.ko-mem .lab { min-width: 9.5em; color: var(--ink-3); }
+.ko-mem .c { border: 1px solid var(--line); border-radius: 4px; padding: 2px 6px; min-width: 3.4em; text-align: center; }
+.ko-mem .c.a { background: var(--accent-soft); border-color: var(--accent); font-weight: 600; }
+.ko-mem .c.n { color: var(--ink-3); border-style: dashed; }
+.ko-mem .c.g { background: color-mix(in srgb, var(--accent-soft) 40%, transparent); }
+.ko-mem .c.s { background: var(--blue-soft); border-color: var(--blue); }
+.ko-mem .c.w { background: var(--amber-soft); border-color: var(--amber); }
+.ko-mem .c.p { background: var(--green-soft); border-color: var(--green); }
+.kb-planned { color: var(--ink-3); border-bottom: 1px dashed var(--line); white-space: nowrap; }
+.kc-tl { overflow-x: auto; margin: 10px 0 4px; }
+.kc-tl table { border-collapse: separate; border-spacing: 3px; min-width: 560px; width: 100%; font-size: 13px; table-layout: fixed; }
+.kc-tl th { font-weight: 600; text-align: left; color: var(--ink-2); padding: 3px 6px; }
+.kc-tl td { border: 1px solid var(--line); border-radius: 5px; padding: 4px 6px; vertical-align: top; }
+.kc-tl td.e { border-style: dashed; color: var(--ink-3); }
+.kc-tl td.a { background: var(--accent-soft); border-color: var(--accent); }
+.kc-tl td.b { background: var(--blue-soft); border-color: var(--blue); }
+.kc-tl td.g { background: var(--green-soft); border-color: var(--green); }
+.kc-tl td.w { background: var(--amber-soft); border-color: var(--amber); }
+.kc-tl code { font-size: 12px; }
+</style>
+<body class="design">
+
+<header>
+  <p class="kicker">vLLM inference · deep dive 11C of 15</p>
+  <h1>KV Cache Offloading, Part C: One Request Through the Offload Path</h1>
+  <p class="dek">This page follows the series' two requests through the scheduler side of <code>OffloadingConnector</code>, line by line. Request A's prompt is stored in four jobs of 128 chunks; request B finds the same 512 chunks with a read-only lookup, commits exactly those keys, loads 4 GiB back, and runs once a polled report says the copy is done. The page also shows the other two store triggers, a hit that must first be promoted from a disk tier, and why the lookup stopped changing state in December 2026.</p>
+  <p class="meta">vLLM code as of <code>2cff1686</code> (2026-12-22) · <code>vllm/distributed/kv_transfer/kv_connector/v1/offloading/</code>, <code>vllm/v1/kv_offload/</code>, the scheduler hooks in <code>vllm/v1/core/sched/scheduler.py</code> · NVIDIA GPUs (CUDA) only · part of <a href="00-vllm-inference.html">How vLLM Does Inference</a> · simpler first read: <a href="11b-kv-offloading_legacy.html#sequence">the same flow at <code>6d779a4f</code> (legacy page)</a> · vLLM's own map: <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/kv_offload/ARCHITECTURE.md#one-request">ARCHITECTURE.md, One request</a></p>
+  <p class="meta">The series: <a href="11a-kv-offloading-simple.html">11A simple CPU connector</a> · <a href="11b-kv-offloading.html">11B architecture</a> · <b>11C one request through the offload path (this page)</b> · <a href="11d-kv-offload-worker.html">11D worker and copy engines</a> · <a href="11e-kv-offload-tiers.html">11E tiers beyond the CPU</a> · <a href="11f-kv-offload-performance.html">11F performance and tuning</a></p>
+</header>
+
+<main>
+
+<div class="overview">
+  <h4>In one screen</h4>
+<p>The scheduler side of the connector answers four questions in every engine step, all with <span class="tip">offload keys<template><h5>Offload key</h5><p>A chunk's name: the block hash of the chunk's last block plus 4 bytes of KV cache group index (<code>make_offload_key</code>, <code>vllm/v1/kv_offload/base.py:38</code>). The hash covers every token up to the end of the block, so equal keys mean equal whole prefixes. B's 512 keys equal A's first 512.</p><p class="tip-more"><a href="11b-kv-offloading.html#example">More ›</a></p></template></span> and never with bytes: which new chunks to store, how many prompt tokens a tier can supply, which exact keys a load will read, and which jobs finished. The worker side moves the bytes one step behind. One example runs through the page: A stores document D (512 chunks of 8 MiB), B loads it back.</p>
+  <ol>
+    <li><b>Stores</b> (§3–§5): the default <code>on_compute</code> trigger plans one job per prefill step; a finished request's unstored tail is drained; <code>on_preemption</code> spills only when a request is preempted.</li>
+    <li><b>Lookup</b> (§6): <code>get_num_new_matched_tokens()</code> walks B's keys with <code>manager.lookup()</code>. The walk only discovers: <code>HIT</code>, <code>HIT_PENDING</code>, <code>RETRY</code> or <code>MISS</code>.</li>
+    <li><b>Commit</b> (§7): <code>commit_hits()</code> names the 512 keys the load will read; a tier that must promote or pin does it here, all or nothing.</li>
+    <li><b>Load</b> (§8, §9): after <code>allocate_slots()</code>, <code>update_state_after_alloc()</code> pins the chunks with <code>prepare_load()</code> and plans one load job; the worker submits it after the forward launch.</li>
+    <li><b>Reports</b> (§10): the worker polls finished jobs between steps; the scheduler unpins the chunks and B runs in the step after the report.</li>
+    <li><b>A secondary-tier hit</b> (§11): <code>HIT_PENDING</code> from disk, a promotion started by the commit, a plan committed again each step until it is readable.</li>
+  </ol>
+  <doc-flow id="kc-flow" caption="The scheduler-side hooks of one engine step and the manager they call. Hover a box for what it does for A and B; click it for its section." dashed="reports and background work">
+<script type="text/plain">
+legend: plain = vLLM core; accent = connector scheduler side (OffloadingConnectorScheduler); db = offload manager (CPU tier index); blue = worker side; muted = secondary tiers
+core = Scheduler / core, one step [href=#hooks]
+  note: Calls the connector at 5 points in each step; B waits in WAITING_FOR_REMOTE_KVS.
+gnm  = Lookup and commit / waiting loop [accent href=#lookup]
+  note: get_num_new_matched_tokens(): B 512 × HIT, commit → (32,768, async).
+usa  = Pin and plan / after allocation [accent href=#load]
+  note: update_state_after_alloc(): pin 512 chunks; one load job.
+bcm  = Step metadata / store triggers [accent href=#store-on-compute]
+  note: build_connector_meta(): A, steps 1–4, one 128-chunk job each.
+uco  = Reports / completed jobs [accent href=#polled]
+  note: update_connector_output(): store ref_cnt −1 → 0; load 1 → 0.
+mgr  = Offload manager / CPU tier index [db href=#commit]
+  note: CPUOffloadingManager: 8,192 chunk slots, D in 512 of them.
+wk   = Connector worker / copies, polls [blue href=#trace]
+  note: Stores next step; loads after the forward launch (deep dive 11D).
+tier = Secondary tiers / fs · obj · p2p [muted href=#secondary-hit]
+  note: T2: D only on disk → HIT_PENDING, promoted by commit_hits.
+| core | gnm | mgr  |
+| uco  | usa | tier |
+| wk   | bcm | .    |
+core -> gnm : waiting request
+gnm -> mgr : lookup, commit_hits
+core -> usa : after allocate_slots
+usa -> mgr : prepare_load
+core -> bcm : end of schedule()
+bcm -> wk : jobs in metadata
+wk --> uco : completed jobs
+uco -> mgr : on_step_end
+mgr --> tier : promote, cascade
+</script>
+  </doc-flow>
+</div>
+
+<!-- ═════════════════════ 1 ═════════════════════ -->
+<h2 id="hooks">Where the connector plugs into an engine step</h2>
+<p class="lead">The core <code>Scheduler</code> calls the connector's scheduler half at five points: when a request arrives, when a waiting request is considered, after its blocks are allocated, at the end of <code>schedule()</code>, and when a step's output comes back. One lock region spans the middle three, so a hit that the lookup sees cannot be evicted before the load pins it.</p>
+<table class="ko-tab">
+  <tr><th>hook (connector side)</th><th>called by, at the pin</th><th>when</th><th>what it does for A and B</th></tr>
+  <tr><td><code>on_new_request()</code></td><td><code>Scheduler.add_request()</code>, <code>vllm/v1/core/sched/scheduler.py:3601</code></td><td>once, when the request arrives</td><td>creates the per-request <code>RequestOffloadState</code> and asks the manager how to offload it: <code>RequestOffloadingContext(policy=CHUNK_LEVEL)</code> for the CPU tier</td></tr>
+  <tr><td><code>get_num_new_matched_tokens()</code></td><td>the waiting loop of <code>schedule()</code>, <code>vllm/v1/core/sched/scheduler.py:1315</code>, right after the GPU prefix-cache lookup</td><td>every step the request waits</td><td>B: lookup walk and commit; returns <code>(32768, True)</code> = 32,768 tokens, loaded asynchronously (§6, §7)</td></tr>
+  <tr><td><code>update_state_after_alloc()</code></td><td>after <code>allocate_slots()</code>, <code>vllm/v1/core/sched/scheduler.py:1731</code></td><td>once the request got blocks</td><td>B: <code>prepare_load()</code> pins the 512 chunks; one load job (§8)</td></tr>
+  <tr><td><code>build_connector_meta()</code></td><td>end of <code>schedule()</code>, <code>vllm/v1/core/sched/scheduler.py:2030</code></td><td>every step</td><td>A: the store trigger plans one job of 128 chunks per prefill step (§3); packs this step's loads and stores for the workers</td></tr>
+  <tr><td><code>update_connector_output()</code></td><td><code>update_from_output()</code> → <code>_update_from_kv_xfer_finished()</code>, <code>vllm/v1/core/sched/scheduler.py:4317</code></td><td>every step output</td><td>completed jobs: A's chunks become readable, B's chunks are unpinned (§10)</td></tr>
+  <tr><td><code>request_finished()</code></td><td><code>_connector_finished()</code>, <code>vllm/v1/core/sched/scheduler.py:4118</code></td><td>once, before the blocks are freed</td><td>returns <code>(False, None)</code>: free the blocks now; stores still in flight are fenced instead (§4)</td></tr>
+</table>
+<p>The worker half runs in each GPU worker, one engine step behind: <code>handle_preemptions()</code> submits the previous step's store jobs before the forward pass (<code>vllm/v1/worker/gpu/model_runner.py:1976</code>); <code>start_load_kv()</code> submits loads after the forward launch, or before it for same-step loads; <code>wait_for_save()</code> queues this step's stores for the next step; <code>get_finished()</code> and <code>build_connector_worker_meta()</code> report completed jobs. Deep dive <a href="11d-kv-offload-worker.html#streams">11D</a> walks those calls.</p>
+<doc-seq id="kc-step-seq" caption="One engine step through the connector, scheduler side first. Core = vLLM's Scheduler, Conn = OffloadingConnectorScheduler, Mgr = the offload manager, Worker = the connector's worker side. The worker half runs the jobs of this step's metadata; its reports come back with a later output.">
+<script type="text/plain">
+participants: core "Core" cs "Conn" m "Mgr" w "Worker"
+--- schedule(), lock region opens ---
+core -> cs : get_num_new_matched_tokens(B, 0)
+cs -> m : lookup × 512, commit_hits
+cs --> core : (32,768, async)
+core -> core : allocate_slots: 512 blocks
+core -> cs : update_state_after_alloc
+cs -> m : prepare_load: pin 512
+core -> cs : build_connector_meta
+cs -> m : prepare_store (store triggers)
+cs -> m : on_schedule_end
+cs --> core : metadata: load + store jobs
+--- lock region closes; worker runs the step ---
+core -> w : SchedulerOutput + metadata
+w -> w : submit stores, forward, submit loads
+w --> core : completed jobs (polled)
+core -> cs : update_connector_output
+cs -> m : on_step_end: ready, unpin
+</script>
+</doc-seq>
+<h3 id="step-lock">One lock region for the whole <code>schedule()</code></h3>
+<p>A manager can be entered from two threads: the EngineCore's scheduler thread, and a tier-poll thread for tiers that serve peers (<code>p2p</code>). The manager's methods never lock themselves; the connector holds <code>manager.lock</code>. During <code>schedule()</code> it holds one region from the first manager call to the end of <code>build_connector_meta()</code>. Hooks outside <code>schedule()</code> take a short region each.</p>
+<doc-code src="vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py" lines="430-466" caption="The step-scoped lock region. get_num_new_matched_tokens() opens it; build_connector_meta() closes it.">
+  <doc-pin line="439" tone="warn" title="Required, not tidiness">A HIT seen by the walk is pinned only later, by prepare_load(). No eviction may run in between.</doc-pin>
+  <doc-pin line="445" tone="info" title="Free during the forward">Outside schedule() the lock is held per hook, so a tier thread can serve peers while the GPU computes.</doc-pin>
+  <doc-pin line="452" tone="ok" title="Idempotent">Several waiting requests call the lookup in one step; only the first opens the region.</doc-pin>
+</doc-code>
+<div class="why"><ul>
+  <li><b>Why not lock inside each manager method?</b> The facts that matter span calls: B's <code>lookup()</code> says <code>HIT</code> in <code>get_num_new_matched_tokens()</code>, and only <code>prepare_load()</code> in <code>update_state_after_alloc()</code> pins the chunk. A per-call lock would let the tier thread evict the chunk between the two, and <code>prepare_load()</code> would assert "Chunk … not found in cache". The manager's contract says the same: callers hold the lock "across as many operations as its invariants need" (<code>vllm/v1/kv_offload/base.py:423</code>).</li>
+  <li><b>Why release it after <code>schedule()</code>?</b> The model runs for milliseconds after <code>schedule()</code> returns. A P2P peer's lookup that waited for the next step boundary could wait seconds on a busy engine (usage guide, <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/features/kv_offloading_usage.md#threading-model">Threading model</a>).</li>
+</ul></div>
+
+<!-- ═════════════════════ 2 ═════════════════════ -->
+<h2 id="example">Follow A and B end to end</h2>
+<p class="lead">The page reuses the series example from <a href="11b-kv-offloading.html#example">11B §6</a> without changing a number. A stores a 32,768-token document D as 512 chunks in four jobs; much later B, with the same document and another question, loads those 512 chunks (4 GiB) instead of recomputing them.</p>
+<div class="example" data-label="Setup and requests · the same on every page of the series" id="ex-setup">
+<table class="ko-tab">
+  <tr><th>item</th><th>value</th><th>arithmetic or source</th></tr>
+  <tr><td>model, GPU</td><td><code>meta-llama/Llama-3.1-8B-Instruct</code>, BF16; one NVIDIA H100 80GB, TP 1, PCIe Gen5 ×16</td><td>32 layers, 8 KV heads × 128</td></tr>
+  <tr><td>command</td><td><code>vllm serve meta-llama/Llama-3.1-8B-Instruct --kv-offloading-size 64 --max-num-batched-tokens 8192</code></td><td><code>OffloadingConnector</code> + <code>CPUOffloadingSpec</code>; all other knobs default (<code>on_compute</code>, <code>offload_prompt_only</code>, <code>sync_load_budget_bytes</code> 0); async scheduling on</td></tr>
+  <tr><td>block = chunk</td><td class="num">64 tokens · 8 MiB</td><td>block size 64 (<code>vllm/config/cache.py:201</code>), <code>blocks_per_chunk</code> 1; 4,096 B per token per layer × 64 × 32 layers = 8,388,608 B</td></tr>
+  <tr><td><span class="tip">page<template><h5>Page</h5><p>One layer's slice of one block: K and V of the block's 64 tokens for one layer, 4,096 B × 64 = 262,144 B. One copy descriptor moves one page, so a chunk move is 32 copies.</p><p class="tip-more"><a href="11b-kv-offloading.html#ex-bytes">More ›</a></p></template></span></td><td class="num">256 KiB</td><td>a chunk move = 32 page copies</td></tr>
+  <tr><td>CPU tier</td><td class="num">8,192 chunks</td><td>64 × 2<sup>30</sup> B ÷ 8 MiB</td></tr>
+  <tr><td>A</td><td>D (32,768 tokens) + Q1 (32) = 32,800 tokens; <code>max_tokens</code> 256</td><td>prefill in engine steps 1–4 (8,192 tokens each = blocks 0–127, 128–255, 256–383, 384–511); step 5 computes Q1 and samples A's first token</td></tr>
+  <tr><td>B</td><td>D + Q2 (40) = 32,808 tokens; arrives after A's GPU blocks were reused</td><td>32,808 ÷ 64 = 512 full blocks + 40 tokens; GPU prefix-cache hit 0</td></tr>
+  <tr><td>request ids</td><td><code>"cmpl-…-0-2b9e05c4"</code> ‹A›, <code>"cmpl-…-0-7d41c9e0"</code> ‹B›</td><td>samples: the API server names a request <code>cmpl-</code> + a UUID and prompt index 0, the engine appends 8 random hex characters (<code>vllm/v1/engine/input_processor.py:399</code>); the letters are tags</td></tr>
+</table>
+</div>
+<p>Engine steps get the series' names: A's prefill is engine steps 1–5; B is admitted in engine step <i>k</i>, much later. A <b>job</b> is one transfer: one store batch of one request, or one request's load. The scheduler numbers jobs from one counter shared by loads and stores (<code>_generate_job_id()</code>, <code>vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py:499</code>). If A's are the engine's first jobs, they are jobs 0–3; the page writes them that way.</p>
+<doc-anim id="kc-anim" caption="Press play: D's 512 chunks, state by state. Frames 1–5 are A's stores (T1, CPU tier), frames 6–10 B's lookup, commit and load. ref_cnt −1 = being written, 0 = readable and evictable, 1 = pinned by a load.">
+  <div data-step="Engine step 1, end of schedule(): the on_compute trigger offers chunks 0–127, which this step computes. prepare_store() gives them 128 CPU slots with ref_cnt −1: job 0.">
+    <div class="ko-mem"><div class="row"><span class="lab">GPU (A)</span><span class="c g">blocks 0–127 (this step)</span><span class="c n">128–511 later</span></div>
+    <div class="row"><span class="lab">CPU chunks</span><span class="c w">0–127 · −1 (job 0)</span><span class="c">8,064 free</span></div></div>
+    <p class="frame-note">job 0: 128 keys, positions 64 … 8,192 · 128 × 32 = 4,096 page copies · 1 GiB</p>
+  </div>
+  <div data-step="Engine step 2: the worker submits job 0 before the forward pass, one step late on purpose. The copies wait for step 1's compute. schedule() plans job 1 for chunks 128–255.">
+    <div class="ko-mem"><div class="row"><span class="lab">CPU chunks</span><span class="c w">0–127 · −1 copying</span><span class="c w">128–255 · −1 (job 1)</span><span class="c">7,936 free</span></div></div>
+    <p class="frame-note">GPU → CPU always uses DMA (cuMemcpyBatchAsync) · about 21 ms per 1 GiB at 50 GB/s</p>
+  </div>
+  <div data-step="A later output carries job 0's completion. update_connector_output() hands it to on_step_end(); complete_store() sets ref_cnt 0: chunks 0–127 are readable and evictable.">
+    <div class="ko-mem"><div class="row"><span class="lab">CPU chunks</span><span class="c a">0–127 · 0</span><span class="c w">128–255 · −1</span><span class="c w">256–383 · −1</span><span class="c n">384–511 next</span></div></div>
+    <p class="frame-note">jobs 1–3 take the same path, one engine step apart</p>
+  </div>
+  <div data-step="After step 5 and the last report: D's 512 chunks (4 GiB) are readable. Step 5 offered nothing new: chunks past 511 end beyond the 32,800-token prompt.">
+    <div class="ko-mem"><div class="row"><span class="lab">CPU chunks</span><span class="c a">0–511 · 0 (D)</span><span class="c">7,680 free</span></div>
+    <div class="row"><span class="lab">gauges</span><span class="c">resident 512 / 8,192 = 6.25 %</span><span class="c">usage 0 %</span></div></div>
+  </div>
+  <div data-step="A finishes. request_finished() returns (False, None): its GPU blocks go back to the free queue at once. Nothing is left to drain. Later requests reuse the blocks.">
+    <div class="ko-mem"><div class="row"><span class="lab">GPU</span><span class="c n">D's blocks reused</span></div>
+    <div class="row"><span class="lab">CPU chunks</span><span class="c a">0–511 · 0 (D)</span></div></div>
+  </div>
+  <div data-step="Engine step k: B arrives. The GPU hit is 0. get_num_new_matched_tokens() walks B's 512 keys with lookup(): all HIT. The walk changes nothing.">
+    <div class="tok-row"><span class="tok-label">lookup</span><span class="tok hit">key 0 HIT</span><span class="tok hit">key 1 HIT</span><span class="tok hit">…</span><span class="tok hit">key 511 HIT</span></div>
+    <p class="frame-note">probe.readable_keys = 512 keys · num_readable_prefix_chunks = 512 · hit = 512 × 64 = 32,768 tokens</p>
+  </div>
+  <div data-step="commit_hits() gets exactly the 512 keys the load will read. The CPU manager checks each is present: CommittedHits(sources = HOST × 512, readable = True). It pins nothing yet.">
+    <div class="ko-mem"><div class="row"><span class="lab">CPU chunks</span><span class="c a">0–511 · 0 (committed)</span></div></div>
+    <p class="frame-note">get_num_new_matched_tokens → (32768, True): 32,768 tokens, asynchronous</p>
+  </div>
+  <div data-step="allocate_slots() gives B 512 GPU blocks; its full sequence, 513 blocks, must fit. update_state_after_alloc() calls prepare_load(): ref_cnt 0 → 1. One load job.">
+    <div class="ko-mem"><div class="row"><span class="lab">CPU chunks</span><span class="c p">0–511 · 1 (pinned)</span></div>
+    <div class="row"><span class="lab">GPU (B)</span><span class="c n">512 blocks to fill</span></div></div>
+    <p class="frame-note">B → WAITING_FOR_REMOTE_KVS with num_computed_tokens 32,768</p>
+  </div>
+  <div data-step="The worker submits the load after step k's forward launch: 16,384 DMA copies of 256 KiB. A poll finds it done; on_step_end() calls complete_load(): ref_cnt 1 → 0.">
+    <div class="ko-mem"><div class="row"><span class="lab">GPU (B)</span><span class="c g">0–511 = D</span></div>
+    <div class="row"><span class="lab">CPU chunks</span><span class="c a">0–511 · 0</span></div></div>
+    <p class="frame-note">4 GiB ÷ 50 GB/s ≈ 86 ms (blog's H100 rate, older vLLM) · 256 KiB ≥ 28 KiB → DMA, not Triton</p>
+  </div>
+  <div data-step="In the step after the report, B is back in the waiting queue with 32,768 computed tokens. schedule() gives it Q2's 40 tokens and its 513th block.">
+    <div class="ko-mem"><div class="row"><span class="lab">GPU (B)</span><span class="c g">0–511 = D</span><span class="c a">block 512: Q2, 40 tokens</span></div></div>
+    <p class="frame-note">D is not stored again: on_load_scheduled() started B's store cursor at chunk 512</p>
+  </div>
+</doc-anim>
+
+<!-- ═════════════════════ 3 ═════════════════════ -->
+<h2 id="store-on-compute">Store on compute: A's prompt in four jobs of 128 chunks</h2>
+<p class="lead">With the default trigger, <code>on_compute</code>, the scheduler plans a store for the chunks a step computes in that same step's <code>build_connector_meta()</code>. One request's new chunks in one step make one job. A's prefill of 8,192 tokens per step therefore gives four jobs of 128 chunks (1 GiB each). Each job is submitted at the start of the next engine step and copied while later steps compute.</p>
+<doc-seq id="kc-store-seq" caption="Names as in §1 (Conn = connector scheduler side, Mgr = CPU manager). Engine step 1 plans job 0 for A's chunks 0–127; engine step 2 submits it; a later output reports it done.">
+<script type="text/plain">
+participants: core "Core" cs "Conn" m "Mgr" w "Worker"
+--- engine step 1: schedule() ---
+core -> cs : build_connector_meta(output: A 8,192 tokens)
+cs -> cs : OnComputeStoreHandler: chunks 0–127
+cs -> m : prepare_store(128 keys)
+m --> cs : keys_to_store 128, ref_cnt −1
+cs -> cs : add_store_job → job 0
+cs --> core : metadata.store_jobs = {0}
+--- engine step 1: the worker ---
+w -> w : forward writes blocks 0–127
+w -> w : wait_for_save → prepare_store_kv: queue job 0
+--- engine step 2 ---
+w -> w : handle_preemptions: submit job 0 (waits for compute)
+w -> w : DMA 4,096 copies, about 21 ms
+--- a later engine step ---
+w --> core : get_finished: job 0 completed
+core -> cs : update_connector_output
+cs -> m : on_step_end → complete_store: ref_cnt 0
+</script>
+</doc-seq>
+<div class="example" data-label="A's stores, step by step (T1, CPU tier only)" id="ex-a-stores">
+<table class="ko-tab">
+  <tr><th>engine step</th><th>A's tokens scheduled</th><th><code>num_tokens_after_batch</code></th><th>chunks offered</th><th>job</th><th>page copies, bytes</th><th>submitted by the worker</th></tr>
+  <tr><td class="num">1</td><td class="num">8,192</td><td class="num">0 + 8,192 = 8,192</td><td>0–127</td><td>0</td><td class="num">128 × 32 = 4,096 · 1 GiB</td><td>start of step 2</td></tr>
+  <tr><td class="num">2</td><td class="num">8,192</td><td class="num">16,384</td><td>128–255</td><td>1</td><td class="num">4,096 · 1 GiB</td><td>start of step 3</td></tr>
+  <tr><td class="num">3</td><td class="num">8,192</td><td class="num">24,576</td><td>256–383</td><td>2</td><td class="num">4,096 · 1 GiB</td><td>start of step 4</td></tr>
+  <tr><td class="num">4</td><td class="num">8,192</td><td class="num">32,768</td><td>384–511</td><td>3</td><td class="num">4,096 · 1 GiB</td><td>start of step 5</td></tr>
+  <tr><td class="num">5</td><td class="num">32 (Q1)</td><td class="num">32,800</td><td>none: 32,800 ÷ 64 = 512 chunks, all offered</td><td>—</td><td>—</td><td>—</td></tr>
+  <tr><td>6 …</td><td class="num">1 (decode)</td><td class="num">32,801 …</td><td>none: <code>offload_prompt_only</code> caps at the prompt, 32,800</td><td>—</td><td>—</td><td>—</td></tr>
+</table>
+<p>Each job's <code>TransferJobStatus</code> holds A's request id, <code>pending_count</code> 1 (one worker, TP 1), the 128 keys with positions 64, 128, …, 8,192 for job 0, and <code>is_store=True</code>. A's <code>transfer_jobs</code> holds the job ids until their completions come back. 21 ms per job at 50 GB/s is a rate measured on H100 with older vLLM (blog); the four jobs run one after another on the copy engine, each starting after the previous one.</p>
+</div>
+<h3 id="store-select">Which chunks: <code>select_store_candidates()</code></h3>
+<p>The handler keeps one cursor per KV cache group, the next chunk to offer. The candidates run from the cursor to the end of what will be computed after this step's batch. The cap is the minimum of three counts: whole chunks computed, chunks with allocated blocks, and chunks with a key.</p>
+<doc-code src="vllm/distributed/kv_transfer/kv_connector/v1/offloading/store_triggers/candidates.py" lines="73-85" caption="The horizon of this step's offer. A finished request uses its committed tokens instead (§4).">
+  <doc-pin line="82" tone="info" title="This step's tokens count">computed + scheduled: in step 1, 0 + 8,192. The job is planned before the forward that writes the blocks runs.</doc-pin>
+  <doc-pin line="84" tone="ok" title="Capped at the prompt">offload_prompt_only is on by default: decode tokens of A are never stored.</doc-pin>
+</doc-code>
+<doc-code src="vllm/distributed/kv_transfer/kv_connector/v1/offloading/state.py" lines="673-685" caption="storable_chunks(): A in step 1 → min(8,192 ÷ 64, 128 blocks, 512 keys) = 128."></doc-code>
+<p>The offer then goes to <code>prepare_store()</code> on the manager. The CPU manager allocates 128 free slots (evicting LRU chunks that are readable and not protected if it must), marks them written-pending (<code>ref_cnt</code> −1), and returns them in <code>keys_to_store</code>. If not all of them fit, it stores the lowest positions and returns the rest in <code>keys_to_retry</code>; the cursor stays at the first retried chunk, so the next step offers them again (<code>vllm/v1/kv_offload/cpu/manager.py:534-573</code>).</p>
+<p>A key that is already stored is skipped, not copied twice.</p>
+<h3 id="store-submit">When the bytes move: one step later, after the compute</h3>
+<doc-code src="vllm/distributed/kv_transfer/kv_connector/v1/offloading/worker.py" lines="296-309" caption="wait_for_save() only queues the step's stores. handle_preemptions() of the next step submits them.">
+  <doc-pin line="302" tone="info" title="Deferred on purpose">Starting the stores at the next step keeps them behind this step's token-sampling transfers on the link.</doc-pin>
+</doc-code>
+<p>On submit, the copy stream first waits for the work already queued on the compute stream (<code>stream.wait_for_compute()</code>, <code>vllm/v1/kv_offload/cpu/worker.py:501-507</code>): the forward that wrote blocks 0–127 must finish before the copy reads them. GPU to CPU always uses the copy engine (DMA): it is bandwidth-bound, and the copy engine beats a Triton kernel there (<code>vllm/v1/kv_offload/cpu/platforms/cuda.py:181-185</code>).</p>
+<div class="why"><ul>
+  <li><b>Why store while computing, even for requests nobody will reuse?</b> It is the default because a chunk is stored once, with no decision at eviction time, and its copy overlaps later steps. The cost is copies that may never be read. <a href="#store-preemption">§5</a> shows the alternative trigger that copies only on preemption (PR #74021).</li>
+  <li><b>Why one job per request per step, not one per chunk?</b> A job is the unit the worker tracks and reports: one <code>TransferJobStatus</code>, one completion, one event per direction. 128 chunks in one job are 4,096 page copies in one <code>cuMemcpyBatchAsync</code> batch (<a href="11d-kv-offload-worker.html#descriptors">deep dive 11D</a>).</li>
+  <li><b>Why plan in the computing step, submit in the next?</b> Planning early lets <code>prepare_store()</code> reserve the slots while the scheduler still holds the step lock. Submitting late keeps the copies off the sampling path (the code comment by the offload maintainer, <code>worker.py:302-305</code>). The ordering itself is a stream wait, not a host wait: since PR #71301 a flush makes the compute stream wait for the copies, and the host goes on scheduling the next step.</li>
+  <li><b>Why not store A's decode tokens?</b> <code>offload_prompt_only</code> defaults to true: prompt prefixes are what another request can share; a decode tail rarely is. The usage guide lists the knob under <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/features/kv_offloading_usage.md#kv_connector_extra_config-reference">extra_config reference</a>.</li>
+</ul></div>
+<doc-note tone="info">The legacy page shows the same sequence before the store triggers existed: <a href="11b-kv-offloading_legacy.html#store-seq">store sequence at <code>6d779a4f</code></a>. The shape is the same; the planning moved from the connector into the <code>OnComputeStoreHandler</code>, and drains (§4) were added.</doc-note>
+
+<!-- ═════════════════════ 4 ═════════════════════ -->
+<h2 id="store-drain">When A finishes: free the blocks, drain the tail</h2>
+<p class="lead">When A finishes, <code>request_finished()</code> returns <code>(False, None)</code>: the scheduler frees A's GPU blocks at once. In the example nothing is left to store: all 512 prompt chunks were offered in steps 1–4. When some chunks could not be stored yet, the handler keeps offering them as a <b>drain</b> while the freed blocks still hold their bytes.</p>
+<p>In the series example the drain is empty. To see one, take a variant (<b>not</b> the series example): in A's engine step 4 the CPU tier has room for only 64 more chunks, because other requests' stores are still being written and so cannot be evicted. <code>prepare_store()</code> stores chunks 384–447 and returns 448–511 in <code>keys_to_retry</code>. Then A is aborted before step 5.</p>
+<div class="example" data-label="Variant: A aborted with 64 chunks unstored">
+<table class="ko-tab">
+  <tr><th>when</th><th>what the connector does</th><th>code</th></tr>
+  <tr><td>step 4</td><td>job 3 stores chunks 384–447; the cursor stays at 448</td><td><code>store_triggers/on_compute.py:307-337</code></td></tr>
+  <tr><td>A finishes</td><td><code>request_finished()</code> freezes A's state and returns <code>(False, None)</code>; blocks 448–511 go to the free queue with their bytes intact</td><td><code>offloading/scheduler.py:2379-2429</code></td></tr>
+  <tr><td>next <code>schedule()</code></td><td>A is in <code>finished_req_ids</code>: the handler offers it first, with <code>drain=True</code>, for chunks 448–511</td><td><code>store_triggers/on_compute.py:185-194</code></td></tr>
+  <tr><td>room appears</td><td>the store is accepted: a drain job of 64 chunks. A drain protects the request's whole prefix in the CPU tier from eviction, so the stored suffix stays reachable</td><td><code>vllm/v1/kv_offload/cpu/manager.py:528-532</code></td></tr>
+  <tr><td>a block is reused first</td><td>if a later batch may write one of those blocks, the pending store is flushed: the worker submits it and makes the compute stream wait for it; a block already overwritten drops its chunk</td><td><code>offloading/scheduler.py:2086-2098</code></td></tr>
+  <tr><td>no room after 64 completed transfers</td><td>the drain is abandoned; the drop is counted in <code>vllm:kv_offload_dropped_chunks</code></td><td><code>store_triggers/on_compute.py:41-44</code>, <code>208-222</code></td></tr>
+</table>
+</div>
+<doc-code src="vllm/distributed/kv_transfer/kv_connector/v1/offloading/store_triggers/on_compute.py" lines="179-231" collapsed caption="build_store_jobs(): drains first, then the scheduled requests.">
+  <doc-pin line="185" tone="warn" title="Drains first">A finished request's blocks are already free; deferring its offer one more step can lose the bytes.</doc-pin>
+  <doc-pin line="210" tone="info" title="Count only real chances">A decline counts only when a transfer completed (room may have appeared) or no pending work could ever free room.</doc-pin>
+</doc-code>
+<div class="why"><ul>
+  <li><b>Why drain instead of pinning A's blocks?</b> From PR #71660: "The connector offers a finished request exactly once … and drops whatever does not fit — even though a freed GPU block keeps its contents until something writes it." The PR rejected the obvious fix: "Pinning the finished request's blocks would fix it, but holds the request's entire KV for an unbounded number of steps and blocks the pool." A drain costs no GPU memory; it loses only chunks whose blocks were already reused.</li>
+  <li><b>Why give up after 64 declines?</b> A drain that can never fit would otherwise keep the engine stepping forever. 64 completed transfers are 64 chances for room; idle steps waiting on a transfer do not count (<code>on_compute.py:41-43</code>).</li>
+  <li><b>Why return <code>(False, None)</code> at all?</b> Other connectors delay the free while they send. Here a store in flight is protected by a fence on its source blocks instead (<code>_block_id_to_pending_jobs</code>), so the pool gets A's blocks back immediately.</li>
+</ul></div>
+
+<!-- ═════════════════════ 5 ═════════════════════ -->
+<h2 id="store-preemption">Store on preemption: spill only when it pays</h2>
+<p class="lead">The opt-in trigger <code>store_trigger="on_preemption"</code> (CPU tier only) stores nothing while requests run. It copies a request's committed KV to the CPU only when the scheduler preempts it, and it splits the spill so that only the chunks whose blocks are reused in the same step hold up the forward pass.</p>
+<p>The variant below is <b>not</b> the series example: same model and A, but the CPU tier is set up with the long form, <code>--kv-transfer-config '{"kv_connector": "OffloadingConnector", "kv_role": "kv_both", "kv_connector_extra_config": {"cpu_bytes_to_use": 68719476736, "store_trigger": "on_preemption"}}'</code>, and A is preempted in the <code>schedule()</code> of engine step 4 because a higher-priority request needs blocks. Steps 1–3 made no store jobs.</p>
+<div class="example" data-label="Variant: A preempted in engine step 4 (on_preemption)">
+<table class="ko-tab">
+  <tr><th>quantity</th><th>value</th><th>arithmetic, code</th></tr>
+  <tr><td>A's last computed tokens</td><td class="num">24,576</td><td>steps 1–3 × 8,192; the handler remembers it per request (<code>on_preemption.py:137-139</code>)</td></tr>
+  <tr><td>committed horizon</td><td class="num">24,576</td><td><code>min(24,576, max(32,800 prompt, 32,800 − 1))</code> (<code>on_preemption.py:123-124</code>): never a rejected draft or an unconfirmed sampled slot</td></tr>
+  <tr><td>chunks offered</td><td class="num">384 = 3 GiB</td><td><code>storable_chunks</code>: min(24,576 ÷ 64, 384 allocated, 512 keys); <code>offload_prompt_only</code> is forced off with this trigger</td></tr>
+  <tr><td>A's blocks reused in step 4</td><td class="num">say 2</td><td>the preempting request gets two of A's freed blocks in this same batch: they are write candidates</td></tr>
+  <tr><td>jobs</td><td>urgent: 2 chunks · background: 382 chunks</td><td><code>add_store_job(…, write_candidate_block_ids=…)</code> splits by source block (<code>candidates.py:282-321</code>); the urgent job goes into <code>jobs_to_flush</code> (<code>offloading/scheduler.py:2002-2009</code>)</td></tr>
+  <tr><td>worker, step 4</td><td>urgent copies first, compute waits for them; background copies right after, overlapping the forward</td><td><code>handle_preemptions()</code> (<code>worker.py:211-259</code>), <code>make_compute_wait()</code></td></tr>
+  <tr><td>later reuse of A's other blocks</td><td>fenced: a step that reallocates one flushes the background job first</td><td>all 384 source blocks are in <code>_block_id_to_pending_jobs</code> from creation (<code>offloading/scheduler.py:1958-1966</code>)</td></tr>
+</table>
+</div>
+<doc-code src="vllm/distributed/kv_transfer/kv_connector/v1/offloading/store_triggers/on_preemption.py" lines="94-139" collapsed caption="OnPreemptionStoreHandler.build_store_jobs(): spill each preempted request once, up to its committed horizon.">
+  <doc-pin line="112" tone="info" title="No spill over a transfer">A request with a load or store still in flight is skipped.</doc-pin>
+  <doc-pin line="123" tone="warn" title="Committed tokens only">The last sampled token has no KV yet; speculative drafts may be rejected.</doc-pin>
+</doc-code>
+<doc-seq id="kc-preempt-seq" caption="Names as in §1. The spill of the variant: one prepare_store() offer, two jobs, two submission orders.">
+<script type="text/plain">
+participants: core "Core" cs "Conn" m "Mgr" w "Worker"
+--- engine step 4: schedule() ---
+core -> core : preempt A, free 384 blocks, reuse 2
+core -> cs : build_connector_meta(preempted: A)
+cs -> cs : OnPreemptionStoreHandler: 384 chunks
+cs -> m : prepare_store(384 keys)
+m --> cs : 384 accepted
+cs -> cs : urgent job (2) + background job (382)
+cs -> cs : urgent → jobs_to_flush
+--- engine step 4: the worker ---
+w -> w : submit urgent, make_compute_wait
+w -> w : submit background (queued, drained now)
+w -> w : forward (overlaps the background copy)
+</script>
+</doc-seq>
+<div class="why"><ul>
+  <li><b>Why a second trigger?</b> PR #74021: "The offloading connector currently stores KV chunks eagerly as they are computed, even for requests that are never preempted." On an NVIDIA A100-SXM4-40GB (Qwen2.5-14B-Instruct) with no preemptions, <code>on_compute</code> copied 3,264 MiB GPU→CPU and <code>on_preemption</code> 0 MiB, at the same throughput (250.3 vs 252.2 tok/s). The trade-off: a request that is never preempted leaves nothing in the CPU tier for later prefix hits.</li>
+  <li><b>Why split the spill?</b> PR #76091: "even a single immediately reused block delays <code>model.forward()</code> until the entire spill completes." On an NVIDIA A800 80GB PCIe (Qwen2.5-7B-Instruct), flushing 260–283 blocks exposed about 10–11 ms of GPU time per spill, although only 0–2 tail blocks were reused immediately. With the split, exposed time in <code>handle_preemptions()</code> fell from 7.93 to 0.08 ms and streaming ITL p99.9 from 36.36 to 29.15 ms (−19.8 %). The split happens after <code>prepare_store()</code>, so admission and eviction stay one decision.</li>
+  <li><b>Why the committed horizon?</b> From PR #74021: so that "rejected speculative drafts or uncommitted tail slots are never stored". A stored chunk must hold the KV its key promises.</li>
+</ul></div>
+<doc-note tone="warn">Hardware: both measurements above are from NVIDIA A100 and A800 GPUs, not the series' H100. The usage guide documents the trigger: <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/features/kv_offloading_usage.md#kv_connector_extra_config-reference"><code>store_trigger</code> in the extra_config reference</a>.</doc-note>
+<h3 id="store-handoff">A third handler: hand-off, for recurrent state</h3>
+<p>Models with Mamba-style recurrent layers add <code>OnHandoffStoreHandler</code> (<code>vllm/distributed/kv_transfer/kv_connector/v1/offloading/store_triggers/on_handoff.py:29-35</code>). When the KV cache manager is about to reuse a recurrent state block, it hands the block off and the handler stores it in that same step: "Its source is short-lived, so every store mode stores it at the same step." Llama-3.1-8B has no such layers, so the series example never makes a hand-off store. The usage guide covers these models under <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/features/kv_offloading_usage.md#hybrid-attention-and-recurrent-models">Hybrid attention and recurrent models</a>.</p>
+
+<!-- ═════════════════════ 6 ═════════════════════ -->
+<h2 id="lookup">B's lookup: a walk that only discovers <span class="eli5-tag">ELI5</span></h2>
+<p class="lead">In engine step <i>k</i> the core scheduler finds no GPU prefix hit for B and asks the connector how many more tokens it can supply. The connector walks B's 512 offload keys from the first, calling <code>manager.lookup()</code> once per key, and stops at the first miss. The walk is read-only: it reports what each tier holds and changes nothing.</p>
+<details class="eli5"><summary>Like checking a library catalogue before borrowing</summary><p>You check the catalogue for the 512 volumes you need: each is on the shelf, on its way back from another reader, or only in the off-site store. Checking puts nothing on hold. Only when you know exactly which volumes you will take do you go to the desk and reserve them all at once; the desk may order the off-site ones for you, or say it cannot get them all. Reading the catalogue is the walk (§6); the desk is <code>commit_hits()</code> (§7); taking the books home is the load (§8).</p></details>
+<div class="example" data-label="B's lookup in engine step k (T1)" id="ex-b-lookup">
+<table class="ko-tab">
+  <tr><th>step of the walk</th><th>input</th><th>output</th><th>code</th></tr>
+  <tr><td>core: block-aligned local hit</td><td>B, GPU prefix-cache hit 0</td><td><code>get_num_new_matched_tokens(B, 0)</code></td><td><code>vllm/v1/core/sched/scheduler.py:1305-1320</code></td></tr>
+  <tr><td>open the step region; reset B's per-attempt state</td><td>B has no <code>transfer_jobs</code></td><td>lock held until <code>build_connector_meta()</code> ends</td><td><code>offloading/scheduler.py:1171-1188</code></td></tr>
+  <tr><td><code>_plan_load()</code></td><td>no committed plan yet</td><td>walk with <code>_lookup()</code>, then <code>_commit_load()</code> (§7)</td><td><code>offloading/scheduler.py:1235-1260</code></td></tr>
+  <tr><td>size the walk</td><td><code>num_tokens</code> 32,808; 512 keys (32,808 ÷ 64, rounded down)</td><td>max hit = min(32,808, 512 × 64) = 32,768 tokens → 512 chunks to look up</td><td><code>offloading/scheduler.py:658</code>, <code>709-737</code></td></tr>
+  <tr><td><code>_maximal_prefix_lookup()</code></td><td>keys 0 … 511</td><td>512 × <code>HIT</code>: <code>hit_count</code> 512, <code>readable_keys</code> = all 512, <code>num_readable_prefix_chunks</code> 512</td><td><code>offloading/scheduler.py:518-566</code></td></tr>
+  <tr><td>in-flight check</td><td><code>_chunks_being_loaded</code> empty</td><td>no delay</td><td><code>offloading/scheduler.py:839-863</code></td></tr>
+  <tr><td>partial tail</td><td><code>supports_partial_tail</code> False (Llama has no recurrent group)</td><td>hit = 32,768 tokens</td><td><code>state.py:228-236</code></td></tr>
+</table>
+</div>
+<doc-code src="vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py" lines="518-566" collapsed caption="The prefix walk. Four results, four reactions; none of them changes the manager.">
+  <doc-pin line="536" tone="info" title="One lookup per key">B: 512 calls, each a hash-map read in the CPU manager's LRU policy.</doc-pin>
+  <doc-pin line="549" tone="warn" title="HIT_PENDING counts, but is not readable">A chunk still being written (ref_cnt −1) or being promoted is part of the hit. The request waits on it (§7, §11).</doc-pin>
+  <doc-pin line="558" tone="info" title="RETRY keeps scanning">A tier still asking its backend: the walk goes on so that every key's async lookup starts now; the request defers.</doc-pin>
+  <doc-pin line="563" tone="ok" title="MISS ends the prefix">Keys after a miss can never be loaded: a load must be a contiguous prefix.</doc-pin>
+</doc-code>
+<table class="ko-tab">
+  <tr><th><code>LookupResult</code></th><th>CPU manager returns it when (<code>cpu/manager.py:348-360</code>)</th><th>effect on B's walk</th></tr>
+  <tr><td><code>HIT</code></td><td>present and written (<code>ref_cnt</code> ≥ 0)</td><td>counted, readable</td></tr>
+  <tr><td><code>HIT_PENDING</code></td><td>present, store still in flight (<code>ref_cnt</code> −1)</td><td>counted, not readable: the request will wait</td></tr>
+  <tr><td><code>RETRY</code></td><td>never (secondary tiers only)</td><td>walk continues; whole lookup returns <code>None</code></td></tr>
+  <tr><td><code>MISS</code></td><td>absent or invalidated</td><td>walk stops</td></tr>
+</table>
+<p>If B arrived while A's job 3 was still copying, keys 384–511 would come back <code>HIT_PENDING</code>: the hit is still 512 chunks, but only 384 are readable, and B would wait for the store instead of recomputing (PR #71362). The scheduler side of "wait" is simple: a <code>None</code> from <code>get_num_new_matched_tokens()</code> makes the core scheduler skip B for this step and ask again in the next (<code>vllm/v1/core/sched/scheduler.py:1326-1331</code>).</p>
+<div class="why"><ul>
+  <li><b>Why does the walk only read?</b> Because the walk does not yet know which keys the load will read: the hit can still shrink (a cap from the core, another group, a refused commit). PR #70759 named the problem: "Today the offloading lookup has side effects: it promotes chunks and records their provenance while it walks, before the connector knows which keys it will load, and nothing it finds is reserved until the load." Side effects moved to <code>commit_hits()</code> (§7); the full history is <a href="#why-read-only">§12</a>.</li>
+  <li><b>Why count <code>HIT_PENDING</code> instead of deferring at once?</b> PR #71362: "A HIT_PENDING chunk already counts toward the hit, but today it makes the whole lookup defer, so the request waits holding nothing and walks again each step." Now the request commits the set and waits on it.</li>
+  <li><b>Why walk under the step lock?</b> The walk's <code>HIT</code>s are facts only while nothing evicts: §1's lock region keeps them true until <code>prepare_load()</code> pins the chunks in this same <code>schedule()</code>.</li>
+</ul></div>
+<doc-note tone="info">The legacy walk did the same count but promoted secondary-tier chunks while walking: <a href="11b-kv-offloading_legacy.html#kow-prefix">counting the prefix at <code>6d779a4f</code></a>.</doc-note>
+
+<!-- ═════════════════════ 7 ═════════════════════ -->
+<h2 id="commit">commit_hits: naming the exact keys the load reads</h2>
+<p class="lead">After the walk, the connector knows the hit (32,768 tokens) and so the exact keys a load would read: B's chunks 0–511. <code>commit_hits()</code> gets that list. It is the one call where a manager may change state for a lookup: pin, promote, or refuse the whole set. The CPU manager only checks; a tiering manager pins and promotes here.</p>
+<doc-code src="vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py" lines="1282-1345" collapsed caption="_commit_load(): commit the keys the load reads, fall back if refused, wait if not readable.">
+  <doc-pin line="1297" tone="info" title="Exact keys">B: 512 keys, positions 64, 128, …, 32,768.</doc-pin>
+  <doc-pin line="1306" tone="warn" title="Refused">A refused set is re-planned: first primary-only, then the largest prefix that commits.</doc-pin>
+  <doc-pin line="1335" tone="info" title="Readable?">B: unreadable = [], readable = True → return 32,768.</doc-pin>
+</doc-code>
+<doc-code src="vllm/v1/kv_offload/cpu/manager.py" lines="362-376" caption="The CPU manager's commit: all present or None; readable only if all are written. No pins.">
+  <doc-pin line="369" tone="info" title="No pins yet">For the CPU tier the step lock is enough: prepare_load() pins in the same schedule().</doc-pin>
+</doc-code>
+<table class="ko-tab">
+  <tr><th>manager</th><th>what <code>commit_hits()</code> does</th><th>B's result (T1, T2)</th></tr>
+  <tr><td><code>CPUOffloadingManager</code></td><td>checks every key is present; <code>readable</code> = all written; pins nothing (<code>cpu/manager.py:362-376</code>)</td><td>T1: <code>CommittedHits(HOST × 512, readable=True)</code></td></tr>
+  <tr><td><code>TieringOffloadingManager</code></td><td>locates every key; admits and queues promotions all or nothing against shared CPU space; pins readable keys when nothing must be promoted; <code>readable</code> = all pinned (<code>tiering/manager.py:1083-1158</code>)</td><td>T2, D only on disk: 512 promotions queued, <code>readable=False</code> → B waits (§11)</td></tr>
+  <tr><td>both, empty <code>keys</code></td><td>releases the request's plan (<code>_release_plan()</code>, <code>offloading/scheduler.py:1227-1233</code>)</td><td>used when the hit becomes 0</td></tr>
+</table>
+<p>The result decides what <code>get_num_new_matched_tokens()</code> returns. B's commit is readable, so it returns 32,768; <code>update_num_hit_chunks(0 + 32,768)</code> records 512 hit chunks; <code>_reserve_sync_load()</code> declines (budget 0 B), so the load is asynchronous: <b><code>(32768, True)</code></b>.</p>
+<h3 id="commit-refused">When the commit is refused</h3>
+<p>A tiering manager refuses a set when it cannot promote every key into the CPU tier at once. <code>_plan_largest_load()</code> (<code>offloading/scheduler.py:1347-1420</code>) then commits the part already in the CPU tier only (<code>_PRIMARY_ONLY</code>); if a larger prefix might fit, it bisects for the largest one that commits. If nothing commits, the request recomputes: "never worse than recompute", one goal of RFC #66782.</p>
+<div class="why"><ul>
+  <li><b>Why commit exact keys, all or nothing?</b> RFC #66782: "A hit is decided at lookup time, but secondary tiers allocate CPU slots later … stale budgets, over-commit, lifetime bans after a failed promotion, promotions that evict their own or each other's hits". Committing the final key list lets the manager promote and pin exactly what the load reads, or nothing. PR #73187 moved promotion into <code>commit_hits()</code>; PR #74371 admits promotions against shared CPU space: "Two requests can no longer be admitted for the same primary room."</li>
+  <li><b>Why pin at commit in the tiering manager, but not in the CPU manager?</b> A tiering plan can wait several steps for a promotion; between steps the lock is released and a tier thread may evict. PR #71363 made <code>commit_hits()</code> pin readable chunks there and fixed "AssertionError: Chunk ... not found in cache" in <code>prepare_load()</code> (issues #54914, #60729). A CPU-only plan never waits across steps with a readable set, so the step lock suffices.</li>
+  <li><b>The trade-off.</b> PR #74371: a hit too large to promote whole is refused whole and re-planned primary-only, instead of being trimmed key by key.</li>
+</ul></div>
+
+<!-- ═════════════════════ 8 ═════════════════════ -->
+<h2 id="load">Loading D back into B's blocks</h2>
+<p class="lead">With <code>(32768, True)</code> in hand, the core scheduler admits B only if B's whole sequence would fit, allocates the 512 blocks the load will fill, and hands them to the connector. <code>update_state_after_alloc()</code> pins the 512 CPU chunks and plans one load job. B then parks in <code>WAITING_FOR_REMOTE_KVS</code> until the load is reported done.</p>
+<h3 id="load-admit">Admission: 513 blocks checked, 512 allocated</h3>
+<p>An asynchronous load cannot be preempted half-way, so the core requires B's full sequence to fit beside the reservations of other in-flight loads (<code>full_sequence_must_fit=… or load_kv_async</code>, <code>vllm/v1/core/sched/scheduler.py:1660-1692</code>). The allocation itself covers only the tokens that will be loaded: B computes nothing in this step (<code>num_new_tokens = 0</code>, <code>vllm/v1/core/sched/scheduler.py:1496-1499</code>). Page 02 explains the general rule: <a href="02-kv-cache-manager.html#kvm-admit">one admission estimate for all requests</a>.</p>
+<div class="example" data-label="B's admission in engine step k">
+<table class="ko-tab">
+  <tr><th>check</th><th>tokens</th><th>blocks</th><th>code</th></tr>
+  <tr><td>full sequence must fit</td><td class="num">32,808 + 1 decode step = 32,809</td><td class="num">cdiv(32,809, 64) = 513 (+ watermark) ≤ free − reserved</td><td><code>vllm/v1/core/kv_cache_manager.py:688-712</code></td></tr>
+  <tr><td>allocate now</td><td class="num">computed 0 + external 32,768 + new 0 = 32,768</td><td class="num">512 blocks, not yet hashed (<code>delay_cache_blocks</code>)</td><td><code>kv_cache_manager.py:714-765</code></td></tr>
+  <tr><td>later, when B runs</td><td class="num">+ 40 (Q2)</td><td class="num">block 512</td><td>an ordinary allocation in the running path</td></tr>
+</table>
+</div>
+<doc-code src="vllm/v1/core/kv_cache_manager.py" lines="688-712" caption="Check 1 of allocate_slots(): the full sequence plus the first decode step must fit beside the reserved blocks.">
+  <doc-pin line="696" tone="info" title="B">min(32,808 + 1, max_model_len) tokens → 513 blocks.</doc-pin>
+</doc-code>
+<div class="why"><ul>
+  <li><b>Why the full sequence, and why one estimate?</b> PR #75724 found async loads that stalled the engine: "Running: 0, Waiting: N, no errors, and /health still returning 200". Requests admitted by one estimate could not be finished under another. Now admission and reservation use one estimate, the full sequence plus the first decode step, so a parked request always has the room to run. Measured on NVIDIA GB200.</li>
+</ul></div>
+<h3 id="load-plan">The load job</h3>
+<div class="example" data-label="update_state_after_alloc(B, 512 blocks, 32,768) · lines of offloading/scheduler.py">
+<table class="ko-tab">
+  <tr><th>line(s)</th><th>input</th><th>output</th></tr>
+  <tr><td><code>1633-1635</code></td><td>called inside <code>schedule()</code></td><td>the step region is already open: no second lock</td></tr>
+  <tr><td><code>1665-1700</code></td><td>num_cached = 0 + 32,768</td><td><code>num_gpu_blocks</code> 512; <code>load_start_gpu_block_idx</code> 0 (the first block without a hash)</td></tr>
+  <tr><td><code>1721-1757</code></td><td>start chunk 0</td><td><code>_group_load_keys()</code>: 512 keys, positions 64 … 32,768; <code>dst_block_ids</code> = B's 512 block ids</td></tr>
+  <tr><td><code>1759-1760</code></td><td>store handlers</td><td><code>on_load_scheduled()</code>: B's store cursor starts at chunk 512, so D is not stored back</td></tr>
+  <tr><td><code>1762-1766</code></td><td>512 keys</td><td><code>prepare_load()</code>: each chunk <code>ref_cnt</code> 0 → 1, not evictable; returns the CPU spec (slot ids)</td></tr>
+  <tr><td><code>1768-1786</code></td><td>new job id</td><td><code>TransferJob(B, src=CPU spec, dst=GPULoadStoreSpec(512 ids), sync=False)</code> in this step's <code>load_jobs</code></td></tr>
+  <tr><td><code>1788-1799</code></td><td></td><td><code>TransferJobStatus(pending_count=1, is_store=False)</code>; the 512 keys join <code>_chunks_being_loaded</code></td></tr>
+</table>
+</div>
+<p>Back in the core, B becomes <code>WAITING_FOR_REMOTE_KVS</code> with <code>num_computed_tokens</code> 32,768, its id joins <code>_kv_transfer_req_ids</code>, and it is skipped for this step (<code>vllm/v1/core/sched/scheduler.py:1763-1790</code>). Because <code>has_pending_kv_transfers</code> is now true, the engine keeps stepping even if nothing else runs.</p>
+<doc-code src="vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py" lines="1762-1799" caption="The end of _update_state_after_alloc(): pin, describe, track.">
+  <doc-pin line="1762" tone="warn" title="The pin">The CPU manager's prepare_load() asserts each chunk is present and ready. The step lock made sure it still is.</doc-pin>
+  <doc-pin line="1798" tone="info" title="One reader at a time">Another request that hits these chunks waits until this load completes.</doc-pin>
+</doc-code>
+<h3 id="load-worker">On the worker</h3>
+<p>The metadata reaches the worker with the step. MRV2's connector wrapper submits async loads in <code>post_forward()</code>, after the forward launch, "to keep submission off the critical path" (<code>vllm/v1/worker/gpu/kv_connector.py:234-238</code>, <code>284-285</code>); <code>start_kv_transfers()</code> calls <code>submit_load()</code> (<code>offloading/worker.py:267-294</code>).</p>
+<p>The copy waits for compute already queued (pending zeroing writes to B's blocks), then moves 512 × 32 = 16,384 pages of 256 KiB. A page of 256 KiB ≥ 28 KiB, so the CPU→GPU direction also uses DMA rather than the Triton kernel (<code>vllm/v1/kv_offload/cpu/platforms/cuda.py:38</code>, <code>189-195</code>).</p>
+<p>At 50 GB/s that is 4 GiB ÷ 50 GB/s ≈ 86 ms. <a href="11d-kv-offload-worker.html#load-walk">Deep dive 11D</a> follows the copy.</p>
+<h3 id="load-sync">The same-step alternative: <code>sync_load_budget_bytes</code></h3>
+<p>Not the series example: with <code>"sync_load_budget_bytes": 4294967296</code>, <code>_reserve_sync_load()</code> sizes B's load at 32,768 × 131,072 B per token = 4,294,967,296 B, which fits. <code>get_num_new_matched_tokens()</code> returns <code>(32768, False)</code>, the core schedules B's 40 tokens in step <i>k</i>, the worker submits the load before the forward (<code>kv_connector.py:234-236</code>) and waits for it.</p>
+<p>B starts one or more steps earlier, but every request in step <i>k</i> waits about 86 ms for the copy. The usage guide: "Per-step budget of KV bytes (per GPU) loaded within the same step, so those requests run immediately instead of waiting a step for an async load" (<a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/features/kv_offloading_usage.md#kv_connector_extra_config-reference">extra_config reference</a>).</p>
+<doc-code src="vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py" lines="1531-1554" caption="_reserve_sync_load(): bytes = hit tokens × KV bytes per token, against the step's budget."></doc-code>
+
+<!-- ═════════════════════ 9 ═════════════════════ -->
+<h2 id="trace">B through the scheduler and the connector, call by call</h2>
+<p class="lead">The same story as §6–§8, as one run you can step through: B's calls from <code>Scheduler.schedule()</code> in engine step <i>k</i> to the step where B computes its 40 tokens. Each call shows its inputs, its outputs and the state it changes, with the series' values.</p>
+<doc-trace id="kc-calls-b" caption="Request B through the scheduler and the OffloadingConnector, T1 (CPU tier only). Engine step names as in §2; the poll timing is §10's.">
+<script type="text/plain">
+state: Requests, CPU chunks and jobs
+example: Request "cmpl-…-0-7d41c9e0" ‹B› has 32,808 prompt tokens: document D (32,768 tokens, 512 chunks of 64) and Q2 (40). A ("cmpl-…-0-2b9e05c4") stored D's 512 chunks in jobs 0–3; they sit in the CPU tier with ref_cnt 0. A's GPU blocks were reused since, so B's GPU prefix hit is 0. Llama-3.1-8B-Instruct BF16 on one H100, block size 64, chunk = 1 block = 8 MiB, CPU tier 8,192 chunks, async scheduling, MRV2, all offload defaults. The ids are samples; the letters are tags.
+
+== EngineCore · step k -- the walk finds 512 chunks, the commit names them, B gets 512 blocks and parks
+> Scheduler.schedule() @ vllm/v1/core/sched/scheduler.py:805-2072 by="`EngineCore.step_with_batch_queue()`, once per engine step" see="[deep dive 1, one engine step](01-continuous-batching.html#cw-step) · [the scheduler's calls for a waiting request](02-kv-cache-manager.html#kw-sched)"
+  : Builds step k's batch. In its waiting loop it asks the GPU prefix cache, then the connector, about B. B gets GPU blocks for its CPU hit but no work this step: it waits for the load in WAITING_FOR_REMOTE_KVS.
+  init: Scheduler(vllm_config=vllm_config, kv_cache_config=kv_cache_config, …) @ vllm/v1/engine/core.py:208 -- AsyncScheduler: async scheduling is on
+  self: connector: OffloadingConnector = OffloadingConnector(role=SCHEDULER, connector_scheduler=OffloadingConnectorScheduler(…)) @ vllm/v1/core/sched/scheduler.py:201
+  self: kv_cache_manager: KVCacheManager = KVCacheManager(kv_cache_config, max_model_len=131072, enable_caching=True, …) @ vllm/v1/core/sched/scheduler.py:394
+  self: _kv_transfer_req_ids: set[str] = set() @ vllm/v1/core/sched/scheduler.py:557 -- requests with a load in flight
+  in: throttle_prefills: bool = False
+  out: return: SchedulerOutput = SchedulerOutput(num_scheduled_tokens={…} (no B), has_pending_kv_transfers=True, kv_connector_metadata=OffloadingConnectorMetadata(load_jobs={j: TransferJob(req_id=‹B›, …)}, store_jobs={…}, jobs_to_flush=set(), offloading_enabled=True), …)
+  out: $requests["cmpl-…-0-7d41c9e0"] ‹B› = Request(status=WAITING_FOR_REMOTE_KVS, num_computed_tokens=32768, …)
+  - B arrives; D's chunks are in the CPU tier, readable. | out: $requests["cmpl-…-0-7d41c9e0"] ‹B›=Request(status=WAITING, num_prompt_tokens=32808, num_computed_tokens=0, block_hashes=[h0 … h511]); $cpu_chunks[0..511]=ref_cnt 0 · readable · evictable
+  1305-1318 No GPU hit; round it to a whole block (0) and ask the connector how many more tokens it can supply. | in: num_new_local_computed_tokens=0; block_size=64 | out: block_aligned_local=0
+    > OffloadingConnector.get_num_new_matched_tokens(request=Request(‹B›), num_computed_tokens=0) @ vllm/distributed/kv_transfer/kv_connector/v1/offloading_connector.py:181-189 see="[§6](#lookup)"
+      : The connector's scheduler-side shell. It adds a cap from KV cache groups this connector does not offload; Llama-3.1-8B has one group, all offloaded, so there is no cap.
+      in: request: Request = Request(request_id="cmpl-…-0-7d41c9e0" ‹B›, num_tokens=32808, …)
+      in: num_computed_tokens: int = 0
+      out: return: tuple[int | None, bool] = (32768, True)
+      185-189 Forward the call, with max_num_new_tokens from _max_loadable_tokens(): None (no bounding groups). | in: _bounding_group_ids=() | out: max_num_new_tokens=None
+        > OffloadingConnectorScheduler.get_num_new_matched_tokens(request=Request(‹B›), num_computed_tokens=0, max_num_new_tokens=None) @ vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py:1142-1225 tag=C1 title="How many tokens can the offload tiers supply?" anchor=kc-trace-gnm see="[§6](#lookup) · [§7](#commit)"
+          : Opens the step's lock region, plans a load for B (walk + commit), records the hit, and decides between a same-step and an asynchronous load.
+          init: OffloadingConnectorScheduler(spec, vllm_config, kv_cache_config) @ vllm/distributed/kv_transfer/kv_connector/v1/offloading_connector.py:109
+          self: manager: OffloadingManager = CPUOffloadingManager(8,192 chunk slots, policy=lru) @ vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py:289
+          self: _req_status: dict[ReqId, RequestOffloadState] = {"cmpl-…-0-7d41c9e0": RequestOffloadState(‹B›, 1 group, 512 offload keys)} @ vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py:335 -- created by `on_new_request()`
+          in: request: Request = Request(‹B›)
+          in: num_computed_tokens: int = 0
+          in: max_num_new_tokens: int | None = None
+          out: return: tuple[int | None, bool] = (32768, True) -- 32,768 tokens, asynchronous
+          out: self._req_status["cmpl-…-0-7d41c9e0"].num_offload_hit_tokens: int = 32768
+          1171 First manager call of the step: open the lock region that build_connector_meta() closes. | out: _step_region=ExitStack(manager.lock)
+          1173-1188 Reset B's per-attempt state; B has no transfer jobs, so no delay. | in: req_status.transfer_jobs=set() | out: num_locally_computed_tokens=0
+          1191-1205 B may read external KV: plan the load with a scheduling probe. | in: skip_reading_external_kv=False; _offloading_enabled=True | out: probe=_LookupProbe(scheduling=True)
+            > OffloadingConnectorScheduler._plan_load(req_status=RequestOffloadState(‹B›), max_num_new_tokens=None, probe=_LookupProbe(scheduling=True)) @ vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py:1235-1260 tag=C2 title="Re-commit or walk?" see="[§11](#secondary-hit)"
+              : A waiting plan with unchanged inputs is committed again without a walk (PR #74307). B has no plan yet, so it walks and commits.
+              in: req_status: RequestOffloadState = RequestOffloadState(‹B›, committed_plan=None)
+              in: max_num_new_tokens: int | None = None
+              in: probe: _LookupProbe = _LookupProbe(scheduling=True, readable_keys=set())
+              out: return: int | None = 32768
+              1247-1254 No committed plan: nothing to re-commit. | in: req_status.committed_plan=None | out: inputs=LoadPlanInputs(…)
+              1255 Walk B's keys. | out: num_hit_tokens=32768
+                > OffloadingConnectorScheduler._maximal_prefix_lookup(keys=[k0 … k511], req_context=…, req=Request(‹B›), group_config=…, start_chunk_idx=0, probe=_LookupProbe(…)) @ vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py:518-566 tag=C3 title="The read-only walk" see="[§6](#lookup)"
+                  : Called through _lookup() and _lookup_complete_chunks(), which size the walk: max hit = min(32,808, 512 × 64) = 32,768 tokens, so 512 keys. One lookup() per key; nothing in the manager changes.
+                  in: keys: Iterable[OffloadKey] = [k0, k1, …, k511] -- block hash of each chunk's block + group 0
+                  in: start_chunk_idx: int = 0
+                  out: return: int | None = 512
+                  out: probe.readable_keys: set[OffloadKey] = {k0 … k511}
+                  out: probe.num_readable_prefix_chunks: int = 512
+                  535-557 Every key: CPUOffloadingManager.lookup() → HIT (present, ref_cnt 0). | in: key=k0 … k511 | out: hit_count=512; num_readable_prefix=512
+                    > CPUOffloadingManager.lookup(key=k0, req_context=…) @ vllm/v1/kv_offload/cpu/manager.py:348-360 by="`_manager_lookup()`, once per key"
+                      : A read of the policy's hash map: MISS if absent or invalidated, HIT_PENDING while still being written, else HIT.
+                      in: key: OffloadKey = k0
+                      out: return: LookupResult = LookupResult.HIT
+                      355-360 Chunk 0 is present and written. | in: chunk=CPU slot · ref_cnt 0 | out: LookupResult.HIT
+                      < LookupResult.HIT | 511 more calls, all HIT
+                  565-566 No RETRY seen: return the count. | in: defer_lookup=False | out: 512
+                  < 512 | complete hit 512 chunks; partial tail off for Llama → num_hit_tokens=32768
+              1256-1259 A hit: commit the keys the load would read. | in: num_hit_tokens=32768
+                > OffloadingConnectorScheduler._commit_load(req_status=RequestOffloadState(‹B›), num_hit_tokens=32768, max_num_new_tokens=None, probe=_LookupProbe(…), inputs=LoadPlanInputs(…)) @ vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py:1282-1345 tag=C4 title="Commit exactly these keys" anchor=kc-trace-commit see="[§7](#commit)"
+                  : Names the 512 keys to the manager. A refusal would re-plan primary-only; an unreadable set would wait. B's set is readable.
+                  in: num_hit_tokens: int = 32768
+                  out: return: int | None = 32768
+                  out: req_status.committed_plan: CommittedLoadPlan = CommittedLoadPlan(keys=(k0 … k511), positions=(64, 128, …, 32768), inputs=…)
+                  out: req_status.load_sources: dict = {k0: HOST, …, k511: HOST}
+                  1296-1297 Keys and positions for tokens 0 … 32,767. | in: num_cached_tokens=0 + 32768 | out: keys=[k0 … k511]; positions=[64, 128, …, 32768]
+                  1303-1305 Commit them. | out: committed=CommittedHits(sources={…: HOST}, readable=True)
+                    > CPUOffloadingManager.commit_hits(keys=[k0 … k511], positions=[64 … 32768], req_context=…) @ vllm/v1/kv_offload/cpu/manager.py:363-376 see="[§7](#commit)"
+                      : Validation only: every key present? All written? No pins; prepare_load() pins in this same schedule().
+                      in: keys: Sequence[OffloadKey] = [k0 … k511]
+                      out: return: CommittedHits | None = CommittedHits(sources={k0: HOST, …}, readable=True)
+                      370-372 512 lookups, no MISS. | out: results=[HIT × 512]
+                      373-376 Sources all HOST; readable because every result is HIT. | out: readable=True
+                      < CommittedHits(512 × HOST, readable=True) | committed.readable=True
+                  1329-1332 Keep the plan and its sources. | out: committed_plan=CommittedLoadPlan(512 keys)
+                  1335-1345 Every committed key was seen readable: return the hit. | in: unreadable=[] | out: 32768
+                  < 32768 | num_hit_tokens=32768
+              < 32768 | num_hit_tokens=32768
+          1215-1220 Record the hit: 512 hit chunks; num_offload_hit_tokens for the store cursor. | out: group_state.num_hit_chunks=512; num_offload_hit_tokens=32768
+          1222-1225 The same-step budget is 0 B: load asynchronously. | in: sync_load_budget_bytes=0 | out: sync_load=False; return (32768, True)
+          < (32768, True) | ext_tokens=32768; load_kv_async=True
+      < (32768, True) | ext_tokens=32768; load_kv_async=True
+  1482-1499 Within the async-load limits; an asynchronous load gets no new work this step. | in: load_kv_async=True; num_external_computed_tokens=32768 | out: num_new_tokens=0
+  1660-1692 Reserve room for other in-flight loads; allocate for the 32,768 external tokens; the full sequence must fit. | in: reserved_blocks=_inflight_prefill_reserved_blocks() + 0; full_sequence_must_fit=True; delay_cache_blocks=True | out: new_blocks=KVCacheBlocks(512 blocks)
+    > KVCacheManager.allocate_slots(request=Request(‹B›), num_new_tokens=0, num_external_computed_tokens=32768, delay_cache_blocks=True, full_sequence_must_fit=True, …) @ vllm/v1/core/kv_cache_manager.py:525-818 see="[§8](#load-admit) · [deep dive 2, admission](02-kv-cache-manager.html#kvm-admit)"
+      : Check 1: the whole sequence plus one decode step, 513 blocks, must fit beside the reserved blocks. Then allocate the 512 blocks the load fills, without hashes until the bytes arrive.
+      in: num_new_tokens: int = 0
+      in: num_external_computed_tokens: int = 32768
+      out: return: KVCacheBlocks | None = KVCacheBlocks(blocks=([512 KVCacheBlock(ref_cnt=1, block_hash=None)],))
+      688-712 Full sequence: cdiv(32,808 + 1, 64) = 513 blocks + watermark ≤ free − reserved. | out: full_sequence_shortfall ≤ 0
+      714-765 Allocate for 0 + 32,768 + 0 tokens: 512 blocks. | out: num_blocks_to_allocate=512
+      < 512 new blocks | new_blocks=KVCacheBlocks(512 blocks)
+  1712-1735 Not HiSparse, so no deferred load: tell the connector which blocks B got. | in: defer_load=False; get_blocks(‹B›)=512 blocks
+    > OffloadingConnectorScheduler.update_state_after_alloc(request=Request(‹B›), blocks=KVCacheBlocks(512 blocks), num_external_tokens=32768) @ vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py:1628-1635 see="[§8](#load-plan)"
+      : Reached through the shell OffloadingConnector.update_state_after_alloc(). Inside schedule() the step region is open, so no extra lock; then the real work.
+      in: num_external_tokens: int = 32768
+      out: return: None = None
+      1633-1635 In the step region: call the body directly. | in: _step_region=ExitStack(…)
+        > OffloadingConnectorScheduler._update_state_after_alloc(request=Request(‹B›), blocks=KVCacheBlocks(512 blocks), num_external_tokens=32768) @ vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py:1637-1800 tag=C5 title="Pin and plan the load" anchor=kc-trace-alloc see="[§8](#load-plan)"
+          : Matches B's 512 new blocks with the 512 keys, pins the chunks, and records one load job for this step's metadata.
+          self: _current_batch_load_jobs: dict[int, TransferJob] = {} @ vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py:350
+          self: _chunks_being_loaded: set[OffloadKey] | None = set() @ vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py:363
+          self: _job_statuses: dict[int, TransferJobStatus] = {…} @ vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py:379
+          in: num_external_tokens: int = 32768
+          out: return: None = None
+          out: self._current_batch_load_jobs: dict[int, TransferJob] = {j: TransferJob(req_id=‹B›, src_spec=CPU spec(512 slots), dst_spec=GPULoadStoreSpec(512 block ids), sync=False)}
+          out: self._chunks_being_loaded: set[OffloadKey] = {k0 … k511}
+          1665-1700 num_cached = 32,768 → 512 GPU blocks; the first unhashed block is index 0. | out: num_gpu_blocks=512; load_start_gpu_block_idx=0
+          1721-1757 Keys 0 … 511, positions 64 … 32,768, destination = B's 512 block ids. | out: keys_to_load=[k0 … k511]; dst_block_ids=[512 ids]
+          1759-1760 Store handlers hear of the load: B's on_compute cursor starts at chunk 512. | out: next stored chunk=512
+          1762-1766 Pin the chunks for reading. | out: src_spec=CPU spec(512 slots); $cpu_chunks[0..511]=ref_cnt 1 · not evictable
+            > CPUOffloadingManager.prepare_load(keys=[k0 … k511], positions=[64 … 32768], req_context=…) @ vllm/v1/kv_offload/cpu/manager.py:379-387 see="[§8](#load-plan)"
+              : Each chunk must be present and ready (asserted); ref_cnt 0 → 1 takes it out of the evictable set. Returns the slots to read.
+              in: keys: Sequence[OffloadKey] = [k0 … k511]
+              out: return: LoadStoreSpec = CPULoadStoreSpec(512 slot ids)
+              385-387 _prepare_load(): assert present and ready, ref_cnt += 1. | out: $cpu_chunks[0..511]=ref_cnt 1
+              < CPULoadStoreSpec(512 slots) | src_spec=CPULoadStoreSpec(512 slots)
+          1777-1799 One load job, tracked until one worker reports it; its keys are now "being loaded". | in: num_workers=1 | out: transfer_jobs={j}; TransferJobStatus(pending_count=1, is_store=False)
+          < None | load job j recorded
+      < None | the connector owns B's load
+  1763-1790 Park B: WAITING_FOR_REMOTE_KVS with its 32,768 tokens counted as computed. | out: $requests["cmpl-…-0-7d41c9e0"] ‹B›=Request(status=WAITING_FOR_REMOTE_KVS, num_computed_tokens=32768); _kv_transfer_req_ids={"cmpl-…-0-7d41c9e0"}
+  2026-2031 End of schedule(): the connector's metadata for this step. | out: scheduler_output.kv_connector_metadata=OffloadingConnectorMetadata(…)
+    > OffloadingConnectorScheduler._build_connector_meta(scheduler_output=SchedulerOutput(…)) @ vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py:2047-2161 tag=C6 title="Pack the step's jobs" see="[§3](#store-on-compute)"
+      : Reached through OffloadingConnector.build_connector_meta() and the public build_connector_meta(), which closes the lock region afterwards. Runs the store triggers, packs this step's loads and stores, and tells the manager the schedule ended. The caller then closes the lock region.
+      in: scheduler_output: SchedulerOutput = SchedulerOutput(num_scheduled_tokens={…}, …)
+      out: return: KVConnectorMetadata = OffloadingConnectorMetadata(load_jobs={j: ‹B›}, store_jobs={…}, jobs_to_flush=set(), offloading_enabled=True)
+      2062-2067 Update request states; collect which plans are live. | out: live_plan_req_ids={"cmpl-…-0-7d41c9e0"}
+      2100-2109 Store triggers offer new chunks of running requests (not B: it computes nothing yet). | out: store_jobs={…}
+      2120-2125 The metadata. | out: meta=OffloadingConnectorMetadata(load_jobs={j}, …)
+      2154-2156 Last manager call of schedule(). | out: manager.on_schedule_end(ScheduleEndContext(…))
+      < OffloadingConnectorMetadata(load_jobs={j: ‹B›}, …) | lock region closed
+
+== Worker · step k -- after the forward launch, the load is submitted
+> ActiveKVConnector.post_forward(finished_req_ids=set()) @ vllm/v1/worker/gpu/kv_connector.py:278-313 by="the model runner, after it launches step k's forward" see="[§10](#polled)"
+  : MRV2's connector wrapper. Async loads start here, after the forward launch; then stores are queued and results collected. With polling, results are held for a later output.
+  init: ActiveKVConnector(vllm_config, kv_cache_config, …) @ vllm/v1/worker/gpu/kv_connector.py:492 -- from `get_kv_connector()`
+  in: finished_req_ids: set[str] = set()
+  out: return: KVConnectorOutput | None = KVConnectorOutput() -- empty: results are held (polling)
+  284-285 The pending load kwargs from pre_forward(): start the loads. | out: start_load_kv() → start_kv_transfers()
+    > OffloadingConnectorWorker.start_kv_transfers(metadata=OffloadingConnectorMetadata(load_jobs={j: ‹B›}, …)) @ vllm/distributed/kv_transfer/kv_connector/v1/offloading/worker.py:267-294 tag=W1 title="Submit B's load" see="[deep dive 11D, B's load](11d-kv-offload-worker.html#load-walk)"
+      : Submits B's load to the CPU→GPU copy path: 16,384 page copies of 256 KiB, DMA. The copy stream first waits for compute already queued (step k's forward).
+      init: OffloadingConnectorWorker(spec, vllm_config, kv_cache_config) @ vllm/distributed/kv_transfer/kv_connector/v1/offloading_connector.py:113
+      in: metadata: OffloadingConnectorMetadata = OffloadingConnectorMetadata(load_jobs={j: TransferJob(‹B›, sync=False)}, …)
+      out: return: None = None
+      out: self._load_jobs: dict = {j: _LoadJob(req_id=‹B›, dst_spec=GPULoadStoreSpec(512 ids))}
+      276-287 Not a sync load: submit it and return at once. | in: entry.sync=False | out: success=True
+      < None | the copy runs while later steps compute
+  291-301 Queue this step's stores; collect results; with polling, hold them. | in: _polls=True | out: output=KVConnectorOutput()
+
+== Worker · between steps -- a poll finds B's load done
+> OffloadingConnectorWorker.get_finished(finished_req_ids=set()) @ vllm/distributed/kv_transfer/kv_connector/v1/offloading/worker.py:311-356 by="`ActiveKVConnector.poll()` → `get_transfer_results()`, when an output is read" see="[§10](#polled)"
+  : Turns finished copies into reports: the job's completion goes to the worker metadata, B's id to finished_recving.
+  in: finished_req_ids: set[str] = set()
+  out: return: tuple[set[str], set[str]] = (set(), {"cmpl-…-0-7d41c9e0"})
+  out: self._connector_worker_meta.completed_jobs: dict = {j: 1}
+  324-354 Job j succeeded: mark it completed; it was B's load, so report B. | out: finished_recving={"cmpl-…-0-7d41c9e0"}
+  < (set(), {‹B›}) | held, then attached to the next output read
+
+== EngineCore · output of a later step -- the scheduler learns the load is done
+> Scheduler._update_from_kv_xfer_finished(kv_connector_output=KVConnectorOutput(finished_recving={‹B›}, kv_connector_worker_meta=OffloadingWorkerMetadata(completed_jobs={j: 1}))) @ vllm/v1/core/sched/scheduler.py:4307-4335 by="`Scheduler.update_from_output()`" see="[§10](#polled)"
+  : The connector hears first, so its pins are dropped before the core acts. Then B is marked ready for the next schedule().
+  in: kv_connector_output: KVConnectorOutput = KVConnectorOutput(finished_recving={‹B›}, …)
+  out: self.finished_recving_kv_req_ids: set[str] = {"cmpl-…-0-7d41c9e0"}
+  out: self._kv_transfer_req_ids: set[str] = set()
+  4316-4317 Connector first. | out: update_connector_output(…)
+    > OffloadingConnectorScheduler._update_connector_output(connector_output=KVConnectorOutput(…)) @ vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py:2198-2343 tag=C7 title="Completed jobs" see="[§10](#polled)"
+      : Reached through update_connector_output(), which holds the manager lock for this call only. Counts the report against the job (1 worker → done), turns it into a CompletedTransfer, and lets the manager unpin the chunks.
+      in: connector_output: KVConnectorOutput = KVConnectorOutput(kv_connector_worker_meta=OffloadingWorkerMetadata(completed_jobs={j: 1}))
+      out: return: None = None
+      out: self._chunks_being_loaded: set[OffloadKey] = set()
+      2244-2277 Job j: pending_count 1 − 1 = 0, done. | out: job_status.pending_count=0
+      2300-2320 A load: one CompletedTransfer(trigger=None); its keys stop being "being loaded". | out: transfers=[CompletedTransfer(512 keys, trigger=None, success=True)]
+      2331-2332 Forget the job. | out: req_status.transfer_jobs=set()
+      2339-2341 The manager completes the transfer. | out: manager.on_step_end(StepEndContext(transfers=[…]))
+        > CPUOffloadingManager.on_step_end(context=StepEndContext(transfers=[CompletedTransfer(512 keys, trigger=None)])) @ vllm/v1/kv_offload/cpu/manager.py:807-824
+          : trigger None means a load: complete_load() drops each pin.
+          in: context: StepEndContext = StepEndContext(transfers=[load of 512 keys])
+          out: return: StepResult = StepResult(events=[…], stats=…)
+          814-815 complete_load(): ref_cnt 1 → 0, evictable again. | out: $cpu_chunks[0..511]=ref_cnt 0 · evictable
+          < StepResult(…) | D stays in the CPU tier for the next reader
+      < None | B's pins are gone
+  4320-4327 B finished receiving: it is ready for the next schedule(). | out: finished_recving_kv_req_ids={"cmpl-…-0-7d41c9e0"}
+
+== EngineCore · the step after that output -- B computes Q2
+> Scheduler._handle_blocked_waiting_request(request=Request(‹B›)) @ vllm/v1/core/sched/scheduler.py:4268-4305 by="the waiting loop of `Scheduler.schedule()`" see="[§10](#polled)"
+  : B is still WAITING_FOR_REMOTE_KVS, but finished_recving named it: promote it to WAITING, so this same pass schedules its 40 tokens.
+  in: request: Request = Request(‹B›, status=WAITING_FOR_REMOTE_KVS, num_computed_tokens=32768)
+  out: return: bool = True
+  out: $requests["cmpl-…-0-7d41c9e0"] ‹B› = Request(status=WAITING, num_computed_tokens=32768)
+  4271-4278 Load finished: cache the blocks and fix the computed count. | in: finished_recving_kv_req_ids={‹B›}
+    > Scheduler._update_waiting_for_remote_kv(request=Request(‹B›)) @ vllm/v1/core/sched/scheduler.py:4203-4253
+      : Now that the bytes are there, B's 512 blocks get their hashes: the GPU prefix cache can serve D again.
+      in: request: Request = Request(‹B›, num_computed_tokens=32768)
+      out: return: None = None
+      4234-4237 No load failure: cache 32,768 tokens = 512 blocks. | out: B's 512 GPU blocks hashed h0 … h511
+      4249-4253 32,768 < 32,808, so no token needs recomputing; drop B from the finished set. | out: num_computed_tokens=32768
+      < None | B's blocks are cached
+  4279-4284 Not preempted before: status WAITING; the loop schedules Q2's 40 tokens and B's 513th block. | out: $requests["cmpl-…-0-7d41c9e0"] ‹B›=Request(status=WAITING, num_computed_tokens=32768)
+</script>
+</doc-trace>
+
+<!-- ═════════════════════ 10 ═════════════════════ -->
+<h2 id="polled">Polled reports: when B learns the load is done</h2>
+<p class="lead">The worker reports a finished job only when something asks. With <code>supports_transfer_polling</code> (on for <code>OffloadingConnector</code>), MRV2 checks for finished transfers whenever an output is read and, with several GPU workers, every 0.4 ms between RPCs; it holds the results and hands them to the next output read. B runs in the <code>schedule()</code> after the output that carries <code>finished_recving={B}</code>: with async scheduling, that is two engine steps after that output's step.</p>
+<doc-code src="vllm/distributed/kv_transfer/kv_connector/v1/offloading_connector.py" lines="79-91" caption="Three facts the engine reads from the connector class.">
+  <doc-pin line="85" tone="ok" title="Polling on">The model runner may report finished transfers from any poll, not only from the step that started them.</doc-pin>
+  <doc-pin line="89" tone="info" title="Ordered loads">Loads wait for the compute stream before they write, so freed blocks need no extra delay.</doc-pin>
+</doc-code>
+<p>Polls are enabled when the connector supports them, pipeline parallelism is 1 and the model is not a pooling model (<code>vllm/v1/worker/gpu/kv_connector.py:175-179</code>), and they run only while a load or send is pending (<code>has_pending_kv_transfers</code>, <code>kv_connector.py:368-375</code>). With one GPU, as in the series, the poll runs on the model thread when an output is read; with several workers each worker process also polls between RPCs (<code>vllm/v1/executor/multiproc_executor.py:1245-1251</code>).</p>
+<div class="example" data-label="Engine-step timeline for B's 4 GiB load (illustration: every step assumed to take 30 ms on the GPU)" id="ex-timeline">
+<div class="kc-tl"><table>
+  <tr><th>engine step (GPU time)</th><th>scheduler (EngineCore)</th><th>copy engine (CPU → GPU)</th><th>B and the reports</th></tr>
+  <tr><td><b>k</b> · 0–30 ms</td><td class="a">B admitted: walk, commit, 512 blocks, load job (§6–§8)</td><td class="w">load submitted after the forward launch; waits for step k's compute</td><td>WAITING_FOR_REMOTE_KVS</td></tr>
+  <tr><td><b>k + 1</b> · 30–60 ms</td><td>scheduled before step k's output is read</td><td class="b">copying, from about 30 ms</td><td>output k read ≈ 30 ms: not done</td></tr>
+  <tr><td><b>k + 2</b> · 60–90 ms</td><td>scheduled</td><td class="b">copying</td><td>output k + 1 read ≈ 60 ms: not done</td></tr>
+  <tr><td><b>k + 3</b> · 90–120 ms</td><td>scheduled</td><td class="b">done ≈ 30 + 86 = 116 ms</td><td>output k + 2 read ≈ 90 ms: not done</td></tr>
+  <tr><td><b>k + 4</b> · 120–150 ms</td><td>scheduled before output k + 3 is read</td><td class="e">idle</td><td class="g">output k + 3 read ≈ 120 ms: the poll sees job j done → <code>finished_recving={B}</code>; chunks unpinned</td></tr>
+  <tr><td><b>k + 5</b></td><td class="a">B promoted to WAITING; 40 tokens + block 512</td><td class="e"></td><td>B computes Q2 and samples its first token</td></tr>
+</table></div>
+<p>The general rule: B runs two engine steps after the step whose output first carries the report, because async scheduling has already launched the next step when that output is read. The earliest possible case is <b>k + 2</b>: a copy short enough to be done when step k's output is read (11A's 1 MiB load, <a href="11a-kv-offloading-simple.html#reports">11A §reports</a>).</p>
+<p>B's 4 GiB copy takes about 86 ms at 50 GB/s, the rate measured on H100 with older vLLM in the vLLM blog, so with 30 ms steps it lands at k + 5. Without async scheduling every row is one step earlier.</p>
+</div>
+<doc-seq id="kc-poll-seq" caption="Where a finished load is noticed and how it reaches the scheduler, with polling. Runner = the MRV2 model runner, KV wrap = its ActiveKVConnector, Worker = the connector's worker side.">
+<script type="text/plain">
+participants: e "Engine" mr "Runner" kc "KV wrap" cw "Worker"
+--- step k ---
+e -> mr : execute step k
+mr -> kc : post_forward: start_load_kv
+kc -> cw : start_kv_transfers: submit load j
+--- later: an output is read ---
+e -> mr : read output of step N
+mr -> kc : take results (polls first)
+kc -> cw : get_finished
+cw --> kc : finished_recving={B}, completed {j: 1}
+kc --> e : attached to output N
+e -> e : update_from_output: connector, then B ready
+--- step N + 2 ---
+e -> e : schedule: B runs
+</script>
+</doc-seq>
+<div class="why"><ul>
+  <li><b>Why poll?</b> PR #69701 (2026-11-30): "Report finished KV transfers to the scheduler sooner with async scheduling." Without it, a finished transfer could only travel in the output of the step whose <code>post_forward()</code> noticed it, which under async scheduling costs one more step (11A's table: k + 3 → k + 2). Its numbers are for NIXL prefill/decode transfers on one NVIDIA GB200 node, Qwen3-32B at 4 req/s: decode queue time 36.44 → 21.08 ms. The PR measured no CPU-offload numbers.</li>
+  <li><b>Why hand results only to the next output read?</b> The scheduler must never see a load finish before that step's own results, and a load error must reach it with, or before, the completion (<code>_hold_transfer_results()</code>, <code>kv_connector.py:409-430</code>).</li>
+  <li><b>Why does the connector hear first?</b> <code>_update_from_kv_xfer_finished()</code> calls <code>update_connector_output()</code> before it marks B ready (<code>vllm/v1/core/sched/scheduler.py:4316-4326</code>): the CPU chunks are unpinned and <code>_chunks_being_loaded</code> is cleared before any request that waited on them is considered again.</li>
+</ul></div>
+
+<!-- ═════════════════════ 11 ═════════════════════ -->
+<h2 id="secondary-hit">A hit in a secondary tier: promotion through the CPU</h2>
+<p class="lead">With a file tier behind the CPU (variant T2), D can be found only on disk. The walk then reports 512 × <code>HIT_PENDING</code>, the commit queues 512 promotions file → CPU (all or nothing), and B waits holding no GPU blocks. Each later step commits the same plan again without a walk; once all 512 chunks have landed in the CPU tier, pinned, B walks once more and loads exactly as in T1.</p>
+<p>The variant (not the series example): <code>spec_name</code> <code>TieringOffloadingSpec</code> with <code>secondary_tiers: [{"type": "fs", "root_dir": "/mnt/nvme/kv"}]</code> (the <code>--kv-transfer-config</code> in <a href="11b-kv-offloading.html#config">11B §9</a>). A's stores reached the CPU tier and were copied on to 512 files of 8 MiB; later the CPU tier evicted D's chunks for other requests. <a href="11e-kv-offload-tiers.html">Deep dive 11E</a> owns the tier internals: <a href="11e-kv-offload-tiers.html#fs">file layout, read threads</a>, <a href="11e-kv-offload-tiers.html#cascade">cascades</a>, <a href="11e-kv-offload-tiers.html#promotion">the promotion on the tier side</a>.</p>
+<doc-seq id="kc-tier-seq" caption="Conn = connector scheduler side, Tiering = TieringOffloadingManager, CPU = its primary tier, Files = the fs tier. B's hit in the file tier: discovery in step k, promotion queued by the commit, cheap re-commits while it runs, then the T1 path.">
+<script type="text/plain">
+participants: cs "Conn" t "Tiering" cpu "CPU" fs "Files"
+--- engine step k ---
+cs -> t : lookup × 512
+t -> cpu : lookup: MISS
+t -> fs : lookup: HIT
+t --> cs : HIT_PENDING × 512 (nothing changes)
+cs -> t : commit_hits(512 keys)
+t -> t : admit 512 promotions vs shared CPU room
+t --> cs : committed, readable=False
+cs -> cs : return None: B skipped, no GPU blocks
+t -> fs : on_schedule_end: flush promotions (read 512 files)
+--- engine steps k+1 … ---
+cs -> t : commit_hits(same plan) (PR #74307)
+t --> cs : readable=False: keep waiting
+fs --> cpu : chunks land, pinned for B's plan
+--- the step all 512 are pinned ---
+cs -> t : commit_hits: readable=True
+cs -> t : walk again: 512 × HIT
+cs -> t : commit_hits: readable → (32,768, True)
+cs -> cpu : prepare_load … as in T1
+</script>
+</doc-seq>
+<table class="ko-tab">
+  <tr><th>step</th><th><code>lookup()</code> per key (<code>tiering/manager.py:978-1080</code>)</th><th><code>commit_hits()</code> (<code>tiering/manager.py:1083-1159</code>)</th><th><code>get_num_new_matched_tokens()</code></th></tr>
+  <tr><td>k</td><td>CPU MISS, fs HIT → <code>HIT_PENDING</code></td><td>512 to promote; admitted against free CPU room beside other queued promotions; queued; <code>readable=False</code></td><td><code>(None, False)</code>: skip B</td></tr>
+  <tr><td>k + 1 …</td><td>not called: the plan's inputs did not change</td><td><code>_recommit_pending_plan()</code>: same 512 keys; <code>readable</code> once every key is pinned</td><td><code>(None, False)</code> while any is pending</td></tr>
+  <tr><td>last</td><td>512 × <code>HIT</code> (walk again)</td><td>nothing to promote: <code>_pin_readable()</code>, <code>readable=True</code></td><td><code>(32768, True)</code></td></tr>
+</table>
+<div class="example" data-label="What a waiting step costs the scheduler (scaled from PR #74307's per-key figures)">
+<p>B's plan has 512 keys. Re-walking costs about 2.7 µs per key: 512 × 2.7 µs ≈ 1.4 ms of scheduler time per step. Committing the plan again costs about 0.56 µs per key: 512 × 0.56 µs ≈ 0.29 ms. The PR measured 11.0 → 2.30 ms on a 4,096-chunk prompt, a CPU-only scheduler micro-benchmark on an H100 node; the 512-key numbers are that rate scaled, not a measurement.</p>
+</div>
+<div class="why"><ul>
+  <li><b>Why promote in <code>commit_hits()</code>, not in the walk?</b> PR #73187: "The tiering manager's <code>lookup</code> used to start a promotion whenever it found a key only on a secondary tier, even for keys the request would never commit." Now promotions start only for the set the load reads. A re-commit after an eviction promotes the key again instead of refusing the set, so "a request waiting on a promotion no longer recomputes the whole hit when that promotion evicts its earlier chunks".</li>
+  <li><b>Why all or nothing against shared room?</b> PR #74371: the old per-request budget "over-counts within a request" (with a budget of 10, 20 secondary-only chunks and a 2-chunk window, "the hit collapses to 0 although 8 + 2 chunks fit") and "under-counts across requests" (two requests admitted for the same room; the loser failed later). Now "Two requests can no longer be admitted for the same primary room."</li>
+  <li><b>Why re-commit instead of walking?</b> PR #74307: a waiting request was walked "every scheduler step … about 11 ms of scheduler time per waiting request per step (about 2.7 µs per key)" on a 4,096-chunk prompt. The step its plan turns readable still walks once, "so a failed store, chunks stored while it waited, and the shared-prefix junction match a fresh lookup."</li>
+  <li><b>Why wait without GPU blocks?</b> B is skipped before <code>allocate_slots()</code>, so a slow disk does not hold GPU memory. Unscheduled plans keep their CPU pins only while a key is still pending; the tiering manager drops the rest in <code>on_schedule_end()</code> (<code>tiering/manager.py:2072-2130</code>, PR #71363).</li>
+</ul></div>
+<doc-note tone="info">The legacy flow promoted while walking, over several steps with <code>RETRY</code>: <a href="11b-kv-offloading_legacy.html#lookup-seq">an asynchronous lookup in a secondary tier at <code>6d779a4f</code></a>. The usage guide's <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/features/kv_offloading_usage.md#secondary-tiers">Secondary Tiers</a> section states the rule: "A block held only by a secondary tier is promoted to the CPU tier when a request commits to loading it, not when it is looked up, so a request the scheduler skips moves nothing."</doc-note>
+
+<!-- ═════════════════════ 12 ═════════════════════ -->
+<h2 id="why-read-only">Why the lookup became read-only</h2>
+<p class="lead">Until December 2026 the walk itself had effects: in a tiering setup it started promotions and recorded where each chunk would come from while it scanned, and nothing it found was reserved until the load. RFC #66782 and a seven-PR series moved every effect into one call, <code>commit_hits()</code>, that names the exact keys the load reads. The walk now only discovers.</p>
+<p>The RFC's problem statement: "A hit is decided at lookup time, but secondary tiers allocate CPU slots later, at <code>materialize()</code>, possibly several steps later. That gap causes stale budgets, over-commit, lifetime bans after a failed promotion, promotions that evict their own or each other's hits". Its goals include "No wasted promotions", "All or nothing per request" and "Never worse than recompute. A hit that cannot be served prefills."</p>
+<table class="ko-tab">
+  <tr><th>PR (merged, UTC)</th><th>before</th><th>after, at the pin</th><th>race or bug it fixes, from the PR body</th></tr>
+  <tr><td>#70759 (12-02)</td><td><code>get_load_source()</code> asked per key where to load from</td><td><code>commit_hits(keys)</code>: one call with the exact load set, returning key → source</td><td>"on its own it changes nothing about what is loaded": the call that parts 3–5 build on</td></tr>
+  <tr><td>#70760 (12-06)</td><td>serving tiers (P2P, KVCR) built store jobs from lookup HITs</td><td><code>claim_hits(keys, promote=…)</code>: pins what is readable, reports pending and missing keys</td><td>prepares part 5, "where lookup stops promoting and a serve's claim becomes what promotes a chunk held only on disk or a peer"</td></tr>
+  <tr><td>#71362 (12-09)</td><td>one <code>HIT_PENDING</code> deferred the whole lookup</td><td>the pending hit is committed; the request waits on the committed set</td><td>"the request waits holding nothing and walks again each step"</td></tr>
+  <tr><td>#71363 (12-07)</td><td>nothing reserved between commit and load</td><td>tiering <code>commit_hits()</code> pins readable chunks; unscheduled plans release pins at step end</td><td>"Fixes <code>AssertionError: Chunk ... not found in cache</code> in <code>prepare_load</code> when a promotion evicts a chunk a request already reported as a hit (#54914, #60729)"</td></tr>
+  <tr><td>#73187 (12-14)</td><td>tiering <code>lookup()</code> queued promotions</td><td>lookup is discovery-only; <code>commit_hits()</code> promotes all or nothing; a re-commit re-promotes an evicted key</td><td>promotions "even for keys the request would never commit"; a waiting request recomputed its whole hit "when that promotion evicts its earlier chunks"</td></tr>
+  <tr><td>#74371 (12-17)</td><td>a per-request promotion budget shaped the walk</td><td>budget removed; promotions admitted against shared CPU room; a refused commit is re-planned primary-only</td><td>over-count within a request (hit 0 "although 8 + 2 chunks fit"), under-count across requests (two requests admitted for the same room)</td></tr>
+  <tr><td>#74307 (12-22)</td><td>a waiting plan was re-walked every step</td><td>committed again without a walk while its inputs hold; one fresh walk once readable</td><td>"about 11 ms of scheduler time per waiting request per step" on 4,096 chunks → 2.30 ms (−75 to −91 %)</td></tr>
+</table>
+<p>For B in the series example (T1) none of this changes the result: 512 HITs, one commit, the same load. The series matters when the chunks are pending or on a slower tier: a store still in flight (§6), or D on disk (§11).</p>
+<div class="why"><ul>
+  <li><b>Why separate discovery from effects?</b> The walk runs for every waiting request, every step, and its hit can still shrink afterwards: a core cap, another KV cache group, a refusal. An effect taken during the walk (a promotion, a pin) is taken for keys the load may never read, and in the old design it was not reserved until the load anyway. Committing once, with the final keys, makes the effect exact and all or nothing.</li>
+  <li><b>Why is the CPU-only flow almost unchanged?</b> The CPU manager never promoted; its <code>commit_hits()</code> validates and pins nothing, because the step lock already covers lookup to <code>prepare_load()</code> (§1). The difference for T1 users is #71362: a request that hits a chunk still being written now commits and waits instead of deferring with nothing.</li>
+  <li><b>Trade-off.</b> PR #74371: "a hit too large for the primary is now refused whole and loads only what is already resident"; recovering the prefix that fits "would need the manager to report its free room across the boundary, which this series avoids."</li>
+</ul></div>
+<doc-note tone="info">For the flow before the series, read the legacy page: <a href="11b-kv-offloading_legacy.html#kow-match">how many tokens the CPU tier can supply</a>, <a href="11b-kv-offloading_legacy.html#kow-prefix">counting the prefix</a> and <a href="11b-kv-offloading_legacy.html#kow-tierlookup">a lookup across tiers</a>, all at <code>6d779a4f</code>. The overview of what changed since then is <a href="11b-kv-offloading.html#history">11B, why the design changed</a>.</doc-note>
+
+<!-- ═════════════════════ 13 ═════════════════════ -->
+<h2 id="pitfalls">Easy to get wrong</h2>
+<p class="lead">Ten statements that sound right and are not, each with the section that shows why.</p>
+<ul>
+  <li><b>"Lookup pins the hit."</b> It does not. <code>lookup()</code> changes nothing. The CPU manager pins at <code>prepare_load()</code> (in the same <code>schedule()</code>, under the step lock); the tiering manager pins at <code>commit_hits()</code>.</li>
+  <li><b>"<code>None</code> from <code>get_num_new_matched_tokens()</code> means no hit."</b> <code>None</code> means "ask again next step": the core skips the request (§6). No hit is <code>(0, False)</code>.</li>
+  <li><b>"B is allocated 513 blocks at admission."</b> 513 is what must <i>fit</i> (the full sequence plus one decode step); 512 are allocated, for the loaded tokens only. Block 512 comes when B computes Q2 (§8).</li>
+  <li><b>"The load starts when B is scheduled."</b> B is not scheduled in step k: it gets blocks and a load job, but no tokens. The worker submits the load after step k's forward launch, and the copy waits for step k's compute (§8).</li>
+  <li><b>"Stores are copied in the step that computes them."</b> They are planned in that step and submitted at the start of the next one, after a compute wait (§3). Preemption spills are the exception: the urgent part is flushed in the same step (§5).</li>
+  <li><b>"B stores D again, because B's tokens are computed."</b> B's 512 loaded chunks are not offered: <code>on_load_scheduled()</code> moves B's store cursor to chunk 512 (§8).</li>
+  <li><b>"<code>request_finished()</code> delays the free while stores run."</b> It returns <code>(False, None)</code>. In-flight stores are protected by fences on their source blocks; unstored chunks are drained (§4).</li>
+  <li><b>"A <code>HIT_PENDING</code> chunk is a miss."</b> It counts toward the hit. The request waits for it instead of recomputing (§6, PR #71362).</li>
+  <li><b>"B runs at k + 2."</b> Only if the copy is done when step k's output is read. B's 4 GiB copy (about 86 ms at 50 GB/s) takes several steps; B runs two steps after the output that reports it (§10).</li>
+  <li><b>"A whole-prompt hit loads every token."</b> At least one token is computed. The walk never covers B's partial last block (32,808 is not a multiple of 64); if a prompt were exactly 32,768 tokens, <code>_update_waiting_for_remote_kv()</code> would set <code>num_computed_tokens</code> to 32,767 so the last token is recomputed (<code>vllm/v1/core/sched/scheduler.py:4251-4252</code>).</li>
+</ul>
+
+<!-- ═════════════════════ refs ═════════════════════ -->
+<h2>References</h2>
+<p class="lead">vLLM's own documents first, at the page's pin and on docs.vllm.ai; then the PRs whose bodies give the reasons quoted here.</p>
+<ul>
+  <li>vLLM, <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/features/kv_offloading_usage.md">docs/features/kv_offloading_usage.md</a> (<a href="https://docs.vllm.ai/en/latest/features/kv_offloading_usage.html">docs.vllm.ai</a>): the knobs (<code>store_trigger</code>, <code>sync_load_budget_bytes</code>, <code>offload_prompt_only</code>), secondary tiers and the threading model.</li>
+  <li>vLLM, <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/kv_offload/ARCHITECTURE.md">vllm/v1/kv_offload/ARCHITECTURE.md</a>: the "One request" list this page expands, and the boundary rules; <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/kv_offload/AGENTS.md">vllm/v1/kv_offload/AGENTS.md</a> and <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/distributed/kv_transfer/kv_connector/v1/offloading/AGENTS.md">the connector's AGENTS.md</a>: the maintainers' rules for this code.</li>
+  <li>vLLM, <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/design/prefix_caching.md">docs/design/prefix_caching.md</a> (<a href="https://docs.vllm.ai/en/latest/design/prefix_caching.html">docs.vllm.ai</a>): the block hashes that offload keys reuse.</li>
+  <li>vLLM, <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/features/disagg_prefill.md">docs/features/disagg_prefill.md</a> (<a href="https://docs.vllm.ai/en/latest/features/disagg_prefill.html">docs.vllm.ai</a>): KV connectors in general and their scheduler hooks.</li>
+  <li>vLLM, <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/design/metrics.md">docs/design/metrics.md</a> (<a href="https://docs.vllm.ai/en/latest/design/metrics.html">docs.vllm.ai</a>): the metric conventions the offload counters (such as <code>vllm:kv_offload_dropped_chunks</code>, §4) follow.</li>
+  <li>RFC <a href="https://github.com/vllm-project/vllm/issues/66782">#66782</a> and PRs <a href="https://github.com/vllm-project/vllm/pull/70759">#70759</a>, <a href="https://github.com/vllm-project/vllm/pull/70760">#70760</a>, <a href="https://github.com/vllm-project/vllm/pull/71362">#71362</a>, <a href="https://github.com/vllm-project/vllm/pull/71363">#71363</a>, <a href="https://github.com/vllm-project/vllm/pull/73187">#73187</a>, <a href="https://github.com/vllm-project/vllm/pull/74371">#74371</a>, <a href="https://github.com/vllm-project/vllm/pull/74307">#74307</a>: the read-only lookup series (§12).</li>
+  <li>PRs <a href="https://github.com/vllm-project/vllm/pull/71660">#71660</a> (drain), <a href="https://github.com/vllm-project/vllm/pull/74021">#74021</a> and <a href="https://github.com/vllm-project/vllm/pull/76091">#76091</a> (preemption), <a href="https://github.com/vllm-project/vllm/pull/71301">#71301</a> (store flush off the host path), <a href="https://github.com/vllm-project/vllm/pull/76164">#76164</a> (store cursor), <a href="https://github.com/vllm-project/vllm/pull/75724">#75724</a> (one admission estimate), <a href="https://github.com/vllm-project/vllm/pull/69701">#69701</a> (polling).</li>
+  <li>Or Ozeri and Danny Harnik (IBM Research), <a href="https://vllm.ai/blog/2026-01-08-kv-offloading-connector">KV Offloading Connector</a>, vLLM blog, 2026-01-08: the 50 GB/s H100 transfer rate used for the time estimates here, measured on an older vLLM.</li>
+  <li>This site: <a href="11b-kv-offloading.html">11B</a> (architecture and the series example), <a href="11b-kv-offloading_legacy.html">11B legacy</a> (the flow at <code>6d779a4f</code>), <a href="11a-kv-offloading-simple.html">11A</a> (the simple connector and polled reports), <a href="02-kv-cache-manager.html">deep dive 2</a> (the GPU prefix cache and admission), <a href="01-continuous-batching.html">deep dive 1</a> (engine steps and async scheduling).</li>
+</ul>
+
+<!-- ═════════════════════ glossary ═════════════════════ -->
+<h2>Glossary</h2>
+<dl class="glossary">
+  <dt>engine step</dt><dd>One <code>schedule()</code> plus one forward pass. A's prefill is engine steps 1–5; B is admitted in engine step <i>k</i>.</dd>
+  <dt>chunk, offload key</dt><dd>The unit a tier stores (one 64-token block, 8 MiB, here) and its name: the block hash of its last block plus the KV cache group index.</dd>
+  <dt>job</dt><dd>One transfer: one request's load, or one store batch of one request in one step. Ids come from one counter for loads and stores; a job is done when every worker has reported it.</dd>
+  <dt>store trigger, drain</dt><dd>When chunks are stored: <code>on_compute</code> (default), <code>on_preemption</code>, <code>on_handoff</code>. A drain offers a finished request's unstored tail again while its freed blocks are unwritten.</dd>
+  <dt>urgent / background store</dt><dd>The two jobs of a preemption spill: chunks whose blocks are reused in the same step (flushed before the forward) and the rest (overlapping it).</dd>
+  <dt>fence, flush</dt><dd>A fence records which store jobs still read a GPU block. Before a step writes a fenced block, the job is flushed: submitted, with the compute stream waiting for it.</dd>
+  <dt>lookup walk</dt><dd>One <code>lookup()</code> per key from the first chunk until a miss. Read-only since December 2026.</dd>
+  <dt><code>HIT_PENDING</code></dt><dd>Present but not readable yet: a store still being written, a promotion in flight, or a copy only in a secondary tier. Counts toward the hit; the request waits.</dd>
+  <dt>commit, committed plan</dt><dd><code>commit_hits()</code> with the exact keys a load reads; the connector keeps them as a <code>CommittedLoadPlan</code> with the inputs they came from, and commits it again while it waits.</dd>
+  <dt>pin</dt><dd>A reference that keeps a CPU chunk from eviction: <code>ref_cnt</code> ≥ 1. <code>prepare_load()</code> pins; <code>complete_load()</code> unpins.</dd>
+  <dt>promotion</dt><dd>Copying a chunk from a secondary tier up into the CPU tier, so it can be loaded into GPU memory.</dd>
+  <dt>step lock region</dt><dd>The span from the first manager call in <code>schedule()</code> to the end of <code>build_connector_meta()</code>, during which the connector holds <code>manager.lock</code>.</dd>
+  <dt><code>WAITING_FOR_REMOTE_KVS</code></dt><dd>The status of a request whose KV a connector is loading. It holds its GPU blocks and is skipped until <code>finished_recving</code> names it.</dd>
+  <dt>polled report</dt><dd>A finished transfer found by a poll between steps, held, and attached to the next output read (PR #69701).</dd>
+  <dt>sync load</dt><dd>A load within <code>sync_load_budget_bytes</code>, run before the forward of the step that schedules the request. Off by default.</dd>
+</dl>
+
+<!-- ═════════════════════ read the code ═════════════════════ -->
+<h2>Read the code</h2>
+<ol class="read-path">
+  <li><code>vllm/v1/kv_offload/ARCHITECTURE.md</code> — the "One request" steps, in vLLM's words.</li>
+  <li><code>vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py:430</code> — the step lock region; then <code>vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py:1142</code>, <code>get_num_new_matched_tokens()</code>.</li>
+  <li><code>vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py:1235</code> — <code>_plan_load()</code>, <code>_recommit_pending_plan()</code>, <code>_commit_load()</code>; the walk at <code>vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py:518</code>.</li>
+  <li><code>vllm/v1/kv_offload/base.py:469</code> — the <code>commit_hits()</code> contract; <code>vllm/v1/kv_offload/cpu/manager.py:363</code> and <code>vllm/v1/kv_offload/tiering/manager.py:1083</code> — two implementations.</li>
+  <li><code>vllm/v1/core/sched/scheduler.py:1305</code> — where the core calls the connector; <code>vllm/v1/core/kv_cache_manager.py:688</code> — the full-sequence check.</li>
+  <li><code>vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py:1637</code> — <code>_update_state_after_alloc()</code>: pin and load job.</li>
+  <li><code>vllm/distributed/kv_transfer/kv_connector/v1/offloading/store_triggers/on_compute.py:179</code> and <code>vllm/distributed/kv_transfer/kv_connector/v1/offloading/store_triggers/candidates.py:53</code> — stores and drains; <code>vllm/distributed/kv_transfer/kv_connector/v1/offloading/store_triggers/on_preemption.py:94</code> — spills.</li>
+  <li><code>vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py:2047</code> and <code>vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py:2198</code> — the step's metadata and the completed jobs.</li>
+  <li><code>vllm/distributed/kv_transfer/kv_connector/v1/offloading/worker.py:211</code> — the worker side, which <a href="11d-kv-offload-worker.html">deep dive 11D</a> walks.</li>
+</ol>
+<p class="page-nav">← Previous: <a href="11b-kv-offloading.html">11B · KV cache offloading, Part B: OffloadingConnector and tiered storage</a> · Next: <a href="11d-kv-offload-worker.html">11D · KV cache offloading, Part D: the worker and its copy engines</a> → · Simpler first read: <a href="11b-kv-offloading_legacy.html#sequence">the flow at <code>6d779a4f</code></a></p>
+
+</main>
+</body>
+</html>

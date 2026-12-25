@@ -1,7 +1,7 @@
 <!doctype html>
 <html lang="en">
 <meta charset="utf-8">
-<meta name="code-base" content="https://github.com/vllm-project/vllm/blob/6d779a4ff1f8d1e5dd4c7990bb8c314f40b9cba5/">
+<meta name="code-base" content="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/">
 <title>Distributed Inference in vLLM</title>
 <link rel="stylesheet" href="/home/wangh/.claude/skills/html-design/runtime/htmlplan.css">
 <link rel="stylesheet" href="/home/wangh/.claude/skills/html-design/runtime/htmldesign.css">
@@ -38,10 +38,13 @@
   <p class="kicker">vLLM inference · deep dive 6 of 15</p>
   <h1>Distributed Inference in vLLM: the Implementation</h1>
   <p class="dek">How vLLM turns the concepts of deep dive 5 into processes, sockets, process groups and kernels: who launches what, how one engine step reaches every GPU, which library runs each collective, how DP ranks balance load and stay in step, how MoE tokens travel between GPUs, how KV caches move between machines — and the real bugs found along the way.</p>
-  <p class="meta">Code as of <code>b2c69fecae</code> · part of <a href="00-vllm-inference.html">How vLLM Does Inference</a> · concepts: <a href="05-distributed.html">deep dive 5</a> · tools compared with <i>Distributed AI Systems</i> (F. Wu, G. Zhao, Packt 2026)</p>
+  <p class="meta">Code as of <code>2cff16864d</code> (2026-12-22) · simpler first read: <a href="06-distributed-vllm_legacy.html">legacy page</a> (the older PP send path, RPC reply matching and DP graph choice) · NVIDIA GPUs unless marked otherwise · part of <a href="00-vllm-inference.html">How vLLM Does Inference</a> · concepts: <a href="05-distributed.html">deep dive 5</a> · tools compared with <i>Distributed AI Systems</i> (F. Wu, G. Zhao, Packt 2026)</p>
 </header>
 
 <main>
+
+<doc-note tone="info"><strong>New since the previous version of this page (vLLM &lt;= 6d779a4f).</strong> The list below names the changes. The older versions are on the <a href="06-distributed-vllm_legacy.html">legacy page</a>.</doc-note>
+<ul><li>Pipeline stages send through one <code>PPTransport</code>, and on NVLink the hidden states and sampled tokens move on copy engines instead of NCCL kernels (<a href="https://github.com/vllm-project/vllm/pull/71947">#71947</a>, <a href="https://github.com/vllm-project/vllm/pull/70919">#70919</a>, <a href="#pp">§5</a>).</li><li>RPC replies carry a call id (<a href="https://github.com/vllm-project/vllm/pull/70454">#70454</a>, <a href="#a-rpc">A3</a>).</li><li>DP ranks pick their CUDA graph from shared inputs only (<a href="https://github.com/vllm-project/vllm/pull/72294">#72294</a>) and share their per-step table through a shared-memory CPU all-reduce (<a href="https://github.com/vllm-project/vllm/pull/74376">#74376</a>, <a href="#dp">§6</a>).</li><li>EPLB has a decode/prefill-aware policy (<a href="https://github.com/vllm-project/vllm/pull/74254">#74254</a>, <a href="#eplb-moving-hot-experts">§7</a>), DCP has a fused FlashInfer combine (<a href="https://github.com/vllm-project/vllm/pull/69006">#69006</a>, <a href="#context-parallelism-dcp-and-pcp">§8</a>), and disaggregated prefill now has its own page, <a href="06a-pd-disaggregation.html">6A</a>.</li></ul>
 
 <div class="overview">
   <h4>In one screen</h4>
@@ -79,15 +82,15 @@ work -> comm : collectives
 <p class="lead"><code>vllm serve</code> is a supervisor. It starts N API server processes, one EngineCore process per local DP rank, and, with DP &gt; 1, a DP coordinator. Each EngineCore starts its own GPU workers. Nodes that hold only engines and workers run <code>vllm serve --headless</code> and connect back to the head node.</p>
 <table>
   <tr><th>What you run</th><th>Path in <code>vllm/entrypoints/cli/serve.py</code></th><th>Processes started</th></tr>
-  <tr><td><code>vllm serve M</code></td><td>single API server in this process (line 157)</td><td>1 API server; EngineCore and workers start inside <span class="tip"><code>AsyncLLM</code><template><h5>AsyncLLM</h5><p>The asyncio front end behind <code>vllm serve</code>. It tokenizes, sends requests to EngineCore and streams outputs back.</p></template></span></td></tr>
-  <tr><td><code>vllm serve M -dp 4</code></td><td><code>run_multi_api_server</code> (line 281)</td><td>4 API servers (default = DP size), 4 EngineCores, 1 coordinator</td></tr>
-  <tr><td><code>vllm serve M --headless …</code></td><td><code>run_headless</code> (line 182)</td><td>no API server; this node's EngineCores, which dial the head node</td></tr>
-  <tr><td><code>… --data-parallel-backend ray</code></td><td><code>CoreEngineActorManager</code> (<code>vllm/v1/engine/utils.py:514</code>)</td><td>EngineCores as <span class="tip">Ray<template><h5>Ray</h5><p>A Python framework for distributed processes. vLLM can use it to start workers on many machines.</p></template></span> actors in placement groups</td></tr>
+  <tr><td><code>vllm serve M</code></td><td>single API server in this process (line 184)</td><td>1 API server; EngineCore and workers start inside <span class="tip"><code>AsyncLLM</code><template><h5>AsyncLLM</h5><p>The asyncio front end behind <code>vllm serve</code>. It tokenizes, sends requests to EngineCore and streams outputs back.</p></template></span></td></tr>
+  <tr><td><code>vllm serve M -dp 4</code></td><td><code>run_multi_api_server</code> (line 352)</td><td>4 API servers (default = DP size), 4 EngineCores, 1 coordinator</td></tr>
+  <tr><td><code>vllm serve M --headless …</code></td><td><code>run_headless</code> (line 235)</td><td>no API server; this node's EngineCores, which dial the head node</td></tr>
+  <tr><td><code>… --data-parallel-backend ray</code></td><td><code>CoreEngineActorManager</code> (<code>vllm/v1/engine/utils.py:518</code>)</td><td>EngineCores as <span class="tip">Ray<template><h5>Ray</h5><p>A Python framework for distributed processes. vLLM can use it to start workers on many machines.</p></template></span> actors in placement groups</td></tr>
 </table>
 <p>The full call chain from <code>vllm serve</code> to the <span class="tip">process groups<template><h5>Process group</h5><p>A set of ranks that run collectives together, for example the tensor-parallel (TP) group of ranks 0–3.</p></template></span> is in <a href="#a-launch">Appendix A2</a>; the classes involved are in <a href="#a-classes">Appendix A1</a>.</p>
 <h3>The start-up handshake</h3>
 <p>Before serving, each EngineCore registers with the supervisor over a <span class="tip">ZMQ<template><h5>ZMQ (ZeroMQ)</h5><p>A messaging library over sockets. vLLM uses it between the API server, EngineCore, the data-parallel (DP) coordinator and remote workers.</p></template></span> ROUTER socket. The supervisor sends it the addresses it needs, and for <span class="tip">MoE<template><h5>MoE (mixture of experts)</h5><p>The MLP (multilayer perceptron) is replaced by many small MLPs (experts), and a router picks a few per token. Qwen3-30B-A3B has 128 experts per layer and uses 8 per token.</p><p class="tip-more"><a href="04-moe-vs-dense.html#dense-and-moe-in-one-layer">More ›</a></p></template></span> DP the data-parallel master address and port. It then checks that every engine reports the same parallel-config hash, so a mis-launched node fails at start-up instead of hanging later.</p>
-<doc-seq caption="EngineCore start-up handshake (vllm/v1/engine/utils.py:1420 and vllm/v1/engine/core.py:1576).">
+<doc-seq caption="EngineCore start-up handshake (vllm/v1/engine/utils.py:1438 and vllm/v1/engine/core.py:1606).">
 <script type="text/plain">
 participants: sv "Supervisor" ec "EngineCore DP2" wk "Its workers"
 sv -> sv : bind ROUTER handshake socket
@@ -135,11 +138,11 @@ vllm serve $MODEL -dp 4 --data-parallel-size-local 2 -tp 2 --enable-expert-paral
   <tr><td>ZMQ</td><td>API servers ↔ EngineCores, on any node</td><td><span class="tip"><code>EngineCoreRequest</code><template><h5>EngineCoreRequest</h5><p>The message the front end sends to EngineCore: prompt token ids, sampling parameters and a request id. It becomes a <code>Request</code> inside the engine.</p></template></span> in, <span class="tip"><code>EngineCoreOutputs</code><template><h5>EngineCoreOutputs</h5><p>What EngineCore sends back after a step: new token ids and finish reasons, per request.</p></template></span> out</td><td><code>vllm/v1/engine/core_client.py</code></td></tr>
   <tr><td>ZMQ</td><td>DP coordinator ↔ engines and API servers</td><td>load stats, wave start and end</td><td><code>vllm/v1/engine/coordinator.py</code></td></tr>
   <tr><td>shared memory</td><td>EngineCore → its workers</td><td>each step's <span class="tip"><code>SchedulerOutput</code><template><h5>SchedulerOutput</h5><p>The scheduler's plan for one step: which requests run, how many tokens each gets, and their new blocks. The workers execute exactly this.</p><p class="tip-more"><a href="00-vllm-inference.html#the-output-contract-scheduleroutput">More ›</a></p></template></span> (ZMQ for readers on another node)</td><td><code>vllm/distributed/device_communicators/shm_broadcast.py</code></td></tr>
-  <tr><td>CPU all-reduce (<span class="tip">gloo<template><h5>gloo</h5><p>PyTorch's CPU communication backend. vLLM uses it for small control data, such as inter-process communication (IPC) handles and data-parallel (DP) agreement flags, not for GPU tensors.</p></template></span>)</td><td>EngineCores of one DP group</td><td>two integers: "unfinished?" and "pause pending?"</td><td><code>vllm/config/parallel.py:1088</code></td></tr>
+  <tr><td>CPU all-reduce (<span class="tip">gloo<template><h5>gloo</h5><p>PyTorch's CPU communication backend. vLLM uses it for small control data, such as inter-process communication (IPC) handles and data-parallel (DP) agreement flags, not for GPU tensors.</p></template></span>)</td><td>EngineCores of one DP group; also the workers' DP group</td><td>engines: "unfinished?", "pause pending?" and, with the prefill hold, each rank's queue state; workers: the 7 × DP padding table (§6). Shared memory inside a node, Gloo point-to-point between nodes (<a href="https://github.com/vllm-project/vllm/pull/74376">#74376</a>)</td><td><code>vllm/config/parallel.py:1169</code>, <code>vllm/distributed/utils.py:147</code></td></tr>
   <tr><td><span class="tip">custom all-reduce<template><h5>Custom all-reduce</h5><p>vLLM's own all-reduce for small tensors inside one machine. Ranks read each other's buffers directly over NVLink through CUDA inter-process communication (IPC), faster than NCCL for decode-sized messages.</p><p class="tip-more"><a href="#communicators-picking-the-fastest-all-reduce">More ›</a></p></template></span>, <span class="tip">NCCL<template><h5>NCCL</h5><p>NVIDIA's collective communication library: all-reduce, all-gather and the rest, over NVLink, PCIe or the network. vLLM wraps it as <code>PyNcclCommunicator</code>.</p><p class="tip-more"><a href="#communicators-picking-the-fastest-all-reduce">More ›</a></p></template></span>, <span class="tip">symmetric memory<template><h5>Symmetric memory</h5><p>Buffers allocated at the same address on every GPU, so a kernel on one GPU can write straight into another's. Used for fast all-reduce over NVLink.</p></template></span></td><td>GPUs of a TP group</td><td>partial layer outputs (§4)</td><td><code>vllm/distributed/device_communicators/cuda_communicator.py</code></td></tr>
   <tr><td>all-to-all (<span class="tip">DeepEP<template><h5>DeepEP</h5><p>DeepSeek's all-to-all kernels for expert parallelism (EP), with a high-throughput mode for prefill and a low-latency mode for decode.</p></template></span>, NCCL, …)</td><td>GPUs of the EP group</td><td>tokens to experts and back (§7)</td><td><code>vllm/distributed/device_communicators/all2all.py</code></td></tr>
 </table>
-<p>The GPU groups come from one rank grid. <code>initialize_model_parallel()</code> lays the world ranks out as <code>ExternalDP × DP × PP × PCP × TP</code> and cuts groups along each axis (<code>vllm/distributed/parallel_state.py:2201</code>). For the example above, with world ranks 0–7:</p>
+<p>The GPU groups come from one rank grid. <code>initialize_model_parallel()</code> lays the world ranks out as <code>ExternalDP × DP × PP × PCP × TP</code> and cuts groups along each axis (<code>vllm/distributed/parallel_state.py:2245</code>). For the example above, with world ranks 0–7:</p>
 <table>
   <tr><th>Group</th><th>Ranks</th><th>Used for</th></tr>
   <tr><td>TP</td><td><code>[0, 1] [2, 3] [4, 5] [6, 7]</code></td><td>the two all-reduces per layer</td></tr>
@@ -169,8 +172,8 @@ exec -> w1
 exec -> w3
 </script>
 </doc-flow>
-<doc-code src="vllm/v1/executor/multiproc_executor.py" lines="684-698" caption="Only the first TP worker of the last pipeline stage sends the step's output back; the others' results are identical or partial.">
-  <doc-pin line="685" tone="info" title="One reply">TP rank 0, last PP stage</doc-pin>
+<doc-code src="vllm/v1/executor/multiproc_executor.py" lines="728-742" caption="Only the first TP worker of the last pipeline stage sends the step's output back; the others' results are identical or partial.">
+  <doc-pin line="729" tone="info" title="One reply">TP rank 0, last PP stage</doc-pin>
 </doc-code>
 
 
@@ -180,31 +183,32 @@ participants: ec "EngineCore" mq "shm queue" s0 "Stage 0: W0, W1" s1 "Stage 1: W
 ec -> mq : execute_model(plan), reply from rank 2
 mq -> s0 : read plan
 mq -> s1 : read plan
-s0 -> s1 : isend hidden states (1/TP each)
+s0 -> s1 : hidden states (PPTransport)
 s1 -> s1 : layers k…L, logits
 ec -> mq : sample_tokens()
-s1 -> s0 : broadcast sampled token ids
+s1 -> s0 : sampled token ids (PPBroadcast)
 s1 --> ec : W2: ModelRunnerOutput
 </script>
 </doc-seq>
 <ul>
-  <li><b>The queue</b> is <code>rpc_broadcast_mq</code>, a <span class="tip"><code>MessageQueue</code><template><h5>MessageQueue</h5><p>vLLM's shared-memory ring buffer. The engine writes each step's work once and every local worker reads it; remote workers get it over ZMQ.</p><p class="tip-more"><a href="#a-mq">More ›</a></p></template></span> (<code>vllm/v1/executor/multiproc_executor.py:203</code>). Workers on the same host read its shared-memory ring; workers on other hosts subscribe over ZMQ.</li>
-  <li><b>Two steps in flight:</b> with PP, EngineCore's <span class="tip">batch queue<template><h5>Batch queue</h5><p>EngineCore's list of steps sent to the workers but not finished yet: 2 deep with async scheduling, so the next step is always ready.</p><p class="tip-more"><a href="09-cpu-gpu-overlap.html#async">More ›</a></p></template></span> holds up to <code>pp_size</code> steps, plus one with <span class="tip">async scheduling<template><h5>Async scheduling</h5><p>The CPU plans step N+1 while the GPU still runs step N, so the GPU never waits for the scheduler. On by default.</p><p class="tip-more"><a href="01-continuous-batching.html#two-steps-in-flight-async-scheduling">More ›</a></p></template></span>. So stage 0 runs step N + 1 while stage 1 runs step N (<code>vllm/config/vllm.py:655</code>).</li>
-  <li><b>Failure detection:</b> a monitor thread waits on every worker process (<code>start_worker_monitor</code>, <code>multiproc_executor.py:389</code>). If one dies, EngineCore gets <code>EXECUTOR_FAILED</code> and tells the API servers <code>ENGINE_CORE_DEAD</code>. Workers watch their parent through a "death pipe" and exit if it goes away.</li>
+  <li><b>The queue</b> is <code>rpc_broadcast_mq</code>, a <span class="tip"><code>MessageQueue</code><template><h5>MessageQueue</h5><p>vLLM's shared-memory ring buffer. The engine writes each step's work once and every local worker reads it; remote workers get it over ZMQ.</p><p class="tip-more"><a href="#a-mq">More ›</a></p></template></span> (<code>vllm/v1/executor/multiproc_executor.py:195</code>). Workers on the same host read its shared-memory ring; workers on other hosts subscribe over ZMQ.</li>
+  <li><b>Two steps in flight:</b> with PP, EngineCore's <span class="tip">batch queue<template><h5>Batch queue</h5><p>EngineCore's list of steps sent to the workers but not finished yet: 2 deep with async scheduling, so the next step is always ready.</p><p class="tip-more"><a href="09-cpu-gpu-overlap.html#async">More ›</a></p></template></span> holds up to <code>pp_size</code> steps, plus <code>async_scheduling_depth − 1</code> more (default 1) with <span class="tip">async scheduling<template><h5>Async scheduling</h5><p>The CPU plans step N+1 while the GPU still runs step N, so the GPU never waits for the scheduler. On by default.</p><p class="tip-more"><a href="01-continuous-batching.html#two-steps-in-flight-async-scheduling">More ›</a></p></template></span>. So stage 0 runs step N + 1 while stage 1 runs step N (<code>vllm/config/vllm.py:694</code>).</li>
+  <li><b>Failure detection:</b> a monitor thread waits on every worker process (<code>start_worker_monitor</code>, <code>multiproc_executor.py:387</code>). If one dies, EngineCore gets <code>EXECUTOR_FAILED</code> and tells the API servers <code>ENGINE_CORE_DEAD</code>. Workers watch their parent through a "death pipe" and exit if it goes away.</li>
+  <li><b>Matching replies to calls:</b> every call carries a growing <code>call_id</code>, and every reply echoes it. A reply left over from a failed or timed-out call is skipped instead of being read as the next call's answer (<a href="https://github.com/vllm-project/vllm/pull/70454">#70454</a>, <a href="#a-rpc">A3</a>). Between calls an idle worker polls its KV connector for finished transfers every 0.4 ms (<a href="https://github.com/vllm-project/vllm/pull/69701">#69701</a>).</li>
   <li><b>In the code:</b> the step's call stack is in <a href="#a-step">Appendix A2</a>; <a href="#a-rpc">A3</a> walks through <span class="tip"><code>collective_rpc()</code><template><h5>collective_rpc()</h5><p>Calls the same method on every worker and gathers the replies. The executor broadcasts the call through the <code>MessageQueue</code>.</p><p class="tip-more"><a href="#a-rpc">More ›</a></p></template></span> and the worker loop, and <a href="#a-mq">A4</a> through the shared-memory <code>enqueue()</code>.</li>
-  <li><b>Ray</b> (<span class="tip"><code>RayExecutorV2</code><template><h5>RayExecutorV2</h5><p>Starts workers as Ray actors, so one engine can span several machines.</p></template></span>, <code>vllm/v1/executor/ray_executor_v2.py:239</code>) keeps the same queues and NCCL data plane; only the workers become Ray actors.</li>
+  <li><b>Ray</b> (<span class="tip"><code>RayExecutorV2</code><template><h5>RayExecutorV2</h5><p>Starts workers as Ray actors, so one engine can span several machines.</p></template></span>, <code>vllm/v1/executor/ray_executor_v2.py:240</code>) keeps the same queues and NCCL data plane; only the workers become Ray actors.</li>
 </ul>
 
 <!-- ═════════════════════ 3 ═════════════════════ -->
 <h2>Worker start-up: one rank grid, many groups</h2>
 <p class="lead">Each worker joins one <code>torch.distributed</code> world that spans every GPU of every DP rank. It then cuts that world into groups along a fixed axis order, ExternalDP × DP × PP × PCP × TP. Each group gets two communication channels: NCCL for tensors and gloo for small CPU-side messages.</p>
 <ol>
-  <li><code>init_worker_distributed_environment()</code> (<code>vllm/v1/worker/gpu_worker.py:1937</code>) enables the custom all-reduce, joins the world, and builds the groups.</li>
-  <li>The world <span class="tip">rendezvous<template><h5>Rendezvous</h5><p>The start-up step where ranks find each other: they meet at one known place, a TCP store at a host and port or a shared file, and swap addresses.</p></template></span> is a temporary file on one node (<code>FileStore</code>, after the port-race fix in §13) or <code>tcp://master_addr:port</code> across nodes. With DP, a worker's world rank is <code>dp_rank × world_size + rank</code> (<code>vllm/distributed/parallel_state.py:1922</code>).</li>
-  <li><code>initialize_model_parallel()</code> (<code>parallel_state.py:2131</code>) lays the ranks out as a 5-D grid and builds each group by moving one axis last.</li>
+  <li><code>init_worker_distributed_environment()</code> (<code>vllm/v1/worker/gpu_worker.py:2133</code>) enables the custom all-reduce, joins the world, and builds the groups.</li>
+  <li>The world <span class="tip">rendezvous<template><h5>Rendezvous</h5><p>The start-up step where ranks find each other: they meet at one known place, a TCP store at a host and port or a shared file, and swap addresses.</p></template></span> is a temporary file on one node (<code>FileStore</code>, after the port-race fix in §13) or <code>tcp://master_addr:port</code> across nodes. With DP, a worker's world rank is <code>dp_rank × world_size + rank</code> (<code>vllm/distributed/parallel_state.py:1965</code>).</li>
+  <li><code>initialize_model_parallel()</code> (<code>parallel_state.py:2174</code>) lays the ranks out as a 5-D grid and builds each group by moving one axis last.</li>
 </ol>
-<doc-code src="vllm/distributed/parallel_state.py" lines="2201-2216" caption="The rank grid. Every group is a slice of this one tensor.">
-  <doc-pin line="2210" tone="info" title="The grid">All world ranks are laid out as a grid, one axis per kind of parallelism: ExternalDP × DP × PP × PCP × TP. Each group is one line of the grid along one axis.</doc-pin>
+<doc-code src="vllm/distributed/parallel_state.py" lines="2245-2260" caption="The rank grid. Every group is a slice of this one tensor.">
+  <doc-pin line="2254" tone="info" title="The grid">All world ranks are laid out as a grid, one axis per kind of parallelism: ExternalDP × DP × PP × PCP × TP. Each group is one line of the grid along one axis.</doc-pin>
 </doc-code>
 <div class="example" data-label="Example · DP = 2, PP = 2, TP = 2 on 8 GPUs, an MoE model">
   <table>
@@ -220,10 +224,10 @@ s1 --> ec : W2: ModelRunnerOutput
   <li>TP, vary tp: [4, 5]. PP, vary pp: [5, 7]. DP, vary dp: [1, 5].</li>
   <li>EP, vary dp and tp within stage pp 0: [0, 1, 4, 5].</li>
 </ul>
-<p>Every group is a <code>GroupCoordinator</code> (<code>parallel_state.py:427</code>) with a <code>device_group</code> on NCCL and a <code>cpu_group</code> on gloo:</p>
-<doc-code src="vllm/distributed/parallel_state.py" lines="502-513" caption="Two torch.distributed groups per vLLM group: one for GPU tensors, one for CPU coordination.">
-  <doc-pin line="503" tone="info" title="NCCL">tensor collectives</doc-pin>
-  <doc-pin line="511" tone="info" title="gloo">Each group also gets a CPU group on gloo, for small control messages: metadata, CUDA <span class="tip">IPC<template><h5>IPC</h5><p>Inter-process communication. A CUDA IPC handle lets another process on the same machine map this GPU buffer directly; vLLM's custom all-reduce uses it.</p></template></span> handles and DP agreement flags.</doc-pin>
+<p>Every group is a <code>GroupCoordinator</code> (<code>parallel_state.py:458</code>) with a <code>device_group</code> on NCCL and a <code>cpu_group</code> on gloo:</p>
+<doc-code src="vllm/distributed/parallel_state.py" lines="533-544" caption="Two torch.distributed groups per vLLM group: one for GPU tensors, one for CPU coordination.">
+  <doc-pin line="534" tone="info" title="NCCL">tensor collectives</doc-pin>
+  <doc-pin line="542" tone="info" title="gloo">Each group also gets a CPU group on gloo, for small control messages: metadata, CUDA <span class="tip">IPC<template><h5>IPC</h5><p>Inter-process communication. A CUDA IPC handle lets another process on the same machine map this GPU buffer directly; vLLM's custom all-reduce uses it.</p></template></span> handles and DP agreement flags.</doc-pin>
 </doc-code>
 
 <!-- ═════════════════════ 4 ═════════════════════ -->
@@ -231,15 +235,24 @@ s1 --> ec : W2: ModelRunnerOutput
 <p class="lead">NCCL can do every collective, but for the small tensors of a <span class="tip">decode<template><h5>Decode</h5><p>Generating one new token per request per step, attending to all the request's cached keys and values (K/V).</p><p class="tip-more"><a href="01-continuous-batching.html#prefill-decode">More ›</a></p></template></span> step its fixed start-up cost dominates. vLLM's <code>CudaCommunicator</code> therefore tries a list of faster all-reduce implementations for the TP group and uses the first one that accepts the tensor.</p>
 <table>
   <tr><th>#</th><th>Implementation</th><th>How it reaches the other GPUs</th><th>Taken when</th></tr>
-  <tr><td>1</td><td>NCCL symmetric memory</td><td>NCCL with pre-registered buffers</td><td><code>VLLM_USE_NCCL_SYMM_MEM</code> set and size fits</td></tr>
+  <tr><td>1</td><td>NCCL symmetric memory</td><td>NCCL with pre-registered buffers</td><td><code>VLLM_USE_NCCL_SYMM_MEM</code> set, size fits, and FlashInfer will not take the tensor</td></tr>
   <tr><td>2</td><td>QuickReduce</td><td>quantized all-reduce</td><td>ROCm only</td></tr>
-  <tr><td>3–4</td><td><span class="tip">FlashInfer<template><h5>FlashInfer</h5><p>A library of attention and sampling kernels, and one of vLLM's attention backends (<code>--attention-backend FLASHINFER</code>).</p></template></span> all-reduce (PCIe-IPC, or fused)</td><td>FlashInfer's own kernels, also across MNNVL</td><td><code>VLLM_ALLREDUCE_USE_FLASHINFER</code> (default on) and supported shape</td></tr>
+  <tr><td>3</td><td><span class="tip">FlashInfer<template><h5>FlashInfer</h5><p>A library of attention and sampling kernels, and one of vLLM's attention backends (<code>--attention-backend FLASHINFER</code>).</p></template></span> PCIe-IPC all-reduce</td><td>CUDA IPC over <span class="tip">PCIe<template><h5>PCIe</h5><p>The bus that joins the CPU, GPUs and network cards in a server: about 64 GB/s each way for Gen5 ×16. Much slower than NVLink.</p><p class="tip-more"><a href="05-distributed.html#the-wires-nvlink-pcie-and-infiniband">More ›</a></p></template></span> peer-to-peer, no NVLink needed</td><td>new, on by default (<code>VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC</code>): one node, <span class="tip">SM<template><h5>SM (streaming multiprocessor)</h5><p>One of the GPU's compute units: an H100 has 132. Each SM runs several thread blocks at once and has its own shared memory (on-chip static RAM, SRAM).</p><p class="tip-more"><a href="../attention-tutorial/03-flash-attention-in-vllm.html#the-gpu-words-you-need">More ›</a></p></template></span> 12.0 (RTX PRO 6000 / 4500 Blackwell), TP 2, 4 or 8, every GPU pair passes a P2P probe; up to 8 MiB at TP 2, 16 KiB at TP 4, 1 MiB at TP 8 (<a href="https://github.com/vllm-project/vllm/pull/73668">#73668</a>)</td></tr>
+  <tr><td>4</td><td>FlashInfer all-reduce</td><td>FlashInfer's own kernels, also across MNNVL</td><td><code>VLLM_ALLREDUCE_USE_FLASHINFER</code> (default on) and a supported shape; rows per call bounded by the input width (<a href="https://github.com/vllm-project/vllm/pull/74430">#74430</a>)</td></tr>
   <tr><td>5</td><td>AITER custom all-reduce</td><td>CUDA-IPC-like on ROCm</td><td>ROCm only</td></tr>
   <tr><td>6</td><td>vLLM custom all-reduce</td><td>CUDA IPC: each GPU reads its peers' buffers directly</td><td>TP of 2, 4, 6, 8 or 16; fully NVLink-connected (any 2 GPUs also work), or several hosts on one NVLink fabric (MNNVL); tensor up to 8 MiB by default</td></tr>
-  <tr><td>7</td><td>torch symmetric memory</td><td><span class="tip">NVLink<template><h5>NVLink</h5><p>NVIDIA's GPU-to-GPU link inside a server: about 900 GB/s per H100. That is roughly 18 times a 400 Gb/s network port.</p><p class="tip-more"><a href="05-distributed.html#the-wires-nvlink-pcie-and-infiniband">More ›</a></p></template></span> multicast ("multimem") or two-shot</td><td><code>VLLM_ALLREDUCE_USE_SYMM_MEM</code> (default on), supported sizes</td></tr>
-  <tr><td>8</td><td>PyNccl</td><td>NCCL loaded through ctypes, capturable in <span class="tip">CUDA graphs<template><h5>CUDA graph</h5><p>A recording of a fixed sequence of GPU kernel launches with fixed shapes and memory addresses. Replaying it costs one launch instead of hundreds, which matters for small decode steps.</p><p class="tip-more"><a href="03-model-execution.html#capture-once-replay-every-step">More ›</a></p></template></span></td><td>always available</td></tr>
-  <tr><td>9</td><td><code>torch.distributed.all_reduce</code></td><td>NCCL through PyTorch</td><td>last resort</td></tr>
+  <tr><td>7</td><td>batch-invariant all-reduce</td><td>fixed reduction order</td><td>ROCm with <code>VLLM_BATCH_INVARIANT</code>, floating-point tensors only</td></tr>
+  <tr><td>8</td><td>torch symmetric memory</td><td><span class="tip">NVLink<template><h5>NVLink</h5><p>NVIDIA's GPU-to-GPU link inside a server: about 900 GB/s per H100. That is roughly 18 times a 400 Gb/s network port.</p><p class="tip-more"><a href="05-distributed.html#the-wires-nvlink-pcie-and-infiniband">More ›</a></p></template></span> multicast ("multimem") or two-shot</td><td><code>VLLM_ALLREDUCE_USE_SYMM_MEM</code> (default on), supported sizes</td></tr>
+  <tr><td>9</td><td><code>torch.distributed.all_reduce</code></td><td>NCCL through PyTorch</td><td>no PyNccl communicator, or it is disabled</td></tr>
+  <tr><td>10</td><td>PyNccl</td><td>NCCL loaded through ctypes, capturable in <span class="tip">CUDA graphs<template><h5>CUDA graph</h5><p>A recording of a fixed sequence of GPU kernel launches with fixed shapes and memory addresses. Replaying it costs one launch instead of hundreds, which matters for small decode steps.</p><p class="tip-more"><a href="03-model-execution.html#capture-once-replay-every-step">More ›</a></p></template></span></td><td>the usual path for large tensors</td></tr>
 </table>
+<div class="why"><ul>
+  <li><b>Why a PCIe path (#73668):</b> workstation Blackwell cards have no NVLink. The custom all-reduce needs NVLink for more than 2 GPUs, so every decode all-reduce went to NCCL.</li>
+  <li><b>What the PCIe path gained:</b> on RTX PRO 6000 the PR measured TPOT p50 −8.8% for Qwen3-8B at TP 2 and 32 concurrent requests. At TP 8 with one request it was −19.9% for Qwen3-8B and −25.9% for Qwen3-30B-A3B. The size limits are where it was measured to beat the fallback; at TP 4 that is only up to 16 KiB. GeForce RTX 50-series cards share SM 12.0 but were not tested.</li>
+  <li><b>Why bound the rows per width (#74430):</b> FlashInfer used to derive one row limit from the first tensor it saw and keep it. On 8 × <span class="tip">H100<template><h5>H100</h5><p>NVIDIA Hopper data-center GPU: 80 GB of high-bandwidth memory (HBM) at 3.35 TB/s and about 990 TFLOPS of dense bf16.</p></template></span> the byte cutoff is 0.5 MiB, so after a [64, 4096] bf16 input it allowed 64 rows. A later [128, 1024] bf16 tensor is only 256 KiB, but 128 &gt; 64, so it fell back to NCCL: 12.7 µs instead of 5.8 µs on FlashInfer.</li>
+  <li><b>The fix:</b> each input is now checked against the byte cutoff itself.</li>
+</ul></div>
+<doc-note tone="warn"><b>Easy to get wrong: the order is not "fastest first".</b> Each check returns as soon as one implementation accepts the tensor, so a later and possibly faster option is never tried for that tensor. On 8 × H100 with FlashInfer installed, a 256 KiB tensor goes to FlashInfer (row 4) and never reaches the custom all-reduce (row 6). A 1 MiB tensor is over FlashInfer's 0.5 MiB cutoff and falls through to row 6. Set <code>VLLM_ALLREDUCE_USE_FLASHINFER=0</code> to compare.</doc-note>
 <p><a href="#a-ar">Appendix A5</a> walks through <code>CudaCommunicator.all_reduce()</code> check by check, and <a href="#a-classes">A1</a> shows how the communicator classes fit together.</p>
 <ul>
   <li><b>Why PyNccl?</b> vLLM loads <code>libnccl</code> itself (<code>pynccl_wrapper.py:183</code>, path override <code>VLLM_NCCL_SO_PATH</code>) so its calls can be recorded inside CUDA graphs (deep dive 3, §6).</li>
@@ -248,21 +261,147 @@ s1 --> ec : W2: ModelRunnerOutput
 </ul>
 
 <!-- ═════════════════════ 5 ═════════════════════ -->
-<h2>Pipeline parallelism in code</h2>
-<p class="lead">Each stage owns a contiguous range of layers. A non-last stage ends its forward pass by sending its hidden states to the next stage with non-blocking sends. The last stage samples and broadcasts the sampled tokens back, so every stage can update its copy of the request state.</p>
+<h2 id="pp">Pipeline parallelism in code</h2>
+<p class="lead">Each stage owns a contiguous range of layers. A non-last stage ends its step by handing its hidden states to the next stage through a <code>PPTransport</code>. The last stage samples and sends the sampled tokens back through a <code>PPBroadcast</code>, so every stage can update its copy of the request state. On NVLink both go over copy engines, which use no SMs; otherwise both go over NCCL.</p>
+<p>The older version, with two send paths in the worker and an NCCL broadcast that held SMs while it waited, is on the <a href="06-distributed-vllm_legacy.html#l6-pp">legacy page, §1</a>. How PP caps the prefill chunk per step, so that every stage gets work, is in <a href="06a-pd-disaggregation.html#pp-cap">deep dive 6A, the PP microbatch cap</a>.</p>
+
+<h3 id="pp-layout">One concrete layout: Llama-3.1-405B on 2 nodes × 8 H100, TP 8, PP 2</h3>
+<p>In bf16 the 405B model needs 405 × 10⁹ × 2 B = 810 GB of weights. One node of 8 × 80 GB H100s has 640 GB, so it does not fit; 16 GPUs give 1,280 GB, about 50.6 GB of weights per GPU. TP 8 keeps the heavy all-reduces inside each node on NVLink, and PP 2 crosses the node boundary once per step.</p>
+<pre><code># head node (node 1)
+vllm serve meta-llama/Llama-3.1-405B-Instruct --tensor-parallel-size 8 --pipeline-parallel-size 2 \
+    --nnodes 2 --node-rank 0 --master-addr &lt;HEAD_NODE_IP&gt;
+# node 2
+vllm serve meta-llama/Llama-3.1-405B-Instruct --tensor-parallel-size 8 --pipeline-parallel-size 2 \
+    --nnodes 2 --node-rank 1 --master-addr &lt;HEAD_NODE_IP&gt; --headless</code></pre>
+<p>This is the multiprocessing launch from the <a href="https://docs.vllm.ai/en/latest/serving/parallelism_scaling.html#running-vllm-with-multiprocessing">parallelism and scaling guide</a> (<code>docs/serving/parallelism_scaling.md:147-167</code>); a Ray cluster works too.</p>
+<figure class="ar-fig"><svg viewBox="0 0 1000 430" class="ar-svg" role="img" aria-label="Two nodes of eight H100s. Node 1 holds stage 0 (layers 0 to 62), node 2 holds stage 1 (layers 63 to 125). Each node is one TP group of eight GPUs. GPU i on node 1 and GPU i plus 8 on node 2 form a PP group connected over InfiniBand.">
+<defs><marker id="pp-ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah"/></marker></defs>
+<rect x="20" y="20" width="960" height="150" rx="12" class="node"/><text x="34" y="42" class="t-node">node 1 · stage 0 · layers 0–62 (63 layers)</text>
+<rect x="32" y="56" width="936" height="96" rx="10" class="tp"/>
+<g data-tip="world ranks 0–7 = TP group [0..7]&#10;two all-reduces per layer over NVLink&#10;each holds 1/8 of every matrix of layers 0–62" tabindex="0">
+<rect x="45" y="66" width="104" height="50" rx="8" class="gpu"/><text x="97" y="88" class="t-b" text-anchor="middle">GPU 0</text><text x="97" y="107" class="t-n" text-anchor="middle">tp 0</text>
+<rect x="160" y="66" width="104" height="50" rx="8" class="gpu"/><text x="212" y="88" class="t-b" text-anchor="middle">GPU 1</text><text x="212" y="107" class="t-n" text-anchor="middle">tp 1</text>
+<rect x="275" y="66" width="104" height="50" rx="8" class="gpu"/><text x="327" y="88" class="t-b" text-anchor="middle">GPU 2</text><text x="327" y="107" class="t-n" text-anchor="middle">tp 2</text>
+<rect x="390" y="66" width="104" height="50" rx="8" class="gpu"/><text x="442" y="88" class="t-b" text-anchor="middle">GPU 3</text><text x="442" y="107" class="t-n" text-anchor="middle">tp 3</text>
+<rect x="505" y="66" width="104" height="50" rx="8" class="gpu"/><text x="557" y="88" class="t-b" text-anchor="middle">GPU 4</text><text x="557" y="107" class="t-n" text-anchor="middle">tp 4</text>
+<rect x="620" y="66" width="104" height="50" rx="8" class="gpu"/><text x="672" y="88" class="t-b" text-anchor="middle">GPU 5</text><text x="672" y="107" class="t-n" text-anchor="middle">tp 5</text>
+<rect x="735" y="66" width="104" height="50" rx="8" class="gpu"/><text x="787" y="88" class="t-b" text-anchor="middle">GPU 6</text><text x="787" y="107" class="t-n" text-anchor="middle">tp 6</text>
+<rect x="850" y="66" width="104" height="50" rx="8" class="gpu"/><text x="902" y="88" class="t-b" text-anchor="middle">GPU 7</text><text x="902" y="107" class="t-n" text-anchor="middle">tp 7</text>
+</g>
+<text x="500" y="140" class="t-tp" text-anchor="middle">TP group [0–7] · all-reduce over NVLink</text>
+<g data-tip="PP group [i, i+8] for i = 0..7&#10;decode step, 64 tokens: hidden_states + residual&#10;= 2 × 64 × 16384 × 2 B = 4 MiB per stage boundary&#10;NcclTransport: each TP rank sends 1/8 = 512 KiB&#10;then stage 1 all-gathers over NVLink" tabindex="0">
+<line x1="97" y1="170" x2="97" y2="256" class="l-zmq" marker-end="url(#pp-ar)"/><line x1="212" y1="170" x2="212" y2="256" class="l-zmq" marker-end="url(#pp-ar)"/><line x1="327" y1="170" x2="327" y2="256" class="l-zmq" marker-end="url(#pp-ar)"/><line x1="442" y1="170" x2="442" y2="256" class="l-zmq" marker-end="url(#pp-ar)"/><line x1="557" y1="170" x2="557" y2="256" class="l-zmq" marker-end="url(#pp-ar)"/><line x1="672" y1="170" x2="672" y2="256" class="l-zmq" marker-end="url(#pp-ar)"/><line x1="787" y1="170" x2="787" y2="256" class="l-zmq" marker-end="url(#pp-ar)"/><line x1="902" y1="170" x2="902" y2="256" class="l-zmq" marker-end="url(#pp-ar)"/>
+<rect x="290" y="196" width="420" height="34" rx="6" class="cli"/><text x="500" y="218" class="t-zmq" text-anchor="middle">8 PP groups [i, i+8] · InfiniBand · NcclTransport</text>
+</g>
+<rect x="20" y="258" width="960" height="150" rx="12" class="node"/>
+<rect x="32" y="270" width="936" height="96" rx="10" class="tp"/>
+<g data-tip="world ranks 8–15 = TP group [8..15]&#10;rank 8 (tp 0 of the last stage) is the output rank&#10;samples and broadcasts tokens back to ranks 0–7" tabindex="0">
+<rect x="45" y="280" width="104" height="50" rx="8" class="gpu"/><text x="97" y="302" class="t-b" text-anchor="middle">GPU 8</text><text x="97" y="321" class="t-n" text-anchor="middle">tp 0 · reply</text>
+<rect x="160" y="280" width="104" height="50" rx="8" class="gpu"/><text x="212" y="302" class="t-b" text-anchor="middle">GPU 9</text><text x="212" y="321" class="t-n" text-anchor="middle">tp 1</text>
+<rect x="275" y="280" width="104" height="50" rx="8" class="gpu"/><text x="327" y="302" class="t-b" text-anchor="middle">GPU 10</text><text x="327" y="321" class="t-n" text-anchor="middle">tp 2</text>
+<rect x="390" y="280" width="104" height="50" rx="8" class="gpu"/><text x="442" y="302" class="t-b" text-anchor="middle">GPU 11</text><text x="442" y="321" class="t-n" text-anchor="middle">tp 3</text>
+<rect x="505" y="280" width="104" height="50" rx="8" class="gpu"/><text x="557" y="302" class="t-b" text-anchor="middle">GPU 12</text><text x="557" y="321" class="t-n" text-anchor="middle">tp 4</text>
+<rect x="620" y="280" width="104" height="50" rx="8" class="gpu"/><text x="672" y="302" class="t-b" text-anchor="middle">GPU 13</text><text x="672" y="321" class="t-n" text-anchor="middle">tp 5</text>
+<rect x="735" y="280" width="104" height="50" rx="8" class="gpu"/><text x="787" y="302" class="t-b" text-anchor="middle">GPU 14</text><text x="787" y="321" class="t-n" text-anchor="middle">tp 6</text>
+<rect x="850" y="280" width="104" height="50" rx="8" class="gpu"/><text x="902" y="302" class="t-b" text-anchor="middle">GPU 15</text><text x="902" y="321" class="t-n" text-anchor="middle">tp 7</text>
+</g>
+<text x="500" y="354" class="t-tp" text-anchor="middle">TP group [8–15] · all-reduce over NVLink</text>
+<text x="34" y="398" class="t-node">node 2 · stage 1 · layers 63–125 (63 layers) · samples</text>
+</svg><figcaption>TP 8 × PP 2 on 16 GPUs. The rank grid is <code>PP × TP</code>, so world rank r sits at pp = ⌊r / 8⌋, tp = r mod 8: TP groups [0–7] and [8–15], PP groups [0, 8], [1, 9], …, [7, 15]. Hover the arrows for the bytes per step.</figcaption></figure>
 <ul>
-  <li><b>Which layers:</b> <code>get_pp_indices()</code> (<code>vllm/distributed/utils.py:211</code>) splits evenly; <code>VLLM_PP_LAYER_PARTITION</code> overrides it.</li>
-  <li><b>Send 1/TP, gather on arrival:</b> each TP rank of stage k sends only its 1/TP slice of the tensors; the receivers <span class="tip">all-gather<template><h5>All-gather</h5><p>Every rank contributes a slice, and every rank receives all slices joined together.</p></template></span> them over their own TP group. Metadata goes over gloo, tensors over NCCL. Example: 64 decode tokens of Llama-3-70B at TP = 4 give hidden states of [64, 8192] in bf16, 1 MiB. Each TP rank sends 256 KiB of it, and as much again for the residual.</li>
-  <li><b>Lazy receive:</b> stage k + 1 starts <code>irecv</code> at once and waits only when it first reads the tensors (<code>AsyncIntermediateTensors</code>, <code>gpu_worker.py:206</code>).</li>
-  <li><b>Sampled tokens back:</b> <code>PPHandler</code> (<code>vllm/v1/worker/gpu/pp_utils.py:57</code>) broadcasts them from the last stage on a side stream.</li>
+  <li><b>Which layers:</b> <code>get_pp_indices()</code> (<code>vllm/distributed/utils.py:252</code>) uses <code>get_default_pp_partition()</code> (<code>vllm/distributed/utils.py:243-249</code>): an even split, and any remainder goes one layer each to the stages before the last, from the second-to-last backwards. 126 layers on 2 stages is 63 / 63; 22 layers on 4 stages is 5, 6, 6, 5. <code>VLLM_PP_LAYER_PARTITION=5,6,7,4</code> overrides it, for example to give the last stage, which also holds the LM head, fewer layers (<a href="https://docs.vllm.ai/en/latest/configuration/optimization.html#balancing-pipeline-stages">docs: balancing pipeline stages</a>, <a href="https://github.com/vllm-project/vllm/pull/75703">#75703</a>).</li>
+  <li><b>Who replies:</b> rank 8, TP rank 0 of the last stage, is the executor's output rank (§2).</li>
 </ul>
-<doc-code src="vllm/v1/worker/gpu_worker.py" lines="1565-1575" caption="A non-last stage sends its intermediate tensors without blocking; the handles are waited at the start of the next step.">
-  <doc-pin line="1572" tone="info" title="1/TP each">Each TP rank sends only its 1/TP share of the hidden states. The next stage all-gathers the shares over its TP group, so the PP link carries TP times fewer bytes.</doc-pin>
+
+<h3 id="pp-timeline">Keeping both stages busy: batches in flight</h3>
+<p>A single batch would leave stage 1 idle while stage 0 works and the other way round. EngineCore therefore keeps up to <code>max_concurrent_batches</code> batches in flight: <code>pp_size</code> without async scheduling, and <code>pp_size + async_scheduling_depth − 1</code> with it (<code>vllm/config/vllm.py:694-700</code>; the depth defaults to 2, <code>vllm/config/scheduler.py:311</code>). With PP 2 and no async scheduling that is two batches, B1 and B2, which take turns:</p>
+<figure class="ar-fig"><svg viewBox="0 0 1000 250" class="ar-svg" role="img" aria-label="Timeline of PP 2 with two batches in flight. Stage 0 runs B1, B2, B1 prime, B2 prime; stage 1 runs the same one slot later. Hidden states flow down, sampled tokens flow back up.">
+<defs><marker id="pp-tl" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah"/></marker></defs>
+<text x="20" y="72" class="t-b">stage 0</text><text x="20" y="162" class="t-b">stage 1</text>
+<text x="160" y="28" class="t-n" text-anchor="middle">engine step 1</text><text x="320" y="28" class="t-n" text-anchor="middle">engine step 2</text><text x="480" y="28" class="t-n" text-anchor="middle">engine step 3</text><text x="640" y="28" class="t-n" text-anchor="middle">engine step 4</text><text x="800" y="28" class="t-n" text-anchor="middle">engine step 5</text>
+<g data-tip="step 1: B1 on stage 0 (layers 0–62)&#10;stage 1 has nothing yet: the pipeline fill bubble" tabindex="0"><rect x="90" y="45" width="140" height="44" rx="6" class="eng"/><text x="160" y="72" class="t-b" text-anchor="middle">B1</text></g>
+<g data-tip="step 2: B2 on stage 0 while stage 1 runs B1&#10;both GPUs busy from here on" tabindex="0"><rect x="250" y="45" width="140" height="44" rx="6" class="ep"/><text x="320" y="72" class="t-b" text-anchor="middle">B2</text></g>
+<g data-tip="step 3: B1's next decode step (B1′)&#10;needs B1's sampled tokens from step 2&#10;PPHandler consumes step T's broadcast at step T + pp_size = 1 + 2" tabindex="0"><rect x="410" y="45" width="140" height="44" rx="6" class="eng"/><text x="480" y="72" class="t-b" text-anchor="middle">B1′</text></g>
+<rect x="570" y="45" width="140" height="44" rx="6" class="ep"/><text x="640" y="72" class="t-b" text-anchor="middle">B2′</text>
+<rect x="730" y="45" width="140" height="44" rx="6" class="eng"/><text x="800" y="72" class="t-b" text-anchor="middle">B1″</text>
+<rect x="90" y="135" width="140" height="44" rx="6" class="dummy"/><text x="160" y="162" class="t-n" text-anchor="middle">idle (fill)</text>
+<rect x="250" y="135" width="140" height="44" rx="6" class="eng"/><text x="320" y="162" class="t-b" text-anchor="middle">B1 · sample</text>
+<rect x="410" y="135" width="140" height="44" rx="6" class="ep"/><text x="480" y="162" class="t-b" text-anchor="middle">B2 · sample</text>
+<rect x="570" y="135" width="140" height="44" rx="6" class="eng"/><text x="640" y="162" class="t-b" text-anchor="middle">B1′ · sample</text>
+<rect x="730" y="135" width="140" height="44" rx="6" class="ep"/><text x="800" y="162" class="t-b" text-anchor="middle">B2′ · sample</text>
+<line x1="230" y1="92" x2="250" y2="132" class="l-zmq" marker-end="url(#pp-tl)"/><line x1="390" y1="92" x2="410" y2="132" class="l-zmq" marker-end="url(#pp-tl)"/><line x1="550" y1="92" x2="570" y2="132" class="l-zmq" marker-end="url(#pp-tl)"/><line x1="710" y1="92" x2="730" y2="132" class="l-zmq" marker-end="url(#pp-tl)"/>
+<line x1="390" y1="132" x2="410" y2="92" class="l-shm" marker-end="url(#pp-tl)"/><line x1="550" y1="132" x2="570" y2="92" class="l-shm" marker-end="url(#pp-tl)"/><line x1="710" y1="132" x2="730" y2="92" class="l-shm" marker-end="url(#pp-tl)"/>
+<text x="90" y="212" class="t-zmq">↘ hidden states (PPTransport)</text><text x="400" y="212" class="t-shm">↗ sampled tokens (PPBroadcast)</text>
+<text x="90" y="236" class="t-n">With async scheduling (depth 2) a third batch B3 is in flight, so the CPU can schedule while both GPUs run.</text>
+</svg><figcaption>PP 2, two batches in flight, one decode step per box. The only idle slot is the fill bubble at the start. A batch's sampled tokens reach stage 0 in time for that batch's next step, <code>pp_size</code> engine steps later (<code>PPHandler</code>, <code>vllm/v1/worker/gpu/pp_utils.py:73-90</code>).</figcaption></figure>
+<doc-note tone="warn"><b>Easy to get wrong: PP does not make one request faster.</b> A single request's token still passes through both stages one after the other, and adds one hop per stage boundary. PP raises throughput only when there are at least <code>pp_size</code> batches to interleave, and it frees memory for weights and KV cache. A long prompt alone is split into chunks so the stages can overlap (the PP microbatch cap, <a href="06a-pd-disaggregation.html#pp-cap">6A</a>).</doc-note>
+
+<h3 id="pp-worker">One send and receive path in the worker</h3>
+<p>Since <a href="https://github.com/vllm-project/vllm/pull/71947">#71947</a> (2026-12-05) the worker no longer cares which wire is used. At load time it always builds a transport for PP &gt; 1 (<code>vllm/v1/worker/gpu_worker.py:751-759</code>), and each step it calls the same three methods:</p>
+<doc-code src="vllm/v1/worker/gpu_worker.py" lines="1650-1687" caption="Worker.execute_model() at 2cff1686: wait for the last sends, receive, run, send.">
+  <doc-pin line="1656" tone="info" title="wait_sends">The previous step's send may still read the output buffers; the next forward pass would overwrite them. NCCL waits on its send handles; the copy-engine transport orders this on the stream.</doc-pin>
+  <doc-pin line="1662" tone="info" title="recv">Returns <code>AsyncIntermediateTensors</code>: the wait is queued only when the model first reads <code>.tensors</code>, so input preparation overlaps the transfer.</doc-pin>
+  <doc-pin line="1683" tone="info" title="send">Every send is checked against the next stage's <code>IntermediateTensorSpec</code>s (dtype, row shape, sequence parallel).</doc-pin>
 </doc-code>
+<p><b>One spec per tensor.</b> <code>IntermediateTensorSpec(dtype, row_shape, sequence_parallel)</code> (<code>vllm/distributed/pp_transport/__init__.py:27-35</code>) is read from the receive buffers the model declares. A model marks a tensor sequence parallel by allocating only one TP rank's rows of it, <code>cdiv(max_num_tokens, tp_size)</code>. Before the change, sequence-parallel MoE models (DeepSeek-V2/V3, Qwen3-Next, Qwen3.5) all-gathered their sharded hidden states at every stage exit and split them again at the next entry.</p>
+<p>Now the shard goes straight to the matching TP rank of the next stage. At TP 2 a 32-token step sends 16 rows from each rank, and outputs were bitwise identical to before (B300).</p>
+
+<h3 id="pp-transports">Two transports, chosen once</h3>
+<doc-code src="vllm/distributed/pp_transport/__init__.py" lines="252-294" collapsed caption="create_pp_transport(): NCCL when asked, on ROCm by default, or when copy engines cannot be set up on some rank.">
+  <doc-pin line="260" tone="info" title="nccl">VLLM_PP_TRANSPORT=nccl forces NCCL.</doc-pin>
+  <doc-pin line="268" tone="warn" title="ROCm">On ROCm the SDMA copy engines are opt-in (VLLM_PP_TRANSPORT=copy_engine).</doc-pin>
+  <doc-pin line="283" tone="info" title="fallback">Setup is collective: if any rank of any chain fails, every rank raises the same error and falls back to NCCL together.</doc-pin>
+  <doc-pin line="289" tone="info" title="broadcasts">A CUDA copy-engine transport also takes over the sampled-token broadcasts.</doc-pin>
+</doc-code>
+<table>
+  <tr><th></th><th><code>NcclTransport</code> (<code>pp_transport/__init__.py:114-165</code>)</th><th><code>CopyEngineTransport</code> (<code>pp_transport/copy_engine.py:402-555</code>)</th></tr>
+  <tr><td>Used when</td><td><code>VLLM_PP_TRANSPORT=nccl</code>; ROCm by default; copy engines unavailable</td><td>default (<code>auto</code>) on CUDA when every PP GPU is an NVLink peer: one fully connected node, or one NVLink domain across nodes (GB200/GB300 NVL72, FABRIC handles with an IMEX channel)</td></tr>
+  <tr><td>Whole tensors</td><td>each TP rank sends 1/TP of each tensor; the next stage all-gathers over its TP group</td><td>each TP rank copies all rows to its peer; no <span class="tip">all-gather<template><h5>All-gather</h5><p>Every rank contributes a slice, and every rank receives all slices joined together.</p></template></span></td></tr>
+  <tr><td>Sequence-parallel tensors</td><td>shard to the matching TP rank, no all-gather</td><td>shard to the matching TP rank</td></tr>
+  <tr><td>Waiting</td><td>NCCL kernels (use SMs)</td><td><code>full</code> / <code>empty</code> flags written and waited with stream memory ops: no SM and no CPU waits</td></tr>
+  <tr><td>Metadata</td><td>over the PP CPU group</td><td>over the PP CPU group (sequence number, rows)</td></tr>
+</table>
+<div class="example" data-label="Example · bytes per decode step of 64 tokens">
+  <table class="ov-tab">
+    <tr><th>Deployment</th><th>Transport</th><th>Per stage boundary</th><th>Per TP rank</th></tr>
+    <tr><td>Llama-3.1-405B, TP 8, PP 2, 2 × 8 H100 (above)</td><td>NCCL (the nodes are not one NVLink domain)</td><td>hidden_states + residual = 2 × [64, 16384] bf16 = 4 MiB</td><td>4 MiB ÷ 8 = 512 KiB over InfiniBand, then an all-gather over NVLink</td></tr>
+    <tr><td>Llama-3.1-70B, TP 4, PP 2, one 8 × H100 node</td><td>copy engines (all 8 GPUs are NVLink peers)</td><td>2 × [64, 8192] bf16 = 2 MiB</td><td>all 2 MiB per rank, copied by a copy engine over NVLink</td></tr>
+  </table>
+  <p>The copy-engine path moves TP times more bytes per rank, but over NVLink, without an all-gather, and without occupying SMs.</p>
+</div>
+<doc-seq caption="CopyEngineTransport, engine step N at one stage boundary (pp_transport/copy_engine.py:3-17 and 528-554). The flags live on the GPU that waits on them.">
+<script type="text/plain">
+participants: s "Stage 0 rank" ce "Copy engine" r "Stage 1 rank"
+s -> s : pack outputs into send buffer
+note over s: side stream: wait empty ≥ N−1
+s -> ce : peer copy, then write full = N
+ce -> r : rows into receive region
+ce -> r : full = N
+note over r: wait full ≥ N (no SM)
+r -> r : copy region into persistent tensors
+r -> s : write empty = N
+</script>
+</doc-seq>
+<doc-note tone="warn"><b>Easy to get wrong: "copy engines everywhere".</b> The flag waits skip <code>CU_STREAM_WAIT_VALUE_FLUSH</code>, which x86 hosts do not support, and rely on NVLink delivering the copy before the flag write that follows it (<code>copy_engine.py:19-21</code>). So a node whose GPUs are joined only by PCIe, or two HGX nodes joined by InfiniBand, falls back to NCCL. Look for the log line <code>PP transport: copy engines</code> or <code>PP transport: NCCL (...)</code>.</doc-note>
+<p>The TP ranks of a stage must all make the same choice, because NCCL's receive all-gathers over TP. The setup shares every rank's outcome before it decides (<code>copy_engine.py:326-380</code>).</p>
+
+<h3 id="pp-broadcast">Sampled tokens back to the earlier stages</h3>
+<p><code>PPHandler</code> (<code>vllm/v1/worker/gpu/pp_utils.py:73</code>) sends from the last stage to every other stage, on a side stream, each step's sampled tokens (int64, [num_reqs, 1 + drafts]). With <span class="tip">speculative decoding<template><h5>Speculative decoding</h5><p>A fast speculator (drafter) guesses the next few tokens; the model checks them all in one step and keeps the ones it agrees with. The output is unchanged, and a decode step can yield several tokens.</p><p class="tip-more"><a href="07-speculative-decoding.html#why-guessing-helps">More ›</a></p></template></span> it also sends the accepted and rejected counts (int32, [2, num_reqs]). It uses one <code>PPBroadcast</code> per kind (<code>pp_transport/__init__.py:172-188</code>):</p>
+<ul>
+  <li><b><code>CopyEngineBroadcast</code></b> (<code>copy_engine.py:557-645</code>) when the transport is on CUDA copy engines (<a href="https://github.com/vllm-project/vllm/pull/70919">#70919</a>, 2026-12-03). A receiver queues its flag wait at step N, long before the last stage samples, and the wait holds no SM.</li>
+  <li><b><code>NcclBroadcast</code></b> (<code>pp_transport/__init__.py:191-229</code>) otherwise. It runs over the <code>pp_broadcast</code> group, a separate <code>GroupCoordinator</code>, so the broadcast does not queue behind the hidden-state sends (<a href="https://github.com/vllm-project/vllm/pull/72636">#72636</a>). Ascend NPUs motivated the change, because they need the group managed like the others.</li>
+  <li><b>Deferred NCCL receive:</b> after the first receive, an NCCL receive is posted only when its result is consumed. So it is not resident during the next forward pass (<a href="https://github.com/vllm-project/vllm/pull/71295">#71295</a>; validated on ROCm MI325X/MI350P only, not on NVIDIA).</li>
+</ul>
+<div class="why"><ul>
+  <li><b>Why move the broadcast off NCCL (#70919):</b> an NCCL receive is a kernel that spins until the sender arrives. On a PP 4 B300 run it was resident for 60–100% of the profiled time on stages 0–2. On B300 it holds 119 KB of shared memory, so a large <span class="tip">GEMM<template><h5>GEMM</h5><p>General matrix multiply, C = A × B. Every linear layer is one: Llama-3-8B's <code>qkv_proj</code> is [tokens, 4096] × [4096, 6144].</p></template></span> block could not share its SM. GEMMs with one block per SM then ran in two waves: 1.53–1.84× the last stage's kernel time, against 0.97–0.99× with copy engines.</li>
+  <li><b>What it gained (#70919):</b> prefill-heavy throughput rose by 2.5% (DeepSeek-R1-0528 <span class="tip">NVFP4<template><h5>NVFP4</h5><p>NVIDIA's 4-bit float: E2M1 values (2 exponent bits, 1 mantissa bit: 0, 0.5, 1, 1.5, 2, 3, 4, 6) in blocks of 16, each block with an E4M3 scale (8-bit float: 4 exponent, 3 mantissa bits), plus one FP32 (32-bit float) scale per tensor. About 4.5 bits per value; FP4 (4-bit floating point) tensor cores on Blackwell.</p><p class="tip-more"><a href="15-quantization.html#fmt-fp4">More ›</a></p></template></span>) and 3.0% (DeepSeek-V3.2 <span class="tip">FP8<template><h5>FP8</h5><p>8-bit floating point, 1 byte per number. Weights, activations or the key/value (KV) cache can be stored in it, with a scale factor that keeps values in range.</p><p class="tip-more"><a href="15-quantization.html#fmt-fp8">More ›</a></p></template></span>), and mean TTFT fell by 2.5%. Decode at concurrency 1 and 4 did not change.</li>
+  <li><b>The trade-off:</b> copy-engine buffers are allocated outside the torch allocator for the largest batch, so memory profiling counts them, and the path works only within one NVLink domain.</li>
+</ul></div>
 
 <!-- ═════════════════════ 6 ═════════════════════ -->
-<h2>Data parallelism: balancing, waves and padding</h2>
+<h2 id="dp">Data parallelism: balancing, waves and padding</h2>
 <p class="lead">For a dense model, DP ranks are independent engines and the only shared piece is load balancing. For an MoE model they must also step together (waves) and agree on the batch size of every step (padding), because every MoE layer exchanges tokens between all of them.</p>
+<p>When one DP rank starts a long prefill while the others decode, every rank waits for it at each MoE layer. The cost-based <b>cross-DP prefill hold</b> (<a href="https://github.com/vllm-project/vllm/pull/66927">#66927</a>) lets a rank delay its prefill until the others can prefill in the same step; its state rides on the wave all-reduce below. It is worked through in <a href="06a-pd-disaggregation.html#prefill-hold">deep dive 6A, the prefill hold</a>.</p>
 <h3 id="the-dp-coordinator-load-stats-and-waves">The DP coordinator: load stats and waves <span class="eli5-tag">ELI5</span></h3>
 <p>With <code>vllm serve</code> and DP &gt; 1, DP rank 0 starts one extra CPU process, the <b>DP coordinator</b> (<code>DPCoordinator</code>, <code>vllm/v1/engine/coordinator.py:23</code>). It never touches a GPU, and requests do not pass through it. It has two jobs: it gives the API servers each engine's current load, and for MoE models it starts and stops all engines together.</p>
 <details class="eli5"><summary>Like the board by the door of a food court</summary>
@@ -283,9 +422,9 @@ s1 --> ec : W2: ModelRunnerOutput
   </table>
   <p>Engine 1 is penalised twice: it has the most requests, and its waiting queue drains slowly because its KV cache is nearly full. After choosing, the client adds the request to engine 2's count itself, so a burst between two stats updates still spreads out.</p>
 </div>
-<doc-code src="vllm/v1/engine/core_client.py" lines="1854-1883" collapsed caption="DPLBAsyncMPClient: pick the engine with the lowest score from the coordinator's latest snapshot.">
-  <doc-pin line="1872" tone="info" title="Load">An engine's score is the larger of two counts: waiting + running from the coordinator's last snapshot, and this front end's own in-flight requests × the number of front ends.</doc-pin>
-  <doc-pin line="1880" tone="warn" title="KV pressure">waiting requests count more when KV usage is above 50%</doc-pin>
+<doc-code src="vllm/v1/engine/core_client.py" lines="1912-1941" collapsed caption="DPLBAsyncMPClient: pick the engine with the lowest score from the coordinator's latest snapshot.">
+  <doc-pin line="1930" tone="info" title="Load">An engine's score is the larger of two counts: waiting + running from the coordinator's last snapshot, and this front end's own in-flight requests × the number of front ends.</doc-pin>
+  <doc-pin line="1938" tone="warn" title="KV pressure">waiting requests count more when KV usage is above 50%</doc-pin>
 </doc-code>
 <doc-anim id="lb" caption="Press play: one API server routes a burst of 4 requests across 4 DP engines between two stats updates. Same numbers as the example above.">
   <div data-step="Every engine publishes waiting, running and KV usage. The coordinator forwards the latest snapshot to the API server at most every 100 ms.">
@@ -314,11 +453,11 @@ s1 --> ec : W2: ModelRunnerOutput
   </div>
   <div data-step="100 ms later a fresh snapshot replaces the table; the engines now report the burst themselves. The in-flight counts are kept as a floor: an engine can never look emptier than the requests this client has already sent it, even if a snapshot is older than the burst.">
     <table class="lb-tab"><tr><th>engine</th><th>waiting</th><th>running</th><th>KV</th><th>in flight</th><th>score</th></tr><tr><td>0</td><td>0</td><td>13</td><td>42%</td><td>1</td><td>13</td></tr><tr><td>1</td><td>2</td><td>21</td><td>90%</td><td>0</td><td>23 + 2 × 6 × 0.4 = 27.8</td></tr><tr><td>2</td><td>0</td><td>12</td><td>40%</td><td>3</td><td>max(3, 12) = 12</td></tr><tr><td>3</td><td>0</td><td>15</td><td>50%</td><td>0</td><td>15</td></tr></table>
-    <p class="frame-note">score = max(client_count × in_flight, waiting + running) + KV penalty, <code>vllm/v1/engine/core_client.py:1872</code></p>
+    <p class="frame-note">score = max(client_count × in_flight, waiting + running) + KV penalty, <code>vllm/v1/engine/core_client.py:1930</code></p>
   </div>
 </doc-anim>
 <h4>Job 2 · waves, so MoE ranks step together (MoE only)</h4>
-<p>In an MoE model every expert layer exchanges tokens between all DP ranks, so every rank must run each forward pass at the same time, even a rank with no requests. A dense model does not need this: its DP ranks are plain, independent <code>EngineCoreProc</code>s. MoE ranks are <code>DPEngineCoreProc</code>s (<code>vllm/v1/engine/core.py:1770</code>), and they run in <b>waves</b>: all ranks are running together, or all are paused.</p>
+<p>In an MoE model every expert layer exchanges tokens between all DP ranks, so every rank must run each forward pass at the same time, even a rank with no requests. A dense model does not need this: its DP ranks are plain, independent <code>EngineCoreProc</code>s. MoE ranks are <code>DPEngineCoreProc</code>s (<code>vllm/v1/engine/core.py:1800</code>), and they run in <b>waves</b>: all ranks are running together, or all are paused.</p>
 <doc-anim id="wave" caption="Press play: Qwen3-30B-A3B with DP = 2 and expert parallelism. Engine 0 is idle, then one request arrives at engine 1.">
 <doc-seq>
 <script type="text/plain">
@@ -349,65 +488,210 @@ step When the request is done and the flag is false everywhere, all ranks pause 
   msg 8 9
 </script>
 </doc-anim>
-<doc-code src="vllm/v1/engine/core.py" lines="2876-2896" caption="DPEngineCoreProc.run_busy_loop(): a dummy batch when this rank has no work, then the global unfinished check.">
-  <doc-pin line="2885" tone="info" title="Keep in step">Nothing to schedule, so this engine runs <code>execute_dummy_batch()</code>: a tiny forward pass whose MoE collectives still meet the other DP ranks.</doc-pin>
-  <doc-pin line="2894" tone="info" title="All-reduce">any rank still running?</doc-pin>
+<doc-code src="vllm/v1/engine/core.py" lines="2993-3013" caption="DPEngineCoreProc.run_busy_loop(): a dummy batch when this rank has no work, then the global unfinished check.">
+  <doc-pin line="3002" tone="info" title="Keep in step">Nothing to schedule, so this engine runs <code>execute_dummy_batch()</code>: a tiny forward pass whose MoE collectives still meet the other DP ranks.</doc-pin>
+  <doc-pin line="3011" tone="info" title="All-reduce">any rank still running?</doc-pin>
 </doc-code>
+<ul>
+  <li><b>Deferred sampling first:</b> before a rank runs a dummy batch, it submits any step whose sampling was deferred (lines 2987-2990). Otherwise the dummy forward overwrote the worker's pending execution state; with PP and DP and <span class="tip">structured output<template><h5>Structured output</h5><p>Forcing the output to match a grammar, such as a JSON schema or a regex, by masking disallowed tokens at every step.</p><p class="tip-more"><a href="09-cpu-gpu-overlap.html#structured-output">More ›</a></p></template></span> that crashed the engine (<a href="https://github.com/vllm-project/vllm/pull/71073">#71073</a>, fixing <a href="https://github.com/vllm-project/vllm/issues/70755">#70755</a>, found on 4 × H20).</li>
+  <li><b>How often the ranks sync:</b> on step 1 and every <code>dp_sync_interval</code> steps (16), or every step when the scheduler has state to share, such as the prefill hold's queue sizes. <code>sync_dp_state</code> then returns three values: anyone unfinished, pause consensus, and every rank's scheduler state (<code>vllm/config/parallel.py:1169-1219</code>, <code>vllm/v1/engine/core.py:3050-3070</code>).</li>
+</ul>
 <table>
   <tr><th></th><th>dense model, DP &gt; 1</th><th>MoE model, DP &gt; 1</th></tr>
   <tr><td>engine class</td><td><code>EngineCoreProc</code>, independent</td><td><code>DPEngineCoreProc</code>, in lock-step</td></tr>
   <tr><td>DP coordinator</td><td>only when vLLM balances the load itself (not with <code>--data-parallel-external-lb</code>)</td><td>always (waves need it)</td></tr>
   <tr><td>idle rank</td><td>sleeps</td><td>runs <span class="tip">dummy batches<template><h5>Dummy batch</h5><p>A tiny fake forward pass that an idle data-parallel (DP) rank runs, so the collectives of the busy ranks still have a partner.</p><p class="tip-more"><a href="#padding-every-rank-runs-the-same-batch-size">More ›</a></p></template></span> during a wave</td></tr>
 </table>
-<p>When the coordinator runs: <code>VllmConfig.needs_dp_coordinator</code> (<code>vllm/config/vllm.py:946</code>); offline <code>LLM</code> use never starts one (<code>vllm/v1/engine/utils.py:1252</code>).</p>
+<p>When the coordinator runs: <code>VllmConfig.needs_dp_coordinator</code> (<code>vllm/config/vllm.py:1014</code>); offline <code>LLM</code> use never starts one (<code>vllm/v1/engine/utils.py:1259</code>).</p>
 
 
 <p>Code walks: the load-balancer score in <a href="#a-lb">Appendix A7</a> and the wave loop in <a href="#a-wave">A8</a>.</p>
 <h3 id="padding-every-rank-runs-the-same-batch-size">Padding: every rank runs the same batch size</h3>
-<p>Before each MoE forward pass, every worker's DP group runs one small CPU all-reduce of a 7 × DP integer table. Each rank contributes its token count, CUDA-graph mode, request count and a few flags. From the shared table every rank reaches the same decision (<code>sync_cudagraph_and_dp_padding</code>, <code>vllm/v1/worker/gpu/dp_utils.py:49</code>):</p>
-<ul>
-  <li>no rank has tokens: skip the step;</li>
-  <li>every rank allows micro-batching and the batch is big enough: split into two padded <span class="tip">micro-batches<template><h5>Micro-batch</h5><p>A slice of a batch processed as a unit, so the communication of one slice overlaps the computation of another.</p></template></span> (DBO, §7);</li>
-  <li>any rank wants eager mode: all run eager, each with its own token count — the table still tells the MoE layers every rank's count;</li>
-  <li>otherwise: all pad to the largest count and replay the CUDA graph for that size.</li>
-</ul>
-<p><a href="#a-pad">Appendix A6</a> walks through the code line by line.</p>
-<doc-code src="vllm/v1/worker/gpu/dp_utils.py" lines="69-80" caption="Each rank fills its own column; one gloo all-reduce gives every rank the whole table.">
-  <doc-pin line="70" tone="info" title="Row 0">Row 0 of a [7, dp_size] tensor holds token counts; each rank fills its own column. After the all-reduce every rank sees every rank's count.</doc-pin>
-  <doc-pin line="80" tone="info" title="CPU all-reduce">over the workers' DP group</doc-pin>
+<p>Before each MoE forward pass, the workers' DP group runs one small CPU all-reduce of a 7 × DP int32 table. Each rank writes its own column: token count, wanted CUDA-graph mode, uniform decode length, max query length, micro-batching vote, request count and a skip-drafts vote. From the shared table every rank reaches the same decision (<code>sync_cudagraph_and_dp_padding</code>, <code>vllm/v1/worker/gpu/dp_utils.py:49</code>):</p>
+<ol>
+  <li>no rank has tokens: skip the step (line 121);</li>
+  <li>every rank allows micro-batching and the smallest batch passes the threshold: split into padded <span class="tip">micro-batches<template><h5>Micro-batch</h5><p>A slice of a batch processed as a unit, so the communication of one slice overlaps the computation of another.</p></template></span> for DBO (§7), with a FULL micro-batch graph if one fits every rank, else eager (lines 128-184);</li>
+  <li>no rank voted eager: look up one graph for the <b>largest</b> token count and the <b>largest</b> request count. If it exists, every rank pads to its size (lines 186-211);</li>
+  <li>otherwise (an eager vote, or no shared graph): every rank runs eager with its own sizes, and the table still tells the MoE layers every rank's count (lines 213-229).</li>
+</ol>
+<doc-anim id="pad" caption="Press play: Qwen3-30B-A3B, DP = 2 with expert parallelism, one decode step. Rank 0 has 37 decode requests; rank 1 is idle and runs a dummy batch.">
+  <div data-step="Each rank fills only its own column. Rank 1's dummy batch is one decode token (execute_dummy_batch, vllm/v1/worker/gpu_worker.py:1768-1775).">
+    <table class="lb-tab"><tr><th>row</th><th>rank 0</th><th>rank 1</th></tr><tr><td>0 tokens</td><td>37</td><td>0</td></tr><tr><td>1 graph mode</td><td>FULL</td><td>0</td></tr><tr><td>2 uniform len</td><td>1</td><td>0</td></tr><tr><td>5 requests</td><td>37</td><td>0</td></tr></table>
+    <p class="frame-note">rank 0's copy of the table; rank 1 has 1, FULL, 1, 1 in column 1 and zeros in column 0</p>
+  </div>
+  <div data-step="One SUM all-reduce over the workers' DP group. Every rank now holds the same table. On one node it goes through a shared-memory segment (#74376).">
+    <table class="lb-tab"><tr><th>row</th><th>rank 0</th><th>rank 1</th></tr><tr><td>0 tokens</td><td>37</td><td>1</td></tr><tr><td>1 graph mode</td><td>FULL</td><td>FULL</td></tr><tr><td>2 uniform len</td><td>1</td><td>1</td></tr><tr><td>5 requests</td><td>37</td><td>1</td></tr></table>
+    <p class="frame-note"><code>get_dp_group().cpu_all_reduce_(tensor)</code>, line 80</p>
+  </div>
+  <div data-step="Not all zero, so the step runs. The shared request count is the maximum: synced_num_reqs = 37 (line 127). Nobody voted for micro-batching.">
+    <table class="lb-tab"><tr><th>value</th><th>both ranks</th></tr><tr><td>max tokens</td><td>37</td></tr><tr><td>synced_num_reqs</td><td>37</td></tr><tr><td>synced uniform len</td><td>1</td></tr></table>
+  </div>
+  <div data-step="The weakest graph mode wins: min(FULL, FULL) = FULL. Both ranks call dispatch(37 requests, 37 tokens, uniform 1) with the same arguments, so both get the same graph.">
+    <table class="lb-tab"><tr><th>value</th><th>both ranks</th></tr><tr><td>synced mode</td><td>FULL</td></tr><tr class="pick"><td>graph</td><td>decode graph for 40 (the smallest captured size ≥ 37)</td></tr></table>
+    <p class="frame-note">capture sizes 1, 2, 4, then multiples of 8 (<code>vllm/config/vllm.py:2791-2792</code>)</p>
+  </div>
+  <div data-step="Every entry becomes the graph's size. Rank 0 pads 37 → 40 rows, rank 1 pads 1 → 40. The MoE all-to-all and the CUDA graph see the same shape on both.">
+    <table class="lb-tab"><tr><th>value</th><th>rank 0</th><th>rank 1</th></tr><tr class="pick"><td>num_tokens_across_dp</td><td>40</td><td>40</td></tr><tr><td>eager</td><td>False</td><td>False</td></tr></table>
+  </div>
+  <div data-step="Variation: rank 1 instead votes eager (graph mode NONE). The minimum is NONE, so both skip the lookup and run eager with their own sizes.">
+    <table class="lb-tab"><tr><th>value</th><th>rank 0</th><th>rank 1</th></tr><tr class="pick"><td>num_tokens_across_dp</td><td>37</td><td>1</td></tr><tr><td>eager</td><td>True</td><td>True</td></tr></table>
+    <p class="frame-note">the MoE layers still read both counts from the table</p>
+  </div>
+</doc-anim>
+<doc-code src="vllm/v1/worker/gpu/dp_utils.py" lines="186-229" collapsed caption="The graph branch and the shared fallback to eager, at 2cff1686.">
+  <doc-pin line="196" tone="info" title="shared inputs">synced_num_reqs, the maximum over ranks, not this rank's own count: every argument of dispatch() is the same on every rank.</doc-pin>
+  <doc-pin line="202" tone="info" title="graph found">Only a real graph pads every rank to its size.</doc-pin>
+  <doc-pin line="213" tone="warn" title="no shared graph">An eager vote, or a lookup that found nothing, leaves each rank's batch unpadded and reports eager=True.</doc-pin>
 </doc-code>
-<div class="example" data-label="Example · DP = 2 MoE step: rank 0 has 37 tokens, rank 1 is idle">
-  <ul>
-    <li>Rank 0 fills column 0 with 37 tokens; rank 1 runs a dummy batch and fills column 1 with its dummy size.</li>
-    <li>After the all-reduce both see the same table. In CUDA-graph mode both pad to the larger count and replay the same graph size; in eager mode each keeps its own count.</li>
-    <li>The padded counts go into the <span class="tip">forward context<template><h5>Forward context</h5><p>A per-step global that the model runner sets before the forward pass: attention metadata, slot mappings, CUDA graph mode, data-parallel (DP) token counts. Attention layers read it instead of taking extra arguments.</p></template></span> as <code>num_tokens_across_dp</code>; the MoE layers size their all-gather and <span class="tip">reduce-scatter<template><h5>Reduce-scatter</h5><p>Sum across ranks, but each rank keeps only its own slice of the sum: the first half of an all-reduce.</p></template></span> chunks from it.</li>
-  </ul>
-</div>
-<p>There are two DP groups, which is easy to miss: the EngineCores' gloo group for waves (<code>sync_dp_state</code>, <code>vllm/config/parallel.py:1088</code>) and the workers' DP group for padding.</p>
+<div class="why"><ul>
+  <li><b>Why the shared request count (#72294, 2026-12-08):</b> a FULL graph is captured for a fixed number of rows and at most a fixed number of requests. With each rank's own request count, the same padded token count could fit a FULL graph on one rank and only a <span class="tip">PIECEWISE<template><h5>PIECEWISE</h5><p>CUDA graphs for the pieces between attention calls. Attention runs outside the graphs, so it can take any batch shape.</p><p class="tip-more"><a href="03-model-execution.html#three-ways-to-run-the-forward-pass">More ›</a></p></template></span> graph on another.</li>
+  <li><b>Where it broke:</b> on 8 × B200 at DP 2 × TP 2 × PCP 2 with EP, PCP sharding made the request counts differ, and the shape mismatch stalled expert-parallel execution.</li>
+  <li><b>A second bug in the old order:</b> it padded every rank and reported <code>eager=False</code> when no graph existed: local counts <code>[3, 2]</code> came back as <code>[3, 3]</code>. The older order is walked line by line on the <a href="06-distributed-vllm_legacy.html#l6-pad">legacy page, §3</a>.</li>
+  <li><b>Why a new CPU all-reduce (#74376, 2026-12-16):</b> this table, and the engines' <code>sync_dp_state</code>, are all-reduced every step, so their latency is on the critical path of every MoE step. Gloo point-to-point cost about 100–170 µs per round. Ranks on one node now sum through one <code>/dev/shm</code> segment, and only one leader per node talks Gloo to the other leaders (<code>cpu_all_reduce_</code>, <code>vllm/distributed/utils.py:147-172</code>).</li>
+  <li><b>Measured on GB200 (Grace) nodes:</b> one node with 8 ranks went from 401 µs to 56 µs. 2 nodes × 6 ranks went from 430 µs to 337 µs, and 4 nodes × 4 ranks from 486 µs to 419 µs. Waiters spin for 50 µs, then sleep on a futex, so a rank that arrives 5 ms late costs each waiting rank 0.12 ms of CPU instead of 2.2 ms. Results are bitwise identical on all ranks.</li>
+</ul></div>
+<doc-note tone="warn"><b>Easy to get wrong: there are two DP groups.</b> The EngineCores' group runs the wave check (<code>sync_dp_state</code>, <code>vllm/config/parallel.py:1169</code>); the workers' DP group runs this padding table. Both now use the same <code>cpu_all_reduce_</code>, but they are separate process groups with separate shared-memory segments.</doc-note>
+<p><a href="#a-pad">Appendix A6</a> walks through the code line by line.</p>
 
 <!-- ═════════════════════ 7 ═════════════════════ -->
 <h2>Expert parallelism: all-to-all backends, EPLB and DBO</h2>
 <p class="lead">With <code>--enable-expert-parallel</code>, the experts of every MoE layer are spread over an EP group of size DP × PCP × TP. A pluggable all-to-all backend moves tokens to their experts and back. Two optimizations sit on top: EPLB rebalances hot experts, and dual batch overlap hides the all-to-all behind compute.</p>
 <ul>
-  <li><b>Placement:</b> <code>FusedMoEParallelConfig.make()</code> (<code>vllm/model_executor/layers/fused_moe/config.py:1188</code>) sets <code>ep_size</code> and an <code>expert_map</code> from global to local expert ids (−1 if not local). Example: 256 experts on EP = 16 gives 16 per GPU.</li>
-  <li><b>Dispatch and combine</b> are the "prepare" and "finalize" stages of the modular MoE kernel (<code>fused_moe/modular_kernel.py:241</code>), backed by the group's all-to-all manager.</li>
+  <li><b>Placement:</b> <code>FusedMoEParallelConfig.make()</code> (<code>vllm/model_executor/layers/fused_moe/config.py:1193</code>) sets <code>ep_size</code> and an <code>expert_map</code> from global to local expert ids (−1 if not local). Example: 256 experts on EP = 16 gives 16 per GPU.</li>
+  <li><b>Dispatch and combine</b> are the "prepare" and "finalize" stages of the modular MoE kernel (<code>fused_moe/modular_kernel.py:254</code>), backed by the group's all-to-all manager.</li>
 </ul>
 <table>
   <tr><th><code>--all2all-backend</code></th><th>What moves the tokens</th><th>Good for</th></tr>
-  <tr><td><span class="tip"><code>allgather_reducescatter</code><template><h5>allgather_reducescatter</h5><p>An expert-parallel (EP) all-to-all backend that all-gathers tokens to every rank and reduce-scatters the results. Simple, but it moves more bytes than a true all-to-all.</p></template></span></td><td>NCCL all-gather to dispatch, reduce-scatter to combine</td><td>the portable default</td></tr>
+  <tr><td><span class="tip"><code>allgather_reducescatter</code><template><h5>allgather_reducescatter</h5><p>An expert-parallel (EP) all-to-all backend that all-gathers tokens to every rank and reduce-scatters the results. Simple, but it moves more bytes than a true all-to-all.</p></template></span></td><td>NCCL all-gather to dispatch, <span class="tip">reduce-scatter<template><h5>Reduce-scatter</h5><p>Sum across ranks, but each rank keeps only its own slice of the sum: the first half of an all-reduce.</p></template></span> to combine</td><td>the portable default</td></tr>
   <tr><td><code>deepep_high_throughput</code> / <code>deepep_low_latency</code> / <code>deepep_v2</code></td><td>DeepEP kernels over NVLink and <span class="tip">RDMA<template><h5>RDMA</h5><p>Remote direct memory access: one machine reads or writes another machine's memory, even GPU memory, without either CPU copying the data. NCCL and NIXL use it across nodes.</p></template></span> (NVSHMEM)</td><td>prefill-sized batches / decode, CUDA-graph friendly</td></tr>
   <tr><td><code>flashinfer_nvlink_one_sided</code> / <code>_two_sided</code></td><td>FlashInfer NVLink all-to-all</td><td>GB200/GB300 racks and single B200/B300 nodes; "auto" picks one-sided there</td></tr>
   <tr><td><code>nixl_ep</code>, <code>mooncake_ep</code></td><td><span class="tip">NIXL<template><h5>NIXL</h5><p>NVIDIA's inference transfer library. It moves key/value (KV) blocks GPU to GPU over NVLink or RDMA (remote direct memory access); vLLM's <code>NixlConnector</code> uses it.</p><p class="tip-more"><a href="#disaggregated-prefill-kv-connectors-and-nixl">More ›</a></p></template></span> / Mooncake EP buffers</td><td><span class="tip">elastic EP<template><h5>Elastic EP</h5><p>Adding or removing expert-parallel (EP) GPUs while serving, by re-sharding the experts, without restarting the engine.</p></template></span>, fault tolerance</td></tr>
   <tr><td><code>mori*</code>, <code>moonep</code>, <code>passthrough</code></td><td>AMD MoRI; MoonEP; the kernel does its own</td><td>ROCm; special kernels</td></tr>
 </table>
-<doc-code src="vllm/config/parallel.py" lines="129-143" caption="The default is &quot;auto&quot;; the removed &quot;pplx&quot; and &quot;naive&quot; backends fall back to all-gather + reduce-scatter.">
-  <doc-pin line="137" tone="warn" title="Removed">The pplx and naive all-to-all backends were removed. A config that still names them gets a warning and falls back to <code>allgather_reducescatter</code>.</doc-pin>
+<doc-code src="vllm/config/parallel.py" lines="135-149" caption="The default is &quot;auto&quot;; the removed &quot;pplx&quot; and &quot;naive&quot; backends fall back to all-gather + reduce-scatter.">
+  <doc-pin line="143" tone="warn" title="Removed">The pplx and naive all-to-all backends were removed. A config that still names them gets a warning and falls back to <code>allgather_reducescatter</code>.</doc-pin>
 </doc-code>
 <p>The call chain from an MoE layer down to the all-to-all manager is in <a href="#a-moe">Appendix A9</a>.</p>
 <h3 id="eplb-moving-hot-experts">EPLB: moving hot experts</h3>
-<p><code>EplbState</code> (<code>vllm/distributed/eplb/eplb_state.py:357</code>) records how many tokens each expert gets, over a sliding window. Periodically a policy computes a new placement that adds <b>redundant</b> copies of hot experts. For example, 256 logical experts plus 32 redundant ones on 32 GPUs gives 9 physical experts per GPU. The weights then move between GPUs without a restart, over their own EPLB group, so they never collide with the MoE all-to-all. Enable with <code>--enable-eplb</code>.</p>
+<p><code>EplbState</code> (<code>vllm/distributed/eplb/eplb_state.py:398</code>) counts how many tokens each expert receives, over a sliding window of steps. Every <code>step_interval</code> steps a policy computes a new placement that adds <b>redundant</b> copies of hot experts: 256 logical experts plus 32 redundant ones on 32 GPUs gives 9 physical experts per GPU. The weights then move between GPUs without a restart, over their own EPLB group, so they never collide with the MoE all-to-all.</p>
+<p>Enable with <code>--enable-eplb</code>; the options are in the <a href="https://docs.vllm.ai/en/latest/serving/expert_parallel_deployment.html">expert parallel deployment guide</a> (<code>docs/serving/expert_parallel_deployment.md:233</code>).</p>
+<p><b>The default policy</b> (<code>"policy": "default"</code>) has two greedy steps (<code>vllm/distributed/eplb/policy/default.py:21-100</code>). <code>replicate_experts</code> gives each redundant slot, one at a time, to the expert with the highest load per replica. <code>balanced_packing</code> then sorts the replicas by load and puts each on the least loaded GPU that still has a free slot (longest processing time first, LPT).</p>
+<figure class="ar-fig"><svg viewBox="0 0 1000 340" class="ar-svg" role="img" aria-label="Tokens per GPU for one MoE layer before and after EPLB. Before: 1190, 430, 260 and 120 tokens. After: 505, 490, 480 and 525 tokens.">
+<text x="200" y="24" class="t-b" text-anchor="middle">Before: 2 experts per GPU, no copies</text>
+<text x="200" y="44" class="t-n" text-anchor="middle">max / mean = 1190 / 500 = 2.38</text>
+<line x1="30" y1="190" x2="390" y2="190" class="l-co"/><text x="392" y="194" class="t-co">mean 500</text>
+<g data-tip="GPU 0&#10;e0: 880 tokens&#10;e1: 310 tokens&#10;total 1190" tabindex="0">
+<rect x="40" y="121.6" width="70" height="158.4" class="eng"/>
+<text x="75" y="205.8" class="t-n" text-anchor="middle">e0</text>
+<rect x="40" y="65.8" width="70" height="55.8" class="ep"/>
+<text x="75" y="98.7" class="t-n" text-anchor="middle">e1</text>
+</g>
+<text x="75" y="59.8" class="t-b" text-anchor="middle">1190</text>
+<text x="75" y="300" class="t-n" text-anchor="middle">GPU 0</text>
+<g data-tip="GPU 1&#10;e2: 240 tokens&#10;e3: 190 tokens&#10;total 430" tabindex="0">
+<rect x="128" y="236.8" width="70" height="43.2" class="gpu"/>
+<text x="163" y="263.4" class="t-n" text-anchor="middle">e2</text>
+<rect x="128" y="202.6" width="70" height="34.2" class="coord"/>
+<text x="163" y="224.7" class="t-n" text-anchor="middle">e3</text>
+</g>
+<text x="163" y="196.6" class="t-b" text-anchor="middle">430</text>
+<text x="163" y="300" class="t-n" text-anchor="middle">GPU 1</text>
+<g data-tip="GPU 2&#10;e4: 150 tokens&#10;e5: 110 tokens&#10;total 260" tabindex="0">
+<rect x="216" y="253.0" width="70" height="27.0" class="eng"/>
+<text x="251" y="271.5" class="t-n" text-anchor="middle">e4</text>
+<rect x="216" y="233.2" width="70" height="19.8" class="ep"/>
+<text x="251" y="248.1" class="t-n" text-anchor="middle">e5</text>
+</g>
+<text x="251" y="227.2" class="t-b" text-anchor="middle">260</text>
+<text x="251" y="300" class="t-n" text-anchor="middle">GPU 2</text>
+<g data-tip="GPU 3&#10;e6: 70 tokens&#10;e7: 50 tokens&#10;total 120" tabindex="0">
+<rect x="304" y="267.4" width="70" height="12.6" class="gpu"/>
+<rect x="304" y="258.4" width="70" height="9.0" class="coord"/>
+</g>
+<text x="339" y="252.4" class="t-b" text-anchor="middle">120</text>
+<text x="339" y="300" class="t-n" text-anchor="middle">GPU 3</text>
+<text x="720" y="24" class="t-b" text-anchor="middle">After: 12 slots, e0 × 4 and e1 × 2</text>
+<text x="720" y="44" class="t-n" text-anchor="middle">max / mean = 525 / 500 = 1.05</text>
+<line x1="550" y1="190" x2="910" y2="190" class="l-co"/><text x="912" y="194" class="t-co">mean 500</text>
+<g data-tip="GPU 0&#10;e1: 155 tokens&#10;e2: 240 tokens&#10;e5: 110 tokens&#10;total 505" tabindex="0">
+<rect x="560" y="252.1" width="70" height="27.9" class="ep"/>
+<text x="595" y="271.1" class="t-n" text-anchor="middle">e1</text>
+<rect x="560" y="208.9" width="70" height="43.2" class="gpu"/>
+<text x="595" y="235.5" class="t-n" text-anchor="middle">e2</text>
+<rect x="560" y="189.1" width="70" height="19.8" class="ep"/>
+<text x="595" y="204.0" class="t-n" text-anchor="middle">e5</text>
+</g>
+<text x="595" y="183.1" class="t-b" text-anchor="middle">505</text>
+<text x="595" y="300" class="t-n" text-anchor="middle">GPU 0</text>
+<g data-tip="GPU 1&#10;e0: 220 tokens&#10;e7: 50 tokens&#10;e0: 220 tokens&#10;total 490" tabindex="0">
+<rect x="648" y="240.4" width="70" height="39.6" class="eng"/>
+<text x="683" y="265.2" class="t-n" text-anchor="middle">e0</text>
+<rect x="648" y="231.4" width="70" height="9.0" class="coord"/>
+<rect x="648" y="191.8" width="70" height="39.6" class="eng"/>
+<text x="683" y="216.6" class="t-n" text-anchor="middle">e0</text>
+</g>
+<text x="683" y="185.8" class="t-b" text-anchor="middle">490</text>
+<text x="683" y="300" class="t-n" text-anchor="middle">GPU 1</text>
+<g data-tip="GPU 2&#10;e3: 190 tokens&#10;e6: 70 tokens&#10;e0: 220 tokens&#10;total 480" tabindex="0">
+<rect x="736" y="245.8" width="70" height="34.2" class="coord"/>
+<text x="771" y="267.9" class="t-n" text-anchor="middle">e3</text>
+<rect x="736" y="233.2" width="70" height="12.6" class="gpu"/>
+<rect x="736" y="193.6" width="70" height="39.6" class="eng"/>
+<text x="771" y="218.4" class="t-n" text-anchor="middle">e0</text>
+</g>
+<text x="771" y="187.6" class="t-b" text-anchor="middle">480</text>
+<text x="771" y="300" class="t-n" text-anchor="middle">GPU 2</text>
+<g data-tip="GPU 3&#10;e4: 150 tokens&#10;e0: 220 tokens&#10;e1: 155 tokens&#10;total 525" tabindex="0">
+<rect x="824" y="253.0" width="70" height="27.0" class="eng"/>
+<text x="859" y="271.5" class="t-n" text-anchor="middle">e4</text>
+<rect x="824" y="213.4" width="70" height="39.6" class="eng"/>
+<text x="859" y="238.2" class="t-n" text-anchor="middle">e0</text>
+<rect x="824" y="185.5" width="70" height="27.9" class="ep"/>
+<text x="859" y="204.4" class="t-n" text-anchor="middle">e1</text>
+</g>
+<text x="859" y="179.5" class="t-b" text-anchor="middle">525</text>
+<text x="859" y="300" class="t-n" text-anchor="middle">GPU 3</text>
+<text x="500" y="330" class="t-n" text-anchor="middle">One MoE layer, 8 experts, 2,000 routed tokens in the window, EP = 4. Every MoE step waits for the busiest GPU.</text>
+</svg><figcaption>EPLB before and after, recomputed with a NumPy copy of <code>DefaultEplbPolicy.replicate_experts</code> and <code>balanced_packing</code> (<code>vllm/distributed/eplb/policy/default.py:21-100</code>). Hover a bar for its experts. A replica's load is its expert's load divided by the number of replicas: e0 880 ÷ 4 = 220, e1 310 ÷ 2 = 155.</figcaption></figure>
+<div class="example" data-label="Example · the default policy, step by step (8 experts, 4 GPUs, 4 redundant slots)">
+  <ol>
+    <li>Loads in the window: e0 880, e1 310, e2 240, e3 190, e4 150, e5 110, e6 70, e7 50 (sum 2,000).</li>
+    <li><code>replicate_experts</code>, 4 redundant slots. Slot 1 goes to e0 (880 per replica, the highest) → 2 copies. Slot 2 goes to e0 (440) → 3. Slot 3 goes to e1 (310 beats e0's 293) → 2. Slot 4 goes to e0 (293 beats e2's 240) → 4. Result: e0 × 4 at 220 each, e1 × 2 at 155 each.</li>
+    <li><code>balanced_packing</code> places the 12 replicas, heaviest first, each on the least loaded GPU with a free slot (3 slots per GPU). The per-GPU totals end at 505, 490, 480 and 525.</li>
+    <li>The slowest GPU decides the step time: 1,190 tokens of expert work before, 525 after, so this layer's expert phase runs about 2.3 times faster at the same total work.</li>
+  </ol>
+</div>
+<doc-note tone="warn"><b>Easy to get wrong: the default policy balances the summed load.</b> It does not keep two replicas of one expert off the same GPU (GPU 1 above holds e0 twice), and it sees one load per expert, the sum over all steps. A decode step and a prefill step can hit different experts, and each step waits for its own busiest GPU.</doc-note>
+<p><b>The decode/prefill-aware policy</b> <code>"policy": "lpt_2d"</code> (<a href="https://github.com/vllm-project/vllm/pull/74254">#74254</a>, 2026-12-16; fix <a href="https://github.com/vllm-project/vllm/pull/75078">#75078</a>) keeps two load windows. One is for decode steps, the other for steps that schedule prefill tokens (<code>PhasedEplbStats</code>, <code>vllm/distributed/eplb/policy/abstract.py:39-45</code>). Each is normalised to sum 1, and a GPU's cost is the larger of its two loads (<code>vllm/distributed/eplb/policy/lpt_2d.py:3-17</code>):</p>
+<ul>
+  <li>a layer whose largest cost × number of GPUs exceeds 1.3 is re-planned from scratch, with GPU blocks matched to the old ones so fewer replicas move;</li>
+  <li>any other layer moves at most 8 replicas, by swaps and by turning a redundant replica into a copy of a hot expert;</li>
+  <li>the new placement is kept only if the imbalance (sum of max ÷ sum of mean GPU load, decode and prefill counted as separate layers) drops by at least 1%.</li>
+</ul>
+<div class="example" data-label="Example · why two objectives (2 GPUs, 4 experts, 2 slots each, no copies)">
+  <table class="ov-tab">
+    <tr><th></th><th>e0</th><th>e1</th><th>e2</th><th>e3</th></tr>
+    <tr><td>decode load (share)</td><td>0.5</td><td>0.1</td><td>0.1</td><td>0.3</td></tr>
+    <tr><td>prefill load (share)</td><td>0.1</td><td>0.4</td><td>0.4</td><td>0.1</td></tr>
+    <tr><td>summed (what default sees)</td><td>0.6</td><td>0.5</td><td>0.5</td><td>0.4</td></tr>
+  </table>
+  <table class="ov-tab">
+    <tr><th>policy</th><th>GPU 0</th><th>GPU 1</th><th>decode step: busiest GPU</th><th>prefill step: busiest GPU</th><th>imbalance</th></tr>
+    <tr><td>default (LPT on the sum)</td><td>e0, e3 (sum 1.0)</td><td>e1, e2 (sum 1.0)</td><td>0.8 vs 0.2</td><td>0.2 vs 0.8</td><td>(0.8 + 0.8) ÷ (0.5 + 0.5) = 1.6</td></tr>
+    <tr class="pick"><td>lpt_2d</td><td>e0, e2</td><td>e1, e3</td><td>0.6 vs 0.4</td><td>0.5 vs 0.5</td><td>(0.6 + 0.5) ÷ (0.5 + 0.5) = 1.1</td></tr>
+  </table>
+  <p>The summed loads look perfectly balanced, yet every decode step and every prefill step waits for a GPU that has 0.8 of the work. Under default, the largest cost is 0.8 and 0.8 × 2 GPUs = 1.6 &gt; 1.3, so lpt_2d re-plans this layer from scratch.</p>
+</div>
+<div class="why"><ul>
+  <li><b>Why (#74254):</b> the PR used an agentic coding trace of DeepSeek-V4.1-Flash (47,343 steps × 40 layers × 384 experts). The total variation distance between its decode and prefill load distributions was 0.57 on layers 0–19 and 0.49 on layers 20–39 (0 = same, 1 = disjoint). The default policy also re-places every expert at each rearrangement.</li>
+  <li><b>What lpt_2d gained:</b> after a start-up re-plan of 12,401 of 15,680 slots (1.19 s), a rearrangement changed about 315 slots and took 0.09 s. Dynamic placement matched a well-fitted static placement (throughput −0.8% synchronous, −0.3% async).</li>
+  <li><b>Hardware:</b> these numbers are from 8 × AMD MI355X (DEP8, ROCm). The PR has no NVIDIA measurement; the policy itself is platform-independent NumPy code.</li>
+</ul></div>
 <h3 id="dbo-overlapping-the-all-to-all">DBO: overlapping the all-to-all</h3>
-<p>Dual batch overlap (<code>--enable-dbo</code>) splits a batch into two micro-batches, each on its own thread with its own forward context. Only one thread drives the GPU at a time; when micro-batch A starts an all-to-all it yields, and micro-batch B computes meanwhile. Decode batches split above 32 tokens and <span class="tip">prefill<template><h5>Prefill</h5><p>Computing the keys and values (K/V) for the prompt's tokens, many in one step. Decode then adds one token per step. vLLM runs both in one batch.</p><p class="tip-more"><a href="01-continuous-batching.html#prefill-decode">More ›</a></p></template></span> above 512 by default (<code>dbo_decode_token_threshold</code>, <code>dbo_prefill_token_threshold</code>, <code>vllm/config/parallel.py:393</code>); DP ranks agree on splitting through the padding table above.</p>
+<p>Dual batch overlap (<code>--enable-dbo</code>) splits a batch into two micro-batches, each on its own thread with its own <span class="tip">forward context<template><h5>Forward context</h5><p>A per-step global that the model runner sets before the forward pass: attention metadata, slot mappings, CUDA graph mode, data-parallel (DP) token counts. Attention layers read it instead of taking extra arguments.</p></template></span>. Only one thread drives the GPU at a time; when micro-batch A starts an all-to-all it yields, and micro-batch B computes meanwhile. Decode batches split above 32 tokens and <span class="tip">prefill<template><h5>Prefill</h5><p>Computing the keys and values (K/V) for the prompt's tokens, many in one step. Decode then adds one token per step. vLLM runs both in one batch.</p><p class="tip-more"><a href="01-continuous-batching.html#prefill-decode">More ›</a></p></template></span> above 512 by default (<code>dbo_decode_token_threshold</code>, <code>dbo_prefill_token_threshold</code>, <code>vllm/config/parallel.py:439</code>).</p>
+<p>DP ranks agree on splitting through the padding table above (<a href="https://docs.vllm.ai/en/latest/design/dbo.html">DBO design doc</a>, <code>docs/design/dbo.md</code>).</p>
+<p><b>Two schedules</b> (<code>--dbo-schedule</code>): <code>dispatch-combine-overlap</code> hides the EP all-to-all as above, and <code>all-reduce-overlap</code> hides the TP all-reduce instead. The second is the default for TP &gt; 1 on one DP rank without EP. Since <a href="https://github.com/vllm-project/vllm/pull/73156">#73156</a> it can also be chosen for TP + EP on one DP rank, where there is no all-to-all to hide.</p>
+<p>It needs tuned thresholds. The PR measured on 8 × AMD MI350X at TP 8 + EP 8, with no NVIDIA run. It saw +25% on a 24K/512 mixed workload, but −23.6% median on short decode-heavy prompts with the default thresholds.</p>
 <doc-seq caption="One MoE layer with DBO: the two micro-batches take turns, so the network and the GPU are both busy.">
 <script type="text/plain">
 participants: a "Micro-batch A" g "GPU" n "Network" b "Micro-batch B"
@@ -427,8 +711,8 @@ b -> n : combine
 <p class="lead">vLLM has two context-parallel modes. Decode context parallelism (<span class="tip">DCP<template><h5>DCP (decode context parallelism)</h5><p>Each request's key/value (KV) cache is spread over several GPUs. Each attends over its part, and the partial results are merged.</p><p class="tip-more"><a href="#context-parallelism-dcp-and-pcp">More ›</a></p></template></span>) shards the KV cache along tokens across the GPUs of a TP group, without adding GPUs. Prefill context parallelism (PCP) splits a long prompt's tokens across extra GPUs to cut time to first token.</p>
 <ul>
   <li><b>Why DCP:</b> TP splits the KV cache by heads. A model with fewer <span class="tip">KV heads<template><h5>KV head</h5><p>A key/value head. With grouped-query attention (GQA) there are fewer KV heads than query heads: Llama-3-8B stores 8 KV heads of 128 numbers per token per layer.</p></template></span> than TP ranks gets copies instead: DeepSeek-R1's <span class="tip">MLA<template><h5>MLA (multi-head latent attention)</h5><p>DeepSeek's attention: K and V are compressed into one small latent vector per token (512 + 64 numbers), so the key/value (KV) cache is far smaller. It has its own attention backends.</p></template></span> has one latent "head", so TP = 8 stores the same KV 8 times. <code>-dcp 8</code> shards it by token instead, giving 8× the KV room (<code>docs/serving/context_parallel_deployment.md</code>).</li>
-  <li><b>How DCP works:</b> each rank stores only the token slots it owns (<code>cp_local_slot</code>, <code>vllm/v1/worker/gpu/cp_utils.py:67</code>), and computes attention over its share. The partial results are merged with their log-sum-exp weights (<code>vllm/v1/attention/ops/dcp.py:476</code>) — the online-softmax merge of deep dive 5, §8.</li>
-  <li><b>PCP</b> (<code>-pcp</code>, <code>vllm/v1/worker/gpu/pcp_manager.py:54</code>) is under active development, with restrictions listed in the docs.</li>
+  <li><b>How DCP works:</b> each rank stores only the token slots it owns (<code>cp_local_slot</code>, <code>vllm/v1/worker/gpu/cp_utils.py:130</code>), and computes attention over its share. The partial results are merged with their log-sum-exp weights (<code>vllm/v1/attention/ops/dcp.py:482</code>) — the online-softmax merge of deep dive 5, §8.</li>
+  <li><b>PCP</b> (<code>-pcp</code>, <code>vllm/v1/worker/gpu/pcp_manager.py:61</code>) adds GPUs and splits each long prefill across them (below). It runs on <span class="tip">Model Runner<template><h5>Model runner</h5><p>The object inside each worker that turns a <code>SchedulerOutput</code> into GPU tensors, runs the model and samples. The current one is <code>GPUModelRunner</code> from Model Runner V2.</p><p class="tip-more"><a href="../arch-overview-tutorial/arch-overview-tutorial.html#the-model-runner-prepare-run-sample">More ›</a></p></template></span> V2 and targets MLA models; combined PCP + DCP works on compatible sparse MLA models with the <code>ag_rs</code> merge.</li>
 </ul>
 <div class="example" data-label="Example · A's 12-token prompt with -dcp 2 and block_size 4">
   <p>With DCP the two ranks share one <b>virtual block</b> of block_size × dcp = 8 positions. Inside it, position offset o belongs to rank o mod 2 and lands in local slot ⌊o / 2⌋ (interleave 1, the default).</p>
@@ -440,9 +724,48 @@ b -> n : combine
   <p>Each rank keeps 6 of the 12 tokens in 2 blocks of 4. Without DCP, a model whose KV is copied on both ranks would need 3 blocks on each. At decode, both ranks attend over their own 6 keys, and the log-sum-exp merge combines the two partial outputs.</p>
 </div>
 
+<p>The <a href="https://docs.vllm.ai/en/latest/design/context_parallel.html">context parallelism design doc</a> (<code>docs/design/context_parallel.md</code>, added in <a href="https://github.com/vllm-project/vllm/pull/75268">#75268</a>) gives the general placement rule, and the <a href="https://docs.vllm.ai/en/latest/serving/context_parallel_deployment.html">deployment guide</a> (rewritten in <a href="https://github.com/vllm-project/vllm/pull/74894">#74894</a>) the flags and limits.</p>
+<p>Take virtual block size B × DCP and interleave size I, the number of consecutive tokens one rank takes before the next rank (B mod I = 0). A token at global position x, with v = x mod (B × DCP), lives on:</p>
+<pre><code>owner_rank(x)  = ⌊v / I⌋ mod DCP
+local_slot(x)  = ⌊v / (I × DCP)⌋ × I + (v mod I)</code></pre>
+<div class="example" data-label="Example · the design doc's case, recomputed: B = 8, DCP = 4, I = 2, a 13-token sequence">
+  <p>One virtual block covers 8 × 4 = 32 positions. Tokens go out in pairs: t0–t1 to rank 0, t2–t3 to rank 1, t4–t5 to rank 2, t6–t7 to rank 3, t8–t9 to rank 0 again, and so on.</p>
+  <table class="ov-tab">
+    <tr><th>rank</th><th>tokens</th><th>count</th><th>check with L_local = ⌊13 / 8⌋ × 2 + clip(5 − 2 × rank, 0, 2)</th></tr>
+    <tr><td>0</td><td>t0 t1 t8 t9</td><td>4</td><td>2 + 2</td></tr>
+    <tr><td>1</td><td>t2 t3 t10 t11</td><td>4</td><td>2 + 2</td></tr>
+    <tr><td>2</td><td>t4 t5 t12</td><td>3</td><td>2 + 1</td></tr>
+    <tr><td>3</td><td>t6 t7</td><td>2</td><td>2 + 0</td></tr>
+  </table>
+  <p>I = 1 (the default) keeps every rank within one token of the others. I = B keeps whole physical blocks on one rank, so they stay contiguous for transfer to another instance. The design doc draws this layout as a figure; the table above is recomputed from its formulas.</p>
+</div>
+<h4>Merging the partial results: three backends</h4>
+<p>At decode, each rank attends over its own shard and produces a partial output O<sub>r</sub> and its log-sum-exp LSE<sub>r</sub>. <code>--dcp-comm-backend</code> chooses how the ranks combine them and get back their own TP heads:</p>
+<table>
+  <tr><th>Backend</th><th>Collectives in the merge</th><th>Notes</th></tr>
+  <tr><td><code>ag_rs</code></td><td>all-gather the LSEs, rescale locally, reduce-scatter O along heads</td><td>general default; also the path for PCP + DCP</td></tr>
+  <tr><td><code>a2a</code></td><td>one all-to-all of (O, LSE) by destination head slice, reduce locally</td><td>chosen by some models; 4 kernels</td></tr>
+  <tr><td><code>flashinfer_a2a_fused</code></td><td>one FlashInfer kernel, <code>decode_cp_a2a_lse_reduce</code></td><td>new, opt-in, MLA only, FlashInfer ≥ 0.7.6 (<a href="https://github.com/vllm-project/vllm/pull/69006">#69006</a>)</td></tr>
+</table>
+<div class="why"><ul>
+  <li><b>Why a fused kernel (#69006):</b> on 8 × H100 at TP 8 / DCP 8, batch 1, the per-layer combine took 41% less time than <code>a2a</code> for DeepSeek-Coder-V2-Lite at 8k context. Decode TPOT fell by 7.2% against <code>a2a</code> and 20.0% against <code>ag_rs</code> (Lite, 8k), and by 2.8% / 13.6% for DeepSeek-V2.5 (128 heads, 8k). The gain shrinks at 128k, where reading the KV shard dominates.</li>
+  <li><b>The cost:</b> the kernel synchronises through NCCL's device API, so its workspace must be PyTorch symmetric memory on the NCCL backend. With this backend every group creates its NCCL communicator up front, about 0.5 GiB per GPU per group.</li>
+</ul></div>
+<h4>PCP: head and tail chunks</h4>
+<p>A contiguous split of a prompt is unbalanced under causal attention, because later tokens attend to more keys. PCP cuts each scheduled prefill into 2 × PCP chunks and gives rank r chunks r and 2 × PCP − 1 − r (<code>docs/design/context_parallel.md:45-56</code>). PCP runs on <span class="tip">Model Runner V2<template><h5>MRV2 (Model Runner V2)</h5><p>The rewritten GPU model runner in <code>vllm/v1/worker/gpu/</code>. It keeps per-request state on the GPU and builds each step's inputs with Triton kernels.</p><p class="tip-more"><a href="../arch-overview-tutorial/arch-overview-tutorial.html#model-runner-v2-compared-with-the-first-v1-runne">More ›</a></p></template></span> and targets MLA models.</p>
+<div class="example" data-label="Example · 16 tokens, PCP = 2, counting causal query-key pairs (token t attends t + 1 keys)">
+  <table class="ov-tab">
+    <tr><th>split</th><th>rank 0</th><th>rank 1</th></tr>
+    <tr><td>contiguous</td><td>t0–t7: 1 + 2 + … + 8 = 36</td><td>t8–t15: 9 + … + 16 = 100</td></tr>
+    <tr class="pick"><td>head-tail (chunks of 4)</td><td>chunks 0 and 3: (1 + … + 4) + (13 + … + 16) = 10 + 58 = 68</td><td>chunks 1 and 2: (5 + … + 8) + (9 + … + 12) = 26 + 42 = 68</td></tr>
+  </table>
+</div>
+<p><b>Wider DCP groups for GQA:</b> stock GQA models can use DCP only up to the number of TP ranks that share one KV head. A model class can now declare <code>supports_multi_kv_head_dcp = True</code> to allow groups that span whole KV heads. An example is DCP 8 at TP 16 with eight KV heads (<a href="https://github.com/vllm-project/vllm/pull/72222">#72222</a>, <code>vllm/config/parallel.py:607</code>). The PR validated configuration only; distributed generation was left to a downstream TPU implementation.</p>
+
 <!-- ═════════════════════ 9 ═════════════════════ -->
 <h2 id="disaggregated-prefill-kv-connectors-and-nixl">Disaggregated prefill: KV connectors and NIXL</h2>
-<p class="lead">A <span class="tip">KV connector<template><h5>KV connector</h5><p>A plug-in that moves key/value (KV) cache between instances or to other storage: NIXL for prefill-to-decode transfer, LMCache for offloading.</p><p class="tip-more"><a href="#disaggregated-prefill-kv-connectors-and-nixl">More ›</a></p></template></span> is a plug-in with two halves: a scheduler side that decides which blocks to load or keep, and a worker side that moves them. With NIXL, the decode instance reads the prompt's KV blocks straight out of the prefill instance's GPU memory over RDMA.</p>
+<p class="lead">A <span class="tip">KV connector<template><h5>KV connector</h5><p>A plug-in that moves key/value (KV) cache between instances or to other storage: NIXL for prefill-to-decode transfer, LMCache for offloading.</p><p class="tip-more"><a href="#disaggregated-prefill-kv-connectors-and-nixl">More ›</a></p></template></span> is a plug-in with two halves: a scheduler side that decides which blocks to load or keep, and a worker side that moves them. With NIXL, the decode instance reads the prompt's KV blocks straight out of the prefill instance's GPU memory over RDMA. This section is a summary; <a href="06a-pd-disaggregation.html">deep dive 6A</a> walks one request through it line by line.</p>
+<p><b>Deep dive 6A.</b> <a href="06a-pd-disaggregation.html">Prefill here, decode there</a> follows one request through P, D and the NIXL READ line by line at <code>2cff1686</code>. It also works out the transfer time for an 8,192-token prompt and explains the DP prefill hold and the PP microbatch cap.</p>
 <doc-seq caption="One request through prefill and decode instances with NixlConnector (pull mode).">
 <script type="text/plain">
 participants: px "Proxy" p "Prefill vLLM" d "Decode vLLM" n "NIXL / RDMA"
@@ -458,24 +781,69 @@ d --> px : decoded tokens
 </script>
 </doc-seq>
 <table>
-  <tr><th>Side</th><th>Key methods (<code>kv_connector/v1/base.py</code>)</th><th>Called from</th></tr>
-  <tr><td>scheduler</td><td><code>get_num_new_matched_tokens</code> (569), <code>update_state_after_alloc</code> (622), <code>build_connector_meta</code> (648), <code>request_finished</code> (698)</td><td><code>vllm/v1/core/sched/scheduler.py</code>; a request waits in <span class="tip"><code>WAITING_FOR_REMOTE_KVS</code><template><h5>WAITING_FOR_REMOTE_KVS</h5><p>The status of a request whose key/value (KV) cache a connector is loading. It holds its GPU blocks but is not scheduled until finished_recving names it.</p><p class="tip-more"><a href="11a-kv-offloading-simple.html#sequence">More ›</a></p></template></span></td></tr>
-  <tr><td>worker</td><td><code>start_load_kv</code> (386), <code>wait_for_layer_load</code> (403), <code>save_kv_layer</code> (417), <code>wait_for_save</code> (439), <code>get_finished</code> (451)</td><td><code>vllm/v1/worker/gpu/kv_connector.py</code>, around each forward pass</td></tr>
+  <tr><th>Side</th><th>Key methods (<code>vllm/distributed/kv_transfer/kv_connector/v1/base.py</code>)</th><th>Called from</th></tr>
+  <tr><td>scheduler</td><td><code>get_num_new_matched_tokens</code> (662), <code>update_state_after_alloc</code> (715), <code>build_connector_meta</code> (781), <code>request_finished</code> (831)</td><td><code>vllm/v1/core/sched/scheduler.py</code>; a request waits in <span class="tip"><code>WAITING_FOR_REMOTE_KVS</code><template><h5>WAITING_FOR_REMOTE_KVS</h5><p>The status of a request whose key/value (KV) cache a connector is loading. It holds its GPU blocks but is not scheduled until finished_recving names it.</p><p class="tip-more"><a href="11a-kv-offloading-simple.html#sequence">More ›</a></p></template></span></td></tr>
+  <tr><td>worker</td><td><code>start_load_kv</code> (458), <code>wait_for_layer_load</code> (475), <code>save_kv_layer</code> (489), <code>wait_for_save</code> (511), <code>get_finished</code> (523), <code>get_transfer_results</code> (544)</td><td><code>vllm/v1/worker/gpu/kv_connector.py</code>, around each forward pass, and between RPCs when <code>supports_transfer_polling</code> (221) is true</td></tr>
 </table>
-<doc-code src="vllm/distributed/kv_transfer/kv_connector/v1/nixl/pull_worker.py" lines="679-689" caption="The decode worker's RDMA READ of the prefill instance's blocks.">
-  <doc-pin line="680" tone="info" title="READ">Pull mode: the decode GPU reads the KV blocks straight out of the prefill GPU's memory with an RDMA READ. A push variant has the prefill side WRITE them instead.</doc-pin>
+<doc-code src="vllm/distributed/kv_transfer/kv_connector/v1/nixl/pull_worker.py" lines="520-530" caption="The decode worker's RDMA READ of the prefill instance's blocks (_read_blocks).">
+  <doc-pin line="521" tone="info" title="READ">Pull mode: the decode GPU reads the KV blocks straight out of the prefill GPU's memory with an RDMA READ. The push variant has the prefill side WRITE them instead.</doc-pin>
 </doc-code>
-<p>The connector class hierarchy is in <a href="#a-classes">Appendix A1</a>.</p>
-<p>Registered connectors include NixlConnector (an alias of NixlPullConnector), NixlPushConnector, MooncakeConnector, MooncakeStoreConnector, LMCacheConnectorV1, OffloadingConnector, SimpleCPUOffloadConnector, MultiConnector and others (<code>vllm/distributed/kv_transfer/kv_connector/factory.py</code>). With a connector, every worker replies to the executor, so finished transfers from all ranks can be merged.</p>
+<p><b>Registered connectors</b> (<code>vllm/distributed/kv_transfer/kv_connector/factory.py:185-294</code>) now include NixlConnector (an alias of NixlPullConnector), NixlPushConnector, MooncakeConnector, MooncakePullConnector, MooncakeStoreConnector, MoRIIOConnector, LMCacheConnectorV1, LMCacheMPConnector, OffloadingConnector, SimpleCPUOffloadConnector, FlexKVConnectorV1, UMBPStoreConnector, HF3FSKVConnector, HiSparseConnector, MultiConnector, benchmark connectors and examples. With a connector, every worker replies to the executor, so finished transfers from all ranks can be merged.</p>
+<p><b>Connector features to know</b>, one line each; the reasons and numbers are in <a href="06a-pd-disaggregation.html#variants">6A, push, leases, checksums and other connectors</a>:</p>
+<ul>
+  <li><a href="https://github.com/vllm-project/vllm/pull/41383">#41383</a> (2026-05-11): P holds blocks under a lease that D renews with heartbeats, so blocks of a dead D are freed instead of leaking.</li>
+  <li><a href="https://github.com/vllm-project/vllm/pull/35264">#35264</a> (2026-06-12): <code>NixlPushConnector</code>, where P writes the blocks into D's memory.</li>
+  <li><a href="https://github.com/vllm-project/vllm/pull/69701">#69701</a> (2026-11-30, new): idle workers poll for finished transfers every 0.4 ms between RPCs; on one GB200 node decode queue time fell by about 15 ms (−42%) for Qwen3-32B.</li>
+  <li><a href="https://github.com/vllm-project/vllm/pull/72296">#72296</a> (2026-12-10, new): optional checksums of transferred blocks, off by default, to catch silent corruption between P and D.</li>
+</ul>
 <p><b>The same interface, one server.</b> Offloading connectors use these hooks without a second instance. <code>SimpleCPUOffloadConnector</code> (<a href="11a-kv-offloading-simple.html#sequence">deep dive 11A, §3</a>) and <code>OffloadingConnector</code> (<a href="11b-kv-offloading.html#sequence">deep dive 11B, §4</a>) look up a CPU tier in <code>get_num_new_matched_tokens()</code> and report finished loads through <code>finished_recving</code>. Finished stores, which no request waits for, come back as worker metadata summed over the ranks.</p>
+<p>The connector class hierarchy is in <a href="#a-classes">Appendix A1</a>. The hooks at their old lines (<code>6d779a4ff1</code>) are on the <a href="06-distributed-vllm_legacy.html#l6-disagg">legacy page, §4</a>.</p>
 
 <!-- ═════════════════════ 10 ═════════════════════ -->
 <h2>Fault tolerance and elastic EP</h2>
 <p class="lead">Large MoE deployments run on dozens of GPUs, and one failed GPU would normally stop all of them. vLLM has two opt-in mechanisms: fault tolerance, which keeps serving after a DP rank dies, and elastic EP, which adds or removes DP ranks while running.</p>
 <ul>
-  <li><b>Fault tolerance</b> (<code>enable_fault_tolerance</code>, <code>vllm/config/parallel.py:628</code>): an <code>EngineCoreSentinel</code> (<code>vllm/v1/fault_tolerance/engine_core_sentinel.py:55</code>) tracks dead DP ranks; they are masked out of the padding all-reduce and the wave all-reduce. It needs an all-to-all backend that tolerates missing ranks: <code>deepep_low_latency</code>, <code>nixl_ep</code> or <code>mooncake_ep</code>.</li>
+  <li><b>Fault tolerance</b> (<code>enable_fault_tolerance</code>, <code>vllm/config/parallel.py:686</code>): an <code>EngineCoreSentinel</code> (<code>vllm/v1/fault_tolerance/engine_core_sentinel.py:61</code>) tracks dead DP ranks; they are masked out of the padding all-reduce and the wave all-reduce. It needs an all-to-all backend that tolerates missing ranks: <code>deepep_low_latency</code>, <code>nixl_ep</code> or <code>mooncake_ep</code>.</li>
   <li><b>Elastic EP</b> (requires EPLB): the <code>/scale_elastic_ep</code> endpoint changes the DP size. Engines walk through a scale-up or scale-down state machine (<code>vllm/distributed/elastic_ep/elastic_state.py:67</code>), build stand-by process groups, and move expert weights before switching.</li>
+<ul>
+  <li><b>Recent fault-tolerance changes:</b><ul>
+    <li>A controller can pause healthy engines and start recovery before traffic exposes the fault (<a href="https://github.com/vllm-project/vllm/pull/65200">#65200</a>).</li>
+    <li><code>--all2all-timeout-seconds</code> bounds how long a <code>nixl_ep</code>, <code>deepep_v2</code> or <code>flashinfer_nvlink_one_sided</code> dispatch waits for a dead peer, instead of each library's built-in 30 s, 100 s or 300 s (<a href="https://github.com/vllm-project/vllm/pull/69792">#69792</a>).</li>
+    <li>After a scale-down the survivors release their stale NCCL communicators, which kept GPU memory on removed ranks (<a href="https://github.com/vllm-project/vllm/pull/68132">#68132</a>).</li>
+    <li>An async EPLB worker error now fails the step on every rank instead of silently stopping EPLB (<a href="https://github.com/vllm-project/vllm/pull/66146">#66146</a>).</li>
+  </ul></li>
 </ul>
+
+<h3 id="rl-weight-sync">Weight updates for RL: a distributed protocol on top of the same RPCs</h3>
+<p>In reinforcement learning a trainer changes the weights every few steps, and vLLM must take the new weights without a restart. Every round is the same four-phase protocol, run by <code>collective_rpc()</code> on every worker between <code>pause_generation</code> and <code>resume_generation</code> (<a href="https://docs.vllm.ai/en/latest/training/weight_updates/">weight updates guide</a>, <code>docs/training/weight_updates/README.md:17-49</code>):</p>
+<doc-seq caption="One weight update round. The trainer's weight transfer engine drives every call; the transport depends on the backend.">
+<script type="text/plain">
+participants: t "Trainer" v "vLLM AsyncLLM" w "Every worker"
+t -> v : init_weight_transfer_engine (once)
+v -> w : join trainer's group
+t -> v : stage_weights (optional, while serving)
+--- each round ---
+t -> v : pause_generation
+t -> v : start_weight_update
+t -> w : update_weights: send tensors
+t -> v : finish_weight_update
+v -> w : post-process, reload
+t -> v : resume_generation
+</script>
+</doc-seq>
+<table>
+  <tr><th>Backend</th><th>Transport</th><th>Use</th></tr>
+  <tr><td><code>nccl</code></td><td>NCCL broadcast from the trainer</td><td>separate GPUs for training and inference</td></tr>
+  <tr><td><code>ipc</code> / <code>inproc</code></td><td>CUDA IPC handles / tensors by reference</td><td>trainer and vLLM on the same GPU / in the same process</td></tr>
+  <tr><td><code>sharded_rdt</code> / <code>sharded_nixl</code></td><td>each worker pulls only its own slice over NIXL; messages over Ray, or over NIXL too</td><td>very large MoE models with EP (<a href="https://github.com/vllm-project/vllm/pull/68038">#68038</a>, <a href="https://github.com/vllm-project/vllm/pull/72465">#72465</a>)</td></tr>
+  <tr><td><code>nccl_m2n</code></td><td>NCCL resharding from M trainer ranks to N workers</td><td>trainer and vLLM use different shardings (<a href="https://github.com/vllm-project/vllm/pull/62853">#62853</a> adds partitioned trainer groups)</td></tr>
+  <tr><td><code>sparse_nccl</code>, <code>sparse_disk</code>, <code>modelexpress</code>, <code>connex</code></td><td>sparse patches, published versions, one-sided RDMA fan-out</td><td>see the guide</td></tr>
+</table>
+<div class="why"><ul>
+  <li><b>Why flat buckets for sharded pulls (#68038):</b> the load plan already knows where every weight lands. So the trainer packs each bucket once into a NIXL-registered arena, and each worker pulls one block. That keeps a 235B sync at about 231 pulls, instead of thousands of per-tensor calls at about 1.2 ms each.</li>
+  <li><b>Why <code>stage_weights</code> (#69034):</b> fetching the next version from a slow source can take seconds; staging runs on a background thread while the engine keeps serving, so the pause covers only the apply. On GB200 a 5.27 s stage ran while a concurrent request streamed 381 tokens, and a managed-pause <code>send_weights</code> took 0.232 s.</li>
+</ul></div>
+<doc-note tone="warn"><b>Easy to get wrong: a per-rank error inside an RPC.</b> If one worker raises inside a collective RPC, the executor stops reading the other ranks' replies (§2). Before call ids (<a href="https://github.com/vllm-project/vllm/pull/70454">#70454</a>) that misaligned every later RPC; it is also why <code>Worker.staging_status()</code> returns <code>(done, error)</code> instead of raising. Backends whose init runs a collective (NCCL, sparse NCCL, M2N) also pause generation around <code>init_weight_transfer_engine</code>, because a collective beside live traffic can deadlock.</doc-note>
 
 <!-- ═════════════════════ 11 ═════════════════════ -->
 <h2>The tools underneath</h2>
@@ -526,7 +894,7 @@ d --> px : decoded tokens
 <doc-anim id="resume" caption="Press play: the duplicate-resume hang with DP = 2, message by message.">
 <doc-seq>
 <script type="text/plain">
-participants: rl "RL loop + users" e0 "Engine 0" e1 "Engine 1"
+participants: rl "RL + users" e0 "Engine 0" e1 "Engine 1"
 rl -> e1 : resume_scheduler() (duplicate)
 e1 -> e1 : engines_running False → resume all-reduce
 rl -> e0 : user request
@@ -552,7 +920,7 @@ step Engine 0 runs a forward pass and waits in its first MoE all-to-all. Engine 
 </doc-anim>
 <doc-seq caption="After the fix: both engines decide from ignore_start_dp_wave, which only the pause consensus sets. It is False on both, so both return at once.">
 <script type="text/plain">
-participants: rl "RL loop + users" e0 "Engine 0" e1 "Engine 1"
+participants: rl "RL + users" e0 "Engine 0" e1 "Engine 1"
 rl -> e1 : resume_scheduler() (duplicate)
 e1 -> e1 : ignore_start_dp_wave False → return
 rl -> e0 : user request → start a wave
@@ -601,8 +969,8 @@ e1 -> e1 : forward pass → waits in MoE all-to-all
   <tr><td>k</td><td><code>[1, 1]</code>: decoding, pause received</td><td><code>[0, 0]</code>: pause not yet received</td><td><code>[1, 1]</code></td><td>1 &lt; 2: keep stepping</td></tr>
   <tr><td>k + 16</td><td><code>[1, 1]</code></td><td><code>[0, 1]</code></td><td><code>[1, 2]</code></td><td>2 = dp_size: both stop now, both set <code>ignore_start_dp_wave</code></td></tr>
 </table>
-<doc-code src="vllm/config/parallel.py" lines="1088-1110" collapsed caption="sync_dp_state(): one CPU all-reduce of [has_unfinished, pending_pause] answers both questions.">
-  <doc-pin line="1106" tone="info" title="Two flags, one collective">One CPU all-reduce sums two integers over the DP group. First sum &gt; 0: some rank still has work. Second sum == dp_size: every rank agrees to pause.</doc-pin>
+<doc-code src="vllm/config/parallel.py" lines="1169-1219" collapsed caption="sync_dp_state() at 2cff1686: one CPU all-reduce of [has_unfinished, pending_pause], plus each rank's scheduler state when the prefill hold is on.">
+  <doc-pin line="1213" tone="info" title="Two flags, one collective">One CPU all-reduce sums two numbers over the DP group. First sum &gt; 0: some rank still has work. Second sum == dp_size: every rank agrees to pause. With a scheduler state the tensor becomes float64 and carries each rank's state in its own slot (#66927).</doc-pin>
 </doc-code>
 
 <h3>3 · Thirty-two dummy batches to agree on nothing</h3>
@@ -627,7 +995,7 @@ e1 -> e1 : forward pass → waits in MoE all-to-all
 -        if self.step_counter % 32 != 0:
 +        if self.step_counter != 1 and self.step_counter % self.dp_sync_interval != 0:
              return True</code></pre>
-<p><code>dp_sync_interval</code> defaults to 16 (<code>vllm/config/parallel.py:275</code>). It must be the same on every rank. If rank 0 used 16 and rank 1 used 32, rank 0 would enter the all-reduce at step 16 alone: the hang of bug 1 again.</p>
+<p><code>dp_sync_interval</code> defaults to 16 (<code>vllm/config/parallel.py:303</code>). It must be the same on every rank. If rank 0 used 16 and rank 1 used 32, rank 0 would enter the all-reduce at step 16 alone: the hang of bug 1 again.</p>
 
 <h3>4 · A burst sent to the busiest engine</h3>
 <p><b>Setting.</b> DP = 2 with internal load balancing. Engine 0 is inside a 600 ms prefill step for a long prompt. While a step runs, an engine does not read its input queue, so it keeps reporting "waiting 0, running 1". Engine 1 reports "waiting 0, running 2". A request arrives every 100 ms, and a new snapshot from the coordinator arrives every 100 ms too. </p>
@@ -713,7 +1081,7 @@ e0 -> e0 : prefill ends: 6 new requests queued
   <li>Every EngineCore connects to every API server's ZMQ sockets, so it needs their addresses when it is launched.</li>
   <li>Every GPU worker is spawned with <code>init_method = "tcp://127.0.0.1:PORT"</code> in its arguments, so all ranks can find rank 0's rendezvous store. Rank 0 creates that store only later, inside its own process.</li>
 </ul>
-<p>So the supervisor must write a port number into the start-up arguments before the process that will listen on it runs. The old way to pick one was <code>get_open_port()</code>: bind a socket to port 0, read the port the kernel chose, and <b>close the socket</b> (<code>vllm/utils/network_utils.py:257</code>). From that close until the real <code>bind()</code>, the port is free for anyone.</p>
+<p>So the supervisor must write a port number into the start-up arguments before the process that will listen on it runs. The old way to pick one was <code>get_open_port()</code>: bind a socket to port 0, read the port the kernel chose, and <b>close the socket</b> (<code>vllm/utils/network_utils.py:219</code>). From that close until the real <code>bind()</code>, the port is free for anyone.</p>
 <details class="eli5"><summary>Like booking a table by looking at it</summary>
   <p>You walk into a restaurant, see table 7 is empty, and tell your friends "meet me at table 7" — but you do not sit down. By the time they arrive, someone else is sitting there. Binding port 0 and keeping the socket open is sitting down at once and then telling everyone the table number.</p>
   <p>Where the picture stops being true: the "someone else" can be any process on the machine, including the kernel picking a random source port for an outgoing connection.</p>
@@ -763,9 +1131,9 @@ c -> c : ZMQ_USE_FD adopts the socket
 e -> c : connect(50123): already listening
 </script>
 </doc-seq>
-<doc-code src="vllm/utils/network_utils.py" lines="419-450" collapsed caption="make_zmq_listener(): bind and listen on a raw socket, then read the port back, all before any child starts.">
-  <doc-pin line="446" tone="info" title="Bind now">the port is ours from this line on</doc-pin>
-  <doc-pin line="449" tone="info" title="Read back">the kernel's choice, for the engines' addresses</doc-pin>
+<doc-code src="vllm/utils/network_utils.py" lines="386-417" collapsed caption="make_zmq_listener(): bind and listen on a raw socket, then read the port back, all before any child starts.">
+  <doc-pin line="413" tone="info" title="Bind now">the port is ours from this line on</doc-pin>
+  <doc-pin line="416" tone="info" title="Read back">the kernel's choice, for the engines' addresses</doc-pin>
 </doc-code>
 <p>When the API servers and engines are on one host, the API servers use <code>ipc://</code> Unix-socket paths instead (<code>get_open_zmq_ipc_path()</code>), with no TCP port at all.</p>
 
@@ -827,9 +1195,9 @@ r1 -> r0 : NCCL connects
     <div class="tok-row"><span class="tok-label">reader</span><span class="tok new">fence</span><span class="tok">check flag</span><span class="tok">read bytes</span></div>
   </div>
 </doc-anim>
-<doc-code src="vllm/distributed/device_communicators/shm_broadcast.py" lines="786-799" caption="MessageQueue writer: the two fences around the written flag.">
-  <doc-pin line="793" tone="info" title="Order">Write the data bytes first, then the "written" flag. The fence stops the CPU from reordering the two, so a reader that sees the flag also sees complete data.</doc-pin>
-  <doc-pin line="799" tone="info" title="Visibility">A second fence pushes the flag out of this CPU core's store buffer, so readers on other cores see it now instead of spinning.</doc-pin>
+<doc-code src="vllm/distributed/device_communicators/shm_broadcast.py" lines="788-801" caption="MessageQueue writer: the two fences around the written flag.">
+  <doc-pin line="795" tone="info" title="Order">Write the data bytes first, then the "written" flag. The fence stops the CPU from reordering the two, so a reader that sees the flag also sees complete data.</doc-pin>
+  <doc-pin line="801" tone="info" title="Visibility">A second fence pushes the flag out of this CPU core's store buffer, so readers on other cores see it now instead of spinning.</doc-pin>
 </doc-code>
 <p>The fence itself is a Python lock acquired and released at once, which gives a full barrier on every platform for about 20 ns (<code>vllm/distributed/device_communicators/shm_broadcast.py:90</code>).</p>
 
@@ -858,26 +1226,26 @@ r1 -> r0 : NCCL connects
 <h3 id="a-classes">A1 · Class diagrams</h3>
 <doc-class id="cls-control" caption="Control plane: from the API server's client to the GPU workers. Tap a class to see its code.">
 <script type="text/plain">
-class DPLBAsyncMPClient @ vllm/v1/engine/core_client.py:1796 # one per API server
+class DPLBAsyncMPClient @ vllm/v1/engine/core_client.py:1854 # one per API server
   lb_engines
   engine_inflight
   !get_core_engine_for_request()
-class EngineCoreProc @ vllm/v1/engine/core.py:1372
+class EngineCoreProc @ vllm/v1/engine/core.py:1386
   model_executor: Executor
   run_busy_loop()
-class DPEngineCoreProc @ vllm/v1/engine/core.py:2650 [accent] # MoE with DP only
+class DPEngineCoreProc @ vllm/v1/engine/core.py:2758 [accent] # MoE with DP only
   current_wave
   engines_running
   !run_busy_loop()
 abstract Executor @ vllm/v1/executor/abstract.py:56
   collective_rpc(method)
   execute_model(scheduler_output)
-class MultiprocExecutor @ vllm/v1/executor/multiproc_executor.py:150 [accent]
+class MultiprocExecutor @ vllm/v1/executor/multiproc_executor.py:146 [accent]
   rpc_broadcast_mq: MessageQueue
   output_rank
   !collective_rpc(method)
-class RayExecutorV2 @ vllm/v1/executor/ray_executor_v2.py:239 # workers as Ray actors
-class WorkerProc @ vllm/v1/executor/multiproc_executor.py:743
+class RayExecutorV2 @ vllm/v1/executor/ray_executor_v2.py:240 # workers as Ray actors
+class WorkerProc @ vllm/v1/executor/multiproc_executor.py:787
   worker
   !worker_busy_loop()
 class MessageQueue @ vllm/distributed/device_communicators/shm_broadcast.py:498
@@ -898,13 +1266,13 @@ WorkerProc o-- MessageQueue : reads
 </doc-class>
 <doc-class id="cls-data" caption="Data plane: every vLLM process group owns one CudaCommunicator, which owns the all-reduce and all-to-all implementations.">
 <script type="text/plain">
-class GroupCoordinator @ vllm/distributed/parallel_state.py:427 [accent]
+class GroupCoordinator @ vllm/distributed/parallel_state.py:458 [accent]
   cpu_group (gloo)
   device_group (NCCL)
   device_communicator
   !all_reduce(input_)
-class DeviceCommunicatorBase @ vllm/distributed/device_communicators/base_device_communicator.py:196
-class CudaCommunicator @ vllm/distributed/device_communicators/cuda_communicator.py:35 [accent]
+class DeviceCommunicatorBase @ vllm/distributed/device_communicators/base_device_communicator.py:197
+class CudaCommunicator @ vllm/distributed/device_communicators/cuda_communicator.py:37 [accent]
   !all_reduce(input_)
   dispatch() / combine()
 class CustomAllreduce @ vllm/distributed/device_communicators/custom_all_reduce.py:120 # CUDA IPC
@@ -912,8 +1280,8 @@ class CustomAllreduce @ vllm/distributed/device_communicators/custom_all_reduce.
 class PyNcclCommunicator @ vllm/distributed/device_communicators/pynccl.py:91 # NCCL via ctypes
   all_reduce()
   send() / recv()
-class SymmMemCommunicator @ vllm/distributed/device_communicators/symm_mem.py:29
-class All2AllManagerBase @ vllm/distributed/device_communicators/base_device_communicator.py:34
+class SymmMemCommunicator @ vllm/distributed/device_communicators/symm_mem.py:60
+class All2AllManagerBase @ vllm/distributed/device_communicators/base_device_communicator.py:35
   dispatch()
   combine()
 class AgRsAll2AllManager @ vllm/distributed/device_communicators/all2all.py:57 # default
@@ -934,14 +1302,14 @@ All2AllManagerBase <|-- DeepEPAll2AllManagerBase
 </doc-class>
 <doc-class id="cls-kv" caption="KV connectors: one base class with a scheduler half and a worker half. NixlConnector is an alias of NixlPullConnector.">
 <script type="text/plain">
-abstract KVConnectorBase_V1 @ vllm/distributed/kv_transfer/kv_connector/v1/base.py:182 [accent]
+abstract KVConnectorBase_V1 @ vllm/distributed/kv_transfer/kv_connector/v1/base.py:213 [accent]
   get_num_new_matched_tokens()
   build_connector_meta()
   start_load_kv()
   save_kv_layer()
 class NixlBaseConnector @ vllm/distributed/kv_transfer/kv_connector/v1/nixl/connector.py:79
-class NixlPullConnector @ vllm/distributed/kv_transfer/kv_connector/v1/nixl/connector.py:379 [accent] # decode READs
-class NixlPushConnector @ vllm/distributed/kv_transfer/kv_connector/v1/nixl/connector.py:420 # prefill WRITEs
+class NixlPullConnector @ vllm/distributed/kv_transfer/kv_connector/v1/nixl/connector.py:406 [accent] # decode READs
+class NixlPushConnector @ vllm/distributed/kv_transfer/kv_connector/v1/nixl/connector.py:453 # prefill WRITEs
 KVConnectorBase_V1 <|-- NixlBaseConnector
 NixlBaseConnector <|-- NixlPullConnector
 NixlBaseConnector <|-- NixlPushConnector
@@ -954,120 +1322,153 @@ NixlBaseConnector <|-- NixlPushConnector
 <h3 id="a-launch">A2 · Call stacks: start-up and one step</h3>
 <doc-calls title="From vllm serve to the process groups" caption="Start-up of a DP deployment. Tap a row to see its code.">
 <script type="text/plain">
-  ServeSubcommand.cmd()                      @ vllm/entrypoints/cli/serve.py:55
-    run_multi_api_server()                   @ vllm/entrypoints/cli/serve.py:281
-      launch_core_engines()                  @ vllm/v1/engine/utils.py:1223
-        DPCoordinator(...)                   @ vllm/v1/engine/utils.py:1283  -- only when DP > 1
-        CoreEngineProcManager                @ vllm/v1/engine/utils.py:259  -- one process per local DP rank
-          EngineCoreProc.run_engine_core()   @ vllm/v1/engine/core.py:1686
-            EngineCoreProc._perform_handshake() @ vllm/v1/engine/core.py:1576  -- HELLO / READY
+  ServeSubcommand.cmd()                      @ vllm/entrypoints/cli/serve.py:82
+    run_multi_api_server()                   @ vllm/entrypoints/cli/serve.py:352
+      launch_core_engines()                  @ vllm/v1/engine/utils.py:1230
+        DPCoordinator(...)                   @ vllm/v1/engine/utils.py:1290  -- only when DP > 1
+        CoreEngineProcManager                @ vllm/v1/engine/utils.py:262  -- one process per local DP rank
+          EngineCoreProc.run_engine_core()   @ vllm/v1/engine/core.py:1716
+            EngineCoreProc._perform_handshake() @ vllm/v1/engine/core.py:1606  -- HELLO / READY
             Executor.get_class()             @ vllm/v1/executor/abstract.py:67  -- mp, ray or uni
-              MultiprocExecutor._init_executor() @ vllm/v1/executor/multiproc_executor.py:157
-                WorkerProc.make_worker_process() @ vllm/v1/executor/multiproc_executor.py:848
-                  Worker.init_device()       @ vllm/v1/worker/gpu_worker.py:498
-                    init_worker_distributed_environment() @ vllm/v1/worker/gpu_worker.py:1937
-                      init_distributed_environment() @ vllm/distributed/parallel_state.py:1889  -- world rendezvous
-                      initialize_model_parallel() @ vllm/distributed/parallel_state.py:2131  -- TP, PP, DP, EP groups
-        wait_for_engine_startup()            @ vllm/v1/engine/utils.py:1420
+              MultiprocExecutor._init_executor() @ vllm/v1/executor/multiproc_executor.py:154
+                WorkerProc.make_worker_process() @ vllm/v1/executor/multiproc_executor.py:892
+                  Worker.init_device()       @ vllm/v1/worker/gpu_worker.py:543
+                    init_worker_distributed_environment() @ vllm/v1/worker/gpu_worker.py:2133
+                      init_distributed_environment() @ vllm/distributed/parallel_state.py:1932  -- world rendezvous
+                      initialize_model_parallel() @ vllm/distributed/parallel_state.py:2174  -- TP, PP, DP, EP groups
+        wait_for_engine_startup()            @ vllm/v1/engine/utils.py:1438
 </script>
 </doc-calls>
 <span id="a-step"></span>
 <doc-calls title="One engine step, down to the TP all-reduce" caption="The executor side runs in EngineCore; the rows from worker_busy_loop down run in every worker process.">
 <script type="text/plain">
-  EngineCore.step()                          @ vllm/v1/engine/core.py:710
-    Scheduler.schedule()                     @ vllm/v1/core/sched/scheduler.py:732
-    MultiprocExecutor.execute_model()        @ vllm/v1/executor/multiproc_executor.py:431
-      MultiprocExecutor.collective_rpc()     @ vllm/v1/executor/multiproc_executor.py:472
-        MessageQueue.enqueue()               @ vllm/distributed/device_communicators/shm_broadcast.py:950
-  WorkerProc.worker_busy_loop()              @ vllm/v1/executor/multiproc_executor.py:1191  -- in every worker
-    WorkerProc._execute_worker_rpc()         @ vllm/v1/executor/multiproc_executor.py:1200
-      Worker.execute_model()                 @ vllm/v1/worker/gpu_worker.py:1517
-        GPUModelRunner.execute_model()       @ vllm/v1/worker/gpu/model_runner.py:1865
+  EngineCore.step()                          @ vllm/v1/engine/core.py:700
+    Scheduler.schedule()                     @ vllm/v1/core/sched/scheduler.py:805
+    MultiprocExecutor.execute_model()        @ vllm/v1/executor/multiproc_executor.py:429
+      MultiprocExecutor.collective_rpc()     @ vllm/v1/executor/multiproc_executor.py:470
+        MessageQueue.enqueue()               @ vllm/distributed/device_communicators/shm_broadcast.py:957
+  WorkerProc.worker_busy_loop()              @ vllm/v1/executor/multiproc_executor.py:1239  -- in every worker
+    WorkerProc._execute_worker_rpc()         @ vllm/v1/executor/multiproc_executor.py:1257
+      Worker.execute_model()                 @ vllm/v1/worker/gpu_worker.py:1650
+        GPUModelRunner.execute_model()       @ vllm/v1/worker/gpu/model_runner.py:1963
           dispatch_cg_and_sync_dp()          @ vllm/v1/worker/gpu/dp_utils.py:232  -- DP padding
           RowParallelLinear.forward()        @ vllm/model_executor/layers/linear.py:1868
             tensor_model_parallel_all_reduce() @ vllm/distributed/communication_op.py:12
-              GroupCoordinator.all_reduce()  @ vllm/distributed/parallel_state.py:730
-                CudaCommunicator.all_reduce() @ vllm/distributed/device_communicators/cuda_communicator.py:395
+              GroupCoordinator.all_reduce()  @ vllm/distributed/parallel_state.py:742
+                CudaCommunicator.all_reduce() @ vllm/distributed/device_communicators/cuda_communicator.py:417
 </script>
 </doc-calls>
 
 <h3 id="a-rpc">A3 · Walk: <code>collective_rpc()</code> and the worker loop</h3>
-<p>Example: <code>execute_model()</code> with TP = 2 and PP = 2, so the reply comes from rank 2, and no KV connector.</p>
-<doc-anim id="w-rpc" bubble caption="Click the code or the bubble to step (Shift+click goes back): MultiprocExecutor.collective_rpc() sends one call to all four workers and waits for one reply.">
-<doc-code src="vllm/v1/executor/multiproc_executor.py" lines="485-532"></doc-code>
-  <div data-line="485" data-step="Only the executor on the leader node of a DP rank may send: it owns the broadcast queue.">
+<p>Example: <code>execute_model()</code> with TP = 2 and PP = 2, so the reply comes from rank 2, and no KV connector. It is the executor's 42nd call. The version without call ids is walked on the <a href="06-distributed-vllm_legacy.html#l6-rpc">legacy page, §2</a>.</p>
+<doc-seq caption="Call ids at work: call 41 timed out on worker 2, whose late reply is still queued when call 42 reads the queue.">
+<script type="text/plain">
+participants: ex "Executor" mq "shm broadcast" w2 "Worker 2 (output rank)"
+ex -> mq : (41, "execute_model", …, 2)
+mq -> w2 : call 41
+note over ex: call 41 times out
+w2 --> ex : (41, SUCCESS, output) arrives late
+ex -> mq : (42, "execute_model", …, 2)
+mq -> w2 : call 42
+w2 --> ex : (42, SUCCESS, output)
+note over ex: read 41 < 42: skip; read 42: keep
+</script>
+</doc-seq>
+<doc-anim id="w-rpc" bubble caption="Click the code or the bubble to step (Shift+click goes back): MultiprocExecutor.collective_rpc() sends call 42 to all four workers and waits for one reply.">
+<doc-code src="vllm/v1/executor/multiproc_executor.py" lines="483-578"></doc-code>
+  <div data-line="483" data-step="Only the executor on the leader node of a DP rank may send: it owns the broadcast queue.">
     <div class="walk-vars"><span class="tok">method "execute_model"</span><span class="tok">unique_reply_rank 2</span></div>
   </div>
-  <div data-line="488" data-step="If a worker has died, refuse at once instead of waiting forever."></div>
-  <div data-line="494-497" data-step="With a KV or EC connector, every worker must reply so their transfer results can be merged; output_rank becomes None.">
+  <div data-line="486" data-step="If a worker has died, refuse at once instead of waiting forever."></div>
+  <div data-line="492-495" data-step="With a KV or EC connector, every worker must reply so their transfer results can be merged; output_rank becomes None.">
     <div class="walk-vars"><span class="tok">aggregators []</span></div>
   </div>
-  <div data-line="509-510" data-step="Here there is no connector, so only rank 2 — TP rank 0 of the last pipeline stage — will reply.">
+  <div data-line="507-508" data-step="Here there is no connector, so only rank 2 (TP rank 0 of the last pipeline stage) will reply.">
     <div class="walk-vars"><span class="tok acc">output_rank 2</span></div>
   </div>
-  <div data-line="513-516" data-step="A method name travels as a string; a Python function would be pickled with cloudpickle.">
+  <div data-line="511-514" data-step="A method name travels as a string; a Python function would be pickled with cloudpickle.">
     <div class="walk-vars"><span class="tok">send_method "execute_model"</span></div>
   </div>
-  <div data-line="517" data-step="One enqueue reaches all four workers: (method, args, kwargs, output_rank) goes into the shared-memory ring (A4).">
-    <div class="walk-vars"><span class="tok acc">enqueued ("execute_model", (plan,), {}, 2)</span></div>
+  <div data-line="515-516" data-step="Take the next call id. It only grows, so a smaller id in a reply always means an older call.">
+    <div class="walk-vars"><span class="tok acc">call_id 42</span></div>
+  </div>
+  <div data-line="517" data-step="One enqueue reaches all four workers: (call_id, method, args, kwargs, output_rank) goes into the shared-memory ring (A4).">
+    <div class="walk-vars"><span class="tok acc">enqueued (42, "execute_model", (plan,), {}, 2)</span></div>
   </div>
   <div data-line="519-521" data-step="The executor will read only rank 2's response queue.">
     <div class="walk-vars"><span class="tok acc">response_mqs [rank 2]</span></div>
   </div>
-  <div data-line="527-532" data-step="get_response() dequeues one (status, result) per queue it waits on — here one ModelRunnerOutput. A timeout raises TimeoutError.">
-    <div class="walk-vars"><span class="tok">status SUCCESS</span><span class="tok">result ModelRunnerOutput</span></div>
+  <div data-line="524-526" data-step="A cache of replies already read, so a non-blocking check and the final read never read a queue twice.">
+    <div class="walk-vars"><span class="tok">received [None]</span></div>
+  </div>
+  <div data-line="528-540" data-step="response_ready(): without blocking, read what is in the queue, drop stale replies, keep the first one for this call. The engine uses it to poll a future.">
+    <div class="walk-vars"><span class="tok">queue: (41, …) (42, …)</span></div>
+  </div>
+  <div data-line="568-570" data-step="get_response(): if nothing was cached, block on the queue. The first message is call 41's late reply.">
+    <div class="walk-vars"><span class="tok">resp_call_id 41</span></div>
+  </div>
+  <div data-line="575-576" data-step="41 &lt; 42: a reply to an older call. Skip it and read again.">
+    <div class="walk-vars"><span class="tok acc">skipped 41</span></div>
+  </div>
+  <div data-line="577-578" data-step="The next message has id 42: this call's ModelRunnerOutput. Keep it and stop reading.">
+    <div class="walk-vars"><span class="tok acc">received [(SUCCESS, ModelRunnerOutput)]</span></div>
   </div>
 </doc-anim>
-<doc-anim id="w-worker" bubble caption="Click the code or the bubble to step (Shift+click goes back): the other end — every worker's loop runs the call, and only rank 2 replies.">
-<doc-code src="vllm/v1/executor/multiproc_executor.py" lines="1191-1230"></doc-code>
-  <div data-line="1196" data-step="Each worker blocks on the same broadcast queue until a call arrives.">
+<doc-anim id="w-worker" bubble caption="Click the code or the bubble to step (Shift+click goes back): the other end. Every worker's loop polls KV transfers while idle, runs the call, and only rank 2 replies.">
+<doc-code src="vllm/v1/executor/multiproc_executor.py" lines="1239-1289"></doc-code>
+  <div data-line="1246-1251" data-step="While no call waits, poll the KV connector for finished transfers every 0.4 ms (#69701); with no connector the loop is skipped.">
+    <div class="walk-vars"><span class="tok">poll_time None (no connector)</span></div>
+  </div>
+  <div data-line="1252-1253" data-step="Block on the broadcast queue until a call arrives; the watchdog is paused meanwhile.">
     <div class="walk-vars"><span class="tok">rank 0…3</span></div>
   </div>
-  <div data-line="1197" data-step="The call runs in its own frame, so the request object can be freed right after."></div>
-  <div data-line="1205" data-step="Unpack the four fields the executor enqueued.">
-    <div class="walk-vars"><span class="tok">method "execute_model"</span><span class="tok">output_rank 2</span></div>
+  <div data-line="1254" data-step="The call runs in its own frame, so the request object can be freed right after."></div>
+  <div data-line="1264" data-step="Unpack the five fields the executor enqueued.">
+    <div class="walk-vars"><span class="tok">call_id 42</span><span class="tok">method "execute_model"</span><span class="tok">output_rank 2</span></div>
   </div>
-  <div data-line="1208" data-step="Look the method up on the Worker object: Worker.execute_model()."></div>
-  <div data-line="1214" data-step="Run it. All four workers run their slice of the forward pass, meeting in collectives.">
+  <div data-line="1267" data-step="Look the method up on the Worker object: Worker.execute_model()."></div>
+  <div data-line="1273" data-step="Run it. All four workers run their slice of the forward pass, meeting in collectives.">
     <div class="walk-vars"><span class="tok acc">output ModelRunnerOutput or None</span></div>
   </div>
-  <div data-line="1220" data-step="Only the output rank enqueues its result; ranks 0, 1 and 3 return silently.">
-    <div class="walk-vars"><span class="tok acc">rank 2 replies</span></div>
+  <div data-line="1279-1280" data-step="Only the output rank replies, tagged with the call id; ranks 0, 1 and 3 return silently. With async scheduling a thread sends it once the GPU result is ready.">
+    <div class="walk-vars"><span class="tok acc">rank 2 → (42, SUCCESS, output)</span></div>
   </div>
-  <div data-line="1229" data-step="An exception follows the same rule: the output rank sends it back as a FAILURE response."></div>
+  <div data-line="1288-1289" data-step="An exception follows the same rule: the output rank sends it back as a FAILURE response with the same call id."></div>
 </doc-anim>
+<doc-note tone="warn"><b>Easy to get wrong: skipping is lazy.</b> Nothing drains the queues when a call fails or times out. The stale reply stays queued until the next call reads that queue and skips it. So a timed-out call still costs a later call one extra dequeue, and a worker that is truly stuck is not detected by call ids: the next call times out too.</doc-note>
 
 <h3 id="a-mq">A4 · Walk: <code>MessageQueue.enqueue()</code></h3>
 <doc-anim id="w-mq" bubble caption="Click the code or the bubble to step (Shift+click goes back): writing one SchedulerOutput into the shared-memory ring buffer.">
-<doc-code src="vllm/distributed/device_communicators/shm_broadcast.py" lines="950-1016"></doc-code>
-  <div data-line="956-958" data-step="Buffers under 1 MiB are pickled inline; bigger ones (large tensors) become separate out-of-band frames."></div>
-  <div data-line="990" data-step="Pickle the call tuple. A typical step's plan is a few kilobytes, so it all goes inline.">
+<doc-code src="vllm/distributed/device_communicators/shm_broadcast.py" lines="957-1023"></doc-code>
+  <div data-line="963-965" data-step="Buffers under 1 MiB are pickled inline; bigger ones (large tensors) become separate out-of-band frames."></div>
+  <div data-line="997" data-step="Pickle the call tuple. A typical step's plan is a few kilobytes, so it all goes inline.">
     <div class="walk-vars"><span class="tok acc">all_buffers [pickle bytes]</span></div>
   </div>
-  <div data-line="992-996" data-step="For readers on this host: if the message does not fit one ring chunk, mark the slot as overflow and send the bytes over a local ZMQ socket instead."></div>
-  <div data-line="1003" data-step="Normal case: the message fits. Mark the slot "not overflow" and copy the length-prefixed buffers into it. acquire_write() sets the written flag, with the memory fences of §13, when the with-block ends."></div>
-  <div data-line="1013" data-step="Wake readers that are sleeping instead of spinning."></div>
-  <div data-line="1015-1016" data-step="Readers on other hosts get the same buffers over ZMQ (the XPUB socket whose port race is in §13)."></div>
+  <div data-line="999-1003" data-step="For readers on this host: if the message does not fit one ring chunk, mark the slot as overflow and send the bytes over a local ZMQ socket instead."></div>
+  <div data-line="1010" data-step="Normal case: the message fits. Mark the slot "not overflow" and copy the length-prefixed buffers into it. acquire_write() sets the written flag, with the memory fences of §13, when the with-block ends."></div>
+  <div data-line="1020" data-step="Wake readers that are sleeping instead of spinning."></div>
+  <div data-line="1022-1023" data-step="Readers on other hosts get the same buffers over ZMQ (the XPUB socket whose port race is in §13)."></div>
 </doc-anim>
 
 <h3 id="a-ar">A5 · Walk: <code>CudaCommunicator.all_reduce()</code></h3>
 <p>Example: a 1 MiB <span class="tip">bf16<template><h5>bf16</h5><p>16-bit floating point with float32's exponent range: 2 bytes per number. Most models are served in it.</p></template></span> tensor, the output of <span class="tip"><code>o_proj</code><template><h5>o_proj</h5><p>The attention output projection, [n, 4096] → [n, 4096]. It mixes the heads; under tensor parallelism (TP) it ends with an all-reduce.</p></template></span> for 64 tokens of Llama-3-70B, on 4 H100s with NVLink. Each check below either returns or falls through to the next.</p>
 <doc-anim id="w-ar" bubble caption="Click the code or the bubble to step (Shift+click goes back): the all-reduce implementations tried in order. The first that accepts the tensor returns.">
-<doc-code src="vllm/distributed/device_communicators/cuda_communicator.py" lines="395-479"></doc-code>
-  <div data-line="397" data-step="First note whether FlashInfer's all-reduce will take this tensor; other checks need to know.">
+<doc-code src="vllm/distributed/device_communicators/cuda_communicator.py" lines="417-501"></doc-code>
+  <div data-line="419" data-step="First note whether FlashInfer's all-reduce will take this tensor; other checks need to know.">
     <div class="walk-vars"><span class="tok">size 1 MiB</span><span class="tok">TP 4</span><span class="tok">NVLink</span></div>
   </div>
-  <div data-line="408" data-step="NCCL symmetric memory: only with VLLM_USE_NCCL_SYMM_MEM set, and not when FlashInfer will be used."></div>
-  <div data-line="417" data-step="QuickReduce: a quantized all-reduce for ROCm. Not on NVIDIA."></div>
-  <div data-line="423" data-step="FlashInfer's PCIe-IPC all-reduce: for GPUs without NVLink."></div>
-  <div data-line="425" data-step="FlashInfer's fused all-reduce (VLLM_ALLREDUCE_USE_FLASHINFER, on by default) when it is installed and supports the shape. If so, it returns here."></div>
-  <div data-line="435" data-step="AITER's custom all-reduce: ROCm only."></div>
-  <div data-line="444-446" data-step="vLLM's own CUDA-IPC custom all-reduce: one host, 4 GPUs fully NVLink-connected, 1 MiB < 8 MiB. Without FlashInfer, this is where our tensor is reduced.">
+  <div data-line="430" data-step="NCCL symmetric memory: only with VLLM_USE_NCCL_SYMM_MEM set, and not when FlashInfer will be used."></div>
+  <div data-line="439" data-step="QuickReduce: a quantized all-reduce for ROCm. Not on NVIDIA."></div>
+  <div data-line="445" data-step="FlashInfer's PCIe-IPC all-reduce: on by default only on one node of SM 12.0 GPUs (RTX PRO Blackwell) with full P2P (#73668). Not on H100."></div>
+  <div data-line="447" data-step="FlashInfer's fused all-reduce (VLLM_ALLREDUCE_USE_FLASHINFER, on by default) when it is installed and supports the shape. If so, it returns here."></div>
+  <div data-line="457" data-step="AITER's custom all-reduce: ROCm only."></div>
+  <div data-line="466-468" data-step="vLLM's own CUDA-IPC custom all-reduce: one host, 4 GPUs fully NVLink-connected, 1 MiB < 8 MiB. Without FlashInfer, this is where our tensor is reduced.">
     <div class="walk-vars"><span class="tok acc">custom all-reduce</span></div>
   </div>
-  <div data-line="461" data-step="torch symmetric memory: multicast or two-shot all-reduce over NVLink, for supported sizes."></div>
-  <div data-line="466" data-step="No PyNccl communicator (or disabled): plain torch.distributed.all_reduce."></div>
-  <div data-line="471" data-step="PyNccl: NCCL through ctypes, safe inside CUDA graphs. The usual path for large tensors."></div>
+  <div data-line="472-481" data-step="ROCm with VLLM_BATCH_INVARIANT: a fixed-order all-reduce for floating-point tensors. Not on NVIDIA."></div>
+  <div data-line="483" data-step="torch symmetric memory: multicast or two-shot all-reduce over NVLink, for supported sizes."></div>
+  <div data-line="488" data-step="No PyNccl communicator (or disabled): plain torch.distributed.all_reduce."></div>
+  <div data-line="493" data-step="PyNccl: NCCL through ctypes, safe inside CUDA graphs. The usual path for large tensors."></div>
 </doc-anim>
 
 <h3 id="a-pad">A6 · Walk: DP padding, <code>sync_cudagraph_and_dp_padding()</code></h3>
@@ -1082,100 +1483,110 @@ NixlBaseConnector <|-- NixlPushConnector
   </div>
   <div data-line="71" data-step="Row 1: the CUDA-graph mode this rank would like to use."></div>
   <div data-line="75" data-step="Row 5: its number of requests. Other rows carry the uniform-decode length, max query length and micro-batching votes."></div>
-  <div data-line="80" data-step="One gloo all-reduce (a sum) over the workers' DP group fills every column on every rank.">
+  <div data-line="80" data-step="One CPU all-reduce (a sum) over the workers' DP group fills every column on every rank: shared memory within a node, Gloo between nodes (#74376).">
     <div class="walk-vars"><span class="tok acc">row 0 [37, 1] on both ranks</span></div>
   </div>
 </doc-anim>
-<doc-anim id="w-pad-b" bubble caption="Click the code or the bubble to step (Shift+click goes back): part 2 — every rank reaches the same decision from the same table.">
-<doc-code src="vllm/v1/worker/gpu/dp_utils.py" lines="178-221"></doc-code>
-  <div data-line="181" data-step="The weakest graph mode wins: if any rank wants eager, everyone runs eager.">
+<doc-anim id="w-pad-b" bubble caption="Click the code or the bubble to step (Shift+click goes back): part 2. Every rank reaches the same decision from the same table.">
+<doc-code src="vllm/v1/worker/gpu/dp_utils.py" lines="121-229"></doc-code>
+  <div data-line="121-125" data-step="If no rank has a token, skip the step on every rank. Here row 0 is [37, 1].">
+    <div class="walk-vars"><span class="tok">tokens [37, 1]</span></div>
+  </div>
+  <div data-line="127" data-step="The shared request count is the maximum over ranks. It, not the local count, goes into every graph lookup below.">
+    <div class="walk-vars"><span class="tok acc">synced_num_reqs 37</span></div>
+  </div>
+  <div data-line="128" data-step="Micro-batching only if every rank voted for it. Here nobody did, so skip the DBO branch.">
+    <div class="walk-vars"><span class="tok">ubatch votes [0, 0]</span></div>
+  </div>
+  <div data-line="186" data-step="The weakest graph mode wins: if any rank wants eager, everyone runs eager.">
     <div class="walk-vars"><span class="tok">cg modes [FULL, FULL]</span><span class="tok acc">synced FULL</span></div>
   </div>
-  <div data-line="184" data-step="Eager branch (not taken here): each rank keeps its own token count, and the table still tells the MoE layers every rank's count."></div>
-  <div data-line="206" data-step="Graph branch: the padded size is the largest token count.">
-    <div class="walk-vars"><span class="tok acc">synced_num_tokens 37</span></div>
-  </div>
-  <div data-line="211" data-step="Both ranks dispatch the same captured graph for 37 tokens — the next captured size up, 40.">
+  <div data-line="195-201" data-step="One lookup with the same arguments on every rank: 37 requests, 37 tokens, uniform length 1. The smallest captured decode graph that covers them is 40.">
     <div class="walk-vars"><span class="tok acc">graph size 40</span></div>
   </div>
-  <div data-line="220" data-step="Every rank's entry becomes the padded size; MoE all-gathers and reduce-scatters are sized from it.">
+  <div data-line="202-203" data-step="A graph was found, so every rank's entry becomes its size; MoE all-gathers and reduce-scatters are sized from it.">
     <div class="walk-vars"><span class="tok acc">num_tokens_across_dp [40, 40]</span></div>
   </div>
+  <div data-line="213-229" data-step="Not taken here: on an eager vote, or when no shared graph exists, every rank runs eager with its own size and reports eager=True.">
+    <div class="walk-vars"><span class="tok">would be [37, 1], eager</span></div>
+  </div>
 </doc-anim>
-<p>Earlier in the function: if every rank has 0 tokens the step is skipped (line 121), and if every rank votes for micro-batching the batch is split for DBO (line 127).</p>
+<p>The micro-batch branch (lines 128-184) works the same way: one lookup with <code>synced_num_reqs</code>. It runs eager with this rank's own requests if no graph matches or if one rank's second micro-batch would be empty.</p>
 
 <h3 id="a-lb">A7 · Walk: the load-balancer score</h3>
 <p>Example: request r1 of §6, four engines with (waiting, running, KV usage) = (0, 12, 0.40), (3, 20, 0.90), (0, 9, 0.35), (0, 15, 0.50), one API server.</p>
 <doc-anim id="w-lb" bubble caption="Click the code or the bubble to step (Shift+click goes back): DPLBAsyncMPClient.get_core_engine_for_request() picks engine 2.">
-<doc-code src="vllm/v1/engine/core_client.py" lines="1849-1897"></doc-code>
-  <div data-line="1849" data-step="If the request names a DP rank, use it. r1 does not, so score every engine."></div>
-  <div data-line="1854" data-step="The latest snapshot from the DP coordinator, plus this client's own +1s since then.">
+<doc-code src="vllm/v1/engine/core_client.py" lines="1907-1955"></doc-code>
+  <div data-line="1907" data-step="If the request names a DP rank, use it. r1 does not, so score every engine."></div>
+  <div data-line="1912" data-step="The latest snapshot from the DP coordinator, plus this client's own +1s since then.">
     <div class="walk-vars"><span class="tok">lb_engines 4 rows</span></div>
   </div>
-  <div data-line="1862-1863" data-step="Scan from a rotating start index. Engine 1: waiting 3, running 20, KV 0.90.">
+  <div data-line="1920-1921" data-step="Scan from a rotating start index. Engine 1: waiting 3, running 20, KV 0.90.">
     <div class="walk-vars"><span class="tok acc">idx 1</span></div>
   </div>
-  <div data-line="1871-1872" data-step="Base score: the larger of the client's own in-flight count and waiting + running.">
+  <div data-line="1929-1930" data-step="Base score: the larger of the client's own in-flight count and waiting + running.">
     <div class="walk-vars"><span class="tok">in flight 0</span><span class="tok acc">score 23</span></div>
   </div>
-  <div data-line="1873-1880" data-step="Waiting requests are penalised by KV pressure above 50%: 3 × 6 × 0.4 = 7.2.">
+  <div data-line="1931-1938" data-step="Waiting requests are penalised by KV pressure above 50%: 3 × 6 × 0.4 = 7.2.">
     <div class="walk-vars"><span class="tok acc">score 30.2</span></div>
   </div>
-  <div data-line="1881" data-step="Keep the lowest score. After all four: 12, 30.2, 9, 15 — engine 2 wins.">
+  <div data-line="1939" data-step="Keep the lowest score. After all four: 12, 30.2, 9, 15 — engine 2 wins.">
     <div class="walk-vars"><span class="tok acc">eng_index 2</span></div>
   </div>
-  <div data-line="1886" data-step="Count r1 as waiting on engine 2 right away, before the next snapshot.">
+  <div data-line="1944" data-step="Count r1 as waiting on engine 2 right away, before the next snapshot.">
     <div class="walk-vars"><span class="tok">engine 2 waiting 1</span></div>
   </div>
-  <div data-line="1892" data-step="Rotate the scan start so ties do not always go to the same engine."></div>
-  <div data-line="1894-1897" data-step="Route r1 to engine 2 and add it to the exact in-flight count, which no snapshot overwrites.">
+  <div data-line="1950" data-step="Rotate the scan start so ties do not always go to the same engine."></div>
+  <div data-line="1952-1955" data-step="Route r1 to engine 2 and add it to the exact in-flight count, which no snapshot overwrites.">
     <div class="walk-vars"><span class="tok acc">engine_inflight[2] 1</span></div>
   </div>
 </doc-anim>
 
 <h3 id="a-wave">A8 · Walk: the wave loop of <code>DPEngineCoreProc</code></h3>
 <doc-anim id="w-wave" bubble caption="Click the code or the bubble to step (Shift+click goes back): one iteration of the MoE DP busy loop on an idle rank inside a wave.">
-<doc-code src="vllm/v1/engine/core.py" lines="2844-2930"></doc-code>
-  <div data-line="2850" data-step="Read new requests and control messages, such as START_DP_WAVE from the coordinator.">
+<doc-code src="vllm/v1/engine/core.py" lines="2957-3047"></doc-code>
+  <div data-line="2962-2963" data-step="Remember whether a wave was running, then read new requests and control messages, such as START_DP_WAVE from the coordinator.">
     <div class="walk-vars"><span class="tok">engines_running True</span><span class="tok">local requests 0</span></div>
   </div>
-  <div data-line="2873" data-step="Run one engine step if this rank has anything scheduled. It has not.">
+  <div data-line="2967-2984" data-step="Elastic EP: if a scale-up or scale-down is in progress, advance its state machine. Not here."></div>
+  <div data-line="2986" data-step="Run one engine step if this rank has anything scheduled. It has not.">
     <div class="walk-vars"><span class="tok acc">executed False</span></div>
   </div>
-  <div data-line="2876-2880" data-step="If nothing is running anywhere, idle. But another rank is in a wave, so continue."></div>
-  <div data-line="2885" data-step="Join the others' MoE collectives with a dummy batch.">
+  <div data-line="2989-2990" data-step="If a step's sampling was deferred, submit it now, before a dummy forward could overwrite the worker's pending state (#71073)."></div>
+  <div data-line="2995-2997" data-step="If nothing is running anywhere, idle. But another rank is in a wave, so continue."></div>
+  <div data-line="3001-3002" data-step="Join the others' MoE collectives with a dummy batch.">
     <div class="walk-vars"><span class="tok acc">dummy batch</span></div>
   </div>
-  <div data-line="2894" data-step="Every 16 steps, and on step 1, all ranks all-reduce: does anyone still have work?">
+  <div data-line="3011-3013" data-step="On step 1 and every 16 steps (every step with the prefill hold), all ranks all-reduce: does anyone still have work?">
     <div class="walk-vars"><span class="tok acc">engines_running False</span></div>
   </div>
-  <div data-line="2911" data-step="Nobody does: rank 0 tells the coordinator the wave is complete."></div>
-  <div data-line="2915-2916" data-step="Advance the wave number and reset the step counter, identically on every rank.">
+  <div data-line="3016-3030" data-step="Nobody does: rank 0 tells the coordinator the wave is complete."></div>
+  <div data-line="3032-3033" data-step="Advance the wave number and reset the step counter, identically on every rank.">
     <div class="walk-vars"><span class="tok acc">current_wave 8</span></div>
   </div>
-  <div data-line="2928" data-step="On the opposite edge — idle to running — rank 0 announces start_wave instead."></div>
+  <div data-line="3034-3046" data-step="On the opposite edge, idle to running, rank 0 announces start_wave instead, so the coordinator sees the edge too."></div>
 </doc-anim>
 
 <h3 id="a-moe">A9 · Call stack and sequence: one MoE layer with expert parallelism</h3>
 <doc-calls title="From an MoE layer to the all-to-all manager" caption="With the default allgather_reducescatter backend. Tap a row to see its code.">
 <script type="text/plain">
-  torch.ops.vllm.moe_forward(...)           @ vllm/model_executor/layers/fused_moe/runner/moe_runner.py:338  -- one opaque custom op
-    _moe_forward()                          @ vllm/model_executor/layers/fused_moe/runner/moe_runner.py:129
-      FusedMoEKernelModularImpl.apply()     @ vllm/model_executor/layers/fused_moe/modular_kernel.py:1642
-        FusedMoEKernelModularImpl._prepare() @ vllm/model_executor/layers/fused_moe/modular_kernel.py:1385  -- dispatch
-          MoEPrepareAndFinalizeNaiveDPEPModular.prepare() @ vllm/model_executor/layers/fused_moe/prepare_finalize/naive_dp_ep.py:172
-            GroupCoordinator.dispatch()     @ vllm/distributed/parallel_state.py:1455
-              CudaCommunicator.dispatch()   @ vllm/distributed/device_communicators/cuda_communicator.py:1089
+  torch.ops.vllm.moe_forward(...)           @ vllm/model_executor/layers/fused_moe/runner/moe_runner.py:335  -- one opaque custom op
+    _moe_forward()                          @ vllm/model_executor/layers/fused_moe/runner/moe_runner.py:126
+      FusedMoEKernelModularImpl.apply()     @ vllm/model_executor/layers/fused_moe/modular_kernel.py:1681
+        FusedMoEKernelModularImpl._prepare() @ vllm/model_executor/layers/fused_moe/modular_kernel.py:1424  -- dispatch
+          MoEPrepareAndFinalizeNaiveDPEPModular.prepare() @ vllm/model_executor/layers/fused_moe/prepare_finalize/naive_dp_ep.py:182
+            GroupCoordinator.dispatch()     @ vllm/distributed/parallel_state.py:1489
+              CudaCommunicator.dispatch()   @ vllm/distributed/device_communicators/cuda_communicator.py:1153
                 AgRsAll2AllManager.dispatch() @ vllm/distributed/device_communicators/all2all.py:118  -- all_gatherv
-        FusedMoEExperts                     @ vllm/model_executor/layers/fused_moe/modular_kernel.py:564  -- local experts only
-        FusedMoEKernelModularImpl._finalize() @ vllm/model_executor/layers/fused_moe/modular_kernel.py:1564  -- combine
-          MoEPrepareAndFinalizeNaiveDPEPModular.finalize() @ vllm/model_executor/layers/fused_moe/prepare_finalize/naive_dp_ep.py:247
+        FusedMoEExperts                     @ vllm/model_executor/layers/fused_moe/modular_kernel.py:577  -- local experts only
+        FusedMoEKernelModularImpl._finalize() @ vllm/model_executor/layers/fused_moe/modular_kernel.py:1603  -- combine
+          MoEPrepareAndFinalizeNaiveDPEPModular.finalize() @ vllm/model_executor/layers/fused_moe/prepare_finalize/naive_dp_ep.py:258
             AgRsAll2AllManager.combine_into_output() @ vllm/distributed/device_communicators/all2all.py:183  -- reduce_scatterv
 </script>
 </doc-calls>
-<doc-seq caption="The same layer as messages, DP = 2 with EP = 2, allgather_reducescatter backend.">
+<doc-seq caption="The same layer as messages, DP = 2 with EP = 2, allgather_reducescatter backend over the NCCL EP group. Rank 0 pads its 37 tokens to 40; rank 1 runs a dummy batch of 40.">
 <script type="text/plain">
-participants: r0 "Rank 0 (37 → 40 tokens)" r1 "Rank 1 (dummy, 40)" ep "EP group (NCCL)"
+participants: r0 "Rank 0 · 37→40" r1 "Rank 1 · dummy" ep "EP group"
 r0 -> r0 : router: top-k expert ids
 r0 -> ep : all_gatherv tokens + ids
 r1 -> ep : all_gatherv tokens + ids
@@ -1212,8 +1623,8 @@ lay -> grp : collectives
 <table>
   <tr><th>Contract</th><th>What a model does</th><th>What vLLM does with it</th></tr>
   <tr><td><b>1 · Layers that know their shard</b></td><td>build every matrix from <span class="tip"><code>QKVParallelLinear</code><template><h5>QKVParallelLinear</h5><p>vLLM's fused q, k, v projection: one weight [4096 → 6144] for Llama-3-8B, split by heads across tensor-parallel (TP) ranks.</p></template></span>, <span class="tip"><code>MergedColumnParallelLinear</code><template><h5>MergedColumnParallelLinear</h5><p>Two column-parallel projections fused into one: the gate and up projections of the MLP (multilayer perceptron), [4096 → 28,672] for Llama-3-8B.</p></template></span>, <span class="tip"><code>RowParallelLinear</code><template><h5>RowParallelLinear</h5><p>A linear layer whose input rows are split over the tensor-parallel (TP) ranks. Each rank produces a partial sum, and an all-reduce adds them.</p><p class="tip-more"><a href="05-distributed.html#tensor-parallelism-slicing-every-layer">More ›</a></p></template></span>, <code>VocabParallelEmbedding</code> / <code>ParallelLMHead</code></td><td>each layer reads its TP rank when it is built, allocates only its slice, and its <code>weight_loader</code> cuts that slice out of the full checkpoint tensor; <code>RowParallelLinear</code> adds the all-reduce</td></tr>
-  <tr><td><b>2 · Pipeline stages</b> (<code>SupportsPP</code>, <code>vllm/model_executor/models/interfaces.py:854</code>)</td><td>build the layer list with <code>make_layers()</code> and accept / return <span class="tip"><code>IntermediateTensors</code><template><h5>IntermediateTensors</h5><p>What a pipeline stage other than the last returns: hidden states and residual for the next stage, instead of logits.</p></template></span></td><td><code>make_layers()</code> (<code>vllm/model_executor/models/utils.py:975</code>) creates only this stage's layers from <code>get_pp_indices()</code> and puts a <code>PPMissingLayer</code> placeholder everywhere else, so weights of other stages are never loaded</td></tr>
-  <tr><td><b>3 · Experts</b> (<code>MixtureOfExperts</code>, <code>interfaces.py:1101</code>)</td><td>put the experts in one <code>FusedMoE</code> layer and give the checkpoint name mapping (<code>make_expert_params_mapping()</code>)</td><td>the layer holds only its EP rank's experts (<code>expert_map</code>), picks the all-to-all backend, and EPLB can move experts; <code>model_config.is_moe</code> (<code>vllm/config/model.py:2528</code>) switches on the EP group, <code>DPEngineCoreProc</code> and <span class="tip">DP padding<template><h5>DP padding</h5><p>Inside mixture-of-experts (MoE) collectives every data-parallel (DP) rank must run the same batch size, so smaller ranks pad their batch up to the largest rank's.</p><p class="tip-more"><a href="#padding-every-rank-runs-the-same-batch-size">More ›</a></p></template></span></td></tr>
+  <tr><td><b>2 · Pipeline stages</b> (<code>SupportsPP</code>, <code>vllm/model_executor/models/interfaces.py:850</code>)</td><td>build the layer list with <code>make_layers()</code> and accept / return <span class="tip"><code>IntermediateTensors</code><template><h5>IntermediateTensors</h5><p>What a pipeline stage other than the last returns: hidden states and residual for the next stage, instead of logits.</p></template></span></td><td><code>make_layers()</code> (<code>vllm/model_executor/models/utils.py:1054</code>) creates only this stage's layers from <code>get_pp_indices()</code> and puts a <code>PPMissingLayer</code> placeholder everywhere else, so weights of other stages are never loaded</td></tr>
+  <tr><td><b>3 · Experts</b> (<code>MixtureOfExperts</code>, <code>interfaces.py:1099</code>)</td><td>put the experts in one <code>FusedMoE</code> layer and give the checkpoint name mapping (<code>make_expert_params_mapping()</code>)</td><td>the layer holds only its EP rank's experts (<code>expert_map</code>), picks the all-to-all backend, and EPLB can move experts; <code>model_config.is_moe</code> (<code>vllm/config/model.py:2605</code>) switches on the EP group, <code>DPEngineCoreProc</code> and <span class="tip">DP padding<template><h5>DP padding</h5><p>Inside mixture-of-experts (MoE) collectives every data-parallel (DP) rank must run the same batch size, so smaller ranks pad their batch up to the largest rank's.</p><p class="tip-more"><a href="#padding-every-rank-runs-the-same-batch-size">More ›</a></p></template></span></td></tr>
   <tr><td><b>4 · Attention and KV cache</b></td><td>use vLLM's <code>Attention</code> (or MLA) layer</td><td>each layer declares its KV-cache spec (head count, size, sliding window, MLA); the KV cache manager groups layers by spec (deep dive 2), the backend is picked per GPU, and DCP shards the cache for MLA</td></tr>
 </table>
 <doc-code src="vllm/model_executor/layers/linear.py" lines="600-609" caption="ColumnParallelLinear.weight_loader(): the full checkpoint tensor comes in, and only this TP rank's slice is kept. Every model gets sharded weight loading for free.">
@@ -1221,69 +1632,69 @@ lay -> grp : collectives
 </doc-code>
 <h4>Two sources of model code</h4>
 <ul>
-  <li><b>Native model files</b> (<code>vllm/model_executor/models/</code>) are written against the contracts directly, for example <code>qwen3_moe.py</code> and <code>deepseek_v2.py</code>. <code>ModelRegistry</code> (<code>vllm/model_executor/models/registry.py:1668</code>) maps the checkpoint's <code>architectures</code> name to the class.</li>
+  <li><b>Native model files</b> (<code>vllm/model_executor/models/</code>) are written against the contracts directly, for example <code>qwen3_moe.py</code> and <code>deepseek_v2.py</code>. <code>ModelRegistry</code> (<code>vllm/model_executor/models/registry.py:1713</code>) maps the checkpoint's <code>architectures</code> name to the class.</li>
   <li><b>The Transformers modeling backend</b> (<code>vllm/model_executor/models/transformers/</code>) runs Hugging Face's own modeling code and fits it to the contracts at load time:<ul>
-    <li><code>recursive_replace()</code> (<code>base.py:637</code>) walks the module tree. Each <code>nn.Linear</code> becomes a vLLM column-parallel, row-parallel or replicated layer, chosen from the model's Hugging Face <code>tp_plan</code> (<code>replace_linear_class()</code>, <code>utils.py:122</code>).</li>
+    <li><code>recursive_replace()</code> (<code>vllm/model_executor/models/transformers/base.py:641</code>) walks the module tree. Each <code>nn.Linear</code> becomes a vLLM column-parallel, row-parallel or replicated layer, chosen from the model's Hugging Face <code>tp_plan</code> (<code>replace_linear_class()</code>, <code>vllm/model_executor/models/transformers/utils.py:131</code>).</li>
     <li><span class="tip">QKV<template><h5>QKV</h5><p>Query, key and value: the three projections of each token. vLLM computes all three with one matmul, <code>qkv_proj</code>, then splits the result.</p></template></span> and gate/up projections are fused; embeddings and norms are swapped for vLLM's.</li>
-    <li>It registers a <code>"vllm"</code> attention implementation so Hugging Face's attention calls vLLM's <span class="tip">PagedAttention<template><h5>PagedAttention</h5><p>Storing each request's key/value (KV) cache in fixed-size blocks anywhere in GPU memory, found through a block table (Kwon et al., SOSP 2023, the Symposium on Operating Systems Principles). Today it names the cache layout, not a separate kernel.</p><p class="tip-more"><a href="../attention-tutorial/03-flash-attention-in-vllm.html#pagedattention-vs-flashattention-not-alternative">More ›</a></p></template></span> (<code>__init__.py:128</code>), uses the model's <code>pp_plan</code> for pipeline stages, and routes experts through vLLM's MoE runner.</li></ul>
+    <li>It registers a <code>"vllm"</code> attention implementation so Hugging Face's attention calls vLLM's <span class="tip">PagedAttention<template><h5>PagedAttention</h5><p>Storing each request's key/value (KV) cache in fixed-size blocks anywhere in GPU memory, found through a block table (Kwon et al., SOSP 2023, the Symposium on Operating Systems Principles). Today it names the cache layout, not a separate kernel.</p><p class="tip-more"><a href="../attention-tutorial/03-flash-attention-in-vllm.html#pagedattention-vs-flashattention-not-alternative">More ›</a></p></template></span> (<code>vllm/model_executor/models/transformers/__init__.py:128</code>), uses the model's <code>pp_plan</code> for pipeline stages, and routes experts through vLLM's MoE runner.</li></ul>
     Since <a href="https://github.com/vllm-project/vllm/pull/66547">#66547</a> this is how Llama runs.</li>
 </ul>
-<doc-code src="vllm/model_executor/models/transformers/utils.py" lines="144-150" caption="Hugging Face's tensor-parallel styles mapped to vLLM's layers.">
-  <doc-pin line="145" tone="info" title="colwise">ColumnParallelLinear</doc-pin>
-  <doc-pin line="146" tone="info" title="rowwise">RowParallelLinear (adds the all-reduce)</doc-pin>
+<doc-code src="vllm/model_executor/models/transformers/utils.py" lines="153-159" caption="Hugging Face's tensor-parallel styles mapped to vLLM's layers.">
+  <doc-pin line="154" tone="info" title="colwise">ColumnParallelLinear</doc-pin>
+  <doc-pin line="155" tone="info" title="rowwise">RowParallelLinear (adds the all-reduce)</doc-pin>
 </doc-code>
 <table>
   <tr><th>Model</th><th>Code source</th><th>What the contracts switch on</th></tr>
   <tr><td>Llama-3-8B / 70B (dense)</td><td>Transformers backend</td><td>TP all-reduces; PP via <code>pp_plan</code>; plain <code>EngineCoreProc</code> per DP rank</td></tr>
   <tr><td>Qwen3-30B-A3B (MoE)</td><td>native <code>qwen3_moe.py</code></td><td>EP group, all-to-all backend, <code>DPEngineCoreProc</code>, waves and DP padding</td></tr>
   <tr><td>DeepSeek-V3 (MoE + MLA)</td><td>native <code>deepseek_v2.py</code></td><td>all of the above, plus MLA <span class="tip">attention backends<template><h5>Attention backend</h5><p>The class that runs attention for a layer: FlashAttention, FlashInfer, <code>TRITON_ATTN</code>, the MLA (multi-head latent attention) backends and others. Picked per GPU and model, or with <code>--attention-backend</code>.</p><p class="tip-more"><a href="../attention-tutorial/03-flash-attention-in-vllm.html#is-it-only-paged-and-flash-attention">More ›</a></p></template></span> and DCP to stop TP copying the latent KV</td></tr>
-  <tr><td>a model with no vLLM file</td><td>Transformers backend</td><td>its Hugging Face <code>tp_plan</code>; without one, vLLM warns and shards what it can (<code>base.py:652</code>)</td></tr>
+  <tr><td>a model with no vLLM file</td><td>Transformers backend</td><td>its Hugging Face <code>tp_plan</code>; without one, vLLM warns and shards what it can (<code>vllm/model_executor/models/transformers/base.py:656</code>)</td></tr>
 </table>
 
 <h3 id="a-roadmap">A11 · Roadmap: the main call flow, and one GPU vs one node vs many nodes</h3>
 <p>Read the three stacks top to bottom to follow a distributed deployment from start-up to a generated token. Each row is one call with a one-line note; tap it to see the code.</p>
 <doc-calls title="1 · Start-up: processes and groups" caption="From the command line to workers that share process groups.">
 <script type="text/plain">
-  ServeSubcommand.cmd()                          @ vllm/entrypoints/cli/serve.py:55  -- parse flags, pick the launch path
-    run_multi_api_server()                       @ vllm/entrypoints/cli/serve.py:281  -- bind sockets, start API servers
-      launch_core_engines()                      @ vllm/v1/engine/utils.py:1223  -- start coordinator and EngineCores
-        EngineCoreProc.run_engine_core()         @ vllm/v1/engine/core.py:1686  -- entry of each EngineCore process
-          EngineCoreProc.__init__()              @ vllm/v1/engine/core.py:1379  -- handshake, then build the engine
-            EngineCore.__init__()                @ vllm/v1/engine/core.py:135  -- create executor, KV cache, scheduler
-              MultiprocExecutor._init_executor() @ vllm/v1/executor/multiproc_executor.py:157  -- spawn one worker per GPU
-                Worker.init_device()             @ vllm/v1/worker/gpu_worker.py:498  -- pick the GPU, join the world
-                  init_worker_distributed_environment() @ vllm/v1/worker/gpu_worker.py:1937  -- NCCL + gloo, then groups
-                    initialize_model_parallel()  @ vllm/distributed/parallel_state.py:2131  -- cut TP/PP/DP/EP groups
+  ServeSubcommand.cmd()                          @ vllm/entrypoints/cli/serve.py:82  -- parse flags, pick the launch path
+    run_multi_api_server()                       @ vllm/entrypoints/cli/serve.py:352  -- bind sockets, start API servers
+      launch_core_engines()                      @ vllm/v1/engine/utils.py:1230  -- start coordinator and EngineCores
+        EngineCoreProc.run_engine_core()         @ vllm/v1/engine/core.py:1716  -- entry of each EngineCore process
+          EngineCoreProc.__init__()              @ vllm/v1/engine/core.py:1395  -- handshake, then build the engine
+            EngineCore.__init__()                @ vllm/v1/engine/core.py:144  -- create executor, KV cache, scheduler
+              MultiprocExecutor._init_executor() @ vllm/v1/executor/multiproc_executor.py:154  -- spawn one worker per GPU
+                Worker.init_device()             @ vllm/v1/worker/gpu_worker.py:543  -- pick the GPU, join the world
+                  init_worker_distributed_environment() @ vllm/v1/worker/gpu_worker.py:2133  -- NCCL + gloo, then groups
+                    initialize_model_parallel()  @ vllm/distributed/parallel_state.py:2174  -- cut TP/PP/DP/EP groups
 </script>
 </doc-calls>
 <doc-calls title="2 · Model and KV cache" caption="Each worker loads only its shard, then the engine sizes the KV cache from the smallest free memory of all workers.">
 <script type="text/plain">
-  Worker.load_model()                            @ vllm/v1/worker/gpu_worker.py:653  -- called on every worker via collective_rpc
-    GPUModelRunner.load_model()                  @ vllm/v1/worker/gpu/model_runner.py:407  -- build the model for this rank
-      get_model()                                @ vllm/model_executor/model_loader/__init__.py:144  -- choose a loader
-        get_model_architecture()                 @ vllm/model_executor/model_loader/utils.py:352  -- registry: native or Transformers backend
-        BaseModelLoader.load_model()             @ vllm/model_executor/model_loader/base_loader.py:130  -- weight_loader keeps this rank's slice
-  EngineCore._initialize_kv_caches()             @ vllm/v1/engine/core.py:297  -- profile, then size the cache
-    Worker.determine_available_memory()          @ vllm/v1/worker/gpu_worker.py:740  -- per worker; the minimum is used
-    Worker.initialize_from_config()              @ vllm/v1/worker/gpu_worker.py:954  -- allocate KV cache, attach KV connector
-    Worker.compile_or_warm_up_model()            @ vllm/v1/worker/gpu_worker.py:1072  -- torch.compile, capture CUDA graphs
+  Worker.load_model()                            @ vllm/v1/worker/gpu_worker.py:706  -- called on every worker via collective_rpc
+    GPUModelRunner.load_model()                  @ vllm/v1/worker/gpu/model_runner.py:432  -- build the model for this rank
+      get_model()                                @ vllm/model_executor/model_loader/__init__.py:149  -- choose a loader
+        get_model_architecture()                 @ vllm/model_executor/model_loader/utils.py:427  -- registry: native or Transformers backend
+        BaseModelLoader.load_model()             @ vllm/model_executor/model_loader/base_loader.py:131  -- weight_loader keeps this rank's slice
+  EngineCore._initialize_kv_caches()             @ vllm/v1/engine/core.py:300  -- profile, then size the cache
+    Worker.determine_available_memory()          @ vllm/v1/worker/gpu_worker.py:831  -- per worker; the minimum is used
+    Worker.initialize_from_config()              @ vllm/v1/worker/gpu_worker.py:1062  -- allocate KV cache, attach KV connector
+    Worker.compile_or_warm_up_model()            @ vllm/v1/worker/gpu_worker.py:1180  -- torch.compile, capture CUDA graphs
 </script>
 </doc-calls>
 <doc-calls title="3 · One request" caption="A request crosses three processes; the GPU part runs on every worker at once.">
 <script type="text/plain">
-  AsyncLLM.generate()                            @ vllm/v1/engine/async_llm.py:753  -- API server: tokenize, stream results
-    DPAsyncMPClient.add_request_async()          @ vllm/v1/engine/core_client.py:1695  -- pick an engine, send over ZMQ
-      DPLBAsyncMPClient.get_core_engine_for_request() @ vllm/v1/engine/core_client.py:1837  -- load-balancer score (A7)
-  EngineCoreProc.process_input_sockets()         @ vllm/v1/engine/core.py:2251  -- input thread: decode, queue
-  DPEngineCoreProc.run_busy_loop()               @ vllm/v1/engine/core.py:2844  -- MoE DP loop (EngineCoreProc's at line 1860)
-    EngineCore.step()                            @ vllm/v1/engine/core.py:710  -- schedule, execute, sample, update
-      Scheduler.schedule()                       @ vllm/v1/core/sched/scheduler.py:732  -- token budget, KV blocks
-      MultiprocExecutor.execute_model()          @ vllm/v1/executor/multiproc_executor.py:431  -- broadcast to workers (A3)
-        GPUModelRunner.execute_model()           @ vllm/v1/worker/gpu/model_runner.py:1865  -- every worker: DP padding, forward, collectives
-      MultiprocExecutor.sample_tokens()          @ vllm/v1/executor/multiproc_executor.py:444  -- output rank samples and replies
-      Scheduler.update_from_output()             @ vllm/v1/core/sched/scheduler.py:2392  -- append tokens, check stops
-  EngineCoreProc.process_output_sockets()        @ vllm/v1/engine/core.py:2358  -- output thread: send to the API server
-  OutputProcessor.process_outputs()              @ vllm/v1/engine/output_processor.py:764  -- API server: detokenize, stream
+  AsyncLLM.generate()                            @ vllm/v1/engine/async_llm.py:776  -- API server: tokenize, stream results
+    DPAsyncMPClient.add_request_async()          @ vllm/v1/engine/core_client.py:1753  -- pick an engine, send over ZMQ
+      DPLBAsyncMPClient.get_core_engine_for_request() @ vllm/v1/engine/core_client.py:1895  -- load-balancer score (A7)
+  EngineCoreProc.process_input_sockets()         @ vllm/v1/engine/core.py:2326  -- input thread: decode, queue
+  DPEngineCoreProc.run_busy_loop()               @ vllm/v1/engine/core.py:2957  -- MoE DP loop (EngineCoreProc's at line 1890)
+    EngineCore.step()                            @ vllm/v1/engine/core.py:700  -- schedule, execute, sample, update
+      Scheduler.schedule()                       @ vllm/v1/core/sched/scheduler.py:805  -- token budget, KV blocks
+      MultiprocExecutor.execute_model()          @ vllm/v1/executor/multiproc_executor.py:429  -- broadcast to workers (A3)
+        GPUModelRunner.execute_model()           @ vllm/v1/worker/gpu/model_runner.py:1963  -- every worker: DP padding, forward, collectives
+      MultiprocExecutor.sample_tokens()          @ vllm/v1/executor/multiproc_executor.py:442  -- output rank samples and replies
+      Scheduler.update_from_output()             @ vllm/v1/core/sched/scheduler.py:2712  -- append tokens, check stops
+  EngineCoreProc.process_output_sockets()        @ vllm/v1/engine/core.py:2438  -- output thread: send to the API server
+  OutputProcessor.process_outputs()              @ vllm/v1/engine/output_processor.py:766  -- API server: detokenize, stream
 </script>
 </doc-calls>
 <h4>The same flow on one GPU, one node and several nodes</h4>
@@ -1309,7 +1720,27 @@ lay -> grp : collectives
 <h2>References</h2>
 <p class="lead">The code is the source of truth for this page; the docs and blogs explain the why and give measured numbers.</p>
 <ul>
-  <li>vLLM docs in this repo: <code>docs/serving/data_parallel_deployment.md</code>, <code>expert_parallel_deployment.md</code>, <code>context_parallel_deployment.md</code>, <code>parallelism_scaling.md</code>, <code>docs/features/disagg_prefill.md</code>, <code>docs/design/dbo.md</code> if present.</li>
+  <li>vLLM docs at <code>2cff1686</code> (the code wins where they differ):<ul>
+    <li><a href="https://docs.vllm.ai/en/latest/serving/parallelism_scaling.html">Parallelism and scaling</a> (<code>docs/serving/parallelism_scaling.md</code>).</li>
+    <li><a href="https://docs.vllm.ai/en/latest/configuration/optimization.html#pipeline-parallelism-pp">Optimization: pipeline parallelism</a> (<code>docs/configuration/optimization.md:156-216</code>: layer split and prefill chunk sizing, <a href="https://github.com/vllm-project/vllm/pull/75703">#75703</a>).</li>
+    <li><a href="https://docs.vllm.ai/en/latest/serving/data_parallel_deployment.html">Data parallel deployment</a> (<code>docs/serving/data_parallel_deployment.md</code>, with the cross-DP prefill hold).</li>
+    <li><a href="https://docs.vllm.ai/en/latest/serving/expert_parallel_deployment.html">Expert parallel deployment</a> (<code>docs/serving/expert_parallel_deployment.md</code>: EPLB and <code>lpt_2d</code> at line 333).</li>
+    <li><a href="https://docs.vllm.ai/en/latest/design/context_parallel.html">Context parallelism design</a> (<code>docs/design/context_parallel.md</code>, <a href="https://github.com/vllm-project/vllm/pull/75268">#75268</a>) and <a href="https://docs.vllm.ai/en/latest/serving/context_parallel_deployment.html">deployment guide</a> (<a href="https://github.com/vllm-project/vllm/pull/74894">#74894</a>).</li>
+    <li><a href="https://docs.vllm.ai/en/latest/design/dbo.html">Dual batch overlap</a> (<code>docs/design/dbo.md</code>).</li>
+    <li><a href="https://docs.vllm.ai/en/latest/design/multiprocessing.html">Python multiprocessing</a> (<code>docs/design/multiprocessing.md</code>).</li>
+    <li><a href="https://docs.vllm.ai/en/latest/training/weight_updates/">Weight updates and weight transfer</a> (<code>docs/training/weight_updates/README.md</code>).</li>
+    <li><a href="https://docs.vllm.ai/en/latest/features/disagg_prefill.html">Disaggregated prefilling</a> (<code>docs/features/disagg_prefill.md</code>).</li>
+  </ul></li>
+  <li>Pull requests behind this version of the page (the versions before them: <a href="06-distributed-vllm_legacy.html">legacy page</a>):<ul>
+    <li>PP <a href="https://github.com/vllm-project/vllm/pull/71947">#71947</a>, <a href="https://github.com/vllm-project/vllm/pull/70919">#70919</a>, <a href="https://github.com/vllm-project/vllm/pull/72636">#72636</a>, <a href="https://github.com/vllm-project/vllm/pull/71295">#71295</a>, <a href="https://github.com/vllm-project/vllm/pull/75703">#75703</a>.</li>
+    <li>RPC <a href="https://github.com/vllm-project/vllm/pull/70454">#70454</a>, <a href="https://github.com/vllm-project/vllm/pull/69701">#69701</a>.</li>
+    <li>DP <a href="https://github.com/vllm-project/vllm/pull/72294">#72294</a>, <a href="https://github.com/vllm-project/vllm/pull/71073">#71073</a>, <a href="https://github.com/vllm-project/vllm/pull/74376">#74376</a>, <a href="https://github.com/vllm-project/vllm/pull/66927">#66927</a>.</li>
+    <li>communicators <a href="https://github.com/vllm-project/vllm/pull/73668">#73668</a>, <a href="https://github.com/vllm-project/vllm/pull/74430">#74430</a>.</li>
+    <li>EP <a href="https://github.com/vllm-project/vllm/pull/74254">#74254</a>, <a href="https://github.com/vllm-project/vllm/pull/75078">#75078</a>, <a href="https://github.com/vllm-project/vllm/pull/73156">#73156</a>.</li>
+    <li>CP <a href="https://github.com/vllm-project/vllm/pull/69006">#69006</a>, <a href="https://github.com/vllm-project/vllm/pull/72222">#72222</a>.</li>
+    <li>FT <a href="https://github.com/vllm-project/vllm/pull/65200">#65200</a>, <a href="https://github.com/vllm-project/vllm/pull/69792">#69792</a>, <a href="https://github.com/vllm-project/vllm/pull/68132">#68132</a>, <a href="https://github.com/vllm-project/vllm/pull/66146">#66146</a>.</li>
+    <li>RL <a href="https://github.com/vllm-project/vllm/pull/68038">#68038</a>, <a href="https://github.com/vllm-project/vllm/pull/72465">#72465</a>, <a href="https://github.com/vllm-project/vllm/pull/69034">#69034</a>, <a href="https://github.com/vllm-project/vllm/pull/62853">#62853</a>.</li>
+  </ul></li>
   <li><a href="https://vllm.ai/blog/large-scale-serving">vLLM Large Scale Serving: DeepSeek @ 2.2k tok/s/H200 with Wide-EP</a> — DeepEP, DBO, EPLB, dummy batches.</li>
   <li><a href="https://vllm.ai/blog/2026-02-03-dsr1-gb200-part1">Driving vLLM WideEP and Large-Scale Serving Toward Maturity on Blackwell, part I</a> — GB200 layouts and numbers.</li>
   <li><a href="https://developers.redhat.com/articles/2025/09/08/scaling-deepseek-style-moes-vllm-and-llm-d-using-wide-ep">Scaling DeepSeek-style MoEs with vLLM and llm-d using Wide EP</a> (Red Hat).</li>
@@ -1335,21 +1766,33 @@ lay -> grp : collectives
   <dt>EPLB / DBO</dt><dd>Expert-parallel load balancing / dual batch overlap.</dd>
   <dt>DCP / PCP</dt><dd>Decode / prefill context parallelism.</dd>
   <dt>KV connector</dt><dd>The plug-in that moves KV cache between instances or tiers.</dd>
+  <dt>PPTransport</dt><dd>One rank's side of its pipeline stage boundaries: <code>send</code>, <code>recv</code>, <code>wait_sends</code>. <code>NcclTransport</code> or <code>CopyEngineTransport</code>.</dd>
+  <dt>PPBroadcast</dt><dd>The last stage's per-step broadcast of sampled tokens to the other stages, over NCCL or copy engines.</dd>
+  <dt>copy engine</dt><dd>A DMA unit on the GPU that copies memory without SMs; with stream memory ops for the flags, neither SMs nor the CPU wait on the transfer.</dd>
+  <dt>IntermediateTensorSpec</dt><dd>Dtype, per-row shape and whether a tensor is sequence parallel: the one description of a stage's inputs that the runner and both transports share.</dd>
+  <dt>call id</dt><dd>A growing number on every <code>collective_rpc</code> call and its replies, so stale replies are skipped.</dd>
+  <dt>synced_num_reqs</dt><dd>The largest request count over DP ranks, used in every shared CUDA-graph lookup.</dd>
+  <dt>lpt_2d</dt><dd>An EPLB policy that balances decode-step load and prefill-step load as two objectives and moves few replicas per rearrangement.</dd>
+  <dt>virtual block</dt><dd>B × DCP token positions that the DCP ranks share; each rank stores its own slots of it.</dd>
 </dl>
 
 <!-- ═════════════════════ read the code ═════════════════════ -->
 <h2>Read the code</h2>
 <ol class="read-path">
-  <li><code>vllm/entrypoints/cli/serve.py:55</code> — <code>vllm serve</code>, and the launch paths at lines 148–157.</li>
-  <li><code>vllm/v1/engine/utils.py:1223</code> — <code>launch_core_engines()</code>, the handshake and the coordinator.</li>
-  <li><code>vllm/v1/executor/multiproc_executor.py:150</code> — <code>MultiprocExecutor</code>; <code>collective_rpc</code> at line 472.</li>
-  <li><code>vllm/distributed/parallel_state.py:2131</code> — <code>initialize_model_parallel()</code>; <code>GroupCoordinator</code> at line 427.</li>
-  <li><code>vllm/distributed/device_communicators/cuda_communicator.py:395</code> — the all-reduce choice.</li>
-  <li><code>vllm/v1/engine/core.py:2650</code> — <code>DPEngineCoreProc</code>; <code>vllm/v1/worker/gpu/dp_utils.py:49</code> — DP padding.</li>
-  <li><code>vllm/distributed/device_communicators/all2all.py</code> and <code>vllm/distributed/eplb/eplb_state.py:357</code> — EP.</li>
-  <li><code>vllm/distributed/kv_transfer/kv_connector/v1/base.py:182</code> — KV connectors.</li>
+  <li><code>vllm/entrypoints/cli/serve.py:82</code> — <code>vllm serve</code>, and the launch paths at lines 175–184.</li>
+  <li><code>vllm/v1/engine/utils.py:1230</code> — <code>launch_core_engines()</code>, the handshake and the coordinator.</li>
+  <li><code>vllm/v1/executor/multiproc_executor.py:146</code> — <code>MultiprocExecutor</code>; <code>collective_rpc</code> at line 470.</li>
+  <li><code>vllm/distributed/parallel_state.py:2174</code> — <code>initialize_model_parallel()</code>; <code>GroupCoordinator</code> at line 458.</li>
+  <li><code>vllm/distributed/device_communicators/cuda_communicator.py:417</code> — the all-reduce choice.</li>
+  <li><code>vllm/v1/engine/core.py:2758</code> — <code>DPEngineCoreProc</code>; <code>vllm/v1/worker/gpu/dp_utils.py:49</code> — DP padding.</li>
+  <li><code>vllm/distributed/device_communicators/all2all.py</code> and <code>vllm/distributed/eplb/eplb_state.py:398</code> — EP.</li>
+  <li><code>vllm/v1/worker/gpu_worker.py:1650</code> — <code>Worker.execute_model()</code>: <code>wait_sends</code>, <code>recv</code>, <code>send</code>; then <code>vllm/distributed/pp_transport/__init__.py:232</code> (<code>create_pp_transport</code>) and <code>vllm/distributed/pp_transport/copy_engine.py:402</code>.</li>
+  <li><code>vllm/v1/worker/gpu/pp_utils.py:73</code> — <code>PPHandler</code>: the sampled-token broadcast.</li>
+  <li><code>vllm/distributed/utils.py:147</code> — <code>cpu_all_reduce_</code>, used by both DP groups.</li>
+  <li><code>vllm/distributed/eplb/policy/default.py:20</code> and <code>vllm/distributed/eplb/policy/lpt_2d.py:3</code> — the two EPLB policies.</li>
+  <li><code>vllm/distributed/kv_transfer/kv_connector/v1/base.py:213</code> — KV connectors; then <a href="06a-pd-disaggregation.html#read-code">6A's reading list</a>.</li>
 </ol>
-<p class="page-nav">← Previous: <a href="05-distributed.html">5 · Distributed inference: concepts</a> · Next: <a href="07-speculative-decoding.html">7 · Speculative decoding</a> →</p>
+<p class="page-nav">← Previous: <a href="05-distributed.html">5 · Distributed inference: concepts</a> · Next: <a href="06a-pd-disaggregation.html">6A · Prefill here, decode there</a> →</p>
 
 </main>
 </body>

@@ -1,0 +1,496 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="code-base" content="https://github.com/deepseek-ai/DeepInfer/blob/cdd32f0ce5827ccdb817745d961d27c5353ec61e/">
+<title>The Mixture of Experts</title>
+<link rel="stylesheet" href="runtime/htmlplan.css">
+<link rel="stylesheet" href="runtime/htmldesign.css">
+<script src="runtime/htmlplan.js" defer></script>
+<script src="runtime/htmldesign.js" defer></script>
+<!-- gen:dt-css:start (shared toy-widget styles; keep in sync across pages) -->
+<style>
+.dt-w { border: 1px solid var(--line); border-radius: var(--r); background: var(--card); padding: 12px 14px; margin: 14px 0 18px; font: 14px/1.45 var(--sans); }
+.dt-w code { font: 12.5px var(--mono); }
+.dt-toy { display: inline-block; font: 600 11px var(--mono); text-transform: uppercase; letter-spacing: .04em; color: var(--amber); border: 1px solid var(--amber); border-radius: 4px; padding: 0 5px; margin-right: 6px; }
+.dt-real { display: inline-block; font: 600 11px var(--mono); text-transform: uppercase; letter-spacing: .04em; color: var(--blue); border: 1px solid var(--blue); border-radius: 4px; padding: 0 5px; margin-right: 6px; }
+.dt-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; margin: 6px 0 10px; }
+.dt-bar label { display: inline-flex; align-items: center; gap: 6px; font-size: 13.5px; }
+.dt-bar select, .dt-bar input[type=number], .dt-bar input[type=text] { font: 13px var(--mono); padding: 2px 4px; border: 1px solid var(--line-2); border-radius: 6px; background: var(--paper); color: var(--ink); }
+.dt-bar input[type=number] { width: 6.5em; }
+.dt-bar input[type=range] { width: 150px; accent-color: var(--accent); }
+.dt-bar output { font: 600 13px var(--mono); min-width: 3.2em; }
+.dt-btn { font: 12.5px var(--mono); padding: 3px 10px; border: 1px solid var(--line-2); border-radius: 6px; background: var(--paper); color: var(--ink); cursor: pointer; }
+.dt-btn:hover { border-color: var(--accent); }
+.dt-btn.go { background: var(--accent-soft); border-color: var(--accent); font-weight: 600; }
+.dt-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px; margin: 8px 0; }
+.dt-box { border: 1px solid var(--line); border-radius: var(--r-sm); padding: 6px 8px; background: var(--paper); min-height: 56px; }
+.dt-box h6 { margin: 0 0 4px; font: 600 11.5px var(--mono); text-transform: uppercase; letter-spacing: .03em; color: var(--ink-3); }
+.dt-req { display: inline-flex; gap: 4px; align-items: baseline; font: 12.5px var(--mono); padding: 1px 6px; margin: 2px 3px 2px 0; border-radius: 6px; border: 1px solid var(--line-2); background: var(--card); }
+.dt-req.A { border-color: var(--blue); } .dt-req.B { border-color: var(--purple); } .dt-req.C { border-color: var(--green); }
+.dt-req small { color: var(--ink-3); font-size: 10.5px; }
+.dt-blocks { display: flex; flex-wrap: wrap; gap: 3px; margin-top: 4px; }
+.dt-blk { width: 34px; height: 22px; border-radius: 4px; border: 1px solid var(--line-2); font: 10.5px/20px var(--mono); text-align: center; background: var(--sunk); color: var(--ink-3); }
+.dt-blk.A { background: var(--blue-soft); border-color: var(--blue); color: var(--ink); }
+.dt-blk.B { background: var(--purple-soft); border-color: var(--purple); color: var(--ink); }
+.dt-blk.C { background: var(--green-soft); border-color: var(--green); color: var(--ink); }
+.dt-log { font: 12.5px/1.5 var(--mono); max-height: 220px; overflow: auto; border-top: 1px solid var(--line); margin-top: 8px; padding-top: 6px; }
+.dt-log div { padding: 1px 0; }
+.dt-log .p { color: var(--amber); } .dt-log .d { color: var(--blue); } .dt-log .x { color: var(--red); } .dt-log .f { color: var(--green); }
+.dt-out { font: 12.5px/1.55 var(--mono); white-space: pre-wrap; background: var(--sunk); border-radius: var(--r-sm); padding: 8px 10px; margin-top: 8px; }
+.dt-ok { color: var(--green); font-weight: 600; } .dt-bad { color: var(--red); font-weight: 600; } .dt-warn { color: var(--amber); font-weight: 600; }
+.dt-note { font-size: 13.5px; color: var(--ink-2); margin-top: 8px; }
+table.dt-tab td, table.dt-tab th { vertical-align: top; }
+.dt-bars { display: grid; grid-template-columns: 9em 1fr 4.5em; gap: 3px 8px; align-items: center; font: 12.5px var(--mono); }
+.dt-bars .bar { height: 14px; border-radius: 3px; background: var(--accent); min-width: 1px; }
+.dt-bars .bar.off { background: var(--line-2); }
+.dt-bars .bar.pick { background: var(--green); }
+.page-nav { margin-top: 28px; padding-top: 10px; border-top: 1px solid var(--line); }
+</style>
+<!-- gen:dt-css:end -->
+<style>
+.moe-bars { display: grid; grid-template-columns: 2.2em 1fr 4.2em 4.2em 4.2em; gap: 2px 8px; align-items: center; font: 12px var(--mono); margin: 6px 0; }
+.moe-bars .bar { height: 10px; border-radius: 3px; background: var(--blue); }
+.moe-bars .bar.pick { background: var(--accent); }
+.moe-bars .h { font-weight: 600; color: var(--ink-2); }
+.dt-formula { font: 14px var(--mono); text-align: center; margin: 10px 0; }
+.moe-grid td { font: 12px var(--mono); padding: 2px 6px; text-align: center; }
+.moe-grid td.on { background: var(--accent-soft); font-weight: 600; }
+</style>
+<body class="design">
+
+<header>
+  <p class="kicker">DeepSeek-V4.1-Flash from zero · page 07 of 09</p>
+  <h1>The Mixture of Experts</h1>
+  <p class="dek">Each of the 40 layers ends with 385 small MLPs: 384 routed experts, of which a router picks 6 per token, and one shared expert that every token uses. This page follows the focus token ":" through the router and the experts. It explains the parts that differ from Qwen3-MoE (the score function, the selection bias, the 1.5 scale, the clamp) and shows how DeepInfer spreads the experts over GPUs.</p>
+  <p class="meta">Code as of <code>cdd32f0</code>; links go to that commit on <code>deepseek-ai/DeepInfer</code>. NVIDIA GPUs and CUDA only. Read first: <a href="03-mhc-hyper-connections.html">page 03</a> (the MoE sits in the second half of every layer).</p>
+</header>
+
+<main>
+
+<div class="overview">
+  <h4>In one screen</h4>
+  <p>After attention, the four streams are mixed into one vector, normalised, and handed to the <span class="tip">MoE<template><h5>MoE (mixture of experts)</h5><p>The MLP is replaced by many small MLPs (experts), and a router picks a few per token. DeepSeek-V4.1-Flash has 384 routed experts per layer, picks 6 per token, and adds 1 shared expert.</p><p class="tip-more"><a href="#why">More ›</a></p></template></span> (page 03). The MoE returns one vector of 5,120 numbers:</p>
+  <ol>
+    <li><b>The router</b> scores all 384 experts with one <span class="tip">bf16<template><h5>bf16</h5><p>16-bit floating point with float32's exponent range: 2 bytes per number. DeepInfer requires <code>"dtype": "bfloat16"</code> in the model's <code>config.json</code>.</p></template></span> matrix, takes <code>sqrt(softplus(·))</code>, adds a fixed per-expert bias, and keeps the 6 best (<a href="#router">§2</a>).</li>
+    <li><b>The weights</b> are the 6 scores without the bias, divided by their sum and multiplied by 1.5 (<a href="#weights">§3</a>).</li>
+    <li><b>Each picked expert</b> is a SwiGLU MLP 2,304 wide with <span class="tip">FP4<template><h5>FP4 / MXFP4</h5><p>4-bit floating point, half a byte per number. The routed experts of DeepSeek-V4.1-Flash are FP4 (<code>"expert_dtype": "fp4"</code>) with an E8M0 scale per 32 (MXFP4). The compressed KV cache is FP4 by default (<code>use_fp4_sparse_kv</code>), with an E4M3 scale per 16.</p><p class="tip-more"><a href="../deepinfer-features/09-low-precision.html#mxfp4">More ›</a></p></template></span> weights; its two inputs are clamped at ±10 (<a href="#experts">§4</a>).</li>
+    <li><b>The shared expert</b>, the same shape in <span class="tip">FP8<template><h5>FP8</h5><p>8-bit floating point, 1 byte per number. DeepSeek-V4.1-Flash stores its non-expert weights in FP8 with one scale per 32 × 32 block; the scales use the ue8m0 format (a power of two).</p><p class="tip-more"><a href="../deepinfer-features/09-low-precision.html#fp8-gemm">More ›</a></p></template></span>, runs on every token and is added on top (<a href="#experts">§4</a>).</li>
+    <li><b>On GPUs</b>, the experts are split over the <span class="tip">expert-parallel<template><h5>EP (expert parallelism)</h5><p>A mixture-of-experts layer's experts are spread over GPUs, and tokens travel to their experts' GPUs by all-to-all (DeepEP). The default example uses <code>--ep 8</code>.</p><p class="tip-more"><a href="../deepinfer-architecture/01-processes-and-parallelism.html#attention-dp-moe-ep">More ›</a></p></template></span> group. Inside one <span class="tip">NVLink<template><h5>NVLink</h5><p>NVIDIA's GPU-to-GPU link inside a server or rack, much faster than PCIe or the network. DeepEP uses it for expert-parallel all-to-all inside a scale-up domain.</p></template></span> domain one fused kernel does everything; otherwise <span class="tip">DeepEP<template><h5>DeepEP</h5><p>DeepSeek's communication library: expert-parallel dispatch and combine, plus CP and Engram buffers. JIT-compiled at run time through DeepJIT.</p><p class="tip-more"><a href="../kernels-tutorial/04-deepep-and-userbuffer.html#moe-path">More ›</a></p></template></span> sends tokens out and back (<a href="#gpus">§5</a>).</li>
+  </ol>
+  <doc-flow id="moe-overview" stack="x gate pick exp shared sum" caption="One MoE call for one token. Hover a box for what it does; click it for its section.">
+<script type="text/plain">
+legend: muted = in and out; blue = routing; accent = routed experts; purple = shared expert
+x      = Normalised input / [5,120] [muted href=03-mhc-hyper-connections.html]
+gate   = Router / 384 scores [blue href=#router]
+  note: bf16 matrix, then sqrt(softplus).
+pick   = Top-6 / score + bias [blue href=#weights]
+  note: Bias chooses; weights ignore it.
+exp    = 6 routed experts / FP4, SwiGLU [accent href=#experts]
+  note: Each scaled by its weight; weights sum to 1.5.
+shared = Shared expert / FP8, SwiGLU [purple href=#experts]
+  note: Every token, weight 1.
+sum    = Sum / [5,120] [muted href=#gpus]
+| x     | gate | pick |
+| shared| .    | exp  |
+| .     | sum  | .    |
+x -> gate
+gate -> pick
+pick -> exp : 6 of 384
+x -> shared
+exp -> sum : Σ wᵢ·Eᵢ(x)
+shared -> sum : + S(x)
+</script>
+  </doc-flow>
+</div>
+
+<!-- ═════════════════════ 1 ═════════════════════ -->
+<h2 id="why">Why a mixture of experts <span class="eli5-tag">ELI5</span></h2>
+<p class="lead">A dense MLP as big as all 384 experts would cost 13.6 billion weights per layer for every token. The MoE keeps that many weights but uses only 7 experts per token: 6 of the 384 routed experts (1.6%) plus the shared expert. The model stores a lot of knowledge and pays little per token.</p>
+
+<details class="eli5"><summary>Like a hospital with a triage desk</summary>
+  <p>Every patient sees the general practitioner (the shared expert). The triage nurse (the router) also reads the patient's notes and sends them to the six most suitable of 384 specialists. Each specialist writes an opinion, and the nurse says how much each opinion counts.</p>
+  <p>A good hospital also keeps specialists evenly busy. Here a fixed "busyness correction" per specialist (the bias) nudges the triage choice, but it does not change how much each chosen opinion counts.</p>
+  <p>Where it stops being true: the nurse decides from one dot product per specialist, and the "opinions" are vectors that are added together.</p>
+</details>
+
+<p>Qwen3-MoE works the same way at the top level: 128 experts, 8 per token (see <a href="../../qwen3-from-zero/02-qwen3-moe.html#experts">Qwen3-MoE's experts</a>). The differences are in the details, and they are what the rest of this page is about.</p>
+
+<table class="dt-tab">
+  <tr><th></th><th>Qwen3-30B-A3B</th><th>DeepSeek-V4.1-Flash</th></tr>
+  <tr><td>Routed experts, picked per token</td><td>128, 8</td><td>384, 6</td></tr>
+  <tr><td>Expert width (<code>moe_intermediate_size</code>)</td><td>768</td><td>2,304</td></tr>
+  <tr><td>Shared expert</td><td>none (<a href="../../qwen3-from-zero/02-qwen3-moe.html#no-shared">why</a>)</td><td>1, every token</td></tr>
+  <tr><td>Score</td><td>softmax over all experts</td><td><span class="tip">sqrt(softplus<template><h5>sqrtsoftplus</h5><p>The router's score function in DeepSeek-V4.1-Flash: score = sqrt(ln(1 + e<sup>logit</sup>)), computed per expert with no softmax across experts.</p><p class="tip-more"><a href="#router">More ›</a></p></template></span>(logit)) per expert</td></tr>
+  <tr><td>Selection</td><td>top-8 of the probabilities</td><td>top-6 of score + bias</td></tr>
+  <tr><td>Weights sum to</td><td>1</td><td>1.5</td></tr>
+  <tr><td>Clamp inside SwiGLU</td><td>none</td><td>±10</td></tr>
+  <tr><td>Expert weight format</td><td>bf16 in the release</td><td>FP4 (<span class="tip">E2M1<template><h5>E2M1</h5><p>The 4-bit float used for FP4: 1 sign, 2 exponent and 1 mantissa bit. Its magnitudes are 0, 0.5, 1, 1.5, 2, 3, 4 and 6.</p><p class="tip-more"><a href="../deepinfer-features/09-low-precision.html#block-scales">More ›</a></p></template></span>) with one scale per 32 numbers</td></tr>
+</table>
+
+<div class="example" data-label="Running prompt · focus token &quot;:&quot;">
+  <p>At position 40, the ":" after "Answer" enters the MoE of every layer as a vector of 5,120 numbers. In each layer the router picks 6 experts for it, independently of the other layers. Six routed experts plus the shared one run on it, and their outputs are added into one vector that goes back into the four streams (page 03).</p>
+  <p>With 41 tokens in the prompt, the 41 rows go through 41 × 6 = 246 routed-expert calls per layer in <span class="tip">prefill<template><h5>Prefill</h5><p>Computing the keys and values for a prompt's tokens, many in one step. In DeepInfer a step is either all prefill or all decode (<code>prompt_run</code>).</p><p class="tip-more"><a href="../deepinfer-architecture/00-deepinfer-inference.html#step-type">More ›</a></p></template></span>, spread over whichever experts were picked.</p>
+</div>
+
+<!-- ═════════════════════ 2 ═════════════════════ -->
+<h2 id="router">The router: one matrix, then sqrt(softplus)</h2>
+<p class="lead">The router is a bf16 matrix of shape [384, 5,120]. It gives one number per expert, the logit. DeepSeek-V4.1-Flash turns each logit into a score with <code>sqrt(softplus(logit))</code>, where softplus(z) = ln(1 + e<sup>z</sup>). Each score depends only on its own logit; there is no softmax over the 384 experts.</p>
+
+<doc-code src="deepinfer/model_executor/models/v4_modules/moe.py" lines="40-67" caption="TopKGate: the router's parameters. The asserts say which routing this code supports: sqrtsoftplus scores, noaux_tc selection, normalised top-k weights.">
+  <doc-pin line="58" title="sqrtsoftplus">config.json: scoring_func.</doc-pin>
+  <doc-pin line="59" title="noaux_tc">Top-k on score + correction bias; §3.</doc-pin>
+  <doc-pin line="62" title="Bias">One FP32 number per expert, for text tokens.</doc-pin>
+  <doc-pin line="64" title="Image bias">A second bias for image tokens.</doc-pin>
+  <doc-pin line="67" title="bf16">The gate matrix is never quantised.</doc-pin>
+</doc-code>
+
+<p>DeepInfer runs the whole router in one <span class="tip">DeepGEMM<template><h5>DeepGEMM</h5><p>DeepSeek's tensor-core kernel library: FP8, FP4 and BF16 GEMMs, fused MoE with overlapped communication (Mega MoE), MQA scoring for the indexer. Its kernels are JIT-compiled at run time through DeepJIT.</p><p class="tip-more"><a href="../kernels-tutorial/03-deepgemm-fp8-fp4-mega-moe.html#call-sites">More ›</a></p></template></span> kernel, <code>bf16_mega_gate</code>: the matrix product, the score, the bias, the top-6, the weights, and the mapping to physical expert slots (§5). The arguments come from the config and from the load balancer:</p>
+
+<doc-code src="deepinfer/model_executor/models/v4_modules/mlp.py" lines="365-403" collapsed caption="DeepseekMoE.gate_forward(): every routing input goes into one fused kernel call.">
+  <doc-pin line="390" title="1.5">routed_scaling_factor from config.json.</doc-pin>
+  <doc-pin line="393" title="Text bias">e_score_correction_bias.</doc-pin>
+  <doc-pin line="394" title="Image bias">Used for rows marked as image tokens.</doc-pin>
+  <doc-pin line="397" title="Physical map">Logical expert to physical slot, from EPLB; §5.</doc-pin>
+  <doc-pin line="402" title="One kernel">Returns 6 indices and 6 weights per token.</doc-pin>
+</doc-code>
+
+<p>The kernel is CUDA, so the clearest statement of what it computes is DeepGEMM's own test, which checks the kernel against plain PyTorch:</p>
+
+<doc-code title="tests/test_mega_gate.py · reference check · DeepGEMM @09e7d8e, trimmed" lang="py" start="118" caption="The reference the fused router kernel is tested against. The test sets ROUTED_SCALING_FACTOR = 1.5, the same as the config.">
+<script type="text/plain">
+    if score_based.any():
+        scores = F.softplus(logits).sqrt()
+        logical_topk_idx = outputs['unmapped_topk_idx']
+        if logical_topk_idx is None:
+            logical_topk_idx = fused_idx[:, :num_topk]
+            to_physical_map = inputs['to_physical_map']
+            if to_physical_map is not None:
+                logical_topk_idx = torch.where(
+                    logical_topk_idx < to_physical_map.shape[0],
+                    logical_topk_idx, logical_topk_idx - to_physical_map.shape[0])
+
+        selected_idx = logical_topk_idx[score_based]
+        assert_check(torch.all((selected_idx >= 0) & (selected_idx < num_routed_experts)).item())
+
+        ranking_bias = (inputs['bias'] if inputs['bias'] is not None
+                        else torch.zeros((num_routed_experts,), dtype=torch.float32, device='cuda'))
+        if inputs['image_token_mask'] is not None:
+            ranking_bias = torch.where(
+                inputs['image_token_mask'][:, None], inputs['image_bias'], ranking_bias)
+        ranking = scores + ranking_bias
+
+        def reference_weights(row_mask: torch.Tensor, topk_idx: torch.Tensor) -> torch.Tensor:
+            topk_scores = scores[row_mask].gather(1, topk_idx)
+            return topk_scores / (topk_scores.sum(dim=1, keepdim=True) + 1e-20) * ROUTED_SCALING_FACTOR
+</script>
+  <doc-pin line="119" title="Score">sqrt(softplus(logit)), always positive.</doc-pin>
+  <doc-pin line="137" title="Ranking">Selection uses score + bias.</doc-pin>
+  <doc-pin line="140" title="Weights">The plain scores of the picked experts.</doc-pin>
+  <doc-pin line="141" title="Normalise and scale">Divide by their sum, multiply by the scaling factor.</doc-pin>
+</doc-code>
+<p>The kernel's header says the same in words.</p>
+<blockquote>"The kernel ranks experts on score + bias, while the emitted weights are the unbiased scores normalized over the <span class="tip">top-k<template><h5>top-k / top-p</h5><p>top-k keeps the k highest-scoring entries. In the sampler, top-p keeps the smallest set of tokens whose probabilities add up to p and top-k then keeps the k most likely; DeepInfer applies temperature first, then top-p, then top-k (<code>apply_top_p_top_k_ref</code>). Elsewhere the same word means picking the best k keys (the indexer's top 512) or experts (the router's top 6).</p><p class="tip-more"><a href="../deepinfer-features/07-sampler.html#fused">More ›</a></p></template></span> sum and scaled by <span class="tip">routed_scaling_factor<template><h5>Routed scaling factor</h5><p>1.5 in DeepSeek-V4.1-Flash: the six routing weights are normalised to sum to 1, then multiplied by 1.5. The shared expert is added with weight 1.</p><p class="tip-more"><a href="#weights">More ›</a></p></template></span>."</blockquote>
+<p>That is from DeepGEMM's <code>mega_gate.hpp</code> header, lines 56–57 (linked in the references).</p>
+
+<div class="why"><ul>
+  <li><b>Why not softmax?</b> A softmax makes every expert's probability depend on all 384 raw scores, and only the 6 winners matter in the end. A score per expert is cheaper to compute in a fused kernel and does not squeeze the 6 winners against 378 losers. The code does not say why; that reading is an inference. Because the weights are normalised over the top 6 anyway, the scale of the scores does not matter, only their ratios.</li>
+  <li><b>Why the square root of softplus?</b> Softplus keeps scores positive and smooth; the square root flattens big logits, so one expert is less likely to take almost all of the weight. Also an inference: the config names the function but no document explains the choice.</li>
+</ul></div>
+
+<!-- ═════════════════════ 3 ═════════════════════ -->
+<h2 id="weights">Selection bias, and weights that sum to 1.5</h2>
+<p class="lead">Two expert lists are in play. The selection uses score + bias, where the bias is a fixed number per expert stored in the checkpoint. The weights use the plain scores of the selected experts, divided by their sum and multiplied by 1.5. So the bias changes which experts run, never how much each one counts.</p>
+
+<p>The bias is the "auxiliary-loss-free" balancing that DeepSeek introduced with V3 (<code>topk_method</code> = <span class="tip"><code>noaux_tc</code><template><h5>Selection bias (noaux_tc)</h5><p>A fixed FP32 number per expert, added to the score only to choose the top 6. The routing weights use the plain scores. Training adjusts it to balance expert load (DeepSeek-V3's auxiliary-loss-free balancing); inference only reads it.</p><p class="tip-more"><a href="#weights">More ›</a></p></template></span>). During training, an expert that gets too many tokens has its bias lowered a little, and an expert that gets too few has it raised. No extra loss term pushes the router.</p>
+<p>At inference the bias is a constant, <code>e_score_correction_bias</code>, one FP32 number per expert and layer. Qwen3-MoE instead balances with an extra loss during training (<a href="../../qwen3-from-zero/02-qwen3-moe.html#aux-loss">Qwen3's balancing loss</a>) and uses no bias at inference. The training rule comes from the DeepSeek-V3 report, not from this code; DeepInfer only reads the result.</p>
+
+<p>The image bias, <code>e_score_correction_bias_vl</code>, replaces the text bias for rows marked as image tokens. Image tokens and text tokens load the experts differently, so each gets its own correction. It is in every layer of the checkpoint (<code>layers.N.ffn.gate.bias_vl</code>), and DeepInfer passes it only when the request has images (<code>deepinfer/model_executor/models/v4_modules/mlp.py:240-245</code>).</p>
+
+<p>The 1.5 is <code>routed_scaling_factor</code>. With <code>norm_topk_prob</code> true, the 6 weights would sum to 1; multiplied by 1.5 they sum to 1.5. The shared expert's output is added with weight 1. So the MoE output is</p>
+<p class="dt-formula">MoE(x) = Σ<sub>i ∈ top-6</sub> w<sub>i</sub> · E<sub>i</sub>(x) + S(x), with w<sub>i</sub> = 1.5 · s<sub>i</sub> / Σ<sub>j ∈ top-6</sub> s<sub>j</sub></p>
+<p>Compare Qwen3: softmax over all experts, then top-k, then divide by the sum of the k, so the weights sum to 1 (<a href="../../qwen3-from-zero/02-qwen3-moe.html#router-order">Qwen3's router order</a>). In both models only the ratios of the picked experts' scores decide the mix.</p>
+
+<doc-note tone="warn">Easy to get wrong: the weights use the scores <i>without</i> the bias. A bias can lift an expert into the top 6 while its weight stays small. Adding the bias before normalising would give different numbers. The toy below shows both lists side by side.</doc-note>
+
+<!-- ═════════════════════ 4 ═════════════════════ -->
+<h2 id="experts">Inside an expert: SwiGLU with a clamp</h2>
+<p class="lead">Each expert is the same SwiGLU MLP as in Qwen3. <code>w1</code> (gate) and <code>w3</code> (up) make two vectors of 2,304 numbers; <code>silu(gate) × up</code> mixes them; <code>w2</code> (down) maps back to 5,120. DeepSeek-V4.1-Flash adds a clamp: before the product, gate is cut at +10 and up at ±10 (<code>swiglu_limit</code>).</p>
+
+<p>The clamp, and the routing weight, happen inside one <span class="tip">TileKernels<template><h5>TileKernels</h5><p>A DeepSeek kernel package (<code>tile-kernels</code>, pinned to a git commit in <code>requirements.txt</code>). DeepInfer uses it for norms with fused casts and linear-layer helpers.</p><p class="tip-more"><a href="../kernels-tutorial/00-index.html#libraries">More ›</a></p></template></span> function, <code>swiglu_forward_and_per_token_cast</code>, which also casts the result to FP8 for the down projection. Its PyTorch reference:</p>
+
+<doc-code title="tile_kernels/torch/swiglu.py · swiglu_forward() · TileKernels @370fc7f" lang="py" start="80" caption="The reference the SwiGLU kernel is tested against. DeepInfer passes clamp_value = 10 and, for routed experts, the routing weights; the 1.5 is already inside the weights.">
+<script type="text/plain">
+    # Split into left (gate) and right (value) halves
+    x_fp32 = x.float()
+    x_left = x_fp32[:, :hidden]
+    x_right = x_fp32[:, hidden:]
+
+    # Optional clamp before activation
+    if clamp_value is not None:
+        if clamped_count is not None:
+            if psum_num_tokens_per_expert is not None:
+                mask = get_mapping_from_psum(x_fp32, psum_num_tokens_per_expert)
+                clamped_count[0] += (x_left > clamp_value)[mask].sum()
+                clamped_count[1] += (x_right > clamp_value)[mask].sum()
+                clamped_count[2] += (x_right < -clamp_value)[mask].sum()
+                clamped_count[3] += mask.sum() * hidden
+            else:
+                clamped_count[0] += (x_left > clamp_value).sum()
+                clamped_count[1] += (x_right > clamp_value).sum()
+                clamped_count[2] += (x_right < -clamp_value).sum()
+                clamped_count[3] += num_expanded_tokens * hidden
+        x_left = torch.clamp(x_left, max=clamp_value)
+        x_right = torch.clamp(x_right, min=-clamp_value, max=clamp_value)
+
+    # SwiGLU: silu(x_left) * x_right  where silu(x) = x * sigmoid(x)
+    out = x_left / (1.0 + torch.exp(-x_left)) * x_right
+
+    # Optional per-row weight scaling (weights already expanded to 1-D)
+    if topk_weights is not None:
+        effective_weights = topk_weights
+        if routed_scaling_factor is not None:
+            effective_weights = effective_weights * routed_scaling_factor
+        out = out * effective_weights.unsqueeze(1)
+</script>
+  <doc-pin line="99" title="Gate clamp">Only from above: silu is already small for negative inputs.</doc-pin>
+  <doc-pin line="100" title="Up clamp">Both sides.</doc-pin>
+  <doc-pin line="110" title="Weight here">The routing weight is applied before the down projection.</doc-pin>
+</doc-code>
+
+<p>Applying the weight before <code>w2</code> instead of after gives the same result, because <code>w2</code> is linear: w · (W2 h) = W2 (w · h). Doing it inside the SwiGLU kernel saves a pass over the output. The routed path in DeepInfer:</p>
+
+<doc-code src="deepinfer/model_executor/models/v4_modules/mlp.py" lines="408-461" collapsed caption="DeepseekMoE.routed_experts_forward(): grouped GEMM, SwiGLU with clamp and weights, grouped GEMM. All local experts run in one GEMM each.">
+  <doc-pin line="424" title="w1 and w3">One grouped FP8 × FP4 GEMM; output is gate and up side by side.</doc-pin>
+  <doc-pin line="438" title="SwiGLU">Clamp, silu × up, × routing weight, cast to FP8.</doc-pin>
+  <doc-pin line="451" title="w2">Second grouped GEMM, back to 5,120.</doc-pin>
+</doc-code>
+
+<p>"Grouped" means one kernel runs every local expert on the rows sent to it. The rows arrive sorted by expert, and a prefix sum (<code>psum_num_recv_tokens_per_expert</code>) says where each expert's rows start (<code>deepinfer/model_executor/models/v4_modules/mlp.py:115-143</code>). Activations are FP8 with one scale per group of numbers; the expert weights are FP4 with one scale per 32 (<code>recipe_b=(1, 32 if fp4_b …)</code>, line 131).</p>
+
+<p>The shared expert is the same function with FP8 weights and no routing weight (<code>shared_forward()</code>, <code>deepinfer/model_executor/models/v4_modules/mlp.py:514-526</code>). Every GPU holds a full copy, so it never needs communication (<code>ReplicatedSharedExpert</code>, <code>deepinfer/model_executor/models/v4_modules/moe.py:24-37</code>).</p>
+
+<div class="why"><ul>
+  <li><b>Why clamp?</b> FP4 weights and FP8 activations have little range. One very large gate value would dominate the expert's output and could overflow the FP8 cast that follows. The clamp keeps the inputs to the product in a known range. The value 10 comes from training (it is in the config); the reason given here is an inference.</li>
+  <li><b>Why a shared expert?</b> Some knowledge is useful for every token. Putting it in one always-on expert frees the routed experts to specialise. Qwen3-MoE dropped the shared expert; DeepSeek's MoE models have had shared experts since DeepSeekMoE (2024).</li>
+</ul></div>
+
+<!-- ═════════════════════ 5 ═════════════════════ -->
+<h2 id="gpus">Spreading 384 experts over GPUs</h2>
+<p class="lead">The routed experts are split evenly over the expert-parallel (EP) group: with 8 GPUs, each holds 52 expert slots. Each token is sent to the GPUs that hold its 6 experts, and the results come back. DeepInfer has two ways to do this, chosen at start-up.</p>
+
+<doc-code src="deepinfer/model_executor/models/v4_modules/mlp.py" lines="183-213" collapsed caption="DeepseekMoE.__init__(): the multiply type, the choice of Mega MoE, and physical expert slots.">
+  <doc-pin line="187" title="fp8xfp4">FP8 activations times FP4 weights, for this checkpoint.</doc-pin>
+  <doc-pin line="193" title="NVLink domain">Mega MoE only when every EP rank is reachable over NVLink.</doc-pin>
+  <doc-pin line="207" title="Physical slots">384 logical experts plus extra copies.</doc-pin>
+</doc-code>
+
+<table class="dt-tab">
+  <tr><th>Path</th><th>When</th><th>What runs</th></tr>
+  <tr><td><b>Mega MoE</b></td><td>The EP group is inside one NVLink domain (for example 8 GPUs in one node)</td><td>One DeepGEMM kernel per layer (<code>fp8_fp4_mega_moe</code>). It moves tokens through a <span class="tip">symmetric buffer<template><h5>SymmBuffer</h5><p>DeepGEMM's symmetric buffer: the same layout on every EP rank, so Mega MoE can load and store peers' token slots over NVLink. Allocated once by <code>userbuffer.allocate_sym_buffer()</code>.</p><p class="tip-more"><a href="../kernels-tutorial/04-deepep-and-userbuffer.html#sym-buffer">More ›</a></p></template></span> that every GPU can address. It runs both expert <span class="tip">GEMMs<template><h5>GEMM</h5><p>General matrix multiply, C = A × B. Every linear layer is one; DeepGEMM runs DeepInfer's FP8 and FP4 GEMMs.</p></template></span>, SwiGLU and the shared expert, and sums the results, overlapping data movement with math.</td></tr>
+  <tr><td><b>DeepEP</b></td><td>The EP group spans nodes</td><td>Separate steps. <code>dispatch</code> sends each token's FP8 vector to its experts' GPUs. <code>routed_experts_forward</code> runs the grouped GEMMs. <code>combine</code> sends results back and adds the shared expert's output as a bias.</td></tr>
+</table>
+
+<doc-code src="deepinfer/model_executor/models/v4_modules/mlp.py" lines="571-623" collapsed caption="DeepseekMoE.forward(): Mega MoE in one call, otherwise router, dispatch, experts, shared expert, combine.">
+  <doc-pin line="578" title="Mega MoE">The whole layer in one fused kernel.</doc-pin>
+  <doc-pin line="584" title="Dispatch">DeepEP: tokens to their experts' GPUs.</doc-pin>
+  <doc-pin line="599" title="Experts">Only this GPU's experts.</doc-pin>
+  <doc-pin line="609" title="Shared">Computed locally, on every GPU.</doc-pin>
+  <doc-pin line="612" title="Combine">The shared output is passed as the bias, so the add happens inside combine.</doc-pin>
+</doc-code>
+
+<doc-anim id="moe-anim" caption="Press play: the focus token through one MoE layer on the DeepEP path, with 8 GPUs. Mega MoE does the same steps inside one kernel.">
+<doc-flow>
+<script type="text/plain">
+tok   = Token ":" / GPU 0 [muted]
+gate  = Router / top-6 [blue]
+g3    = GPU 3 / 2 experts [accent]
+g6    = GPU 6 / 4 experts [accent]
+sh    = Shared / GPU 0 [purple]
+out   = Sum / GPU 0 [muted]
+| tok | gate | g3  |
+| sh  | out  | g6  |
+tok -> gate
+gate -> g3 : dispatch
+gate -> g6 : dispatch
+tok -> sh
+g3 -> out : combine
+g6 -> out : combine
+sh -> out : bias
+</script>
+</doc-flow>
+<script type="text/plain">
+step The router on GPU 0 scores 384 experts and picks 6. Say two live on GPU 3 and four on GPU 6 (an illustration).
+  go tok -> gate
+step Dispatch sends one FP8 copy of the token to each GPU that holds a picked expert, with its weights.
+  go gate -> g3 : dispatch
+  go gate -> g6 : dispatch
+step Each GPU runs its experts in one grouped GEMM over the rows it received. GPU 0 also runs its copy of the shared expert.
+  go tok -> sh
+step Combine sends the weighted results back and adds them, starting from the shared expert's output.
+  go g3 -> out : combine
+  go g6 -> out : combine
+  go sh -> out : bias
+</script>
+</doc-anim>
+
+<p><b>Extra expert slots.</b> Some experts are much busier than others. The expert-parallel load balancer (<span class="tip">EPLB<template><h5>EPLB (expert-parallel load balancing)</h5><p>Moving and duplicating experts so every GPU gets a similar amount of work. The examples add redundant experts (<code>DEEPINFER_OVERRIDE_NUM_EXTRA_EXPERTS</code>, at least 32) and rearrange every 30 steps.</p><p class="tip-more"><a href="../deepinfer-features/04-moe-ep-eplb.html#replace">More ›</a></p></template></span>) gives busy experts extra copies in spare slots and moves experts between GPUs as the load changes. The router picks a logical expert; the gate kernel maps it to one of its physical copies (<code>to_physical_map</code> above).</p>
+<p>The number of extra slots is a lower bound, rounded up so that the slots divide evenly over the EP ranks (<code>resolve_num_extra_experts()</code>, <code>deepinfer/model_executor/eplb/__init__.py:24-31</code>). The examples set the lower bound to 32 (<code>examples/_config.py:92</code>), giving 416 slots on 8, 16 or 32 GPUs and 448 on 64. The deployment pages cover EPLB.</p>
+
+<h3 id="moe-toy">Try it: route the focus token through a toy MoE <span class="dt-toy">toy</span></h3>
+<p>The toy MoE has 8 experts, picks 2, has one shared expert, and uses the real formulas: sqrt(softplus) scores, a selection bias, weights × 1.5, SwiGLU with a clamp. Sizes: hidden 8, expert width 4. The input rows are the running prompt's last line, positions 31–40; each row is a fixed random vector seeded by the token id, standing in for the output of attention.</p>
+<div class="dt-w" id="moe-w">
+  <div class="dt-bar">
+    <label>token <select id="moe-tok"></select></label>
+    <label>clamp (<span class="tip">swiglu_limit<template><h5>SwiGLU limit</h5><p>10 in DeepSeek-V4.1-Flash: inside every expert, the gate half is clamped at +10 and the up half at ±10 before silu(gate) × up.</p><p class="tip-more"><a href="#experts">More ›</a></p></template></span>) <input type="range" id="moe-clamp" min="0.25" max="10" step="0.25" value="10"><output id="moe-clamp-o">10</output></label>
+    <label>scale <input type="range" id="moe-scale" min="0.5" max="3" step="0.25" value="1.5"><output id="moe-scale-o">1.5</output></label>
+    <label><input type="checkbox" id="moe-bias" checked> use selection bias</label>
+    <button class="dt-btn" id="moe-train" type="button">train the bias 1 step</button>
+    <button class="dt-btn" id="moe-reset" type="button">reset bias</button>
+  </div>
+  <div class="moe-bars" id="moe-bars"></div>
+  <div class="dt-out" id="moe-out"></div>
+  <table class="dt-tab moe-grid" id="moe-grid"></table>
+</div>
+<p class="dt-note">What to notice: the bias can change which experts are picked, but the weights always come from the plain scores and always sum to the scale. Lower the clamp until it bites and watch the expert outputs change. "Train the bias 1 step" applies the DeepSeek-V3 balancing rule to the loads of the 10 tokens: bias −= 0.05 × sign(load − mean load). This happens during training only, never in DeepInfer.</p>
+
+<h3 id="moe-real">The real numbers <span class="dt-real">real</span></h3>
+<table class="dt-tab">
+  <tr><th>Part, one layer</th><th>Shape</th><th>Stored as</th><th>Numbers</th></tr>
+  <tr><td>Router</td><td>[384, 5,120]</td><td>bf16</td><td>1,966,080</td></tr>
+  <tr><td>Biases (text, image)</td><td>2 × [384]</td><td>FP32</td><td>768</td></tr>
+  <tr><td>One routed expert: <code>w1</code>, <code>w3</code></td><td>[2,304, 5,120] each</td><td>FP4 (E2M1, 2 per byte) + an <span class="tip">E8M0<template><h5>ue8m0 / E8M0</h5><p>A one-byte scale that is a power of two: 8 exponent bits, no sign, no mantissa, stored as the exponent plus 127. DeepInfer rounds each block's scale up to the next power of two, so no value overflows.</p><p class="tip-more"><a href="../deepinfer-features/09-low-precision.html#block-scales">More ›</a></p></template></span> scale per 32</td><td>23,592,960</td></tr>
+  <tr><td>One routed expert: <code>w2</code></td><td>[5,120, 2,304]</td><td>FP4 + an E8M0 scale per 32</td><td>11,796,480</td></tr>
+  <tr><td>One routed expert, total</td><td></td><td>18,800,640 bytes</td><td>35,389,440</td></tr>
+  <tr><td>All 384 routed experts</td><td></td><td>7.2 GB</td><td>13,589,544,960</td></tr>
+  <tr><td>Shared expert</td><td>same three matrices</td><td>FP8 <span class="tip">E4M3<template><h5>E4M3</h5><p>The 8-bit float used for FP8: 1 sign, 4 exponent and 3 mantissa bits, largest value 448. DeepInfer also uses it as the scale format of the FP4 KV cache.</p><p class="tip-more"><a href="../deepinfer-features/09-low-precision.html#block-scales">More ›</a></p></template></span> + an E8M0 scale per 32 × 32 block</td><td>35,389,440</td></tr>
+</table>
+<p>Shapes and formats are from the checkpoint's safetensors headers (<code>layers.N.ffn.experts.N.w1.weight</code> is int8 [2,304, 2,560]: two FP4 numbers per byte; its scale is F8_E8M0 [2,304, 160]). Page 09 adds them up for the whole model.</p>
+
+<table class="dt-tab">
+  <tr><th>Per token, per layer</th><th>Qwen3-30B-A3B</th><th>DeepSeek-V4.1-Flash</th></tr>
+  <tr><td>Expert weights used</td><td>8 × 4.7 M = 37.7 M</td><td>(6 + 1) × 35.4 M = 247.7 M</td></tr>
+  <tr><td>Routed experts used / stored</td><td>8 / 128 = 6.3%</td><td>6 / 384 = 1.6%</td></tr>
+  <tr><td>Expert weights used, all layers</td><td>48 layers: 1.8 B</td><td>40 layers: 9.9 B</td></tr>
+</table>
+<p>Qwen3's per-expert count is 3 × 2,048 × 768 (see <a href="../../qwen3-from-zero/02-qwen3-moe.html#moe-shapes">Qwen3-MoE's shapes</a>).</p>
+
+<details class="quiz"><summary>An expert's score is 0.2 but its bias is large, and it is picked. Is its weight large too?</summary><p>No. The weight is 1.5 × 0.2 divided by the sum of the six plain scores. The bias only decided that the expert runs.</p></details>
+<details class="quiz"><summary>The six weights of a token sum to what? And the whole MoE output?</summary><p>The weights sum to 1.5. The output is the weighted sum of six expert outputs plus the shared expert's output with weight 1.</p></details>
+<details class="quiz"><summary>DeepInfer runs on 16 GPUs in two nodes. Which MoE path does it use?</summary><p>DeepEP, because the EP group is not inside one NVLink domain (mlp.py line 193), unless the two nodes share one NVLink domain, as some rack-scale systems do.</p></details>
+
+<h2>Glossary</h2>
+<dl class="glossary">
+  <dt>router (gate)</dt><dd>The bf16 matrix [384, 5,120] that gives one logit per expert.</dd>
+  <dt>sqrtsoftplus</dt><dd>The score function sqrt(ln(1 + e<sup>logit</sup>)).</dd>
+  <dt>selection bias</dt><dd><code>e_score_correction_bias</code>: a fixed number per expert added to the score for choosing the top 6 only.</dd>
+  <dt>noaux_tc</dt><dd>The config's name for top-k selection with that bias, the auxiliary-loss-free balancing of DeepSeek-V3.</dd>
+  <dt>routed scaling factor</dt><dd>1.5: the sum of the six routing weights.</dd>
+  <dt>SwiGLU limit</dt><dd>10: gate clamped at +10, up at ±10, before silu(gate) × up.</dd>
+  <dt>shared expert</dt><dd>One expert every token uses, weight 1, copied on every GPU.</dd>
+  <dt>Mega MoE</dt><dd>DeepGEMM's single fused kernel for the whole MoE layer inside one NVLink domain.</dd>
+  <dt>EPLB</dt><dd>Expert-parallel load balancer: extra copies of busy experts and moving experts between GPUs.</dd>
+</dl>
+
+<h2>Read the code</h2>
+<ol class="read-path">
+  <li><code>deepinfer/model_executor/models/v4_modules/moe.py:40</code> — <code>TopKGate</code>, the router's parameters.</li>
+  <li><code>deepinfer/model_executor/models/v4_modules/mlp.py:154</code> — <code>DeepseekMoE</code>: set-up and path choice.</li>
+  <li><code>deepinfer/model_executor/models/v4_modules/mlp.py:365</code> — <code>gate_forward()</code>.</li>
+  <li><code>deepinfer/model_executor/models/v4_modules/mlp.py:408</code> — the routed experts.</li>
+  <li><code>deepinfer/model_executor/models/v4_modules/mlp.py:571</code> — <code>forward()</code>, both paths.</li>
+  <li><code>deepinfer/model_executor/eplb/__init__.py:24</code> — extra expert slots.</li>
+</ol>
+
+<h2>References</h2>
+<p class="lead">The kernels this page quotes, the paper that introduced the bias, and the Qwen3 page.</p>
+<ul>
+  <li>DeepGEMM at the pinned commit: <a href="https://github.com/deepseek-ai/DeepGEMM/blob/09e7d8e7edfb12b84042526bff814844b2c1dbbf/csrc/apis/mega_gate.hpp">csrc/apis/mega_gate.hpp</a> (the router kernel's contract) and <a href="https://github.com/deepseek-ai/DeepGEMM/blob/09e7d8e7edfb12b84042526bff814844b2c1dbbf/tests/test_mega_gate.py">tests/test_mega_gate.py</a>.</li>
+  <li>TileKernels at the pinned commit: <a href="https://github.com/deepseek-ai/TileKernels/blob/370fc7fcc09a6f7ea04679ee65c9a9f3b50f4a18/tile_kernels/torch/swiglu.py">tile_kernels/torch/swiglu.py</a>.</li>
+  <li>DeepSeek-AI, <a href="https://arxiv.org/abs/2412.19437">DeepSeek-V3 Technical Report</a> (2024): auxiliary-loss-free load balancing with a per-expert bias.</li>
+  <li>On this site: <a href="../../qwen3-from-zero/02-qwen3-moe.html#router">Qwen3-MoE's router</a> and <a href="../../qwen3-from-zero/02-qwen3-moe.html#parallel">how Qwen3-MoE's experts are spread over GPUs</a>.</li>
+</ul>
+
+<p class="page-nav">← Previous: <a href="06-cross-layer-sharing-and-yoco.html">Cross-layer sharing and YoCo</a> · <a href="../README.html">README</a> · Next: <a href="08-head-and-dspark-drafter.html">The head and the DSpark drafter</a> →</p>
+
+</main>
+
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const mulberry = (a) => () => { a |= 0; a = (a + 0x6D2B79F5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+  const randn = (r) => { const u = Math.max(r(), 1e-12), v = r(); return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v); };
+  const PIECES = ['Question', ':', '␣Who', '␣wrote', '␣Romeo', '␣and', '␣Juliet', '?⏎', 'Answer', ':'];
+  const IDS = [10375, 28, 11780, 8398, 68117, 305, 58383, 2755, 7805, 28];
+  const D = 8, NE = 8, K = 2, F = 4;
+  const r = mulberry(707);
+  const mat = (o, i, s = 1) => Array.from({ length: o }, () => Array.from({ length: i }, () => randn(r) * s / Math.sqrt(i)));
+  const Wg = mat(NE, D, 2.5);
+  const EX = Array.from({ length: NE }, () => ({ w1: mat(F, D, 3), w3: mat(F, D, 3), w2: mat(D, F) }));
+  const SH = { w1: mat(F, D, 3), w3: mat(F, D, 3), w2: mat(D, F) };
+  const BIAS0 = Array.from({ length: NE }, () => +(randn(r) * 0.15).toFixed(3));
+  let bias = BIAS0.slice();
+  // Positions 31..40 of the running prompt; the two ':' (id 28) are different positions, so add a position-seeded part.
+  const X = IDS.map((id, t) => { const a = mulberry(id), b = mulberry(4000 + t); return Array.from({ length: D }, () => randn(a) + 0.5 * randn(b)); });
+  const mv = (M, v) => M.map((row) => row.reduce((s, w, i) => s + w * v[i], 0));
+  const softplus = (z) => (z > 20 ? z : Math.log1p(Math.exp(z)));
+  const silu = (z) => z / (1 + Math.exp(-z));
+  function route(x, useBias, scale) {
+    const logit = mv(Wg, x), score = logit.map((z) => Math.sqrt(softplus(z)));          // sqrt(softplus(logit))
+    const rank = score.map((s, e) => s + (useBias ? bias[e] : 0));                       // ranking = score + bias
+    const top = [...rank.keys()].sort((a, b) => rank[b] - rank[a]).slice(0, K);
+    const sum = top.reduce((a, e) => a + score[e], 0);
+    const w = top.map((e) => (score[e] / (sum + 1e-20)) * scale);                       // unbiased scores / top-k sum * scale
+    return { logit, score, rank, top, w };
+  }
+  function expert(E, x, clamp, wt) {
+    const g = mv(E.w1, x), u = mv(E.w3, x);
+    let n = 0;
+    const gc = g.map((v) => { if (v > clamp) { n++; return clamp; } return v; });
+    const uc = u.map((v) => { if (Math.abs(v) > clamp) { n++; return Math.sign(v) * clamp; } return v; });
+    const h = gc.map((v, i) => silu(v) * uc[i] * wt);                                     // weight applied before w2
+    return { y: mv(E.w2, h), n, g, u };
+  }
+  // Qwen3 order for contrast: softmax over all, top-k, renormalise.
+  function qwen(x) {
+    const l = mv(Wg, x), m = Math.max(...l), e = l.map((v) => Math.exp(v - m)), z = e.reduce((a, b) => a + b, 0), p = e.map((v) => v / z);
+    const top = [...p.keys()].sort((a, b) => p[b] - p[a]).slice(0, K), s = top.reduce((a, i) => a + p[i], 0);
+    return top.map((i) => `E${i} ${(p[i] / s).toFixed(3)}`).join(', ');
+  }
+  const sel = $('moe-tok');
+  sel.innerHTML = PIECES.map((p, t) => `<option value="${t}"${t === 9 ? ' selected' : ''}>${t + 31}: ${p}</option>`).join('');
+  const vec = (v) => `[${v.map((x) => x.toFixed(2)).join(', ')}]`;
+  function run() {
+    const t = +sel.value, clamp = +$('moe-clamp').value, scale = +$('moe-scale').value, ub = $('moe-bias').checked;
+    $('moe-clamp-o').textContent = clamp; $('moe-scale-o').textContent = scale;
+    const x = X[t], R = route(x, ub, scale), R0 = route(x, false, scale);
+    const mx = Math.max(...R.rank, ...R.score);
+    $('moe-bars').innerHTML = '<span class="h">exp</span><span class="h">score + bias (bar)</span><span class="h">score</span><span class="h">bias</span><span class="h">weight</span>' +
+      R.score.map((s, e) => { const i = R.top.indexOf(e);
+        return `<span>E${e}</span><span><span class="bar${i >= 0 ? ' pick' : ''}" style="display:block;width:${Math.max(2, (100 * Math.max(0, R.rank[e])) / mx)}%"></span></span><span>${s.toFixed(3)}</span><span>${ub ? bias[e].toFixed(3) : '—'}</span><span>${i >= 0 ? R.w[i].toFixed(3) : ''}</span>`; }).join('');
+    let y = Array(D).fill(0), clamped = 0;
+    const parts = R.top.map((e, i) => { const o = expert(EX[e], x, clamp, R.w[i]); clamped += o.n; y = y.map((v, d) => v + o.y[d]); return `E${e}: w = ${R.w[i].toFixed(3)}, gate max ${Math.max(...o.g).toFixed(2)}, |up| max ${Math.max(...o.u.map(Math.abs)).toFixed(2)}, w·E(x) = ${vec(o.y)}`; });
+    const s = expert(SH, x, clamp, 1); clamped += s.n; y = y.map((v, d) => v + s.y[d]);
+    const lines = [
+      `token ${t + 31} "${PIECES[t]}"   picked ${R.top.map((e) => 'E' + e).join(', ')}${ub ? '' : ' (no bias)'}   weights sum = ${R.w.reduce((a, b) => a + b, 0).toFixed(3)}`,
+      `without the bias it would pick ${R0.top.map((e) => 'E' + e).join(', ')}   Qwen3 order (softmax → top-${K} → ÷ sum): ${qwen(x)}`,
+      ...parts,
+      `shared: S(x) = ${vec(s.y)}`,
+      `MoE(x) = Σ wᵢ·Eᵢ(x) + S(x) = ${vec(y)}`,
+      `numbers clamped at ±${clamp}: ${clamped}`];
+    $('moe-out').textContent = lines.join('\n');
+    // Routing for all 10 tokens and per-expert load, EP = 4 (2 experts per GPU).
+    const all = X.map((xx) => route(xx, ub, scale).top), load = Array(NE).fill(0);
+    all.forEach((tp) => tp.forEach((e) => load[e]++));
+    $('moe-grid').innerHTML = '<tr><th>pos</th><th>token</th>' + [...Array(NE).keys()].map((e) => `<th>E${e}</th>`).join('') + '</tr>' +
+      all.map((tp, i) => `<tr><td>${i + 31}</td><td>${PIECES[i]}</td>` + [...Array(NE).keys()].map((e) => `<td class="${tp.includes(e) ? 'on' : ''}">${tp.includes(e) ? '●' : ''}</td>`).join('') + '</tr>').join('') +
+      '<tr><th colspan="2">load</th>' + load.map((l) => `<th>${l}</th>`).join('') + '</tr>' +
+      '<tr><th colspan="2">GPU (EP 4)</th>' + load.map((_, e) => `<td>${Math.floor(e / 2)}</td>`).join('') + '</tr>' +
+      `<tr><th colspan="2">rows per GPU</th>${[0, 1, 2, 3].map((g) => `<td colspan="2">${load[2 * g] + load[2 * g + 1]}</td>`).join('')}</tr>`;
+    run.load = load;
+  }
+  $('moe-train').addEventListener('click', () => { const l = run.load, m = l.reduce((a, b) => a + b, 0) / NE; bias = bias.map((b, e) => b - 0.05 * Math.sign(l[e] - m)); $('moe-bias').checked = true; run(); });
+  $('moe-reset').addEventListener('click', () => { bias = BIAS0.slice(); run(); });
+  ['moe-tok', 'moe-clamp', 'moe-scale', 'moe-bias'].forEach((id) => $(id).addEventListener('input', run));
+  run();
+})();
+</script>

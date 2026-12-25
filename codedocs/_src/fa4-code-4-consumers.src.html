@@ -1,0 +1,272 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="code-base" content="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/">
+<title>FA4 Code Walk 4: Softmax, Correction, Epilogue</title>
+<link rel="stylesheet" href="/home/wangh/.claude/skills/html-design/runtime/htmlplan.css">
+<link rel="stylesheet" href="/home/wangh/.claude/skills/html-design/runtime/htmldesign.css">
+<script src="/home/wangh/.claude/skills/html-design/runtime/htmlplan.js" defer></script>
+<script src="/home/wangh/.claude/skills/html-design/runtime/htmldesign.js" defer></script>
+<style>
+/* page-local styles, prefix fw- (shared by the Code 1-4 pages) */
+.pt-series { font: 13px/1.5 var(--mono); margin: 10px 0 0; padding: 6px 10px; border-left: 3px solid var(--accent); }
+.pt-series b { color: var(--accent); }
+.fw-first { border: 2px solid var(--accent); background: var(--accent-soft); border-radius: var(--r-sm); padding: 10px 14px; margin: 14px 0 18px; font-size: 15px; }
+.fw-first b { color: var(--accent); }
+.fw-vllm { border: 1px dashed var(--purple); background: var(--purple-soft); border-radius: var(--r-sm); padding: 8px 12px; margin: 12px 0 16px; font-size: 14px; }
+.fw-vllm > b:first-child { display: block; font-size: 12px; text-transform: uppercase; letter-spacing: .04em; color: var(--purple); margin-bottom: 3px; }
+.fw-vllm p { margin: 4px 0; }
+table.fw-t { font-size: 14px; }
+table.fw-t td:first-child { white-space: nowrap; }
+table.fw-t td.n { font-family: var(--mono); text-align: right; white-space: nowrap; }
+table.fw-t tr.hi td { background: var(--accent-soft); }
+.fw-wr { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 6px 0 14px; }
+.fw-wr > div { border-radius: var(--r-sm); padding: 6px 10px; font-size: 14px; }
+.fw-wr > .w { background: var(--red-soft); border: 1px solid var(--red); }
+.fw-wr > .r { background: var(--green-soft); border: 1px solid var(--green); }
+.fw-wr b { display: block; font-size: 12px; text-transform: uppercase; letter-spacing: .04em; }
+@media (max-width: 640px) { .fw-wr { grid-template-columns: 1fr; } }
+.fw-calc { font: 12.5px/1.55 var(--mono); color: var(--ink-2); background: var(--sunk); border-radius: 6px; padding: 6px 10px; margin: 6px 0; white-space: pre-wrap; }
+</style>
+<body class="design">
+
+<header>
+  <p class="kicker">Paper tutorials · FlashAttention-4 code walk · Code 4</p>
+  <h1>FA4 Code Walk 4: Softmax, Correction and the Epilogue</h1>
+  <p class="dek">The device side, second half. Eight softmax warps turn each block of S into P with a stale running max and a part-software exp2. Four correction warps rescale O only when they must, then normalise it. One epilogue warp stores it. Everything follows query row 8000 of CTA (5, 0, 0) through all 64 key blocks.</p>
+  <p class="meta">Code: <a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/flash_fwd_sm100.py"><code>flash_fwd_sm100.py</code></a> <code>softmax_loop</code> (2785), <code>softmax_step</code> (3215), <code>correction_loop</code> (3441), <code>epilogue_s2g</code> (4071); <a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/softmax.py"><code>softmax.py</code></a>; <a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/utils.py"><code>utils.py</code></a> at <code>928cdea0</code> · the CTA trace: <a href="08-code-1-overview.html#trace">Code 1 §2</a></p>
+  <nav class="pt-series" aria-label="FlashAttention-4 code series">FlashAttention-4 code series: <a href="08-flashattention-4-explained.html">08 Paper</a> · <a href="08a-fa4-cute-dsl.html">8A CuTe DSL</a> · <a href="08b-fa4-sm100-forward.html">8B SM100 forward</a> · <a href="08c-fa4-inference-features.html">8C Inference features</a> · <a href="08d-fa4-in-vllm.html">8D FA4 in vLLM</a> · <a href="08e-fa4-sm100-changes.html">8E Recent SM100 changes</a><br>Code walk: <a href="08-code-1-overview.html">1 overview</a> · <a href="08-code-2-host.html">2 host</a> · <a href="08-code-3-producers.html">3 producers</a> · <b>4 consumers</b> · <a href="08-code-5-input-features.html">5 input features</a> · <a href="08-code-6-variants.html">6 variants</a></nav>
+</header>
+
+<main>
+
+<div class="fw-first"><b>Before this page:</b> the ideas are on page 08 (<a href="08-flashattention-4-explained.html#fa4-rescale">lazy rescale</a>, <a href="08-flashattention-4-explained.html#fa4-exp">exp emulation</a>). The design is in 8B (<a href="08b-fa4-sm100-forward.html#fa4b-softmax">§6 softmax as designed</a>, <a href="08b-fa4-sm100-forward.html#fa4b-correction">§7 correction</a>). The algorithm itself is <a href="01-attention-tutorial.html#online-softmax">online softmax</a> from page 01. <a href="08-code-3-producers.html#pipelines">Code 3 §4</a> shows how these <span class="tip">warps<template><h5>Warp</h5><p>32 GPU threads that execute the same instruction together. Kernels often hand out work per warp, for example one warp per key/value (KV) head.</p></template></span> meet the <span class="tip">MMA<template><h5>MMA (matrix multiply-accumulate)</h5><p>One tensor-core instruction family: D = A × B + D on a tile. On Blackwell one thread issues a 128 × N × K MMA with <code>tcgen05.mma</code> and the result lands in TMEM. In FA4: S = Q·Kᵀ and O += P·V.</p><p class="tip-more"><a href="08a-fa4-cute-dsl.html#fa4a-mma">More ›</a></p></template></span> warp.</div>
+
+<div class="overview">
+  <h4>In one screen</h4>
+  <p><b>The traced row:</b> query row 8000 = tile-H row 64 of <span class="tip">work tile<template><h5>Work tile</h5><p>One unit of output a CTA computes: (m_block, head, batch), plus a split index under split-KV. For E8K: 256 query rows (two 128-row Q tiles) of one head of one sequence, 32 × 32 × 4 = 4,096 tiles.</p><p class="tip-more"><a href="08-code-2-host.html#grid">More ›</a></p></template></span> (31, 5, 0). Softmax warp 2 lane 0 owns it, correction warp 10 lane 0 owns its row of O. It sees keys 0–8000: all of blocks 0–61 and 65 keys of block 62.</p>
+  <ol>
+    <li><b>Softmax</b> (§1): per block, read the row of S from <span class="tip">TMEM<template><h5>TMEM (tensor memory)</h5><p>Blackwell's per-SM accumulator memory for the tensor cores: 128 lanes × 512 columns of 32-bit cells (256 KiB). MMA results land here instead of in registers.</p><p class="tip-more"><a href="08a-fa4-cute-dsl.html#fa4a-tmem">More ›</a></p></template></span> and update the running max, which is kept if it grew by less than 2⁸. Publish α, exponentiate (12.5% of columns by polynomial), store P as <span class="tip">BF16<template><h5>bf16</h5><p>16-bit floating point with float32's exponent range: 2 bytes per number. Most models are served in it.</p></template></span>, update ℓ. Row 8000 keeps the max of block 62, 19.6281, for all 62 later blocks.</li>
+    <li><b>Correction</b> (§2): per block, read α, vote; rescale O in TMEM only if some row in the warp has α &lt; 1. In this tile that happens once: tile H at block 62. At the end, O · 1/ℓ into <code>sO</code> and the <span class="tip">LSE<template><h5>LSE (log-sum-exp)</h5><p>log Σ exp(sⱼ) over the scores a split saw. It records how much probability mass that split holds, so partial results can be reweighted exactly.</p><p class="tip-more"><a href="01-attention-tutorial.html#online-softmax">More ›</a></p></template></span> into global memory.</li>
+    <li><b>Epilogue</b> (§3): <span class="tip">TMA<template><h5>TMA (Tensor Memory Accelerator)</h5><p>A Hopper hardware unit that copies a whole tile between high-bandwidth memory (HBM) and shared memory from one instruction, freeing threads for math.</p></template></span>-store <code>sO</code> into <code>out[0, 7936:8192, 5, :]</code>.</li>
+  </ol>
+</div>
+
+<div class="example" data-label="Running example · where the numbers come from">
+<p>Data: <code>torch.manual_seed(0)</code>; q, k, v = <code>torch.randn(4, 8192, 32, 128, dtype=torch.bfloat16)</code>. Script <code>W/UFA4/w1/gen/trace.py</code> replays the per-row arithmetic of <code>softmax_step</code> and the correction loop for work tile (31, 5, 0) on the CPU in <span class="tip">FP32<template><h5>FP32</h5><p>32-bit IEEE floating point, 4 bytes. FA4 keeps scores S, the softmax row max and sum, and the output accumulator O in FP32 even when the inputs are BF16 or FP8.</p></template></span>. It keeps the stale max and the 8.0 threshold, rounds P to BF16 before P·V, and sums ℓ from the unrounded P. Its output matches <code>softmax(QKᵀ/√128)·V</code> to 2.6 × 10⁻⁴. These are replayed values, not a GPU measurement.</p>
+</div>
+
+<!-- ═════════════════════ 1 softmax ═════════════════════ -->
+<h2 id="softmax-warp">1 · The softmax warps: one row per thread <span class="eli5-tag">ELI5</span></h2>
+<p class="lead">Warps 0–3 handle tile H and warps 4–7 tile L, one query row per thread. Each thread runs <code>softmax_step</code> once per key block: about 30 lines of work, between two waits. The running max, the running sum and the row itself never leave the thread's registers.</p>
+
+<details class="eli5"><summary>Like keeping score where only big jumps matter</summary><p>You write every score relative to a reference: the best score so far. A new best that is only a little higher does not change the reference, so nothing written so far needs rewriting.</p><p>Only a jump of more than 256× would force a rewrite. At the end you divide by the total, which was written relative to the same reference, so the reference cancels. The analogy stops there: the hardware works in powers of two, so "256×" is "8 in log₂".</p></details>
+
+<h3>Setup and the order of steps</h3>
+<doc-code src="flash_attn/cute/flash_fwd_sm100.py" lines="2961-2971" caption="softmax_loop builds one SoftmaxSm100 per thread. The threshold depends on V's dtype.">
+  <doc-pin line="2961" tone="info" title="rescale_threshold 8.0">16-bit V: P may grow up to 2⁸ above 1 before a rescale is forced. FP8 V uses 0 (always rescale).</doc-pin>
+  <doc-pin line="2968" title="softmax_scale_log2">0.12751743 = (1/√128) · log₂e (Code 2 §6).</doc-pin>
+</doc-code>
+<p>The per-tile state starts at <code>s_p_o_consumer_count</code> = 0 and <code>sm_stats_producer_phase</code> = 1 (<a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/flash_fwd_sm100.py#L2873-L2874">:2873–2874</a>). Then the masked blocks run first, the unmasked ones after:</p>
+<doc-code src="flash_attn/cute/flash_fwd_sm100.py" lines="3092-3117" collapsed caption="The block schedule of a causal work tile: one step with the sequence mask, the causal-masked steps, then the unmasked loop (line 3127).">
+  <doc-pin line="3096" tone="info" title="n = 63, is_first">The first step: no α, no rescale. mask_seqlen=True.</doc-pin>
+  <doc-pin line="3103" title="Causal bound">get_n_block_min_causal_local_mask = 7936 // 128 = 62.</doc-pin>
+  <doc-pin line="3106" title="One more masked step">n = 62 only (64 − 1 − 62 = 1 iteration).</doc-pin>
+  <doc-pin line="3117" tone="info" title="Unmasked from here">n_block_max = 62: blocks 61 … 0 run softmax_step without a mask.</doc-pin>
+</doc-code>
+<p>Inside <code>softmax_step</code>, the thread first waits for its S and copies its row from <span class="tip">TMEM<template><h5>TMEM (tensor memory)</h5><p>Blackwell's per-SM accumulator memory for the tensor cores: 128 lanes × 512 columns of 32-bit cells (256 KiB). MMA results land here instead of in registers.</p><p class="tip-more"><a href="08a-fa4-cute-dsl.html#fa4a-tmem">More ›</a></p></template></span> to registers:</p>
+<doc-code src="flash_attn/cute/flash_fwd_sm100.py" lines="3275-3287" caption="Wait for S of this stage, then tcgen05.ld: 128 FP32 scores of one row into registers.">
+  <doc-pin line="3277" tone="info" title="Wait parity">s_p_o_consumer_count, which flips each block: 0 for n = 63, 1 for 62, 0 for 61.</doc-pin>
+  <doc-pin line="3287" title="tcgen05.ld">A thread may read only its own TMEM lane: row 64 of Sᴴ for warp 2 lane 0.</doc-pin>
+</doc-code>
+<p>On masked steps the mask runs next (line 3333; <a href="08-code-6-variants.html#masking">Code 6 §1</a> walks <code>mask.py</code>). Then the body below. Step through it for row 8000 on block 61, the first unmasked block:</p>
+
+<doc-anim id="softmax-walk" bubble caption="Click the code or the bubble to step (Shift+click goes back): softmax_step for row 8000 (softmax warp 2, lane 0) on key block 61.">
+<doc-code src="flash_attn/cute/flash_fwd_sm100.py" lines="3337-3400"></doc-code>
+  <div data-line="3340" data-step="Row max. The stored max is 19.6281 (from block 62); this block's max is 21.9090. The exponent of α is (19.6281 − 21.9090) · 0.12752 = −0.2909."><div class="walk-vars"><span class="tok">row_max_old 19.6281</span><span class="tok">block max 21.9090</span><span class="tok acc">acc_scale_ −0.2909</span></div></div>
+  <div data-line="3340" data-step="−0.2909 ≥ −8, so the old max stays and α = 1. Nothing computed so far needs rescaling."><div class="walk-vars"><span class="tok acc">row_max 19.6281</span><span class="tok acc">acc_scale 1.0</span></div></div>
+  <div data-line="3346-3348" data-step="Publish α in sScale at thread 64 of stage 0's block of 128 entries."><div class="walk-vars"><span class="tok acc">sScale[64] = 1.0</span></div></div>
+  <div data-line="3350-3351" data-step="Signal the correction warp now, before the expensive exps: arrive on named barrier 3 + 0·4 + 2 = 5, shared with correction warp 10."><div class="walk-vars"><span class="tok acc">barrier 5 arrive</span></div></div>
+  <div data-line="3357" data-step="x = s · 0.12752 − 19.6281 · 0.12752 = s · 0.12752 − 2.5029. The largest x in this block is 0.2909."><div class="walk-vars"><span class="tok acc">max x 0.2909</span></div></div>
+  <div data-line="3373-3379" data-step="2^x for all 128 columns, converted to BF16. The largest P is 2^0.2909 = 1.2234: above 1, because the max is stale."><div class="walk-vars"><span class="tok acc">P max 1.2234</span><span class="tok">16 columns by polynomial</span></div></div>
+  <div data-line="3373-3379" data-step="Column 44 is one of the 16 polynomial columns: x = −2.5743 → 0.167889, exact 0.167902. Both round to BF16 0.16796875."><div class="walk-vars"><span class="tok">col 44</span><span class="tok acc">P = 0.16796875</span></div></div>
+  <div data-line="3385-3386" data-step="Store P to TMEM in 4 chunks of 32 values. Chunks 0–2 cover P columns 0–95, TMEM columns 64–111."><div class="walk-vars"><span class="tok acc">i 0, 1, 2</span></div></div>
+  <div data-line="3389-3392" data-step="After chunk 2 (split_P_arrive_idx = 4 · 96 / 128 = 3), fence and release s_p_o stage 0: the MMA may start P·V61 on columns 0–95."><div class="walk-vars"><span class="tok acc">release s_p_o[0]</span></div></div>
+  <div data-line="3394-3398" data-step="Chunk 3 (columns 96–127) stored, fence, then one elected thread commits pipeline_p_lastsplit stage 0."><div class="walk-vars"><span class="tok acc">commit p_lastsplit[0]</span></div></div>
+</doc-anim>
+<p>The step ends by acquiring the <code>sScale</code> slot for the next block (<a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/flash_fwd_sm100.py#L3406">:3406</a>) and updating the row sum (<a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/flash_fwd_sm100.py#L3434">:3434</a>): ℓ = 13.6391 · 1 + 31.4495 = 45.0886. It returns the three flipped <span class="tip">phase bits<template><h5>Phase bit</h5><p>Each mbarrier completes phase after phase. A waiter names the parity (0 or 1) of the phase it waits for; it passes once that phase is complete. Producers start at parity 1 so their first wait on a fresh "empty" barrier passes.</p><p class="tip-more"><a href="08a-fa4-cute-dsl.html#fa4a-pipe">More ›</a></p></template></span> (line 3438).</p>
+
+<h3>The threshold test</h3>
+<doc-code src="flash_attn/cute/softmax.py" lines="378-395" caption="update_row_max: the first block sets the max; later blocks keep it unless it would grow by more than 2⁸.">
+  <doc-pin line="381" title="row_max_safe">A fully masked row has max −∞; use 0 so x − max stays −∞ and P = 0, not NaN.</doc-pin>
+  <doc-pin line="387" title="acc_scale_">log₂ of α; ≤ 0 because the max only grows.</doc-pin>
+  <doc-pin line="390" tone="info" title="≥ −8: keep the old max">α = 1: O and ℓ need no change.</doc-pin>
+</doc-code>
+<p>Row 8000 through the tile, from the replay:</p>
+<table class="fw-t">
+<tr><th>Block n</th><th>Keys seen</th><th>Block max (raw)</th><th><code>acc_scale_</code></th><th>α</th><th>Stored max</th><th>Largest P</th><th>ℓ after</th></tr>
+<tr><td class="n">63</td><td class="n">0</td><td class="n">−∞</td><td>(first step)</td><td>–</td><td class="n">−∞</td><td class="n">0</td><td class="n">0</td></tr>
+<tr><td class="n">62</td><td class="n">65</td><td class="n">19.6281</td><td class="n">−∞</td><td class="n">0</td><td class="n">19.6281</td><td class="n">1.0000</td><td class="n">13.6391</td></tr>
+<tr class="hi"><td class="n">61</td><td class="n">128</td><td class="n">21.9090</td><td class="n">−0.2909</td><td class="n">1</td><td class="n">19.6281</td><td class="n">1.2234</td><td class="n">45.0886</td></tr>
+<tr><td class="n">60</td><td class="n">128</td><td class="n">36.3416</td><td class="n">−2.1313</td><td class="n">1</td><td class="n">19.6281</td><td class="n">4.3810</td><td class="n">80.8560</td></tr>
+<tr><td class="n">59</td><td class="n">128</td><td class="n">27.3856</td><td class="n">−0.9892</td><td class="n">1</td><td class="n">19.6281</td><td class="n">1.9851</td><td class="n">110.5096</td></tr>
+<tr><td class="n">58</td><td class="n">128</td><td class="n">31.7119</td><td class="n">−1.5409</td><td class="n">1</td><td class="n">19.6281</td><td class="n">2.9097</td><td class="n">149.0655</td></tr>
+<tr><td>…</td><td></td><td></td><td></td><td></td><td></td><td></td><td></td></tr>
+<tr><td class="n">0</td><td class="n">128</td><td class="n">35.0835</td><td class="n">−1.9708</td><td class="n">1</td><td class="n">19.6281</td><td class="n">3.9199</td><td class="n">2,167.0047</td></tr>
+</table>
+<p>Block 60 holds the row's true maximum, 36.3416. The code never adopts it. In raw-score units the threshold is 8 / 0.12752 = 62.7. These scores are dot products of two 128-dim N(0, 1) vectors, with standard deviation about 11.3, and never jump that far. The largest P stays 4.381, far inside <span class="tip">FP32<template><h5>FP32</h5><p>32-bit IEEE floating point, 4 bytes. FA4 keeps scores S, the softmax row max and sum, and the output accumulator O in FP32 even when the inputs are BF16 or FP8.</p></template></span>'s and <span class="tip">BF16<template><h5>bf16</h5><p>16-bit floating point with float32's exponent range: 2 bytes per number. Most models are served in it.</p></template></span>'s range.</p>
+<doc-note tone="warn"><b>Easy to get wrong: α = 0 is a rescale, not "no rescale".</b> On block 62 the stored max was −∞ (block 63 is fully masked for tile H), so α = 2^−∞ = 0. That is far below 1: the correction warps do a full rescale pass, multiplying Oᴴ, which is all zeros, by 0. The code does not special-case it.</doc-note>
+
+<h3>The software exp2</h3>
+<p>Which columns go to the polynomial is decided at compile time, per pair of columns, in <code>apply_exp2_convert</code>:</p>
+<doc-code src="flash_attn/cute/softmax.py" lines="475-497" caption="4 fragments of 32 columns. In fragments 1 and 2, pairs with k % 16 ≥ 12 use the polynomial; everything else uses MUFU.">
+  <doc-pin line="484" tone="info" title="The test">ex2_emu_freq 16, ex2_emu_res 4: k % 16 &lt; 12 → MUFU. Fragment 0 (j &lt; start_frg 1) and fragment 3 (j ≥ 3) are all MUFU.</doc-pin>
+  <doc-pin line="494" title="Two at a time">ex2_emulation_2 works on a pair with packed FP32x2 instructions.</doc-pin>
+</doc-code>
+<doc-code src="flash_attn/cute/utils.py" lines="868-883" caption="The polynomial exp2: floor by a rounding add, cubic on the fraction, integer added into the exponent bits.">
+  <doc-pin line="875" title="Floor">Add 1.5 · 2²³ with round-down: the integer part lands in the low mantissa bits.</doc-pin>
+  <doc-pin line="880" tone="info" title="Cubic">POLY_EX2[3] (utils.py:30): 1 + 0.6951·f + 0.2276·f² + 0.0771·f³.</doc-pin>
+  <doc-pin line="881" title="Exponent">combine_int_frac_ex2 shifts the integer by 23 bits and adds it to the polynomial's bits.</doc-pin>
+</doc-code>
+<div class="fw-calc">emulated columns (freq 16, res 4, start fragment 1): 44–47, 60–63, 76–79, 92–95 → 16 of 128 = 12.5%
+row 8000, block 61, column 44:  x = −2.5743   floor −3, f = 0.4257
+  p = 1 + 0.6951461·0.4257 + 0.2275644·0.4257² + 0.0771191·0.4257³ = 1.343112
+  2^x ≈ 1.343112 · 2⁻³ = 0.167889   (exact 0.167902)   both → BF16 0.16796875</div>
+<p>Why this split, and its cost model (<span class="tip">MUFU<template><h5>MUFU · multi-function unit</h5><p>The unit that computes exp2, log2, reciprocal and similar functions; the instruction for 2<sup>x</sup> is <code>MUFU.EX2</code>.</p><p>B200: 16 per SM per clock, the same as Hopper. 16 × 148 × 1.85 GHz ≈ <b>4.4 T exps/s</b> for the whole GPU, against 2,250 T FLOP/s of BF16 matmul: about 512 FLOPs per exp. On the H100 the ratio was 256.</p><p>The B300 doubles MUFU to 32 per clock (paper §2.2).</p></template></span> 16 exp2 per clock per <span class="tip">SM<template><h5>SM (streaming multiprocessor)</h5><p>One of the GPU's compute units: an H100 has 132. Each SM runs several thread blocks at once and has its own shared memory (on-chip static RAM, SRAM).</p><p class="tip-more"><a href="03-flash-attention-in-vllm.html#the-gpu-words-you-need">More ›</a></p></template></span> against the <span class="tip">MMA<template><h5>MMA (matrix multiply-accumulate)</h5><p>One tensor-core instruction family: D = A × B + D on a tile. On Blackwell one thread issues a 128 × N × K MMA with <code>tcgen05.mma</code> and the result lands in TMEM. In FA4: S = Q·Kᵀ and O += P·V.</p><p class="tip-more"><a href="08a-fa4-cute-dsl.html#fa4a-mma">More ›</a></p></template></span> time), is in <a href="08b-fa4-sm100-forward.html#fa4b-softmax">8B §6</a>. The algorithm is page 08's <a href="08-flashattention-4-explained.html#fa4-exp">exp emulation</a>.</p>
+
+<h3>The end of the tile</h3>
+<p>After block 0 the softmax thread publishes its final statistics through the same <code>sScale</code> slots:</p>
+<doc-code src="flash_attn/cute/flash_fwd_sm100.py" lines="3169-3177" caption="Final ℓ at sScale[tidx + stage · 128]; the row max for the LSE at sScale[tidx + (stage + 2) · 128]; then signal.">
+  <doc-pin line="3170" tone="info" title="ℓ">Row 8000: sScale[64] = 2,167.0047.</doc-pin>
+  <doc-pin line="3174" title="Row max">sScale[64 + 256] = 19.6281, because mLSE is present.</doc-pin>
+</doc-code>
+<div class="fw-vllm"><b>vLLM's copy</b><p>Same polynomial, same column rule, same threshold for BF16. The fork keys the threshold on Q's width and Dao on V's width (#3019); for BF16 both give 8.0. Page <a href="08d-fa4-in-vllm.html#fa4d-fork">8D §4</a> has the diff.</p></div>
+
+<!-- ═════════════════════ 2 correction ═════════════════════ -->
+<h2 id="correction-warp">2 · The correction warps: rescale rarely, normalise once</h2>
+<p class="lead">Warps 8–11 own O: thread t handles row t of Oᴴ, then row t of Oᴸ. Per block they read α for both stages, vote per warp, and rescale only if a row needs it. After the last block they turn O into the output and write the <span class="tip">LSE<template><h5>LSE (log-sum-exp)</h5><p>log Σ exp(sⱼ) over the scores a split saw. It records how much probability mass that split holds, so partial results can be reweighted exactly.</p><p class="tip-more"><a href="01-attention-tutorial.html#online-softmax">More ›</a></p></template></span>.</p>
+<doc-code src="flash_attn/cute/flash_fwd_sm100.py" lines="3499-3502" caption="Before the first block: nothing to rescale, so release pipeline_s_p_o for both stages at once.">
+  <doc-pin line="3502" title="Release">The MMA warp's first P·V (iteration 0) needs this and softmax's release of block 63.</doc-pin>
+</doc-code>
+<p>The first signal from each softmax stage (block 63, <code>is_first</code>) carries no α, so it is read and dropped (<a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/flash_fwd_sm100.py#L3572-L3583">:3572–3583</a>). Then the loop over the other 63 blocks:</p>
+<doc-code src="flash_attn/cute/flash_fwd_sm100.py" lines="3586-3614" caption="Per block and stage: wait, read α, free the sScale slot, vote, rescale if needed.">
+  <doc-pin line="3586" title="63 iterations">total_block_count − 1; iteration i handles block 62 − i.</doc-pin>
+  <doc-pin line="3593" title="Wait">Named barrier 3 + 4·stage + 2 for warp 10: barrier 5 for tile H.</doc-pin>
+  <doc-pin line="3597" title="α">Row 8000: 0 at block 62, then 1.0 for every later block.</doc-pin>
+  <doc-pin line="3601" title="Free the slot">Right after reading (#3017); the softmax thread may now write the next α.</doc-pin>
+  <doc-pin line="3602" tone="info" title="Warp vote">vote_ballot_sync(scale &lt; 1.0): a 32-bit mask; any set bit means rescale.</doc-pin>
+  <doc-pin line="3614" title="correction_rescale">O row × α in TMEM, 16 columns at a time.</doc-pin>
+</doc-code>
+<p>After the vote, with or without a rescale, the warps release <code>pipeline_s_p_o</code> for this stage (<a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/flash_fwd_sm100.py#L3628-L3629">:3628–3629</a>). That is the "O rescaled" half of the <span class="tip">MMA<template><h5>MMA (matrix multiply-accumulate)</h5><p>One tensor-core instruction family: D = A × B + D on a tile. On Blackwell one thread issues a 128 × N × K MMA with <code>tcgen05.mma</code> and the result lands in TMEM. In FA4: S = Q·Kᵀ and O += P·V.</p><p class="tip-more"><a href="08a-fa4-cute-dsl.html#fa4a-mma">More ›</a></p></template></span> warp's acquire.</p>
+<table class="fw-t">
+<tr><th>Block</th><th>Warp 8 (H)</th><th>9 (H)</th><th>10 (H)</th><th>11 (H)</th><th>8 (L)</th><th>9 (L)</th><th>10 (L)</th><th>11 (L)</th></tr>
+<tr class="hi"><td class="n">62</td><td>rescale</td><td>rescale</td><td>rescale</td><td>rescale</td><td>skip</td><td>skip</td><td>skip</td><td>skip</td></tr>
+<tr><td class="n">61 … 0</td><td>skip</td><td>skip</td><td>skip</td><td>skip</td><td>skip</td><td>skip</td><td>skip</td><td>skip</td></tr>
+</table>
+<p>In the replay, 4 of the 504 (warp, block) votes rescale, all at block 62 for tile H. Every tile-H row's stored max was −∞ there, so all four warps vote yes. Tile L's rows see keys in block 63, so their first max is finite and no later block beats it by 62.7.</p>
+<doc-code src="flash_attn/cute/flash_fwd_sm100.py" lines="3896-3908" caption="correction_rescale: 128 / 16 = 8 rounds of TMEM load, packed multiply, TMEM store.">
+  <doc-pin line="3896" title="frg_count">head_dim_v 128 / corr_tile_size 16 = 8.</doc-pin>
+  <doc-pin line="3903" tone="info" title="× α">Two FP32 values per instruction. For block 62: Oᴴ = 0 · 0 = 0.</doc-pin>
+</doc-code>
+
+<h3>The final normalisation</h3>
+<p>After block 0, the correction warps read ℓ and the row max that §1 left in <code>sScale</code>:</p>
+<doc-code src="flash_attn/cute/flash_fwd_sm100.py" lines="3663-3673" caption="Read the final ℓ and row max, free the slot, convert the max to log₂ units.">
+  <doc-pin line="3663" title="row_sum">2,167.0047 for row 8000.</doc-pin>
+  <doc-pin line="3665" title="row_max">19.6281.</doc-pin>
+  <doc-pin line="3673" tone="info" title="row_max_log2">19.6281 × 0.12752 = 2.50292.</doc-pin>
+</doc-code>
+<doc-code src="flash_attn/cute/flash_fwd_sm100.py" lines="3698-3699" caption="The output scale: 1/ℓ by the fast reciprocal, times a learnable-sink correction and V's descale (both 1 for E8K).">
+  <doc-pin line="3698" tone="info" title="1/ℓ">rcp_approx(2,167.0047) = 4.6147 × 10⁻⁴.</doc-pin>
+</doc-code>
+<p>Then it waits for the last P·V (<code>pipeline_o_acc</code>, line 3706) and for a free <code>sO</code> stage (<code>pipeline_o_epi</code>, line 3708), and calls <code>correction_epilogue</code> (line 3710). That function multiplies each row of O by the scale and writes <span class="tip">BF16<template><h5>bf16</h5><p>16-bit floating point with float32's exponent range: 2 bytes per number. Most models are served in it.</p></template></span> into <code>sO</code>:</p>
+<doc-code src="flash_attn/cute/flash_fwd_sm100.py" lines="4001-4008" caption="correction_epilogue: TMEM → registers, × scale, convert to BF16 and store to shared memory.">
+  <doc-pin line="4002" title="tcgen05.ld">A chunk of this thread's row of O.</doc-pin>
+  <doc-pin line="4004" title="× 1/ℓ">Packed FP32 multiply.</doc-pin>
+  <doc-pin line="4007" tone="info" title="cvt_copy">FP32 → BF16 into sO's swizzled layout.</doc-pin>
+</doc-code>
+<p>Afterwards the warps release <code>pipeline_s_p_o</code> so the next <span class="tip">work tile<template><h5>Work tile</h5><p>One unit of output a CTA computes: (m_block, head, batch), plus a split index under split-KV. For E8K: 256 query rows (two 128-row Q tiles) of one head of one sequence, 32 × 32 × 4 = 4,096 tiles.</p><p class="tip-more"><a href="08-code-2-host.html#grid">More ›</a></p></template></span> may overwrite O in <span class="tip">TMEM<template><h5>TMEM (tensor memory)</h5><p>Blackwell's per-SM accumulator memory for the tensor cores: 128 lanes × 512 columns of 32-bit cells (256 KiB). MMA results land here instead of in registers.</p><p class="tip-more"><a href="08a-fa4-cute-dsl.html#fa4a-tmem">More ›</a></p></template></span> (line 3737), and commit <code>pipeline_o_epi</code> for the epilogue warp (line 3739). Last, the LSE:</p>
+<doc-code src="flash_attn/cute/flash_fwd_sm100.py" lines="3801-3809" caption="LSE = (row_max · scale_log2 + log₂ ℓ) · ln 2, the natural-log log-sum-exp of the scaled scores.">
+  <doc-pin line="3806" tone="info" title="Row 8000">(2.50292 + log₂ 2,167.0047) · 0.693147 = 9.4160.</doc-pin>
+</doc-code>
+<div class="example" data-label="Running example · row 8000's output">
+<div class="fw-calc">lse[0, 5, 8000]          = 9.4160      (replay; torch.logsumexp of the scaled scores gives 9.4160)
+out[0, 8000, 5, 0:4]     = [−0.0104, 0.0105, 0.0135, 0.0261]
+reference softmax·V      = [−0.0104, 0.0105, 0.0135, 0.0262]   (<span class="tip">FP32<template><h5>FP32</h5><p>32-bit IEEE floating point, 4 bytes. FA4 keeps scores S, the softmax row max and sum, and the output accumulator O in FP32 even when the inputs are BF16 or FP8.</p></template></span>, no BF16 rounding of P)</div>
+<p>The stale max never shows in the result: O and ℓ were both built relative to 19.6281, and 1/ℓ cancels it.</p>
+</div>
+<div class="fw-vllm"><b>vLLM's copy differs here</b><p>The fork predates #3017 and releases the <em>other</em> stage's <code>sScale</code> slot in this loop (<a href="https://github.com/vllm-project/flash-attention/blob/b995998b455d2490e7864671af5bec495d6f9739/flash_attn/cute/flash_fwd_sm100.py#L2939">fork line 2939</a>), where Dao releases the same stage at line 3601. The fork also adds a fused <span class="tip">FP8<template><h5>FP8</h5><p>8-bit floating point, 1 byte per number. Weights, activations or the key/value (KV) cache can be stored in it, with a scale factor that keeps values in range.</p><p class="tip-more"><a href="../vllm-inference/15-quantization.html#fmt-fp8">More ›</a></p></template></span> output scale to line 3699's factor (vLLM-only, fork 96e8957). <a href="08b-fa4-sm100-forward.html#fa4b-correction">8B §7</a> and <a href="08d-fa4-in-vllm.html#fa4d-fork">8D §4</a> have the details.</p></div>
+
+<!-- ═════════════════════ 3 epilogue ═════════════════════ -->
+<h2 id="epilogue">3 · The epilogue warp: two TMA stores</h2>
+<p class="lead">Warp 13 waits for each stage's normalised O in <code>sO</code> and stores it to global memory with one <span class="tip">TMA<template><h5>TMA (Tensor Memory Accelerator)</h5><p>A Hopper hardware unit that copies a whole tile between high-bandwidth memory (HBM) and shared memory from one instruction, freeing threads for math.</p></template></span> store. It frees <code>sO</code> as soon as TMA has read it, without waiting for the write to reach memory.</p>
+<doc-code src="flash_attn/cute/flash_fwd_sm100.py" lines="4116-4130" caption="Per stage: wait, store 128 × 128 BF16, commit the bulk group; then wait for the reads and free each stage.">
+  <doc-pin line="4123" title="Wait">pipeline_o_epi stage 0, then 1, at epi_consumer_phase 0 (line 4086).</doc-pin>
+  <doc-pin line="4125" tone="info" title="TMA store">Stage 0 → out[0, 7936:8064, 5, :]; stage 1 → out[0, 8064:8192, 5, :]. 32 KiB each.</doc-pin>
+  <doc-pin line="4129" title="wait_group(read=True)">Wait until at most 1, then 0, stores still read sO.</doc-pin>
+  <doc-pin line="4130" title="Free sO">The correction warps may write the next tile's O.</doc-pin>
+</doc-code>
+<p>Then the warp moves to the <span class="tip">work tile<template><h5>Work tile</h5><p>One unit of output a CTA computes: (m_block, head, batch), plus a split index under split-KV. For E8K: 256 query rows (two 128-row Q tiles) of one head of one sequence, 32 × 32 × 4 = 4,096 tiles.</p><p class="tip-more"><a href="08-code-2-host.html#grid">More ›</a></p></template></span> that the load warp's <span class="tip">CLC<template><h5>CLC (Cluster Launch Control)</h5><p>Blackwell hardware scheduling: a CTA that finishes its work tile asks the GPU to cancel a CTA that has not started yet and takes over that CTA's tile. E8K launches one slot per tile (4,096), but only about 148 CTAs ever run, each looping over tiles.</p><p class="tip-more"><a href="08-code-2-host.html#grid">More ›</a></p></template></span> claim returned (Code 3 §2), like every other role. When no tile is left, <span class="tip">CTA<template><h5>CTA (cooperative thread array)</h5><p>CUDA's thread block, as CUTLASS and the FA4 code name it: up to 1,024 threads on one SM that share its shared memory. FA4's SM100 kernel runs 16 warps (512 threads) per CTA; E8K launches 4,096 CTA slots.</p><p class="tip-more"><a href="../cuda-tutorial/01-cuda-basics.html#cb-launch">More ›</a></p></template></span> (5, 0, 0) exits, and the <span class="tip">MMA<template><h5>MMA (matrix multiply-accumulate)</h5><p>One tensor-core instruction family: D = A × B + D on a tile. On Blackwell one thread issues a 128 × N × K MMA with <code>tcgen05.mma</code> and the result lands in TMEM. In FA4: S = Q·Kᵀ and O += P·V.</p><p class="tip-more"><a href="08a-fa4-cute-dsl.html#fa4a-mma">More ›</a></p></template></span> warp frees the 512 <span class="tip">TMEM<template><h5>TMEM (tensor memory)</h5><p>Blackwell's per-SM accumulator memory for the tensor cores: 128 lanes × 512 columns of 32-bit cells (256 KiB). MMA results land here instead of in registers.</p><p class="tip-more"><a href="08a-fa4-cute-dsl.html#fa4a-tmem">More ›</a></p></template></span> columns on the way out (line 1780).</p>
+<div class="why"><ul>
+<li><b>Why a separate epilogue warp.</b> With TMA the store needs one thread. Giving it its own warp lets the correction warps start the next tile's rescale checks while the store is still in flight. Without TMA (vLLM's paged call) the correction warps store O themselves (<code>use_correction_warps_for_epi</code>, line 351).</li>
+</ul></div>
+
+<!-- ═════════════════════ pitfalls ═════════════════════ -->
+<h2 id="pitfalls">Easy to get wrong</h2>
+<p class="lead">Five readings of the consumer code that look right and are not.</p>
+<div class="fw-wr"><div class="w"><b>Wrong</b>The running max always equals the largest score seen so far.</div><div class="r"><b>Right</b>It is stale on purpose: row 8000 keeps 19.6281 although block 60 has 36.3416 (§1).</div></div>
+<div class="fw-wr"><div class="w"><b>Wrong</b>P is always ≤ 1.</div><div class="r"><b>Right</b>With a stale max, P can reach 2⁸; row 8000's largest is 4.381 (§1).</div></div>
+<div class="fw-wr"><div class="w"><b>Wrong</b>The softmax thread rescales O when α &lt; 1.</div><div class="r"><b>Right</b>Softmax only publishes α. The correction warps rescale, and only if some thread in the warp has α &lt; 1 (§2).</div></div>
+<div class="fw-wr"><div class="w"><b>Wrong</b>The exp2 polynomial is in <code>fast_math.py</code>.</div><div class="r"><b>Right</b><code>fast_math.py</code> holds only <code>clz</code>. The polynomial is <code>ex2_emulation_2</code> in <code>utils.py</code>; the column choice is in <code>softmax.py</code> (§1).</div></div>
+<div class="fw-wr"><div class="w"><b>Wrong</b>The epilogue waits for O to reach global memory before freeing <code>sO</code>.</div><div class="r"><b>Right</b><code>cp_async_bulk_wait_group(read=True)</code> waits only until <span class="tip">TMA<template><h5>TMA (Tensor Memory Accelerator)</h5><p>A Hopper hardware unit that copies a whole tile between high-bandwidth memory (HBM) and shared memory from one instruction, freeing threads for math.</p></template></span> has read <code>sO</code> (§3).</div></div>
+
+<!-- ═════════════════════ glossary ═════════════════════ -->
+<h2 id="gloss">Glossary</h2>
+<p class="lead">Consumer-side terms of this page.</p>
+<dl class="glossary">
+<dt>α (<code>acc_scale</code>)</dt><dd>Rescale factor 2^((old max − new max) · scale_log2); 1 when the threshold keeps the old max.</dd>
+<dt><code>acc_scale_</code></dt><dd>log₂ of α, compared with −8.</dd>
+<dt>Stale max</dt><dd>A running max that is kept although a larger score was seen.</dd>
+<dt>ℓ (<code>row_sum</code>)</dt><dd>Running sum of P relative to the stored max.</dd>
+<dt><code>sScale</code></dt><dd>Shared-memory array: α per block, then ℓ and the row max at the end.</dd>
+<dt>MUFU</dt><dd>The multi-function unit: hardware exp2.</dd>
+<dt>Exp2 emulation</dt><dd>2ˣ by a cubic polynomial on FMA units.</dd>
+<dt>Ballot</dt><dd><code>vote_ballot_sync</code>: a 32-bit mask of a per-thread condition.</dd>
+<dt>LSE</dt><dd>Log-sum-exp of a row's scaled scores, natural log; saved for the backward pass.</dd>
+<dt>Bulk group</dt><dd>A batch of TMA stores that one wait instruction can track.</dd>
+<dt>bf16</dt><dd>16-bit floating point with float32's exponent range: 2 bytes per number.</dd>
+<dt>CLC (Cluster Launch Control)</dt><dd>Blackwell hardware scheduling: a CTA that finishes its work tile asks the GPU to cancel a CTA that has not started yet and takes over that CTA's tile.</dd>
+<dt>CTA (cooperative thread array)</dt><dd>CUDA's thread block, as CUTLASS and the FA4 code name it: up to 1,024 threads on one SM that share its shared memory.</dd>
+<dt>FP32</dt><dd>32-bit IEEE floating point, 4 bytes.</dd>
+<dt>FP8</dt><dd>8-bit floating point, 1 byte per number.</dd>
+<dt>MMA (matrix multiply-accumulate)</dt><dd>One tensor-core instruction family: D = A × B + D on a tile.</dd>
+<dt>Phase bit</dt><dd>The one-bit parity of an mbarrier's completed phases; a waiter passes the phase it expects and returns once that phase has completed.</dd>
+<dt>SM (streaming multiprocessor)</dt><dd>One of the GPU's compute units: an H100 has 132.</dd>
+<dt>TMA (Tensor Memory Accelerator)</dt><dd>A Hopper hardware unit that copies a whole tile between high-bandwidth memory (HBM) and shared memory from one instruction, freeing threads for math.</dd>
+<dt>TMEM (tensor memory)</dt><dd>Blackwell's per-SM accumulator memory for the tensor cores: 128 lanes × 512 columns of 32-bit cells (256 KiB).</dd>
+<dt>Work tile</dt><dd>One unit of output a CTA computes: (m_block, head, batch), plus a split index under split-KV.</dd>
+</dl>
+
+<!-- ═════════════════════ read ═════════════════════ -->
+<h2 id="read">Read the code</h2>
+<p class="lead">In this order; all in <code>flash_attn/cute/</code> at <code>928cdea0</code>.</p>
+<ol class="read-path">
+<li><a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/flash_fwd_sm100.py#L2785"><code>flash_fwd_sm100.py:2785</code></a> <code>softmax_loop</code>, then <a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/flash_fwd_sm100.py#L3215"><code>:3215</code></a> <code>softmax_step</code>.</li>
+<li><a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/softmax.py#L301"><code>softmax.py:301</code></a> <code>SoftmaxSm100</code>; <a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/utils.py#L868"><code>utils.py:868</code></a> <code>ex2_emulation_2</code>.</li>
+<li><a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/flash_fwd_sm100.py#L3441"><code>:3441</code></a> <code>correction_loop</code>, <a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/flash_fwd_sm100.py#L3860"><code>:3860</code></a> <code>correction_rescale</code>, <a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/flash_fwd_sm100.py#L3911"><code>:3911</code></a> <code>correction_epilogue</code>.</li>
+<li><a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/flash_fwd_sm100.py#L4071"><code>:4071</code></a> <code>epilogue_s2g</code>.</li>
+<li>Then <a href="08-code-5-input-features.html">Code 5</a> (varlen, paged KV, packed GQA, split-KV, combine, decode) and <a href="08-code-6-variants.html">Code 6</a> (masks, FP8, MLA head sizes, 2-CTA, block sparsity, head size 512) for the branches this page skipped.</li>
+</ol>
+
+<h2 id="refs">References</h2>
+<p class="lead">Sources for this page.</p>
+<ul>
+<li>Dao-AILab/flash-attention at <a href="https://github.com/Dao-AILab/flash-attention/tree/928cdea0aaa96ea99a366109cc64d4207a69b84d">928cdea0</a>; PRs <a href="https://github.com/Dao-AILab/flash-attention/pull/3017">#3017</a> (per-stage stats release), <a href="https://github.com/Dao-AILab/flash-attention/pull/3019">#3019</a> (threshold keyed on V).</li>
+<li>FlashAttention-4 paper: <a href="https://arxiv.org/abs/2603.05451">arXiv 2603.05451</a> (exp emulation, lazy rescaling), explained on page <a href="08-flashattention-4-explained.html">08</a>.</li>
+<li>vLLM design doc on <span class="tip">attention backends<template><h5>Attention backend</h5><p>The class that runs attention for a layer: FlashAttention, FlashInfer, <code>TRITON_ATTN</code>, the MLA (multi-head latent attention) backends and others. Picked per GPU and model, or with <code>--attention-backend</code>.</p><p class="tip-more"><a href="03-flash-attention-in-vllm.html#is-it-only-paged-and-flash-attention">More ›</a></p></template></span>: <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/design/attention_backends.md">docs/design/attention_backends.md</a>.</li>
+<li>Script <code>W/UFA4/w1/gen/trace.py</code> (CPU replay of row 8000 and the ballots; output <code>trace.out</code>).</li>
+</ul>
+
+</main>
+</body>
+</html>

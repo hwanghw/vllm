@@ -1,0 +1,473 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="code-base" content="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/">
+<title>FA4 Code Walk 5: Input Features</title>
+<link rel="stylesheet" href="/home/wangh/.claude/skills/html-design/runtime/htmlplan.css">
+<link rel="stylesheet" href="/home/wangh/.claude/skills/html-design/runtime/htmldesign.css">
+<script src="/home/wangh/.claude/skills/html-design/runtime/htmlplan.js" defer></script>
+<script src="/home/wangh/.claude/skills/html-design/runtime/htmldesign.js" defer></script>
+<style>
+/* page-local styles, prefix fw- (shared by the Code 1-6 pages) */
+.pt-series { font: 13px/1.5 var(--mono); margin: 10px 0 0; padding: 6px 10px; border-left: 3px solid var(--accent); }
+.pt-series b { color: var(--accent); }
+.fw-first { border: 2px solid var(--accent); background: var(--accent-soft); border-radius: var(--r-sm); padding: 10px 14px; margin: 14px 0 18px; font-size: 15px; }
+.fw-first b { color: var(--accent); }
+.fw-vllm { border: 1px dashed var(--purple); background: var(--purple-soft); border-radius: var(--r-sm); padding: 8px 12px; margin: 12px 0 16px; font-size: 14px; }
+.fw-vllm > b:first-child { display: block; font-size: 12px; text-transform: uppercase; letter-spacing: .04em; color: var(--purple); margin-bottom: 3px; }
+.fw-vllm p { margin: 4px 0; }
+table.fw-t { font-size: 14px; }
+table.fw-t td:first-child { white-space: nowrap; }
+table.fw-t td.n { font-family: var(--mono); text-align: right; white-space: nowrap; }
+table.fw-t tr.hi td { background: var(--accent-soft); }
+.fw-wr { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 6px 0 14px; }
+.fw-wr > div { border-radius: var(--r-sm); padding: 6px 10px; font-size: 14px; }
+.fw-wr > .w { background: var(--red-soft); border: 1px solid var(--red); }
+.fw-wr > .r { background: var(--green-soft); border: 1px solid var(--green); }
+.fw-wr b { display: block; font-size: 12px; text-transform: uppercase; letter-spacing: .04em; }
+@media (max-width: 640px) { .fw-wr { grid-template-columns: 1fr; } }
+.fw-calc { font: 12.5px/1.55 var(--mono); color: var(--ink-2); background: var(--sunk); border-radius: 6px; padding: 6px 10px; margin: 6px 0; white-space: pre-wrap; }
+.fw-fig { margin: 12px 0 18px; overflow-x: auto; }
+.fw-svg { width: 100%; min-width: 640px; height: auto; display: block; }
+.fw-svg text { font: 13px var(--sans); fill: var(--ink-2); }
+.fw-svg .h { font-weight: 600; fill: var(--ink); }
+.fw-svg .m { font: 12px var(--mono); fill: var(--ink); }
+.fw-svg .xs { font: 10.5px var(--mono); fill: var(--ink-3); }
+.fw-svg .pa { fill: var(--blue-soft); stroke: var(--blue); }
+.fw-svg .pb { fill: var(--amber-soft); stroke: var(--amber); }
+.fw-svg .pc { fill: var(--green-soft); stroke: var(--green); }
+.fw-svg .pd { fill: var(--purple-soft); stroke: var(--purple); }
+.fw-svg .px { fill: var(--sunk); stroke: var(--ink-3); stroke-dasharray: 4 3; }
+.fw-svg .ln { stroke: var(--ink-3); fill: none; }
+.fw-svg .ar { stroke: var(--ink-2); fill: none; marker-end: url(#fw-arr); }
+.fw-svg g[data-tip] { cursor: help; }
+.fw-svg g[data-tip]:hover rect { stroke-width: 2.5; }
+.fw-chg td:nth-child(2) { white-space: nowrap; }
+</style>
+<body class="design">
+
+<header>
+  <p class="kicker">Paper tutorials · FlashAttention-4 code walk · Code 5</p>
+  <h1>FA4 Code Walk 5: Varlen, Paged KV, Packed GQA, Split-KV, Combine and Decode</h1>
+  <p class="dek">Code 2 to 4 walk one dense call. vLLM never makes that call: it sends a ragged batch with a paged cache, and in decode one query token per request. This page shows, line by line, how the main path changes when each of those inputs is on, for the decode example D3 and for E8K as vLLM sends it.</p>
+  <p class="meta">Code: <a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/paged_kv.py"><code>paged_kv.py</code></a>, <a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/seqlen_info.py"><code>seqlen_info.py</code></a>, <a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/pack_gqa.py"><code>pack_gqa.py</code></a>, <a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/prepare_scheduler.py"><code>prepare_scheduler.py</code></a>, <a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/flash_fwd_combine.py"><code>flash_fwd_combine.py</code></a>, <a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/flash_fwd_decode_sm100.py"><code>flash_fwd_decode_sm100.py</code></a> and the branches in <code>flash_fwd_sm100.py</code>, <code>interface.py</code>, <code>config.py</code> at <code>928cdea0</code> · concepts: <a href="08c-fa4-inference-features.html">8C</a></p>
+  <nav class="pt-series" aria-label="FlashAttention-4 code series">FlashAttention-4 code series: <a href="08-flashattention-4-explained.html">08 Paper</a> · <a href="08a-fa4-cute-dsl.html">8A CuTe DSL</a> · <a href="08b-fa4-sm100-forward.html">8B SM100 forward</a> · <a href="08c-fa4-inference-features.html">8C Inference features</a> · <a href="08d-fa4-in-vllm.html">8D FA4 in vLLM</a> · <a href="08e-fa4-sm100-changes.html">8E Recent SM100 changes</a><br>Code walk: <a href="08-code-1-overview.html">1 overview</a> · <a href="08-code-2-host.html">2 host</a> · <a href="08-code-3-producers.html">3 producers</a> · <a href="08-code-4-consumers.html">4 consumers</a> · <b>5 input features</b> · <a href="08-code-6-variants.html">6 variants</a></nav>
+</header>
+
+<main>
+
+<div class="fw-first"><b>Before this page:</b> 8C explains what each feature is for and why it exists: <a href="08c-fa4-inference-features.html#fa4c-paged">paged KV</a>, <a href="08c-fa4-inference-features.html#fa4c-varlen">varlen</a>, <a href="08c-fa4-inference-features.html#fa4c-split">split-KV and combine</a>, <a href="08c-fa4-inference-features.html#fa4c-decode">decode and swap-AB</a>, <a href="08c-fa4-inference-features.html#fa4c-sched">the varlen scheduler</a>. Code <a href="08-code-2-host.html">2</a>, <a href="08-code-3-producers.html">3</a> and <a href="08-code-4-consumers.html">4</a> walk the main path these branches change. Each section here starts with a table of the main-path steps that change.</div>
+
+<div class="overview">
+  <h4>In one screen</h4>
+  <p><span class="tip">D3<template><h5>D3 (running example)</h5><p>One Llama-3-8B decode layer on a B200: 3 requests with 100, 1,000 and 8,000 cached tokens, 1 new token each. 32 query heads and 8 KV heads, head size 128, BF16, paged KV with block size 64.</p><p class="tip-more"><a href="08c-fa4-inference-features.html#fa4c-examples">More ›</a></p></template></span> is one Llama-3-8B <span class="tip">decode<template><h5>Decode</h5><p>Generating one new token per request per step, attending to all the request's cached keys and values (K/V).</p><p class="tip-more"><a href="../vllm-inference/01-continuous-batching.html#prefill-decode">More ›</a></p></template></span> layer: 3 requests with 100, 1,000 and 8,000 cached keys, one new token each, 32 query heads on 8 <span class="tip">KV<template><h5>KV (keys and values)</h5><p>The key and value tensors of attention. In inference they are kept per token in the KV cache; FA4 loads them block by block (128 keys per block for E8K).</p><p class="tip-more"><a href="01-attention-tutorial.html#kvwhy">More ›</a></p></template></span> heads, pages of 64 tokens. It runs the same kernel class as <span class="tip">E8K<template><h5>E8K (running example)</h5><p><code>flash_attn_func</code> on q, k, v of shape (4, 8192, 32, 128) in BF16, causal, on a B200: the dense prefill example of 8B and the code walk. One CTA, blockIdx (5,0,0), owns rows 7936–8191 of head 5, batch 0.</p><p class="tip-more"><a href="08b-fa4-sm100-forward.html#fa4b-example">More ›</a></p></template></span>, with six branches switched on:</p>
+  <ol>
+    <li><b>Varlen</b> (§1): <span class="tip"><code>cu_seqlens_q</code><template><h5>query_start_loc (cu_seqlens_q)</h5><p>Cumulative row offsets per request in the ragged batch. [0, 1, 2, 8] means A is row 0, B row 1 and C rows 2–7.</p></template></span> and <span class="tip"><code>seqused_k</code><template><h5>seq_lens (seqused_k)</h5><p>Per request, how many tokens have keys and values (K/V) once this step's are written: [13, 4, 6]. Attention reads that many keys.</p></template></span> replace the batch dimension. Each <span class="tip">CTA<template><h5>CTA (cooperative thread array)</h5><p>CUDA's thread block, as CUTLASS and the FA4 code name it: up to 1,024 threads on one SM that share its shared memory. FA4's SM100 kernel runs 16 warps (512 threads) per CTA; E8K launches 4,096 CTA slots.</p><p class="tip-more"><a href="../cuda-tutorial/01-cuda-basics.html#cb-launch">More ›</a></p></template></span> builds a <code>SeqlenInfoQK</code> for its request: R2 gets query offset 2, 1 query token, 8,000 keys, 63 key blocks.</li>
+    <li><b>Paged KV</b> (§2): page 64 ≠ tile 128 turns <span class="tip">TMA<template><h5>TMA (Tensor Memory Accelerator)</h5><p>A Hopper hardware unit that copies a whole tile between high-bandwidth memory (HBM) and shared memory from one instruction, freeing threads for math.</p></template></span> off for K and V. 128 load threads each resolve one key row through the page table (R0 key 70 → page 3, offset 6). Then 8 threads copy each row with <code>cp.async</code>.</li>
+    <li><b><span class="tip">Packed GQA<template><h5>Pack GQA</h5><p>Put the query heads that share one KV head into the same Q tile as extra rows, so a decode tile has 4 rows per token for Llama-3-8B (32/8 heads). K/V are then loaded once for all of them.</p><p class="tip-more"><a href="08c-fa4-inference-features.html#fa4c-decode">More ›</a></p></template></span></b> (§3): a stride-only reshape puts the 4 query heads of one <span class="tip">KV head<template><h5>KV head</h5><p>A key/value head. With grouped-query attention (GQA) there are fewer KV heads than query heads: Llama-3-8B stores 8 KV heads of 128 numbers per token per layer.</p></template></span> into rows 0–3 of the Q tile.</li>
+    <li><b>Split-KV</b> (§4): a prepare kernel gives the requests [1, 2, 6] splits; 72 <span class="tip">work tiles<template><h5>Work tile</h5><p>One unit of output a CTA computes: (m_block, head, batch), plus a split index under split-KV. For E8K: 256 query rows (two 128-row Q tiles) of one head of one sequence, 32 × 32 × 4 = 4,096 tiles.</p><p class="tip-more"><a href="08-code-2-host.html#grid">More ›</a></p></template></span> carry (request, KV head, split) with the split count in the top 16 bits.</li>
+    <li><b>Combine</b> (§5): a second kernel weights each split's output by exp(<span class="tip">LSE<template><h5>LSE (log-sum-exp)</h5><p>log Σ exp(sⱼ) over the scores a split saw. It records how much probability mass that split holds, so partial results can be reweighted exactly.</p><p class="tip-more"><a href="01-attention-tutorial.html#online-softmax">More ›</a></p></template></span>ₛ − LSE). For R2 query head 0 the six LSEs 7.65 … 7.28 merge to LSE 9.416.</li>
+    <li><b>Decode</b> (§6): with page 128, D3 would run the swap-AB decode kernel instead; at page 64 the selector rejects it.</li>
+  </ol>
+</div>
+
+<!-- ═════════════════════ 0 examples ═════════════════════ -->
+<h2 id="examples">The two examples on this page</h2>
+<p class="lead">Every value below comes from a CPU replay of the code's arithmetic at <code>928cdea0</code> (script <code>W/UFA4/w2/gen/d3.py</code>) or from <code>select_fwd_config</code> run on the CPU (8C §1). The random data use seed 0, with q and the cached k, v drawn from a normal distribution. No GPU ran.</p>
+<table class="fw-t">
+<tr><th></th><th><span class="tip">D3<template><h5>D3 (running example)</h5><p>One Llama-3-8B decode layer on a B200: 3 requests with 100, 1,000 and 8,000 cached tokens, 1 new token each. 32 query heads and 8 KV heads, head size 128, BF16, paged KV with block size 64.</p><p class="tip-more"><a href="08c-fa4-inference-features.html#fa4c-examples">More ›</a></p></template></span> (decode)</th><th><span class="tip">E8K<template><h5>E8K (running example)</h5><p><code>flash_attn_func</code> on q, k, v of shape (4, 8192, 32, 128) in BF16, causal, on a B200: the dense prefill example of 8B and the code walk. One CTA, blockIdx (5,0,0), owns rows 7936–8191 of head 5, batch 0.</p><p class="tip-more"><a href="08b-fa4-sm100-forward.html#fa4b-example">More ›</a></p></template></span> as vLLM sends it</th></tr>
+<tr><td>q</td><td><code>(3, 32, 128)</code> bf16, one token per request</td><td><code>(32768, 32, 128)</code> bf16, 4 requests of 8,192 tokens</td></tr>
+<tr><td><code>cu_seqlens_q</code></td><td class="n">[0, 1, 2, 3]</td><td class="n">[0, 8192, 16384, 24576, 32768]</td></tr>
+<tr><td><code>seqused_k</code></td><td class="n">[100, 1000, 8000]</td><td class="n">[8192, 8192, 8192, 8192]</td></tr>
+<tr><td>k, v cache</td><td colspan="2">views of vLLM's <code>kv_cache</code> (num_blocks, 8 or 32, 64, 256): key_cache (num_blocks, 64, H<sub>kv</sub>, 128); <code>page_table</code> int32 (batch, 128); D3's R0 row starts <code>[7, 3, …]</code></td></tr>
+<tr><td>causal, <code>num_splits</code></td><td>causal, 0 ("pick for me")</td><td>causal, 0</td></tr>
+<tr><td>config</td><td>128 × 128, <code>q_stage</code> 1, <code>pack_gqa</code>, <span class="tip">cp.async<template><h5>cp.async</h5><p>An Ampere-and-later instruction that copies 16 bytes from high-bandwidth memory (HBM) to shared memory in the background. FlashAttention-2 (FA2), and FlashAttention-3 (FA3) on vLLM's paged cache, load K and V with it.</p><p class="tip-more"><a href="03-flash-attention-in-vllm.html#fa-kv-read">More ›</a></p></template></span> K/V, <code>kv_stage</code> 5, static <code>num_splits</code> 6, registers 184/64/128</td><td>128 × 128, <code>q_stage</code> 2, cp.async K/V, 1 split, no <span class="tip">CLC<template><h5>CLC (Cluster Launch Control)</h5><p>Blackwell hardware scheduling: a CTA that finishes its work tile asks the GPU to cancel a CTA that has not started yet and takes over that CTA's tile. E8K launches one slot per tile (4,096), but only about 148 CTAs ever run, each looping over tiles.</p><p class="tip-more"><a href="08-code-2-host.html#grid">More ›</a></p></template></span>, no <span class="tip">TMA<template><h5>TMA (Tensor Memory Accelerator)</h5><p>A Hopper hardware unit that copies a whole tile between high-bandwidth memory (HBM) and shared memory from one instruction, freeing threads for math.</p></template></span> store of O, registers 184/64/80</td></tr>
+<tr><td>scheduler</td><td><code>DynamicPersistentVarlenScheduler</code></td><td><code>SingleTileVarlenScheduler</code></td></tr>
+</table>
+<p>D3 also appears with page 128 in §6, where it takes the <span class="tip">swap-AB<template><h5>Swap-AB decode</h5><p>A decode kernel that swaps the MMA operands: keys fill the 128-row side and the few query rows the narrow side. So a tile is not 97% empty when there are only 4 query rows.</p><p class="tip-more"><a href="08c-fa4-inference-features.html#fa4c-decode">More ›</a></p></template></span> decode kernel. The trace for E8K's dense call, <span class="tip">CTA<template><h5>CTA (cooperative thread array)</h5><p>CUDA's thread block, as CUTLASS and the FA4 code name it: up to 1,024 threads on one SM that share its shared memory. FA4's SM100 kernel runs 16 warps (512 threads) per CTA; E8K launches 4,096 CTA slots.</p><p class="tip-more"><a href="../cuda-tutorial/01-cuda-basics.html#cb-launch">More ›</a></p></template></span> (5, 0, 0), is in <a href="08-code-1-overview.html#trace">Code 1 §2</a>.</p>
+
+<!-- ═════════════════════ 1 varlen ═════════════════════ -->
+<h2 id="varlen">1 · Varlen: one flat batch, one SeqlenInfo per tile</h2>
+<p class="lead">With <span class="tip">varlen<template><h5>Varlen</h5><p>Variable-length: one kernel call over several sequences of different lengths packed end to end, described by cumulative offsets such as <code>cu_seqlens_q</code>.</p></template></span>, q has no batch dimension: the requests are packed end to end and two int32 arrays say where each one starts and how many keys it may read. The kernel turns them into per-request offsets at the top of every <span class="tip">work tile<template><h5>Work tile</h5><p>One unit of output a CTA computes: (m_block, head, batch), plus a split index under split-KV. For E8K: 256 query rows (two 128-row Q tiles) of one head of one sequence, 32 × 32 × 4 = 4,096 tiles.</p><p class="tip-more"><a href="08-code-2-host.html#grid">More ›</a></p></template></span>; the rest of the main path then runs on those numbers.</p>
+<table class="fw-t fw-chg">
+<tr><th>Main-path step</th><th>Where</th><th>With varlen</th></tr>
+<tr><td>batch size and lengths</td><td><a href="08-code-2-host.html#interface">Code 2 §1</a></td><td><code>batch_size = len(cu_seqlens_q) − 1</code> = 3; <code>seqlen_q</code> is None; <code>total_q</code> = 3</td></tr>
+<tr><td>scheduler class</td><td><a href="08-code-2-host.html#grid">Code 2 §5</a></td><td>a varlen scheduler instead of the <span class="tip">LPT<template><h5>LPT (longest processing time first)</h5><p>Schedule order that starts the most expensive tiles first. Under a causal mask the last query tiles see the most keys, so FA4 hands out m_block 31 before m_block 0 and the GPU's last wave is short.</p><p class="tip-more"><a href="08b-fa4-sm100-forward.html#fa4b-sched">More ›</a></p></template></span>/CLC one</td></tr>
+<tr><td>Q, K, V of a tile</td><td><a href="08-code-3-producers.html#load-warp">Code 3 §2</a></td><td>offset by <code>cu_seqlens_q[b]</code>; key count from <code>seqused_k[b]</code></td></tr>
+<tr><td>block range, masks</td><td><a href="08-code-4-consumers.html#softmax-warp">Code 4 §1</a></td><td>per request; the causal limit uses that request's two lengths</td></tr>
+</table>
+
+<h3>Host: no batch dimension</h3>
+<doc-code src="flash_attn/cute/interface.py" lines="715-734" caption="_flash_attn_fwd: shapes. With cu_seqlens_q the batch comes from the offsets array; with a page table the key length is the cache capacity.">
+  <doc-pin line="721" tone="info" title="batch_size">D3: 4 − 1 = 3. E8K as vLLM sends it: 5 − 1 = 4.</doc-pin>
+  <doc-pin line="723" title="total_q">q.shape[0]: 3 for D3, 32,768 for E8K.</doc-pin>
+  <doc-pin line="731" tone="info" title="seqlen_k">num_pages × page_size: the whole cache, not a request length. The real lengths arrive as seqused_k (§2).</doc-pin>
+</doc-code>
+<doc-code src="flash_attn/cute/flash_fwd_sm100.py" lines="430-445" caption="__init__: the scheduler class. A varlen call never takes the LPT/CLC branch at line 440.">
+  <doc-pin line="432" tone="info" title="dynamic persistent">D3: the interface allocated a tile-count semaphore, and the config has no CLC: DynamicPersistentVarlenScheduler (§4).</doc-pin>
+  <doc-pin line="437" title="single tile">E8K as vLLM sends it: no semaphore, no CLC, not static persistent. One CTA per work tile, like the grid of Code 2 §5 without CLC.</doc-pin>
+</doc-code>
+<p>For causal varlen calls without splits the config does not turn <span class="tip">CLC<template><h5>CLC (Cluster Launch Control)</h5><p>Blackwell hardware scheduling: a CTA that finishes its work tile asks the GPU to cancel a CTA that has not started yet and takes over that CTA's tile. E8K launches one slot per tile (4,096), but only about 148 CTAs ever run, each looping over tiles.</p><p class="tip-more"><a href="08-code-2-host.html#grid">More ›</a></p></template></span> on. CLC needs <span class="tip">TMA<template><h5>TMA (Tensor Memory Accelerator)</h5><p>A Hopper hardware unit that copies a whole tile between high-bandwidth memory (HBM) and shared memory from one instruction, freeing threads for math.</p></template></span> K/V and no varlen tile-count semaphore (<a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/flash_fwd_sm100.py#L383-L385"><code>flash_fwd_sm100.py:383–385</code></a>), and vLLM's page 64 already rules out TMA K/V.</p>
+
+<h3>Device: SeqlenInfoQK for one request</h3>
+<doc-code src="flash_attn/cute/seqlen_info.py" lines="119-148" caption="SeqlenInfoQK.create: the four numbers every role reads for its request.">
+  <doc-pin line="119" tone="info" title="offset_q">cu_seqlens_q[b]. D3 R2: 2. E8K batch 2: 16,384.</doc-pin>
+  <doc-pin line="137" title="seqlen_q">cu_seqlens_q[b + 1] − offset_q: 1 for every D3 request, 8,192 for E8K.</doc-pin>
+  <doc-pin line="140" tone="info" title="seqlen_k">seqused_k[b]: 100, 1,000, 8,000 for R0, R1, R2.</doc-pin>
+  <doc-pin line="148" title="num_n_blocks">ceil(8000 / 128) = 63 for R2; 1 and 8 for R0 and R1.</doc-pin>
+</doc-code>
+<doc-code src="flash_attn/cute/flash_fwd_sm100.py" lines="1975-1998" caption="The load warp's tile loop: SeqlenInfo first, then Q offset to the request's first row. The V-descriptor branch is for unpaged varlen only.">
+  <doc-pin line="1977" tone="info" title="work tile">D3: (work_m 0, KV head g, request b, packed split) — §4 decodes it.</doc-pin>
+  <doc-pin line="1979" title="mQ_cur">Q rows of this request only: offset 2 for R2.</doc-pin>
+  <doc-pin line="1980" title="ragged_tma_V">False for D3 and for vLLM's E8K: it needs TMA K/V and no page table (line 892). With a dense varlen cache it bounds V's TMA at the request's end.</doc-pin>
+  <doc-pin line="1997" tone="info" title="head_idx_kv">With pack_gqa the tile's head index already is the KV head (§3).</doc-pin>
+</doc-code>
+<p>The block range then follows from the two lengths. In decode the causal limit changes nothing. With <code>pack_gqa</code> the 128 tile rows are 32 tokens of 4 heads, so <code>m_idx_max</code> = 32. The last visible key is 32 + 8,000 − 1, inside block 62 (<a href="08-code-6-variants.html#masking">Code 6 §1</a> walks these lines):</p>
+<div class="fw-calc"><span class="tip">D3<template><h5>D3 (running example)</h5><p>One Llama-3-8B decode layer on a B200: 3 requests with 100, 1,000 and 8,000 cached tokens, 1 new token each. 32 query heads and 8 KV heads, head size 128, BF16, paged KV with block size 64.</p><p class="tip-more"><a href="08c-fa4-inference-features.html#fa4c-examples">More ›</a></p></template></span> R2: n_block_max = ceil(8000 / 128) = 63;  causal: m_idx_max = ceil(128 / 4) = 32, n_idx = 32 + 8000 − 1 = 8031 → ceil(8031 / 128) = 63  (no change)
+D3 R0: ceil(100 / 128) = 1 block;  causal bound ceil(131 / 128) = 2 → 1
+<span class="tip">E8K<template><h5>E8K (running example)</h5><p><code>flash_attn_func</code> on q, k, v of shape (4, 8192, 32, 128) in BF16, causal, on a B200: the dense prefill example of 8B and the code walk. One CTA, blockIdx (5,0,0), owns rows 7936–8191 of head 5, batch 0.</p><p class="tip-more"><a href="08b-fa4-sm100-forward.html#fa4b-example">More ›</a></p></template></span> as vLLM sends it, work_m 31 of batch 2: offset_q 16,384, seqlen_q = seqlen_k = 8,192 → the same 64 blocks and 2 masked steps as the dense call</div>
+<p>Page 08's <a href="08-flashattention-4-explained.html#fa4-call-w">vLLM wrapper walk</a> shows where vLLM builds <code>cu_seqlens_q</code> and <code>seqused_k</code> before this call.</p>
+<div class="fw-vllm"><b>vLLM's fork</b><p>The varlen lines above are the same in the fork at <code>b995998b</code>. The fork's scheduler choice for vLLM's E8K is also single-tile varlen (<a href="08d-fa4-in-vllm.html#fa4d-fork">8D §4</a>).</p></div>
+
+<!-- ═════════════════════ 2 paged ═════════════════════ -->
+<h2 id="paged-kv">2 · Paged KV: a page table read per row, then cp.async</h2>
+<p class="lead">A paged cache stores each request's keys in 64-token pages scattered over the cache. When the page size equals the 128-key tile, one <span class="tip">TMA<template><h5>TMA (Tensor Memory Accelerator)</h5><p>A Hopper hardware unit that copies a whole tile between high-bandwidth memory (HBM) and shared memory from one instruction, freeing threads for math.</p></template></span> copy per block still works. Otherwise 128 load threads translate each key row to a physical address and copy it themselves.</p>
+<table class="fw-t fw-chg">
+<tr><th>Main-path step</th><th>Where</th><th>With page 64</th></tr>
+<tr><td>K/V TMA atoms</td><td><a href="08-code-2-host.html#tma-desc">Code 2 §4</a></td><td>none: <code>use_tma_KV</code> = False</td></tr>
+<tr><td>load <span class="tip">warps<template><h5>Warp</h5><p>32 GPU threads that execute the same instruction together. Kernels often hand out work per warp, for example one warp per key/value (KV) head.</p></template></span></td><td><a href="08-code-3-producers.html#kernel-setup">Code 3 §1</a></td><td><span class="tip">D3<template><h5>D3 (running example)</h5><p>One Llama-3-8B decode layer on a B200: 3 requests with 100, 1,000 and 8,000 cached tokens, 1 new token each. 32 query heads and 8 KV heads, head size 128, BF16, paged KV with block size 64.</p><p class="tip-more"><a href="08c-fa4-inference-features.html#fa4c-examples">More ›</a></p></template></span> (<code>q_stage</code> 1): softmax warps 4–7 become load warps; vLLM's <span class="tip">E8K<template><h5>E8K (running example)</h5><p><code>flash_attn_func</code> on q, k, v of shape (4, 8192, 32, 128) in BF16, causal, on a B200: the dense prefill example of 8B and the code walk. One CTA, blockIdx (5,0,0), owns rows 7936–8191 of head 5, batch 0.</p><p class="tip-more"><a href="08b-fa4-sm100-forward.html#fa4b-example">More ›</a></p></template></span>: warps 14 and 15</td></tr>
+<tr><td>K(n), V(n) copy</td><td><a href="08-code-3-producers.html#load-warp">Code 3 §2</a></td><td>one page-table pass per block, then a <span class="tip">cp.async<template><h5>cp.async</h5><p>An Ampere-and-later instruction that copies 16 bytes from high-bandwidth memory (HBM) to shared memory in the background. FlashAttention-2 (FA2), and FlashAttention-3 (FA3) on vLLM's paged cache, load K and V with it.</p><p class="tip-more"><a href="03-flash-attention-in-vllm.html#fa-kv-read">More ›</a></p></template></span> per 16 bytes; the full barrier is armed by thread arrival, not by a byte count</td></tr>
+</table>
+
+<h3>The translation: token, request, page, physical row</h3>
+<figure class="fw-fig">
+<svg class="fw-svg" viewBox="0 0 760 270" role="img" aria-label="R0 key 70: request 0, page_table row 0, page index 1 offset 6, physical page 3, element offset 394,752">
+  <defs><marker id="fw-arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="currentColor"/></marker></defs>
+  <text x="10" y="18" class="h">D3, request R0, key 70 (block 0, row 70), KV head 0</text>
+  <g data-tip="Load thread 52 of 128 (global thread 180, warp 5 lane 20).&#10;row = (52 % 8) · 16 + 52 // 8 = 64 + 6 = 70&#10;(paged_kv.py:168–173)" tabindex="0">
+    <rect x="10" y="34" width="150" height="56" rx="5" class="pa"/><text x="20" y="54" class="m">token 70</text><text x="20" y="72" class="xs">thread 52 → row 70</text><text x="20" y="84" class="xs">of block n = 0</text></g>
+  <g data-tip="batch_idx 0 → page_table row 0 = [7, 3, 0, …]&#10;seqlen_k = seqused_k[0] = 100 → row 70 is valid (70 < 100)" tabindex="0">
+    <rect x="200" y="34" width="150" height="56" rx="5" class="pb"/><text x="210" y="54" class="m">request R0</text><text x="210" y="72" class="xs">row [7, 3, …]</text><text x="210" y="84" class="xs">70 &lt; seqused_k 100</text></g>
+  <g data-tip="divmod(70, 64) = (1, 6)&#10;page = page_table[0][1] = 3&#10;(paged_kv.py:34, 39)" tabindex="0">
+    <rect x="390" y="34" width="150" height="56" rx="5" class="pc"/><text x="400" y="54" class="m">page_idx 1, off 6</text><text x="400" y="72" class="xs">divmod(70, 64)</text><text x="400" y="84" class="xs">row[1] = page 3</text></g>
+  <g data-tip="key_cache (num_blocks, 64, 8, 128), strides (131072, 256, 16384, 1)&#10;3·131,072 + 6·256 + 0 = 394,752 elements&#10;× 2 B = 789,504 B from the cache base" tabindex="0">
+    <rect x="580" y="34" width="170" height="56" rx="5" class="pd"/><text x="590" y="54" class="m">key_cache[3, 6, 0, :]</text><text x="590" y="72" class="xs">element 394,752</text><text x="590" y="84" class="xs">byte 789,504</text></g>
+  <path class="ar" d="M160 62 L198 62"/><path class="ar" d="M350 62 L388 62"/><path class="ar" d="M540 62 L578 62"/>
+  <text x="10" y="128" class="h">Block 0 of R0 (rows 0–127) after load_page_table</text>
+  <g data-tip="Rows 0–63: keys 0–63 → page 7, offsets 0–63.&#10;Thread 0 → row 0, thread 1 → row 16, thread 8 → row 1." tabindex="0">
+    <rect x="10" y="140" width="320" height="40" rx="4" class="pa"/><text x="20" y="165" class="m">rows 0–63 → page 7</text></g>
+  <g data-tip="Rows 64–99: keys 64–99 → page 3, offsets 0–35.&#10;Thread 52 → row 70, thread 100 → row 76." tabindex="0">
+    <rect x="330" y="140" width="180" height="40" rx="4" class="pc"/><text x="340" y="165" class="m">64–99 → page 3</text></g>
+  <g data-tip="Rows 100–127 are ≥ seqused_k: is_valid False, page 0, not copied.&#10;Thread 7 → row 112, thread 127 → row 127." tabindex="0">
+    <rect x="510" y="140" width="140" height="40" rx="4" class="px"/><text x="520" y="165" class="m">100–127 invalid</text></g>
+  <text x="10" y="212" class="xs">copy: 8 threads per row, 16 B each, 2 passes per 256-byte row. Row 70 is copied by threads 48–55 (chunks t%8 and t%8+8);</text>
+  <text x="10" y="230" class="xs">they get its 64-bit address from thread 52 with shuffle_sync (paged_kv.py:274). V uses the same rows 128 elements later.</text>
+  <text x="10" y="254" class="xs">page 128 (= tile_n) instead: one TMA copy per block at coordinate page_table[b][n] (flash_fwd_sm100.py:2173–2179, 4279)</text>
+</svg>
+<figcaption>Hover each box for its arithmetic. Pages 7 and 3 are D3's example block ids, the same pair as page 03's toy.</figcaption>
+</figure>
+
+<h3>Host: which path</h3>
+<doc-code src="flash_attn/cute/interface.py" lines="1640-1645" caption="The kernel constructor gets one flag that decides the K/V path.">
+  <doc-pin line="1644" tone="info" title="paged_kv_non_tma">not use_swapab and 64 not in [None, 128] → True for D3 and for vLLM's E8K. With page 128 the TMA path stays (or swap-AB takes over, §6).</doc-pin>
+</doc-code>
+<doc-code src="flash_attn/cute/flash_fwd_sm100.py" lines="481-490" caption="__init__: without TMA K/V the load warp alone is too few threads.">
+  <doc-pin line="484" tone="info" title="q_stage 1">D3: softmax warps 4–7 (free, because one Q tile needs one softmax warpgroup) become the 4 load warps: 128 load threads.</doc-pin>
+  <doc-pin line="489" title="q_stage 2">vLLM's E8K: both softmax warpgroups are busy, so warps 14 and 15 load: 64 threads, 2 rows each per block.</doc-pin>
+</doc-code>
+
+<h3>The resolver, the page table pass and the copy</h3>
+<p>The resolver is one divmod. On page 03's toy (block size 2, <span class="tip">block table<template><h5>Block table</h5><p>Per request, the ids of the blocks that hold its key/value (KV) cache, in order. A's is [1, 3, 4, 2]; key position p sits in block <code>table[p // block_size]</code>. The PagedAttention paper's operating-system analogy calls it a page table, and FlashAttention's code calls it <code>page_table</code>.</p><p class="tip-more"><a href="../vllm-inference/00-vllm-inference.html#block-table-read">More ›</a></p></template></span> <code>[7, 3]</code>) token 3 gives page index 1, offset 1, page 3: slot 7, as page 03's <span class="tip"><code>slot_mapping</code><template><h5>slot_mapping</h5><p>One cache slot per new token, <code>block_id × block_size + offset</code>. The cache-write kernel copies row i of k and v to <code>slot_mapping[i]</code>: a scatter.</p><p class="tip-more"><a href="../vllm-inference/00-vllm-inference.html#scatter">More ›</a></p></template></span> says. For D3:</p>
+<doc-code src="flash_attn/cute/paged_kv.py" lines="31-40" caption="resolve_paged_token: page index and offset from one fast divmod; the page-table read is guarded by valid.">
+  <doc-pin line="34" tone="info" title="divmod">R0 key 70: (70 // 64, 70 % 64) = (1, 6). Toy: 3 → (1, 1).</doc-pin>
+  <doc-pin line="39" title="page">page_table_row[1] = 3. An invalid row (key ≥ seqused_k) reads nothing and returns page 0.</doc-pin>
+</doc-code>
+<doc-code src="flash_attn/cute/paged_kv.py" lines="91-118" caption="PagedKVManager.create: the copy geometry, fixed at compile time.">
+  <doc-pin line="93" title="V transposed">SM100 views V as (dv, page_size, num_pages); K stays (page_size, d, num_pages).</doc-pin>
+  <doc-pin line="97" tone="info" title="gmem_k_block_size">gcd(128, 128, 128 // 2) = 64 elements per copy group.</doc-pin>
+  <doc-pin line="103" title="threads per row">64 / 8 elements per 16-byte copy = 8 threads share one row.</doc-pin>
+  <doc-pin line="118" tone="info" title="page_entry_per_thread">ceil(128 / 128) = 1 for D3: each thread resolves exactly one row per block. vLLM's E8K (64 threads): 2.</doc-pin>
+</doc-code>
+<doc-code src="flash_attn/cute/paged_kv.py" lines="165-184" caption="load_page_table: every load thread resolves its own rows for block n_block and keeps (page, offset) in registers.">
+  <doc-pin line="168" tone="info" title="row">i·128 + (t % 8)·16 + t // 8. Thread 0 → 0, thread 1 → 16, thread 8 → 1, thread 52 → 70.</doc-pin>
+  <doc-pin line="174" title="row_idx">n_block · 128 + row: 70 for R0 block 0.</doc-pin>
+  <doc-pin line="177" title="is_valid">row_idx &lt; seqlen_k = 100: rows 100–127 (threads 7, 15, … 127 among them) are invalid.</doc-pin>
+  <doc-pin line="183" title="registers">Thread 52 keeps page 3, offset 6.</doc-pin>
+</doc-code>
+<doc-code src="flash_attn/cute/paged_kv.py" lines="265-285" caption="load_KV: each copier asks the resolving thread for the row's 64-bit address, then issues 16-byte cp.async copies.">
+  <doc-pin line="266" title="row limit">100 − 0·128 − first row of this thread: rows past it are not copied.</doc-pin>
+  <doc-pin line="274" tone="info" title="shuffle_sync">Copier threads 48–55 copy row 70 (pass m = 4); the address comes from lane 4 of their 8-thread group, which is thread 52.</doc-pin>
+  <doc-pin line="285" title="copy">Two 16-byte chunks per thread per row: thread 52 copies chunks 4 and 12 of rows 6, 22, …, 70, …, 118.</doc-pin>
+</doc-code>
+<p>The load warp's prologue and loop call the pass once per block before K and V, at the same place where the TMA path reads one page index:</p>
+<doc-code src="flash_attn/cute/flash_fwd_sm100.py" lines="2171-2183" caption="The load prologue. With TMA K/V and a page table, one page index per block; without TMA, a page-table pass by all load threads.">
+  <doc-pin line="2173" title="TMA paged">Page 128: page_idx = page_table[b][n_block_first]; the TMA copies one whole page.</doc-pin>
+  <doc-pin line="2181" tone="info" title="cp.async paged">D3 R0: load_page_table(0), the only block. R2: block 62 first, then the loop at line 2209 for 61 … 0 (within its split, §4).</doc-pin>
+</doc-code>
+<doc-code src="flash_attn/cute/flash_fwd_sm100.py" lines="4288-4296" caption="load_KV, non-TMA branch: the K/V ring slot is filled by cp.async, and the full barrier gets an arrival from every copying thread instead of a TMA byte count.">
+  <doc-pin line="4294" tone="info" title="copy">The per-row copy above into ring slot stage (5 slots for D3).</doc-pin>
+  <doc-pin line="4296" title="arrive">arrive_cp_async_mbarrier: the barrier completes when all 128 threads' copies have landed. The MMA warp waits on it exactly as in Code 3 §4.</doc-pin>
+</doc-code>
+<div class="why"><ul>
+<li><b>Why each thread resolves a row, then shares it.</b> <a href="https://github.com/Dao-AILab/flash-attention/pull/2104">#2104</a> split address work from copying; <span class="tip">memory-bound<template><h5>Memory-bound</h5><p>The time goes to reading data, such as the weights and the key/value (KV) cache, while the math units wait. A step with a few decode tokens is memory-bound: it reads all 16 GB of Llama-3-8B's weights for very little math.</p><p class="tip-more"><a href="../vllm-inference/01-continuous-batching.html#prefill-decode">More ›</a></p></template></span> decode at page 1 went from 1,851 µs to 771 µs (8C §2 has the full numbers).</li>
+<li><b>Why any page size at all.</b> <a href="https://github.com/Dao-AILab/flash-attention/pull/1999">#1999</a>: engines pick the page size for memory reasons; at page 128 a decode benchmark ran 2.15 ms against 9.91 ms at page 1.</li>
+</ul></div>
+<div class="fw-vllm"><b>vLLM's fork</b><p>The fork has the same resolver and manager (<code>paged_kv.py</code> at <code>b995998b</code>). vLLM's default block size is 64, so every vLLM <span class="tip">FA4<template><h5>FA4 (FlashAttention-4)</h5><p>FlashAttention for Blackwell (2026), written in CuTe DSL: TMEM accumulators, a software exp2, lazy rescaling and 2-CTA MMAs. vLLM's FLASH_ATTN backend uses it on SM100.</p><p class="tip-more"><a href="08-flashattention-4-explained.html">More ›</a></p></template></span> call on <span class="tip">SM100<template><h5>SM100</h5><p>Compute capability 10.0: data-center Blackwell (B200, GB200). The SM100 family also covers 10.3 (B300, GB300); FA4's main kernel targets it.</p><p class="tip-more"><a href="08-flashattention-4-explained.html#fa4-hw">More ›</a></p></template></span> takes the cp.async path unless a model sets block size 128 (<a href="08d-fa4-in-vllm.html#fa4d-stack">8D §2</a>).</p></div>
+
+<!-- ═════════════════════ 3 pack gqa ═════════════════════ -->
+<h2 id="pack-gqa">3 · Packed GQA: four query heads in one Q tile</h2>
+<p class="lead">In decode each request has one query token, so a 128-row Q tile would hold one row. Packing folds the 4 query heads that share a <span class="tip">KV<template><h5>KV (keys and values)</h5><p>The key and value tensors of attention. In inference they are kept per token in the KV cache; FA4 loads them block by block (128 keys per block for E8K).</p><p class="tip-more"><a href="01-attention-tutorial.html#kvwhy">More ›</a></p></template></span> head into the row dimension. It changes only strides: the same kernel then sees a (4 × tokens)-row sequence per KV head.</p>
+<table class="fw-t fw-chg">
+<tr><th>Main-path step</th><th>Where</th><th>With <code>pack_gqa</code></th></tr>
+<tr><td>Q, O, <span class="tip">LSE<template><h5>LSE (log-sum-exp)</h5><p>log Σ exp(sⱼ) over the scores a split saw. It records how much probability mass that split holds, so partial results can be reweighted exactly.</p><p class="tip-more"><a href="01-attention-tutorial.html#online-softmax">More ›</a></p></template></span> layouts</td><td><a href="08-code-2-host.html#tma-desc">Code 2 §4</a></td><td>reshaped before the <span class="tip">TMA<template><h5>TMA (Tensor Memory Accelerator)</h5><p>A Hopper hardware unit that copies a whole tile between high-bandwidth memory (HBM) and shared memory from one instruction, freeing threads for math.</p></template></span> atoms are built</td></tr>
+<tr><td>head of a <span class="tip">work tile<template><h5>Work tile</h5><p>One unit of output a CTA computes: (m_block, head, batch), plus a split index under split-KV. For E8K: 256 query rows (two 128-row Q tiles) of one head of one sequence, 32 × 32 × 4 = 4,096 tiles.</p><p class="tip-more"><a href="08-code-2-host.html#grid">More ›</a></p></template></span></td><td><a href="08-code-2-host.html#grid">Code 2 §5</a></td><td>8 KV heads instead of 32 query heads</td></tr>
+<tr><td>row index in masks</td><td><a href="08-code-6-variants.html#masking">Code 6 §1</a></td><td>divided by 4 to get the token</td></tr>
+</table>
+<doc-code src="flash_attn/cute/flash_fwd_sm100.py" lines="842-847" caption="__call__: Q, O and LSE are repacked once, before any TMA atom.">
+  <doc-pin line="844" tone="info" title="mQ">qhead_per_kvhead = 32 / 8 = 4, nheads_kv = 8.</doc-pin>
+</doc-code>
+<doc-code src="flash_attn/cute/pack_gqa.py" lines="31-38" caption="pack_gqa_layout folds the query heads that share a KV head into the row mode, using only strides.">
+  <doc-pin line="33" tone="info" title="rows">(qhead_per_kvhead, seqlen) = (4, 3) for D3's q in kernel layout (3, 128, 32).</doc-pin>
+  <doc-pin line="34" title="row strides">(head stride 128, token stride 4096): row (i, t) is query head i of token t.</doc-pin>
+  <doc-pin line="36" tone="info" title="head stride">128 × 4 = 512: KV head g starts at query head 4g.</doc-pin>
+</doc-code>
+<div class="fw-calc">q kernel view (seqlen 3, d 128, heads 32), strides (4096, 1, 128)
+packed     ((4, 3), 128, 8),  strides ((128, 4096), 1, 512)
+R2 = token 2, KV head 0: packed rows (i, 2), i = 0…3 → q[2, 0], q[2, 1], q[2, 2], q[2, 3]
+element of (i 1, t 2, d 0, g 0) = 1·128 + 2·4096 = 8,320</div>
+<p>A <span class="tip">D3<template><h5>D3 (running example)</h5><p>One Llama-3-8B decode layer on a B200: 3 requests with 100, 1,000 and 8,000 cached tokens, 1 new token each. 32 query heads and 8 KV heads, head size 128, BF16, paged KV with block size 64.</p><p class="tip-more"><a href="08c-fa4-inference-features.html#fa4c-examples">More ›</a></p></template></span> tile therefore has 4 real rows of 128 (3% of the <span class="tip">MMA<template><h5>MMA (matrix multiply-accumulate)</h5><p>One tensor-core instruction family: D = A × B + D on a tile. On Blackwell one thread issues a 128 × N × K MMA with <code>tcgen05.mma</code> and the result lands in TMEM. In FA4: S = Q·Kᵀ and O += P·V.</p><p class="tip-more"><a href="08a-fa4-cute-dsl.html#fa4a-mma">More ›</a></p></template></span>'s M side). Yet every key of the request is read once per KV head, not once per query head. Q still goes in by TMA: <code>use_tma_Q</code> needs 128 % 4 = 0 (<a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/flash_fwd_sm100.py#L473"><code>flash_fwd_sm100.py:473</code></a>). The selector turns packing on by default when it helps (<a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/config.py#L987"><code>config.py:987</code></a>).</p>
+
+<!-- ═════════════════════ 4 split ═════════════════════ -->
+<h2 id="split-kv">4 · Split-KV: three split counts, one packed tile index</h2>
+<p class="lead"><span class="tip">D3<template><h5>D3 (running example)</h5><p>One Llama-3-8B decode layer on a B200: 3 requests with 100, 1,000 and 8,000 cached tokens, 1 new token each. 32 query heads and 8 KV heads, head size 128, BF16, paged KV with block size 64.</p><p class="tip-more"><a href="08c-fa4-inference-features.html#fa4c-examples">More ›</a></p></template></span> has 3 × 8 = 24 tiles for 148 <span class="tip">SMs<template><h5>SM (streaming multiprocessor)</h5><p>One of the GPU's compute units: an H100 has 132. Each SM runs several thread blocks at once and has its own shared memory (on-chip static RAM, SRAM).</p><p class="tip-more"><a href="03-flash-attention-in-vllm.html#the-gpu-words-you-need">More ›</a></p></template></span>. <span class="tip">Split-KV<template><h5>Split-KV</h5><p>Several thread blocks share one query (Q) tile's keys, each taking a range of key/value (K/V) tiles. Each writes a partial output and its log-sum-exp, and a combine kernel merges them. It helps long decodes use all streaming multiprocessors (SMs). Also called flash-decoding.</p><p class="tip-more"><a href="03-flash-attention-in-vllm.html#fa-kv-split">More ›</a></p></template></span> cuts each request's key blocks into ranges that run as separate <span class="tip">work tiles<template><h5>Work tile</h5><p>One unit of output a CTA computes: (m_block, head, batch), plus a split index under split-KV. For E8K: 256 query rows (two 128-row Q tiles) of one head of one sequence, 32 × 32 × 4 = 4,096 tiles.</p><p class="tip-more"><a href="08-code-2-host.html#grid">More ›</a></p></template></span> and write partial outputs. The host fixes the largest split count, a prepare kernel picks each request's own count on the GPU, and the scheduler hands it to the <span class="tip">CTA<template><h5>CTA (cooperative thread array)</h5><p>CUDA's thread block, as CUTLASS and the FA4 code name it: up to 1,024 threads on one SM that share its shared memory. FA4's SM100 kernel runs 16 warps (512 threads) per CTA; E8K launches 4,096 CTA slots.</p><p class="tip-more"><a href="../cuda-tutorial/01-cuda-basics.html#cb-launch">More ›</a></p></template></span> inside the split index.</p>
+<table class="fw-t fw-chg">
+<tr><th>Main-path step</th><th>Where</th><th>With 6 splits</th></tr>
+<tr><td>config</td><td><a href="08-code-2-host.html#config">Code 2 §2</a></td><td><code>num_splits</code> = 6 from the heuristic</td></tr>
+<tr><td>output buffers</td><td><a href="08-code-2-host.html#interface">Code 2 §1</a></td><td>fp32 <code>out_partial</code> and <code>lse_partial</code>, one slice per split</td></tr>
+<tr><td>grid and tile order</td><td><a href="08-code-2-host.html#grid">Code 2 §5</a></td><td>144 CTAs; tiles claimed with an atomic counter</td></tr>
+<tr><td>block range</td><td><a href="08-code-3-producers.html#load-warp">Code 3 §2</a></td><td>blocks <code>s·per … (s+1)·per</code> of the request</td></tr>
+<tr><td>epilogue</td><td><a href="08-code-4-consumers.html#epilogue">Code 4 §3</a></td><td>writes O normalised by this split's ℓ, plus this split's <span class="tip">LSE<template><h5>LSE (log-sum-exp)</h5><p>log Σ exp(sⱼ) over the scores a split saw. It records how much probability mass that split holds, so partial results can be reweighted exactly.</p><p class="tip-more"><a href="01-attention-tutorial.html#online-softmax">More ›</a></p></template></span></td></tr>
+</table>
+<figure class="fw-fig">
+<svg class="fw-svg" viewBox="0 0 760 300" role="img" aria-label="Split-KV dataflow for D3: R0 1 split, R1 2 splits, R2 6 splits, partial buffers, combine, output">
+  <defs><marker id="fw-arr2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="currentColor"/></marker></defs>
+  <text x="10" y="18" class="h">D3 for KV head 0 (query heads 0–3); KV heads 1–7 run the same pattern</text>
+  <g data-tip="R0: 1 block (keys 0–99), 1 split.&#10;Tile 0, packed split_idx = 0 | 1 << 16 = 65536" tabindex="0"><rect x="10" y="40" width="150" height="30" rx="4" class="pa"/><text x="18" y="60" class="m">R0 s0  keys 0–99</text></g>
+  <g data-tip="R1: 8 blocks, 2 splits, per = 4.&#10;Tiles 8, 9: split_idx 131072, 131073" tabindex="0"><rect x="10" y="80" width="150" height="30" rx="4" class="pb"/><text x="18" y="100" class="m">R1 s0  0–511</text></g>
+  <g tabindex="0" data-tip="R1 split 1: blocks 4–7, keys 512–999"><rect x="10" y="114" width="150" height="30" rx="4" class="pb"/><text x="18" y="134" class="m">R1 s1  512–999</text></g>
+  <g data-tip="R2: 63 blocks, 6 splits, per = ceil(63 / 6) = 11.&#10;Tiles 24–29, split_idx 393216 … 393221.&#10;Ranges 0–1407, 1408–2815, 2816–4223, 4224–5631, 5632–7039, 7040–7999" tabindex="0">
+    <rect x="10" y="154" width="150" height="120" rx="4" class="pc"/><text x="18" y="174" class="m">R2 s0  0–1407</text><text x="18" y="192" class="m">R2 s1  1408–2815</text><text x="18" y="210" class="m">R2 s2  2816–4223</text><text x="18" y="228" class="m">R2 s3  4224–5631</text><text x="18" y="246" class="m">R2 s4  5632–7039</text><text x="18" y="264" class="m">R2 s5  7040–7999</text></g>
+  <path class="ln" d="M160 55 L270 120"/><path class="ln" d="M160 112 L270 140"/><path class="ln" d="M160 214 L270 160"/>
+  <g data-tip="out_partial fp32 (6, 3, 32, 128) = 294,912 B&#10;lse_partial fp32 (6, 32, 3) = 2,304 B&#10;Slices s ≥ a request's own count are never written." tabindex="0">
+    <rect x="270" y="100" width="190" height="80" rx="5" class="pd"/><text x="280" y="122" class="m">out_partial fp32</text><text x="280" y="138" class="xs">(6, 3, 32, 128)</text><text x="280" y="158" class="m">lse_partial fp32</text><text x="280" y="172" class="xs">(6, 32, 3)</text></g>
+  <path class="ln" d="M460 140 L520 140"/>
+  <g data-tip="flash_fwd_combine: per (token, head) row, weights exp(LSEₛ − LSE).&#10;Reads num_splits_dynamic: R0 1, R1 2, R2 6 (§5)." tabindex="0">
+    <rect x="520" y="110" width="110" height="60" rx="5" class="pb"/><text x="530" y="136" class="m">combine</text><text x="530" y="154" class="xs">§5</text></g>
+  <path class="ln" d="M630 140 L660 140"/>
+  <g data-tip="out bf16 (3, 32, 128), lse fp32 (32, 3)" tabindex="0"><rect x="660" y="110" width="90" height="60" rx="5" class="pc"/><text x="668" y="136" class="m">out bf16</text><text x="668" y="154" class="xs">(3, 32, 128)</text></g>
+  <text x="270" y="222" class="xs">prepare kernel: num_splits_dynamic = [1, 2, 6]</text>
+  <text x="270" y="240" class="xs">grid 3 × 8 × 6 = 144 CTAs; 72 real tiles, 72 CTAs exit at once</text>
+  <text x="270" y="258" class="xs">tile → (block, KV head, request, split | splits &lt;&lt; 16)</text>
+</svg>
+<figcaption>Hover a box for its numbers. Colours: blue R0, amber R1, green R2.</figcaption>
+</figure>
+
+<h3>How many splits: host bound, then per request</h3>
+<doc-code src="flash_attn/cute/config.py" lines="262-279" caption="num_splits_heuristic: the host's static split count, an upper bound for every request.">
+  <doc-pin line="270" title="short KV">More than 4 blocks: R2's 63 qualifies (the host sees max_seqlen_k).</doc-pin>
+  <doc-pin line="279" tone="info" title="bound">min(148 // 24, max_splits, 63) = min(6, 128, 63) = 6. The memory cap of #3395 (line 237) allows 43,690 here: no effect.</doc-pin>
+</doc-code>
+<doc-code src="flash_attn/cute/prepare_scheduler.py" lines="59-70" caption="num_splits_for_sequence, in the prepare kernel: the one-wave rule gives each split about blocks_per_sm key blocks.">
+  <doc-pin line="59" title="sm_margin">max(148 / 128 + 0.001, 1.1) = 1.15725.</doc-pin>
+  <doc-pin line="62" tone="info" title="blocks_per_sm">total_blocks 1 + 8 + 63 = 72; 72 × 1.15725 × 8 heads / 148 = 4.50 → 4.</doc-pin>
+  <doc-pin line="70" tone="info" title="per request">min(ceil([1, 8, 63] / 4), 6) = [1, 2, 6].</doc-pin>
+</doc-code>
+<doc-code src="flash_attn/cute/prepare_scheduler.py" lines="318-322" caption="The prepare kernel writes each request's count; the scheduler and the combine read it.">
+  <doc-pin line="322" tone="info" title="num_splits_dynamic">[1, 2, 6] for R0, R1, R2.</doc-pin>
+</doc-code>
+
+<h3>The tile index carries the split count</h3>
+<doc-code src="flash_attn/cute/tile_scheduler.py" lines="1651-1657" caption="DynamicPersistentVarlenScheduler.get_current_work: decode a linear tile, then pack the request's split count into the top 16 bits.">
+  <doc-pin line="1652" title="decode">Tile 24 → (block 0, KV head 0, request 2, split 0); tile 29 → split 5. Tiles 72–143 are invalid.</doc-pin>
+  <doc-pin line="1657" tone="info" title="pack">split 5 | 6 &lt;&lt; 16 = 393,221. R0's tile 0: 0 | 1 &lt;&lt; 16 = 65,536.</doc-pin>
+</doc-code>
+<doc-code src="flash_attn/cute/tile_scheduler.py" lines="1677-1693" caption="prefetch_next_work: a finished CTA claims the next tile with one atomic add, then shares it with its warps.">
+  <doc-pin line="1680" tone="info" title="atomic claim">The first claim returns 0, so the next tile is grid_dim + 0 = 144: beyond the 72 real tiles. Each of D3's 72 working CTAs runs exactly one tile.</doc-pin>
+  <doc-pin line="1692" title="publish">The tile goes to all roles through a one-slot pipeline, like the CLC answer in Code 3 §2.</doc-pin>
+</doc-code>
+<doc-code src="flash_attn/cute/block_info.py" lines="51-67" caption="get_n_block_min_max, split part: unpack the count, then take this split's slice of the request's block range.">
+  <doc-pin line="54" tone="info" title="unpack">393,221 >> 16 = 6 splits; & 0xFFFF = split 5.</doc-pin>
+  <doc-pin line="64" title="per split">ceil((63 − 0) / 6) = 11 blocks.</doc-pin>
+  <doc-pin line="67" tone="info" title="range">split 5: blocks 55 … 62 (min(66, 63)); keys 7040–7999 after the seqlen mask. R1 split 1: blocks 4 … 7.</doc-pin>
+</doc-code>
+<p>Every role computes the same range; a split that gets no blocks is skipped by all of them through <code>has_kv_work</code> (<a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/block_info.py#L70-L80"><code>block_info.py:70–80</code></a>). The buffers come from the interface:</p>
+<doc-code src="flash_attn/cute/interface.py" lines="1021-1031" caption="The partial buffers: one fp32 slice per static split.">
+  <doc-pin line="1023" tone="info" title="out_partial">(6, 3, 32, 128) fp32 = 294,912 bytes for D3.</doc-pin>
+  <doc-pin line="1031" title="lse_partial">(6, 32, 3) fp32 = 2,304 bytes: seqlen-contiguous per head, as the combine reads it.</doc-pin>
+</doc-code>
+<div class="why"><ul>
+<li><b>Why split at all.</b> <a href="https://github.com/Dao-AILab/flash-attention/pull/1940">#1940</a> added split-KV to the <span class="tip">SM100<template><h5>SM100</h5><p>Compute capability 10.0: data-center Blackwell (B200, GB200). The SM100 family also covers 10.3 (B300, GB300); FA4's main kernel targets it.</p><p class="tip-more"><a href="08-flashattention-4-explained.html#fa4-hw">More ›</a></p></template></span> forward; on <span class="tip">B200<template><h5>B200</h5><p>NVIDIA data-center Blackwell GPU, compute capability 10.0 (SM100): 148 SMs, TMEM, 2-CTA MMA, 2.25 PFLOP/s dense BF16. The GPU of both running examples.</p><p class="tip-more"><a href="08-flashattention-4-explained.html#fa4-hw">More ›</a></p></template></span> with batch 1 and 131,072 keys it beat <span class="tip">FA2<template><h5>FA2 (FlashAttention-2)</h5><p>The Ampere-era FlashAttention (2023): better work split across warps and sequence-parallel CTAs.</p><p class="tip-more"><a href="06-flashattention-2-explained.html">More ›</a></p></template></span> while the total tile count stayed under 148.</li>
+<li><b>Why a memory cap.</b> <a href="https://github.com/Dao-AILab/flash-attention/pull/3395">#3395</a>: a <span class="tip">varlen<template><h5>Varlen</h5><p>Variable-length: one kernel call over several sequences of different lengths packed end to end, described by cumulative offsets such as <code>cu_seqlens_q</code>.</p></template></span> call with 32,768 query tokens, 32 heads and d 256 picked about 105 splits on GPUs with ≥ 200 SMs: over 100 GiB of scratch.</li>
+</ul></div>
+<div class="fw-vllm"><b>vLLM's fork</b><p>The fork passes a fixed <code>max_splits</code> of 128 to <code>num_splits_heuristic</code> (<code>config.py:1459</code> at <code>b995998b</code>): it predates #3395's memory cap. For D3 the result is the same 6. See <a href="08d-fa4-in-vllm.html#fa4d-fork">8D §4</a>.</p></div>
+
+<!-- ═════════════════════ 5 combine ═════════════════════ -->
+<h2 id="combine">5 · Combine: merging R2's six splits <span class="eli5-tag">ELI5</span></h2>
+<p class="lead">Each split wrote its own softmax-normalised O and its <span class="tip">LSE<template><h5>LSE (log-sum-exp)</h5><p>log Σ exp(sⱼ) over the scores a split saw. It records how much probability mass that split holds, so partial results can be reweighted exactly.</p><p class="tip-more"><a href="01-attention-tutorial.html#online-softmax">More ›</a></p></template></span>, the log of its probability mass. The combine kernel weights split s by exp(LSEₛ − LSE), where LSE is the log of the total mass. Below, the real code runs on R2, query head 0, with the six partials of the CPU replay.</p>
+<details class="eli5"><summary>Like vote counts from several rooms</summary><p>Six rooms each count part of the ballots. Each room reports its share of the result and how many ballots it saw in total (its LSE says how much weight it carries).</p><p>The combiner does not recount. It gives each room a weight by its total and adds the weighted shares; a room that saw more counts for more.</p></details>
+<table class="fw-t">
+<tr><th>R2, query head 0</th><th>keys</th><th>row max (raw q·k)</th><th>ℓ</th><th>LSEₛ</th><th>Oₛ[0:4]</th></tr>
+<tr><td>split 0</td><td class="n">0–1407</td><td class="n">26.8898</td><td class="n">195.2761</td><td class="n">7.6512</td><td class="n">[−0.0282, 0.0955, 0.0023, −0.0549]</td></tr>
+<tr><td>split 1</td><td class="n">1408–2815</td><td class="n">29.1022</td><td class="n">164.1398</td><td class="n">7.6730</td><td class="n">[0.0056, 0.0229, −0.0666, 0.0098]</td></tr>
+<tr><td>split 2</td><td class="n">2816–4223</td><td class="n">28.4829</td><td class="n">169.7000</td><td class="n">7.6516</td><td class="n">[−0.0055, 0.0030, −0.0565, −0.0544]</td></tr>
+<tr class="hi"><td>split 3</td><td class="n">4224–5631</td><td class="n">44.0146</td><td class="n">47.2558</td><td class="n">7.7460</td><td class="n">[0.0275, −0.0189, −0.0209, −0.1256]</td></tr>
+<tr><td>split 4</td><td class="n">5632–7039</td><td class="n">29.0360</td><td class="n">165.8618</td><td class="n">7.6776</td><td class="n">[0.0331, −0.0056, 0.0064, 0.0115]</td></tr>
+<tr><td>split 5</td><td class="n">7040–7999</td><td class="n">24.9804</td><td class="n">159.8962</td><td class="n">7.2825</td><td class="n">[0.0693, 0.0392, −0.1326, 0.0647]</td></tr>
+</table>
+<div class="fw-calc">LSEₛ = row_max · scale + ln ℓ, scale = 1/√128 = 0.088388:  split 3: 44.0146 · 0.088388 + ln 47.2558 = 3.8904 + 3.8556 = 7.7460</div>
+<p>The host call passes the per-request counts, so the combine reads 1 split for R0, 2 for R1 and 6 for R2:</p>
+<doc-code src="flash_attn/cute/interface.py" lines="2065-2075" caption="After the forward kernel: one combine launch over all requests.">
+  <doc-pin line="2072" tone="info" title="num_splits_dynamic_ptr">[1, 2, 6] from the prepare kernel.</doc-pin>
+</doc-code>
+<doc-code src="flash_attn/cute/flash_fwd_combine.py" lines="472-481" caption="Load the LSEs of one row: real splits from lse_partial, the remaining slots −∞.">
+  <doc-pin line="474" tone="info" title="si &lt; num_splits">The kernel is compiled for 2⁵ = 32 split slots (combine_kernel_geometry: tile_m 8, k_block 128, log_max_splits 5). R2 fills slots 0–5.</doc-pin>
+  <doc-pin line="481" title="−∞">Slots 6–31 get −∞, so their weight is exp(−∞) = 0.</doc-pin>
+</doc-code>
+<doc-anim id="combine-walk" bubble caption="Click the code or the bubble to step (Shift+click goes back): the LSE merge for D3's R2, query head 0. Values from the CPU replay (W/UFA4/w2/gen/d3.py).">
+<doc-code src="flash_attn/cute/flash_fwd_combine.py" lines="571-609"></doc-code>
+  <div data-line="571-576" data-step="The largest LSE over the 32 slots, reduced across the threads that hold this row. Split 3 has the most mass."><div class="walk-vars"><span class="tok">LSE₀…₅ 7.6512 7.6730 7.6516 7.7460 7.6776 7.2825</span><span class="tok">slots 6–31 −∞</span><span class="tok acc">lse_max 7.7460</span></div></div>
+  <div data-line="580-586" data-step="The last split with a finite LSE: the accumulation loop later stops there instead of running all 32 slots."><div class="walk-vars"><span class="tok acc">max_valid_split 5</span></div></div>
+  <div data-line="588-590" data-step="Guard for a row whose splits are all empty (all −∞): use 0 so exp2 below stays finite."><div class="walk-vars"><span class="tok">lse_max_cur 7.7460</span></div></div>
+  <div data-line="593-598" data-step="One unnormalised weight per slot: exp(LSEₛ − lse_max), written as exp2 with log2(e). Subtracting the max keeps every value ≤ 1."><div class="walk-vars"><span class="tok acc">scale 0.9096 0.9297 0.9100 1.0000 0.9339 0.6291</span><span class="tok">slots 6–31: 0</span></div></div>
+  <div data-line="599-601" data-step="Sum the weights across the row's threads."><div class="walk-vars"><span class="tok acc">lse_sum_cur 5.3122</span></div></div>
+  <div data-line="602" data-step="The merged LSE: ln(5.3122) + 7.7460 = 1.6700 + 7.7460. An unsplit softmax over all 8,000 keys gives the same 9.4160."><div class="walk-vars"><span class="tok acc">lse_sum 9.4160</span></div></div>
+  <div data-line="604-609" data-step="Divide by the sum: the weights now add up to 1 and are stored back to shared memory for the accumulation."><div class="walk-vars"><span class="tok acc">w 0.1712 0.1750 0.1713 0.1882 0.1758 0.1184</span></div></div>
+</doc-anim>
+<p>The accumulation loop then adds wₛ·Oₛ split by split, loading the next split's partial O through a <span class="tip">cp.async<template><h5>cp.async</h5><p>An Ampere-and-later instruction that copies 16 bytes from high-bandwidth memory (HBM) to shared memory in the background. FlashAttention-2 (FA2), and FlashAttention-3 (FA3) on vLLM's paged cache, load K and V with it.</p><p class="tip-more"><a href="03-flash-attention-in-vllm.html#fa-kv-read">More ›</a></p></template></span> ring while the current one is added:</p>
+<doc-anim id="combine-acc" bubble caption="Click to step: O[0:4] of R2, query head 0, after each split.">
+<doc-code src="flash_attn/cute/flash_fwd_combine.py" lines="661-694"></doc-code>
+  <div data-line="661-665" data-step="Split 0: read its weight from shared memory (loop bound max_valid_split + 1 = 6)."><div class="walk-vars"><span class="tok">s 0</span><span class="tok">w 0.1712</span></div></div>
+  <div data-line="682-687" data-step="O += 0.1712 · O₀."><div class="walk-vars"><span class="tok acc">O [−0.0048, 0.0163, 0.0004, −0.0094]</span></div></div>
+  <div data-line="668-670" data-step="Split 1: the cp.async ring already loaded the next partials while split 0 was added."><div class="walk-vars"><span class="tok">s 1</span><span class="tok">w 0.1750</span></div></div>
+  <div data-line="682-687" data-step="O += 0.1750 · O₁."><div class="walk-vars"><span class="tok acc">O [−0.0038, 0.0204, −0.0113, −0.0077]</span></div></div>
+  <div data-line="682-687" data-step="Split 2: O += 0.1713 · O₂."><div class="walk-vars"><span class="tok">s 2</span><span class="tok acc">O [−0.0048, 0.0209, −0.0209, −0.0170]</span></div></div>
+  <div data-line="682-687" data-step="Split 3, the heaviest: O += 0.1882 · O₃."><div class="walk-vars"><span class="tok">s 3</span><span class="tok acc">O [0.0004, 0.0173, −0.0249, −0.0406]</span></div></div>
+  <div data-line="682-687" data-step="Split 4: O += 0.1758 · O₄."><div class="walk-vars"><span class="tok">s 4</span><span class="tok acc">O [0.0062, 0.0163, −0.0238, −0.0386]</span></div></div>
+  <div data-line="682-687" data-step="Split 5: O += 0.1184 · O₅. The loop ends: slots 6–31 are never loaded."><div class="walk-vars"><span class="tok">s 5</span><span class="tok acc">O [0.0144, 0.0210, −0.0394, −0.0310]</span></div></div>
+  <div data-line="693-694" data-step="Round to bf16 for out[2, 0, 0:4]. The unsplit reference over all 8,000 keys is [0.0144, 0.0210, −0.0395, −0.0310]; the largest difference over the 128 values is 6.7 × 10⁻⁵."><div class="walk-vars"><span class="tok acc">out [0.014404, 0.020996, −0.039551, −0.031006]</span></div></div>
+</doc-anim>
+<div class="example" data-label="Toy · 8 keys, 2 splits (W/UFA4/b/gen/split8c.py, also on 8C §4)">
+<div class="fw-calc">split 0: O₀ = (2.5423, 3.5423), LSE₀ = 2.2210;  split 1: O₁ = (9.7438, 10.7438), LSE₁ = 2.4648
+lse_max 2.4648 → scales 0.7836, 1.0000 → sum 1.7836 → LSE = ln 1.7836 + 2.4648 = 3.0435; weights 0.4393, 0.5607
+O = 0.4393·O₀ + 0.5607·O₁ = (6.5799, 7.5799) = unsplit softmax</div>
+</div>
+<doc-note tone="warn"><b>Easy to get wrong: the weights are not 1/6.</b> Averaging R2's six outputs would weight split 5 (960 keys, the lowest LSE) like split 3. The real weights run from 0.118 to 0.188, and they need each split's LSE, not its ℓ alone, because each split subtracted its own row max.</doc-note>
+
+<!-- ═════════════════════ 6 decode ═════════════════════ -->
+<h2 id="decode">6 · Decode: when the swap-AB kernel takes over</h2>
+<p class="lead">For a call with one query token per request, the selector first tries a separate decode kernel. It swaps the <span class="tip">MMA<template><h5>MMA (matrix multiply-accumulate)</h5><p>One tensor-core instruction family: D = A × B + D on a tile. On Blackwell one thread issues a 128 × N × K MMA with <code>tcgen05.mma</code> and the result lands in TMEM. In FA4: S = Q·Kᵀ and O += P·V.</p><p class="tip-more"><a href="08a-fa4-cute-dsl.html#fa4a-mma">More ›</a></p></template></span> operands: keys fill the 128-row side, the query heads of one <span class="tip">KV<template><h5>KV (keys and values)</h5><p>The key and value tensors of attention. In inference they are kept per token in the KV cache; FA4 loads them block by block (128 keys per block for E8K).</p><p class="tip-more"><a href="01-attention-tutorial.html#kvwhy">More ›</a></p></template></span> head the narrow side. <span class="tip">D3<template><h5>D3 (running example)</h5><p>One Llama-3-8B decode layer on a B200: 3 requests with 100, 1,000 and 8,000 cached tokens, 1 new token each. 32 query heads and 8 KV heads, head size 128, BF16, paged KV with block size 64.</p><p class="tip-more"><a href="08c-fa4-inference-features.html#fa4c-examples">More ›</a></p></template></span> at page 64 fails one of its checks and stays on the standard kernel with §1–§5; D3 at page 128 passes.</p>
+<table class="fw-t fw-chg">
+<tr><th>Main-path step</th><th>Where</th><th>With <span class="tip">swap-AB<template><h5>Swap-AB decode</h5><p>A decode kernel that swaps the MMA operands: keys fill the 128-row side and the few query rows the narrow side. So a tile is not 97% empty when there are only 4 query rows.</p><p class="tip-more"><a href="08c-fa4-inference-features.html#fa4c-decode">More ›</a></p></template></span> (D3, page 128)</th></tr>
+<tr><td>config</td><td><a href="08-code-2-host.html#config">Code 2 §2</a></td><td><code>SWAPAB.config</code>: tile_m 4, tile_n 256, 2 splits</td></tr>
+<tr><td>kernel class</td><td><a href="08-code-2-host.html#compile-cache">Code 2 §3</a></td><td><code>FlashAttentionForwardSm100SwapAB</code></td></tr>
+<tr><td>warp roles, MMAs</td><td><a href="08-code-3-producers.html#kernel-setup">Code 3</a>, <a href="08-code-4-consumers.html">Code 4</a></td><td>the kernel's own: Sᵀ = K·Qᵀ, Oᵀ = Vᵀ·Pᵀ</td></tr>
+<tr><td>combine</td><td>§5</td><td>the same combine kernel</td></tr>
+</table>
+<doc-code src="flash_attn/cute/config.py" lines="2051-2061" caption="select_fwd_config: swap-AB is tried first; any veto or rejection falls through to the standard kernel.">
+  <doc-pin line="2054" tone="info" title="rejection">D3 at page 64: "page size must be a multiple of 128". At page 128: None.</doc-pin>
+  <doc-pin line="2057" title="splits">Page 128: SWAPAB.select_num_splits gives 2.</doc-pin>
+</doc-code>
+<doc-code src="flash_attn/cute/config.py" lines="1644-1653" caption="SwapABPolicy.rejection (excerpt): the checks D3 could fail.">
+  <doc-pin line="1644" title="varlen">D3 is varlen with max_seqlen_q 1: passes.</doc-pin>
+  <doc-pin line="1650" title="GQA ratio">4 ≤ 32: passes.</doc-pin>
+  <doc-pin line="1651" tone="warn" title="page multiple">64 % 128 ≠ 0: rejected. Each 256-key block is two 128-row subtiles, resolved one page per subtile (lines 1539–1543).</doc-pin>
+</doc-code>
+<doc-code src="flash_attn/cute/interface.py" lines="1631-1633" caption="The interface swaps the class; the rest of the call (buffers, combine) is shared.">
+  <doc-pin line="1633" tone="info" title="fwd_cls">D3 page 128 only.</doc-pin>
+</doc-code>
+<doc-code src="flash_attn/cute/flash_fwd_decode_sm100.py" lines="1-11" caption="The decode kernel's header: its contract and its own warp roles.">
+  <doc-pin line="3" tone="info" title="swap">128 keys on the MMA's M side; the 4 query heads of one KV head on N (tile_m 4).</doc-pin>
+  <doc-pin line="8" title="combine">splits > 1: the shared combine of §5.</doc-pin>
+  <doc-pin line="10" title="roles">16 warps again, but different jobs from Code 3's warp map.</doc-pin>
+</doc-code>
+<p>The standard kernel has one decode-oriented branch of its own. With <code>q_stage</code> 1 it can alternate two <span class="tip">TMEM<template><h5>TMEM (tensor memory)</h5><p>Blackwell's per-SM accumulator memory for the tensor cores: 128 lanes × 512 columns of 32-bit cells (256 KiB). MMA results land here instead of in registers.</p><p class="tip-more"><a href="08a-fa4-cute-dsl.html#fa4a-tmem">More ›</a></p></template></span> S slots and issue <span class="tip">QK<template><h5>QK and PV</h5><p>The two GEMMs of attention per KV block: QK computes scores S = Q·Kᵀ (128 × 128 for one Q tile and one K block). PV accumulates O += P·V after softmax turns S into P.</p><p class="tip-more"><a href="08b-fa4-sm100-forward.html#fa4b-flow">More ›</a></p></template></span>(i + 1) before <span class="tip">PV<template><h5>QK and PV</h5><p>The two GEMMs of attention per KV block: QK computes scores S = Q·Kᵀ (128 × 128 for one Q tile and one K block). PV accumulates O += P·V after softmax turns S into P.</p><p class="tip-more"><a href="08b-fa4-sm100-forward.html#fa4b-flow">More ›</a></p></template></span>(i) (<code>use_s_ping_pong</code>, <a href="https://github.com/Dao-AILab/flash-attention/pull/2928">#2928</a>). The load warp then sends V one block behind K. It is limited to <span class="tip">TMA<template><h5>TMA (Tensor Memory Accelerator)</h5><p>A Hopper hardware unit that copies a whole tile between high-bandwidth memory (HBM) and shared memory from one instruction, freeing threads for math.</p></template></span> or page-128 K/V (<a href="08c-fa4-inference-features.html#fa4c-decode">8C §5</a>), so D3 at page 64 does not use it:</p>
+<doc-code src="flash_attn/cute/flash_fwd_sm100.py" lines="2211-2226" caption="The load loop with S ping-pong: K(n), then V(n + 1), matching the MMA order QK(i+1) → PV(i).">
+  <doc-pin line="2215" tone="info" title="V lags">With ping-pong, V of the previous block goes after K of this one.</doc-pin>
+  <doc-pin line="2225" title="default">Without it (D3, E8K): V(n) right after K(n), as in Code 3 §2.</doc-pin>
+</doc-code>
+<div class="why"><ul>
+<li><b>Why a separate kernel.</b> <a href="https://github.com/Dao-AILab/flash-attention/pull/2973">#2973</a> measured 60 <span class="tip">BF16<template><h5>bf16</h5><p>16-bit floating point with float32's exponent range: 2 bytes per number. Most models are served in it.</p></template></span> decode shapes on <span class="tip">B200<template><h5>B200</h5><p>NVIDIA data-center Blackwell GPU, compute capability 10.0 (SM100): 148 SMs, TMEM, 2-CTA MMA, 2.25 PFLOP/s dense BF16. The GPU of both running examples.</p><p class="tip-more"><a href="08-flashattention-4-explained.html#fa4-hw">More ›</a></p></template></span>: up to 2.26× and 1.46× median over the standard kernel. For hd128, 16:1 <span class="tip">GQA<template><h5>GQA (grouped-query attention)</h5><p>Several query heads share one key/value (KV) head. Llama-3-8B has 32 query heads and 8 KV heads, so its KV cache is 4 times smaller.</p><p class="tip-more"><a href="01-attention-tutorial.html#multi-head-attention">More ›</a></p></template></span>, batch 1, 16,384 keys went from 388 to 877 GB/s.</li>
+</ul></div>
+<div class="fw-vllm"><b>vLLM's fork</b><p>The fork has the same swap-AB kernel and page-multiple rule (<code>config.py:1099</code> at <code>b995998b</code>). vLLM's warm-up compiles a swap-AB variant, but with the default block size 64 the selector picks the standard kernel, as for D3 (<a href="08c-fa4-inference-features.html#fa4c-decode">8C §5</a>, <a href="08d-fa4-in-vllm.html#fa4d-fork">8D §4</a>).</p></div>
+
+<!-- ═════════════════════ pitfalls ═════════════════════ -->
+<h2 id="pitfalls">Easy to get wrong</h2>
+<p class="lead">Mistakes that are easy to make when reading these branches.</p>
+<div class="fw-wr"><div class="w"><b>Wrong</b><code>seqlen_k</code> in the interface is a request's key count.</div><div class="r"><b>Right</b>With a page table it is the cache capacity, num_pages × page_size. Each request's count is <code>seqused_k[b]</code>, read per tile in <code>SeqlenInfoQK</code>.</div></div>
+<div class="fw-wr"><div class="w"><b>Wrong</b><span class="tip">Paged KV<template><h5>Paged KV</h5><p>The KV cache stored in fixed-size pages (blocks) scattered in memory; a page table maps each sequence's logical page to a physical one. D3 uses 64-token pages, vLLM's default for FA4.</p><p class="tip-more"><a href="08c-fa4-inference-features.html#fa4c-paged">More ›</a></p></template></span> only changes how the address is computed.</div><div class="r"><b>Right</b>At page 64 it also changes who loads (softmax warps 4–7 for <span class="tip">D3<template><h5>D3 (running example)</h5><p>One Llama-3-8B decode layer on a B200: 3 requests with 100, 1,000 and 8,000 cached tokens, 1 new token each. 32 query heads and 8 KV heads, head size 128, BF16, paged KV with block size 64.</p><p class="tip-more"><a href="08c-fa4-inference-features.html#fa4c-examples">More ›</a></p></template></span>) and how the full barrier completes (<span class="tip">cp.async<template><h5>cp.async</h5><p>An Ampere-and-later instruction that copies 16 bytes from high-bandwidth memory (HBM) to shared memory in the background. FlashAttention-2 (FA2), and FlashAttention-3 (FA3) on vLLM's paged cache, load K and V with it.</p><p class="tip-more"><a href="03-flash-attention-in-vllm.html#fa-kv-read">More ›</a></p></template></span> arrivals instead of a <span class="tip">TMA<template><h5>TMA (Tensor Memory Accelerator)</h5><p>A Hopper hardware unit that copies a whole tile between high-bandwidth memory (HBM) and shared memory from one instruction, freeing threads for math.</p></template></span> byte count).</div></div>
+<div class="fw-wr"><div class="w"><b>Wrong</b>The thread that resolves row 70 also copies it.</div><div class="r"><b>Right</b>Thread 52 resolves it; threads 48–55 copy it, after <code>shuffle_sync</code> hands them the address.</div></div>
+<div class="fw-wr"><div class="w"><b>Wrong</b>Every D3 request runs 6 splits.</div><div class="r"><b>Right</b>6 is the static maximum. The prepare kernel picks [1, 2, 6], the tile index carries the count, and the combine reads it.</div></div>
+<div class="fw-wr"><div class="w"><b>Wrong</b>D3 runs the <span class="tip">swap-AB<template><h5>Swap-AB decode</h5><p>A decode kernel that swaps the MMA operands: keys fill the 128-row side and the few query rows the narrow side. So a tile is not 97% empty when there are only 4 query rows.</p><p class="tip-more"><a href="08c-fa4-inference-features.html#fa4c-decode">More ›</a></p></template></span> decode kernel because it is a decode call.</div><div class="r"><b>Right</b>At page 64 the selector rejects swap-AB; it needs a page size that is a multiple of 128.</div></div>
+
+<!-- ═════════════════════ glossary ═════════════════════ -->
+<h2 id="gloss">Glossary</h2>
+<p class="lead">Terms of this page; 8C's glossary has the concepts.</p>
+<dl class="glossary">
+<dt><code>cu_seqlens_q</code></dt><dd>Prefix sums of query lengths: request b's rows are <code>cu_seqlens_q[b] … cu_seqlens_q[b+1] − 1</code>.</dd>
+<dt><code>seqused_k</code></dt><dd>The number of keys request b may read: 100, 1,000, 8,000 in D3.</dd>
+<dt><code>SeqlenInfoQK</code></dt><dd>The per-tile record of query offset, query length and key length.</dd>
+<dt><code>PagedKVManager</code></dt><dd>The non-TMA K/V loader: page-table pass, per-row addresses, cp.async copies.</dd>
+<dt>Load thread / copier thread</dt><dd>The thread that resolves a row's page, and the 8 threads that copy that row.</dd>
+<dt>Prepare kernel</dt><dd>The small kernel that computes each request's split count before the forward kernel.</dd>
+<dt>Packed split index</dt><dd><code>split | num_splits &lt;&lt; 16</code>: the work tile's fourth coordinate under dynamic splits.</dd>
+<dt>Combine kernel</dt><dd>Merges split partials with weights exp(LSEₛ − LSE).</dd>
+<dt><code>out_partial</code>, <code>lse_partial</code></dt><dd>fp32 scratch with one slice per static split.</dd>
+<dt>B200</dt><dd>NVIDIA data-center Blackwell GPU, compute capability 10.0 (SM100): 148 SMs, TMEM, 2-CTA MMA, 2.25 PFLOP/s dense BF16.</dd>
+<dt>bf16</dt><dd>16-bit floating point with float32's exponent range: 2 bytes per number.</dd>
+<dt>CLC (Cluster Launch Control)</dt><dd>Blackwell hardware scheduling: a CTA that finishes its work tile asks the GPU to cancel a CTA that has not started yet and takes over that CTA's tile.</dd>
+<dt>cp.async</dt><dd>An asynchronous copy from global to shared memory issued per thread (4 to 16 bytes each), as opposed to TMA's one-instruction tile copy.</dd>
+<dt>CTA (cooperative thread array)</dt><dd>CUDA's thread block, as CUTLASS and the FA4 code name it: up to 1,024 threads on one SM that share its shared memory.</dd>
+<dt>D3 (running example)</dt><dd>One Llama-3-8B decode layer on a B200: 3 requests with 100, 1,000 and 8,000 cached tokens, 1 new token each. 32 query heads and 8 KV heads, head size 128, BF16, paged KV with block size 64.</dd>
+<dt>E8K (running example)</dt><dd><code>flash_attn_func</code> on q, k, v of shape (4, 8192, 32, 128) in BF16, causal, on a B200: the dense prefill example of 8B and the code walk.</dd>
+<dt>FA2 (FlashAttention-2)</dt><dd>The Ampere-era FlashAttention (2023): better work split across warps and sequence-parallel CTAs.</dd>
+<dt>FA4 (FlashAttention-4)</dt><dd>FlashAttention for Blackwell (2026), written in CuTe DSL: TMEM accumulators, a software exp2, lazy rescaling and 2-CTA MMAs. vLLM's FLASH_ATTN backend uses it on SM100.</dd>
+<dt>LPT (longest processing time first)</dt><dd>Schedule order that starts the most expensive tiles first.</dd>
+<dt>MMA (matrix multiply-accumulate)</dt><dd>One tensor-core instruction family: D = A × B + D on a tile.</dd>
+<dt>Pack GQA</dt><dd>Put the query heads that share one KV head into the same Q tile as extra rows, so a decode tile has 4 rows per token for Llama-3-8B (32/8 heads). K/V are then loaded once for all of them.</dd>
+<dt>Paged KV</dt><dd>The KV cache stored in fixed-size pages (blocks) scattered in memory; a page table maps each sequence's logical page to a physical one.</dd>
+<dt>QK and PV</dt><dd>The two GEMMs of attention per KV block: QK computes scores S = Q·Kᵀ (128 × 128 for one Q tile and one K block). PV accumulates O += P·V after softmax turns S into P.</dd>
+<dt>SM (streaming multiprocessor)</dt><dd>One of the GPU's compute units: an H100 has 132.</dd>
+<dt>SM100</dt><dd>Compute capability 10.0: data-center Blackwell (B200, GB200).</dd>
+<dt>Split-KV</dt><dd>Cut one sequence's keys into several ranges, run each range in its own CTA, then merge the partial outputs with their LSEs in a combine kernel.</dd>
+<dt>Swap-AB decode</dt><dd>A decode kernel that swaps the MMA operands: keys fill the 128-row side and the few query rows the narrow side. So a tile is not 97% empty when there are only 4 query rows.</dd>
+<dt>TMA (Tensor Memory Accelerator)</dt><dd>A Hopper hardware unit that copies a whole tile between high-bandwidth memory (HBM) and shared memory from one instruction, freeing threads for math.</dd>
+<dt>TMEM (tensor memory)</dt><dd>Blackwell's per-SM accumulator memory for the tensor cores: 128 lanes × 512 columns of 32-bit cells (256 KiB).</dd>
+<dt>Varlen</dt><dd>Variable-length: one kernel call over several sequences of different lengths packed end to end, described by cumulative offsets such as <code>cu_seqlens_q</code>.</dd>
+<dt>Work tile</dt><dd>One unit of output a CTA computes: (m_block, head, batch), plus a split index under split-KV.</dd>
+</dl>
+
+<!-- ═════════════════════ read ═════════════════════ -->
+<h2 id="read">Read the code</h2>
+<p class="lead">In this order; all under <code>flash_attn/cute/</code> at <code>928cdea0</code>.</p>
+<ol class="read-path">
+<li><a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/seqlen_info.py#L105-L169"><code>seqlen_info.py:105–169</code></a> <code>SeqlenInfoQK.create</code>.</li>
+<li><a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/paged_kv.py#L16-L40"><code>paged_kv.py:16–40</code></a> the resolver; <a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/paged_kv.py#L72-L285"><code>:72–285</code></a> <code>PagedKVManager</code>.</li>
+<li><a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/pack_gqa.py#L15-L41"><code>pack_gqa.py:15–41</code></a>.</li>
+<li><a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/prepare_scheduler.py#L40-L73"><code>prepare_scheduler.py:40–73</code></a> and the kernel at <code>:205</code>; <a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/tile_scheduler.py#L1516-L1736"><code>tile_scheduler.py:1516–1736</code></a> <code>DynamicPersistentVarlenScheduler</code>.</li>
+<li><a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/flash_fwd_combine.py"><code>flash_fwd_combine.py</code></a> (LSE merge at <code>:566–612</code>, accumulation at <code>:660–694</code>).</li>
+<li><a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/config.py#L1535-L1660"><code>config.py:1535–1660</code></a> <code>SwapABPolicy</code>, then <a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/flash_fwd_decode_sm100.py"><code>flash_fwd_decode_sm100.py</code></a>.</li>
+<li>Next: <a href="08-code-6-variants.html">Code 6</a> for masking, FP8, MLA head sizes, 2-CTA, block sparsity and head size 512.</li>
+</ol>
+
+<h2 id="refs">References</h2>
+<p class="lead">Sources for this page.</p>
+<ul>
+<li>Dao-AILab/flash-attention at <a href="https://github.com/Dao-AILab/flash-attention/tree/928cdea0aaa96ea99a366109cc64d4207a69b84d">928cdea0</a>; PRs <a href="https://github.com/Dao-AILab/flash-attention/pull/1940">#1940</a> (split-KV on SM100), <a href="https://github.com/Dao-AILab/flash-attention/pull/1999">#1999</a> (any page size), <a href="https://github.com/Dao-AILab/flash-attention/pull/2104">#2104</a> (per-row page addresses), <a href="https://github.com/Dao-AILab/flash-attention/pull/2973">#2973</a> (swap-AB decode), <a href="https://github.com/Dao-AILab/flash-attention/pull/3395">#3395</a> (split memory cap).</li>
+<li>vLLM's fork <a href="https://github.com/vllm-project/flash-attention/tree/b995998b455d2490e7864671af5bec495d6f9739">vllm-project/flash-attention at b995998b</a> for the fork notes.</li>
+<li>vLLM design doc on <span class="tip">attention backends<template><h5>Attention backend</h5><p>The class that runs attention for a layer: FlashAttention, FlashInfer, <code>TRITON_ATTN</code>, the MLA (multi-head latent attention) backends and others. Picked per GPU and model, or with <code>--attention-backend</code>.</p><p class="tip-more"><a href="03-flash-attention-in-vllm.html#is-it-only-paged-and-flash-attention">More ›</a></p></template></span>: <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/design/attention_backends.md">docs/design/attention_backends.md</a>.</li>
+<li>Scripts <code>W/UFA4/w2/gen/d3.py</code> (paged rows, packed layout, splits, combine for D3) and <code>W/UFA4/b/gen/cfg8c.py</code> (configs).</li>
+</ul>
+
+</main>
+</body>
+</html>

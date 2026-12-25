@@ -1,0 +1,318 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="code-base" content="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/">
+<title>FA4 Code Walk 2: Host Side</title>
+<link rel="stylesheet" href="/home/wangh/.claude/skills/html-design/runtime/htmlplan.css">
+<link rel="stylesheet" href="/home/wangh/.claude/skills/html-design/runtime/htmldesign.css">
+<script src="/home/wangh/.claude/skills/html-design/runtime/htmlplan.js" defer></script>
+<script src="/home/wangh/.claude/skills/html-design/runtime/htmldesign.js" defer></script>
+<style>
+/* page-local styles, prefix fw- (shared by the Code 1-4 pages) */
+.pt-series { font: 13px/1.5 var(--mono); margin: 10px 0 0; padding: 6px 10px; border-left: 3px solid var(--accent); }
+.pt-series b { color: var(--accent); }
+.fw-first { border: 2px solid var(--accent); background: var(--accent-soft); border-radius: var(--r-sm); padding: 10px 14px; margin: 14px 0 18px; font-size: 15px; }
+.fw-first b { color: var(--accent); }
+.fw-vllm { border: 1px dashed var(--purple); background: var(--purple-soft); border-radius: var(--r-sm); padding: 8px 12px; margin: 12px 0 16px; font-size: 14px; }
+.fw-vllm > b:first-child { display: block; font-size: 12px; text-transform: uppercase; letter-spacing: .04em; color: var(--purple); margin-bottom: 3px; }
+.fw-vllm p { margin: 4px 0; }
+table.fw-t { font-size: 14px; }
+table.fw-t td:first-child { white-space: nowrap; }
+table.fw-t td.n { font-family: var(--mono); text-align: right; white-space: nowrap; }
+table.fw-t tr.hi td { background: var(--accent-soft); }
+.fw-wr { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 6px 0 14px; }
+.fw-wr > div { border-radius: var(--r-sm); padding: 6px 10px; font-size: 14px; }
+.fw-wr > .w { background: var(--red-soft); border: 1px solid var(--red); }
+.fw-wr > .r { background: var(--green-soft); border: 1px solid var(--green); }
+.fw-wr b { display: block; font-size: 12px; text-transform: uppercase; letter-spacing: .04em; }
+@media (max-width: 640px) { .fw-wr { grid-template-columns: 1fr; } }
+.fw-calc { font: 12.5px/1.55 var(--mono); color: var(--ink-2); background: var(--sunk); border-radius: 6px; padding: 6px 10px; margin: 6px 0; white-space: pre-wrap; }
+</style>
+<body class="design">
+
+<header>
+  <p class="kicker">Paper tutorials · FlashAttention-4 code walk · Code 2</p>
+  <h1>FA4 Code Walk 2: From flash_attn_func to the Kernel Launch</h1>
+  <p class="dek">Everything FA4 does on the CPU before the GPU starts: check the arguments, allocate the outputs, choose a config, look up or compile the kernel, describe the tensors for TMA, size the grid, and launch. Each step is shown on the running example E8K with the values the code computes.</p>
+  <p class="meta">Code: <a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/interface.py"><code>interface.py</code></a>, <a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/flash_fwd_sm100.py"><code>flash_fwd_sm100.py</code></a> (<code>__init__</code>, <code>__call__</code>), <a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/tile_scheduler.py"><code>tile_scheduler.py</code></a> at <code>928cdea0</code> · running example and CTA: <a href="08-code-1-overview.html#running">Code 1 §2</a></p>
+  <nav class="pt-series" aria-label="FlashAttention-4 code series">FlashAttention-4 code series: <a href="08-flashattention-4-explained.html">08 Paper</a> · <a href="08a-fa4-cute-dsl.html">8A CuTe DSL</a> · <a href="08b-fa4-sm100-forward.html">8B SM100 forward</a> · <a href="08c-fa4-inference-features.html">8C Inference features</a> · <a href="08d-fa4-in-vllm.html">8D FA4 in vLLM</a> · <a href="08e-fa4-sm100-changes.html">8E Recent SM100 changes</a><br>Code walk: <a href="08-code-1-overview.html">1 overview</a> · <b>2 host</b> · <a href="08-code-3-producers.html">3 producers</a> · <a href="08-code-4-consumers.html">4 consumers</a> · <a href="08-code-5-input-features.html">5 input features</a> · <a href="08-code-6-variants.html">6 variants</a></nav>
+</header>
+
+<main>
+
+<div class="fw-first"><b>Before this page:</b> <a href="08-code-1-overview.html#read-first">Code 1 §1</a> lists what to read. For this page, the essential ones are <a href="08a-fa4-cute-dsl.html#fa4a-compile">8A §9</a> (how <code>cute.compile</code> traces Python once) and <a href="08a-fa4-cute-dsl.html#fa4a-copy">8A §4</a> (<span class="tip">TMA<template><h5>TMA (Tensor Memory Accelerator)</h5><p>A Hopper hardware unit that copies a whole tile between high-bandwidth memory (HBM) and shared memory from one instruction, freeing threads for math.</p></template></span> copy atoms).</div>
+
+<div class="overview">
+  <h4>In one screen</h4>
+  <p><b>Input:</b> <code>flash_attn_func(q, k, v, causal=True, return_lse=True)</code>, q/k/v (4, 8192, 32, 128) <span class="tip">BF16<template><h5>bf16</h5><p>16-bit floating point with float32's exponent range: 2 bytes per number. Most models are served in it.</p></template></span>. <b>Output of this page:</b> one launch of <code>kernel</code> with grid (32, 32, 4) and 512 threads per <span class="tip">CTA<template><h5>CTA (cooperative thread array)</h5><p>CUDA's thread block, as CUTLASS and the FA4 code name it: up to 1,024 threads on one SM that share its shared memory. FA4's SM100 kernel runs 16 warps (512 threads) per CTA; E8K launches 4,096 CTA slots.</p><p class="tip-more"><a href="../cuda-tutorial/01-cuda-basics.html#cb-launch">More ›</a></p></template></span>, plus the empty <code>out</code> and <code>lse</code> tensors the kernel fills.</p>
+  <ol>
+    <li><b>Interface</b> (§1): read the shapes, default the softmax scale, allocate <code>out</code> (4, 8192, 32, 128) BF16 and <code>lse</code> (4, 32, 8192) <span class="tip">FP32<template><h5>FP32</h5><p>32-bit IEEE floating point, 4 bytes. FA4 keeps scores S, the softmax row max and sum, and the output accumulator O in FP32 even when the inputs are BF16 or FP8.</p></template></span>.</li>
+    <li><b>Config</b> (§2): <code>select_fwd_config</code> picks tile 128 × 128, two Q tiles, 3 K/V slots and the <span class="tip">CLC<template><h5>CLC (Cluster Launch Control)</h5><p>Blackwell hardware scheduling: a CTA that finishes its work tile asks the GPU to cancel a CTA that has not started yet and takes over that CTA's tile. E8K launches one slot per tile (4,096), but only about 148 CTAs ever run, each looping over tiles.</p></template></span> scheduler.</li>
+    <li><b>Compile cache</b> (§3): a 49-entry key names the kernel. On a miss, build the kernel object and <code>cute.compile</code> it; on every call, call the cached function.</li>
+    <li><b>TMA descriptors and layouts</b> (§4): inside the traced <code>__call__</code>, reorder the tensors' modes, build the tiled <span class="tip">MMAs<template><h5>MMA (matrix multiply-accumulate)</h5><p>One tensor-core instruction family: D = A × B + D on a tile. On Blackwell one thread issues a 128 × N × K MMA with <code>tcgen05.mma</code> and the result lands in TMEM. In FA4: S = Q·Kᵀ and O += P·V.</p><p class="tip-more"><a href="08a-fa4-cute-dsl.html#fa4a-mma">More ›</a></p></template></span>, the <span class="tip">swizzled<template><h5>Swizzle</h5><p>A bit-XOR on the shared-memory address so that 32 threads reading one column hit 32 different banks. Without it, a column read of a row-major tile would hit the same bank 32 times and run 32× slower.</p></template></span> shared-memory layouts and the TMA atoms.</li>
+    <li><b>Grid</b> (§5): 32 <span class="tip">work tiles<template><h5>Work tile</h5><p>One unit of output a CTA computes: (m_block, head, batch), plus a split index under split-KV. For E8K: 256 query rows (two 128-row Q tiles) of one head of one sequence, 32 × 32 × 4 = 4,096 tiles.</p></template></span> × 32 heads × 4 batches = 4,096 CTAs, mapped to work tiles longest-first, 8 heads per <span class="tip">L2<template><h5>L2 cache</h5><p>The GPU-wide cache between the SMs and HBM. Tiles that share K and V, such as the query tiles of one head, run close together so the second reader finds K/V in L2.</p><p class="tip-more"><a href="08b-fa4-sm100-forward.html#fa4b-sched">More ›</a></p></template></span> section.</li>
+    <li><b>Launch</b> (§6): size shared memory (232,448 B), fold log₂e into the scale, launch.</li>
+  </ol>
+</div>
+
+<!-- ═════════════════════ 1 interface ═════════════════════ -->
+<h2 id="interface">1 · The interface: shapes, defaults, outputs</h2>
+<p class="lead"><code>flash_attn_func</code> only forwards its arguments. <code>FlashAttnFunc</code>, a <span class="tip">torch.autograd.Function<template><h5>torch.autograd.Function</h5><p>A PyTorch class with a <code>forward</code> and a <code>backward</code> static method. Its <code>apply</code> runs <code>forward</code> and records the node so autograd can call <code>backward</code> later.</p></template></span>, saves what the backward pass would need. The real work starts in <code>_flash_attn_fwd</code>, which reads the shapes and allocates the outputs before anything touches the GPU.</p>
+
+<p><b>Call 1 · <code>flash_attn_func</code> (interface.py:4207).</b> Its signature lists every feature the forward pass supports: <code>qv</code> for <span class="tip">MLA<template><h5>MLA (multi-head latent attention)</h5><p>DeepSeek's attention: K and V are compressed into one small latent vector per token (512 + 64 numbers), so the key/value (KV) cache is far smaller. It has its own attention backends.</p></template></span>, <code>window_size</code>, <code>learnable_sink</code>, <code>softcap</code>, <code>num_splits</code> (default 1), <code>score_mod</code>, <code>mask_mod</code>, block sparsity, <code>scales</code> for <span class="tip">FP8<template><h5>FP8</h5><p>8-bit floating point, 1 byte per number. Weights, activations or the key/value (KV) cache can be stored in it, with a scale factor that keeps values in range.</p><p class="tip-more"><a href="../vllm-inference/15-quantization.html#fmt-fp8">More ›</a></p></template></span>. <span class="tip">E8K<template><h5>E8K (running example)</h5><p><code>flash_attn_func</code> on q, k, v of shape (4, 8192, 32, 128) in BF16, causal, on a B200: the dense prefill example of 8B and the code walk. One CTA, blockIdx (5,0,0), owns rows 7936–8191 of head 5, batch 0.</p><p class="tip-more"><a href="08b-fa4-sm100-forward.html#fa4b-example">More ›</a></p></template></span> sets only <code>causal</code> and <code>return_lse</code>. The body (<a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/interface.py#L4284">:4284</a>) is one call to <code>FlashAttnFunc.apply</code>.</p>
+<p><b>Call 2 · <code>FlashAttnFunc.forward</code> (:3821).</b> It calls <code>_flash_attn_fwd</code> (<a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/interface.py#L3858-L3881">:3858–3881</a>), saves q, k, v, out and lse for the backward pass, and returns <code>(out, lse)</code>.</p>
+<p><b>Call 3 · <code>_flash_attn_fwd</code> (:640).</b> First the shapes:</p>
+<doc-code src="flash_attn/cute/interface.py" lines="715-722" caption="Shapes come from q. Without cu_seqlens_q the batch is dense: (batch, seqlen, heads, head dim).">
+  <doc-pin line="716" title="num_head, head_dim">32, 128 for E8K.</doc-pin>
+  <doc-pin line="718" tone="info" title="Dense batch">batch_size 4, seqlen_q 8192.</doc-pin>
+  <doc-pin line="719" title="total_q">4 × 8,192 = 32,768 query rows.</doc-pin>
+</doc-code>
+<p>After the device checks (<a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/interface.py#L820-L835">:820–835</a>: every tensor must be on CUDA), the scale gets its default:</p>
+<doc-code src="flash_attn/cute/interface.py" lines="849-856" caption="The softmax scale defaults to 1/√d. MLA (qv) uses the combined head dim.">
+  <doc-pin line="851" tone="info" title="1/√128">0.08838835 for E8K.</doc-pin>
+  <doc-pin line="856" title="qhead_per_kvhead">32 // 32 = 1: no grouped-query attention in E8K.</doc-pin>
+</doc-code>
+<doc-code src="flash_attn/cute/interface.py" lines="874-894" caption="Outputs are allocated here, empty. The LSE exists only when someone needs it.">
+  <doc-pin line="875" tone="info" title="out">torch.empty((4, 8192, 32, 128), bfloat16): 256 MiB, filled by the kernel.</doc-pin>
+  <doc-pin line="892" tone="warn" title="LSE only on demand">E8K passes return_lse=True, so lse = torch.empty((4, 32, 8192), float32).</doc-pin>
+</doc-code>
+<p>Two more steps before the config. An empty problem returns early with zeros (<a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/interface.py#L902-L911">:902–911</a>). Then <code>_resolve_causal_local_window</code> (<a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/interface.py#L918">:918</a>) turns <code>causal=True</code> into <code>window_size_right = 0</code>: a query may see keys up to its own position and no further (<a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/interface.py#L299-L300">:299–300</a>).</p>
+<div class="example" data-label="Running example · state after §1">
+<table class="fw-t">
+<tr><th>Name</th><th>Value</th></tr>
+<tr><td><code>batch_size, seqlen_q, num_head, head_dim</code></td><td>4, 8192, 32, 128</td></tr>
+<tr><td><code>softmax_scale</code></td><td>0.08838835 (1/√128)</td></tr>
+<tr><td><code>out</code></td><td><code>Tensor[bfloat16, (4, 8192, 32, 128)]</code>, uninitialised</td></tr>
+<tr><td><code>lse</code></td><td><code>Tensor[float32, (4, 32, 8192)]</code>, uninitialised</td></tr>
+<tr><td><code>causal, window_size_right</code></td><td>True, 0</td></tr>
+</table>
+</div>
+<doc-note tone="warn"><b>Easy to get wrong: no <span class="tip">LSE<template><h5>LSE (log-sum-exp)</h5><p>log Σ exp(sⱼ) over the scores a split saw. It records how much probability mass that split holds, so partial results can be reweighted exactly.</p><p class="tip-more"><a href="01-attention-tutorial.html#online-softmax">More ›</a></p></template></span> by default.</b> Without <code>return_lse=True</code> and without grad, <code>lse</code> is <code>None</code>. The kernel is then compiled without the LSE store (<code>lse is None</code> is part of the compile key, §3).</doc-note>
+<div class="fw-vllm"><b>vLLM's copy differs here</b><p>vLLM calls the fork's <code>_flash_attn_fwd</code> directly (fork <a href="https://github.com/vllm-project/flash-attention/blob/b995998b455d2490e7864671af5bec495d6f9739/flash_attn/cute/interface.py#L606"><code>interface.py:606</code></a>), with <span class="tip">varlen<template><h5>Varlen</h5><p>Variable-length: one kernel call over several sequences of different lengths packed end to end, described by cumulative offsets such as <code>cu_seqlens_q</code>.</p></template></span> Q, a page table and its own <code>out</code>. The fork's FP8 arguments are <code>q_descale</code>/<code>k_descale</code>/<code>v_descale</code>; Dao's main replaced them with <code>scales=TensorwiseScales</code> (#3027). Page <a href="08d-fa4-in-vllm.html#fa4d-fork">8D §4</a> lists the API differences.</p></div>
+
+<!-- ═════════════════════ 2 config ═════════════════════ -->
+<h2 id="config">2 · The config: one call to the selector</h2>
+<p class="lead">All tuning decisions are made in one place, before compilation, from host-visible facts: GPU, dtype, shapes, flags. The result is a <code>FwdConfig</code>. The kernel class copies its fields and never decides anything on its own.</p>
+<doc-code src="flash_attn/cute/interface.py" lines="962-995" collapsed caption="The selector call. Every input is known on the host; nothing reads GPU memory.">
+  <doc-pin line="962" title="num_sms">148 on a B200.</doc-pin>
+  <doc-pin line="963" title="auto_splits">False: config is None but num_splits = 1, not &lt; 1.</doc-pin>
+  <doc-pin line="964" tone="info" title="_get_fwd_config">Builds FwdHeuristicInputs and calls select_fwd_config (interface.py:211).</doc-pin>
+  <doc-pin line="978" title="has_lse">True: lse was allocated in §1.</doc-pin>
+  <doc-pin line="995" title="num_splits">1 for E8K: no split-KV, no combine kernel.</doc-pin>
+</doc-code>
+<doc-code src="flash_attn/cute/config.py" lines="1925-1946" caption="select_fwd_config is cached per input tuple. The dynamic-varlen re-selection does not apply to dense E8K.">
+  <doc-pin line="1925" title="lru_cache">Same inputs, same object: the selector costs nothing after the first call.</doc-pin>
+  <doc-pin line="1928" tone="info" title="_select_fwd_config">The heuristics: tile, q_stage, scheduler, registers, exp2 emulation, kv_stage.</doc-pin>
+  <doc-pin line="1929" title="Dynamic varlen">Only for varlen inputs (<a href="08-code-5-input-features.html#varlen">Code 5 §1</a>); routes_dynamic_varlen is False here.</doc-pin>
+</doc-code>
+<p>The result for <span class="tip">E8K<template><h5>E8K (running example)</h5><p><code>flash_attn_func</code> on q, k, v of shape (4, 8192, 32, 128) in BF16, causal, on a B200: the dense prefill example of 8B and the code walk. One CTA, blockIdx (5,0,0), owns rows 7936–8191 of head 5, batch 0.</p><p class="tip-more"><a href="08b-fa4-sm100-forward.html#fa4b-example">More ›</a></p></template></span>, with the reason for each field, is the table in <a href="08b-fa4-sm100-forward.html#fa4b-example">8B §1</a>. In short: <code>FwdConfig(tile_m=128, tile_n=128, q_stage=2, use_clc_scheduler=True, use_2cta_instrs=False, registers=(192, 72, 56), ex2_emu_freq=16, kv_stage=3, use_tma_o=True, num_splits=1, …)</code>. The kernel class reads it in <code>__init__</code>:</p>
+<doc-code src="flash_attn/cute/flash_fwd_sm100.py" lines="265-276" caption="__init__ copies the tile shape and derives the split point of P from it.">
+  <doc-pin line="265" title="m_block_size, n_block_size">128 query rows per tile, 128 keys per block.</doc-pin>
+  <doc-pin line="267" tone="info" title="q_stage">2: tiles H and L in one CTA.</doc-pin>
+  <doc-pin line="273" title="split_P_arrive">128 // 4 · 3 = 96: the MMA may start P·V after 96 columns of P (Code 4 §1).</doc-pin>
+</doc-code>
+<doc-code src="flash_attn/cute/flash_fwd_sm100.py" lines="327-335" caption="The CTA tiler and the two MMA tilers. With one CTA per MMA, cta_group_size is 1.">
+  <doc-pin line="327" tone="info" title="cta_tiler">(2 · 128, 128, 128) = (256, 128, 128): one work tile is 256 query rows.</doc-pin>
+  <doc-pin line="330" title="mma_tiler_qk">(128, 128, 128): S = Q·Kᵀ is M 128 × N 128, summed over K = d = 128.</doc-pin>
+  <doc-pin line="333" title="mma_tiler_pv">(128, 128, 128): O += P·V is M 128 × N d 128, summed over 128 keys.</doc-pin>
+</doc-code>
+<p>The scheduler class is chosen from the config and the flags. Dense E8K is causal, so it gets the longest-first scheduler, in <span class="tip">CLC<template><h5>CLC (Cluster Launch Control)</h5><p>Blackwell hardware scheduling: a CTA that finishes its work tile asks the GPU to cancel a CTA that has not started yet and takes over that CTA's tile. E8K launches one slot per tile (4,096), but only about 148 CTAs ever run, each looping over tiles.</p></template></span> mode:</p>
+<doc-code src="flash_attn/cute/flash_fwd_sm100.py" lines="424-445" caption="Scheduling mode first, then the class. Varlen inputs take the first branch (Code 5 §1).">
+  <doc-pin line="425" tone="info" title="CLC">use_clc_scheduler is True for E8K.</doc-pin>
+  <doc-pin line="441" title="SingleTileLPTScheduler">Chosen because is_causal: start the longest tiles first.</doc-pin>
+</doc-code>
+<div class="why"><ul>
+<li><b>Why a separate selector.</b> A config is a pure function of host data, so it can be tested and printed without a GPU, and it can be part of the compile key. Script <code>W/UFA4/gen/cfg.py</code> runs it on a laptop CPU for E8K.</li>
+</ul></div>
+
+<!-- ═════════════════════ 3 compile cache ═════════════════════ -->
+<h2 id="compile-cache">3 · The compile key and the cache <span class="eli5-tag">ELI5</span></h2>
+<p class="lead">Compiling the kernel takes seconds, so <span class="tip">FA4<template><h5>FA4 (FlashAttention-4)</h5><p>FlashAttention for Blackwell (2026), written in CuTe DSL: TMEM accumulators, a software exp2, lazy rescaling and 2-CTA MMAs. vLLM's FLASH_ATTN backend uses it on SM100.</p><p class="tip-more"><a href="08-flashattention-4-explained.html">More ›</a></p></template></span> compiles once per distinct kernel and keeps the result. The key holds every choice that changes the generated code. Sizes such as batch and seqlen are not in it, so one compiled kernel serves every <span class="tip">E8K<template><h5>E8K (running example)</h5><p><code>flash_attn_func</code> on q, k, v of shape (4, 8192, 32, 128) in BF16, causal, on a B200: the dense prefill example of 8B and the code walk. One CTA, blockIdx (5,0,0), owns rows 7936–8191 of head 5, batch 0.</p><p class="tip-more"><a href="08b-fa4-sm100-forward.html#fa4b-example">More ›</a></p></template></span>-like call.</p>
+<details class="eli5"><summary>Like a print shop that keeps its printing plates</summary><p>Making a plate (compiling) is slow; printing from it (launching) is fast. The shop files each plate under a label that says everything that changes the plate: the paper type, the fonts, whether there is a colour page. The number of copies is not on the label, because the same plate prints 10 or 10,000. FA4's compile key is that label, and batch and sequence length are the number of copies.</p></details>
+<doc-code src="flash_attn/cute/interface.py" lines="1322-1350" caption="The first 29 of the key's 49 entries. Most are flags: is a feature present or not.">
+  <doc-pin line="1327" tone="info" title="fwd_codegen_config(config)">The config with num_splits capped at 2 and use_dynamic_varlen cleared: split or not, not how many.</doc-pin>
+  <doc-pin line="1328" title="dtype">cutlass.BFloat16.</doc-pin>
+  <doc-pin line="1331" title="qhead_per_kvhead">1.</doc-pin>
+  <doc-pin line="1335" title="causal">True: the mask code is compiled in.</doc-pin>
+  <doc-pin line="1343" title="lse is None">False: the LSE store is compiled in.</doc-pin>
+  <doc-pin line="1344" title="Dense">cu_seqlens_q is None → True; same for the next three; page_table → False.</doc-pin>
+  <doc-pin line="1350" title="window right">True: causal set window_size_right = 0 (§1).</doc-pin>
+</doc-code>
+<doc-code src="flash_attn/cute/interface.py" lines="276-284" caption="fwd_codegen_config: two configs that differ only in the split count share one kernel."></doc-code>
+<p>On a miss, the host builds the kernel object (§2's <code>__init__</code>, called at <a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/interface.py#L1634-L1651">:1634–1651</a> with <code>paged_kv_non_tma=False</code> and <code>is_varlen_q=False</code> for E8K) and compiles it:</p>
+<doc-code src="flash_attn/cute/interface.py" lines="334-343" caption="_needs_compile: a dictionary lookup; the probe branch records misses during fake-tensor tracing (torch.compile)."></doc-code>
+<doc-code src="flash_attn/cute/interface.py" lines="1876-1880" caption="The compile itself: cute.compile traces fa_fwd.__call__ with these arguments and stores the compiled function under the key.">
+  <doc-pin line="1879" title="current_stream">A placeholder stream; at call time TVM-FFI picks up PyTorch's current stream.</doc-pin>
+  <doc-pin line="1880" tone="info" title="cute.compile">Traces __call__ (§4–§6) and kernel (Code 3, 4) → MLIR → PTX → cubin. "--enable-tvm-ffi" makes it callable with torch tensors.</doc-pin>
+</doc-code>
+<p>Every call, the first included, then runs the cached function:</p>
+<doc-code src="flash_attn/cute/interface.py" lines="2053-2053" caption="The call: q, k, v, out, lse, the scale and the optional tensors (None for E8K) in the same order as the compile arguments."></doc-code>
+<doc-code src="flash_attn/cute/interface.py" lines="2081-2081" caption="The cache object, created once at import."></doc-code>
+<p><code>get_jit_cache("fwd")</code> (<a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/cache_utils.py#L324-L345"><code>cache_utils.py:324</code></a>) returns an on-disk cache under a fingerprint of the source files if <code>CUTE_DSL_CACHE_ENABLED</code> is set, and an in-memory one otherwise. With the disk cache, a second Python process skips the compile too. 8A <a href="08a-fa4-cute-dsl.html#fa4a-compile">§9</a> explains the cache classes.</p>
+<div class="example" data-label="Running example · two calls in a row">
+<p><b>Call A:</b> E8K. Key miss → build the object, compile (seconds), store, call. <b>Call B:</b> the same but seqlen 4,096. Same config fields? <code>select_fwd_config</code> runs again on the new shape. If it returns the same codegen config, the key matches and call B launches the kernel compiled for call A, with a grid of (16, 32, 4). If a field differs (for example <code>q_stage</code>), the key differs and B compiles its own kernel.</p>
+</div>
+<doc-note tone="warn"><b>Easy to get wrong: the first call is not representative.</b> Timing the first call measures the compile. vLLM compiles its FA4 kernels at startup in a warm-up for this reason (page 08, <a href="08-flashattention-4-explained.html#fa4-vllm">Where this lives in vLLM</a>).</doc-note>
+
+<!-- ═════════════════════ 4 tma-desc ═════════════════════ -->
+<h2 id="tma-desc">4 · Inside __call__: layouts, tiled MMAs, TMA atoms</h2>
+<p class="lead"><code>__call__</code> is a <code>@cute.jit</code> function: it runs during <code>cute.compile</code> and its operations become host code that runs before each launch. It turns PyTorch's (batch, seqlen, heads, dim) tensors into the shapes the kernel indexes, and builds the objects that describe every copy and every <span class="tip">MMA<template><h5>MMA (matrix multiply-accumulate)</h5><p>One tensor-core instruction family: D = A × B + D on a tile. On Blackwell one thread issues a 128 × N × K MMA with <code>tcgen05.mma</code> and the result lands in TMEM. In FA4: S = Q·Kᵀ and O += P·V.</p><p class="tip-more"><a href="08a-fa4-cute-dsl.html#fa4a-mma">More ›</a></p></template></span>.</p>
+<doc-code src="flash_attn/cute/flash_fwd_sm100.py" lines="609-634" collapsed caption="Mode reordering: a view, not a copy. The kernel indexes Q as (seqlen, dim, head, batch) and V as (dim, seqlen, head, batch).">
+  <doc-pin line="610" tone="info" title="Q (s, d, h, b)">Modes [1, 3, 2, 0] of (4, 8192, 32, 128): shape (8192, 128, 32, 4), stride (4096, 1, 128, 33554432).</doc-pin>
+  <doc-pin line="613" title="K, V the same way">(8192, 128, 32, 4).</doc-pin>
+  <doc-pin line="624" title="LSE (s, h, b)">Modes [2, 1, 0] of (4, 32, 8192): shape (8192, 32, 4).</doc-pin>
+  <doc-pin line="633" tone="info" title="V (d, s, h, b)">Swap the first two modes: (128, 8192, 32, 4), stride (1, 4096, 128, 33554432). The P·V MMA wants V with d first.</doc-pin>
+</doc-code>
+<p>Next, the two <span class="tip">tiled MMAs<template><h5>Tiled MMA</h5><p>A CuTe object that describes one tensor-core MMA instruction and how it covers a tile: operand dtypes, which dimension is contiguous in memory (the major mode), where the operands live (SMEM or TMEM), and the M × N tile.</p><p class="tip-more"><a href="08a-fa4-cute-dsl.html#fa4a-mma">More ›</a></p></template></span>. They fix the <code>tcgen05.mma</code> variant for S = Q·Kᵀ and for O += P·V:</p>
+<doc-code src="flash_attn/cute/flash_fwd_sm100.py" lines="672-689" caption="QK: both operands from shared memory, both K-major (head dim contiguous). P is read from TMEM.">
+  <doc-pin line="672" title="CtaGroup.ONE">use_2cta_instrs is False: one CTA per MMA.</doc-pin>
+  <doc-pin line="675" tone="info" title="V is MN-major">V's contiguous dimension is d, which is N of the P·V product.</doc-pin>
+  <doc-pin line="678" tone="info" title="P from TMEM">The A operand of P·V is read from tensor memory: no SMEM round trip for P.</doc-pin>
+  <doc-pin line="681" title="tiled_mma_qk">BF16 × BF16 → FP32, tile (128, 128).</doc-pin>
+</doc-code>
+<doc-code src="flash_attn/cute/flash_fwd_sm100.py" lines="720-729" caption="PV: P from TMEM (p_source), V from shared memory, FP32 accumulate into O."></doc-code>
+<p>Then the shared-memory layouts. Each one is a <span class="tip">swizzled<template><h5>Swizzle</h5><p>An XOR on address bits that spreads the rows of a tile across shared-memory banks, so a tensor core or TMA reading a column does not hit one bank 8 times. SW128 permutes 16-byte chunks within each 128-byte row segment.</p><p class="tip-more"><a href="08a-fa4-cute-dsl.html#fa4a-layout">More ›</a></p></template></span> layout picked by <span class="tip">CUTLASS<template><h5>CUTLASS</h5><p>NVIDIA's C++ template library for GEMM and attention kernels.</p></template></span> for the MMA's operand, with one copy per stage:</p>
+<doc-code src="flash_attn/cute/flash_fwd_sm100.py" lines="778-792" caption="sQ has q_stage copies, sK and sV kv_stage copies, sO q_stage copies.">
+  <doc-pin line="778" title="sQ">(128 × 128) × 2 stages of BF16 = 64 KiB.</doc-pin>
+  <doc-pin line="781" tone="info" title="sK">(128 × 128) × 3 slots = 96 KiB. sV has the same size and aliases the same memory (Code 3 §1).</doc-pin>
+  <doc-pin line="790" title="sO">(128 × 128) × 2 stages = 64 KiB, laid out for the TMA store.</doc-pin>
+</doc-code>
+<p>A 128-element <span class="tip">BF16<template><h5>bf16</h5><p>16-bit floating point with float32's exponent range: 2 bytes per number. Most models are served in it.</p></template></span> row is 256 bytes. CUTLASS's <code>get_smem_layout_atom_ab</code> picks the widest swizzle whose row fits, so all four buffers use the 128-byte swizzle (<span class="tip">SW128<template><h5>Swizzle</h5><p>A bit-XOR on the shared-memory address so that 32 threads reading one column hit 32 different banks. Without it, a column read of a row-major tile would hit the same bank 32 times and run 32× slower.</p></template></span>). The bytes one <span class="tip">TMA<template><h5>TMA (Tensor Memory Accelerator)</h5><p>A Hopper hardware unit that copies a whole tile between high-bandwidth memory (HBM) and shared memory from one instruction, freeing threads for math.</p></template></span> copy brings in are then fixed:</p>
+<doc-code src="flash_attn/cute/flash_fwd_sm100.py" lines="849-857" caption="tma_copy_bytes: the transaction count each mbarrier expects for one tile.">
+  <doc-pin line="850" tone="info" title="32,768 each">128 × 128 × 2 B for Q, K and V.</doc-pin>
+</doc-code>
+<p>Last, the <span class="tip">TMA atoms<template><h5>TMA atom</h5><p>A CuTe copy atom for the Tensor Memory Accelerator. It pairs a global tensor with an SMEM layout and a tile shape. At run time it is backed by a 128-byte TMA descriptor (CUtensorMap) holding the address, sizes and strides of the global tensor.</p><p class="tip-more"><a href="08a-fa4-cute-dsl.html#fa4a-copy">More ›</a></p></template></span>, one per tensor. Each returns the atom and a TMA-coordinate view of the tensor:</p>
+<doc-code src="flash_attn/cute/flash_fwd_sm100.py" lines="901-919" caption="K and V: the B operands of their MMAs. Q (lines 866–874) is the same with make_tiled_tma_atom_A.">
+  <doc-pin line="903" tone="info" title="tma_atom_K">Tile 128 keys × 128 dims into sK's swizzled layout.</doc-pin>
+  <doc-pin line="912" title="tma_atom_V">Tile (128 dims × 128 keys) into sV.</doc-pin>
+</doc-code>
+<p>The output gets a TMA <em>store</em> atom (<a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/flash_fwd_sm100.py#L978-L981">:978–981</a>), because <code>use_tma_o</code> is True. With TMA disabled, the code falls back to 128-bit vector copies by threads (lines 983–990), which is what the paged path in vLLM uses (8C <a href="08c-fa4-inference-features.html#fa4c-paged">§2</a>).</p>
+<doc-note tone="info"><b>Compile time vs call time.</b> The layouts, tilers and atoms' tile shapes are fixed at compile time. The tensors' addresses, sizes and strides are inputs of the compiled host function, which fills the TMA descriptors from them on each call. That is why seqlen can change without a recompile (§3).</doc-note>
+
+<!-- ═════════════════════ 5 grid ═════════════════════ -->
+<h2 id="grid">5 · The grid and the work-tile order</h2>
+<p class="lead">One <span class="tip">CTA<template><h5>CTA (cooperative thread array)</h5><p>CUDA's thread block, as CUTLASS and the FA4 code name it: up to 1,024 threads on one SM that share its shared memory. FA4's SM100 kernel runs 16 warps (512 threads) per CTA; E8K launches 4,096 CTA slots.</p><p class="tip-more"><a href="../cuda-tutorial/01-cuda-basics.html#cb-launch">More ›</a></p></template></span> per <span class="tip">work tile<template><h5>Work tile</h5><p>One unit of output a CTA computes: (m_block, head, batch), plus a split index under split-KV. For E8K: 256 query rows (two 128-row Q tiles) of one head of one sequence, 32 × 32 × 4 = 4,096 tiles.</p></template></span>: 32 tiles of 256 rows per (batch, head) × 32 heads × 4 batches. The CTAs do not take tiles in launch order. The scheduler starts the longest causal tiles first and keeps 8 heads together so their K and V stay in <span class="tip">L2<template><h5>L2 cache</h5><p>The GPU-wide cache between the SMs and HBM. Tiles that share K and V, such as the query tiles of one head, run close together so the second reader finds K/V in L2.</p><p class="tip-more"><a href="08b-fa4-sm100-forward.html#fa4b-sched">More ›</a></p></template></span>.</p>
+<doc-code src="flash_attn/cute/flash_fwd_sm100.py" lines="1009-1013" caption="Work tiles per (batch, head): ceil(seqlen / 256). The arguments continue with num_splits, seqlen_k, head dims and flags (lines 1016–1043).">
+  <doc-pin line="1009" tone="info" title="num_work_m">ceil(8192 / (256 · 1)) = 32.</doc-pin>
+  <doc-pin line="1012" title="num_head">32.</doc-pin>
+  <doc-pin line="1013" title="num_batch">4.</doc-pin>
+</doc-code>
+<doc-code src="flash_attn/cute/tile_scheduler.py" lines="567-585" caption="Params.create: how many heads fit in an L2 section. l2_size_bytes is 50 MiB (line 263).">
+  <doc-pin line="567" title="One KV head">8,192 · (128 + 128) · 2 B = 4 MiB.</doc-pin>
+  <doc-pin line="577" tone="info" title="swizzle">Largest power of 2 ≤ 50 MiB / 4 MiB = 12.5 → 8 heads per section.</doc-pin>
+  <doc-pin line="584" title="Sections">128 (batch, head) pairs / 8 = 16 sections, remainder 0.</doc-pin>
+</doc-code>
+<doc-code src="flash_attn/cute/tile_scheduler.py" lines="637-652" caption="The CLC grid: one CTA slot per work tile, (num_block, num_head, num_batch).">
+  <doc-pin line="649" tone="info" title="grid">(32, 32, 4) = 4,096 CTAs; get_grid_shape (line 679) returns this in CLC mode.</doc-pin>
+</doc-code>
+<p>Each CTA turns its launch coordinates into a work tile. In <span class="tip">CLC<template><h5>CLC (Cluster Launch Control)</h5><p>Blackwell hardware scheduling: a CTA that finishes its work tile asks the GPU to cancel a CTA that has not started yet and takes over that CTA's tile. E8K launches one slot per tile (4,096), but only about 148 CTAs ever run, each looping over tiles.</p></template></span> mode, <code>clc_work_to_coords</code> flattens them (<a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/tile_scheduler.py#L701-L705"><code>tile_scheduler.py:701–705</code></a>: t = x + 32·(y + 32·z)) and hands t to <code>_static_coords</code>. Step through it for the traced CTA, <code>blockIdx</code> (5, 0, 0), t = 5:</p>
+<doc-anim id="grid-walk" bubble caption="Click the code or the bubble to step (Shift+click goes back): _static_coords for launch index t = 5, the CTA traced on pages 3 and 4.">
+<doc-code src="flash_attn/cute/tile_scheduler.py" lines="739-765"></doc-code>
+  <div data-line="743" data-step="Which L2 section, and the position in it. A section holds 8 heads × 32 tiles = 256 launch indices."><div class="walk-vars"><span class="tok">t 5</span><span class="tok acc">bidhb 0</span><span class="tok acc">l2_mod 5</span></div></div>
+  <div data-line="747" data-step="Section 0 is a full one: 0 &lt; num_hb_quotient 16. Only a last, partial section takes the residual branch."><div class="walk-vars"><span class="tok">bidhb 0 &lt; 16</span></div></div>
+  <div data-line="748" data-step="Inside the section the head varies fastest: indices 0–7 are block 0 of heads 0–7, indices 8–15 block 1, and so on."><div class="walk-vars"><span class="tok acc">block 0</span><span class="tok acc">bidhb_residual 5</span></div></div>
+  <div data-line="751-752" data-step="Head index within the whole problem, then split into batch and head."><div class="walk-vars"><span class="tok acc">bidhb_actual 5</span><span class="tok acc">batch_idx 0</span><span class="tok acc">head_idx 5</span></div></div>
+  <div data-line="754-755" data-step="Longest first: causal tile 31 sees 64 key blocks, tile 0 sees 2. Reversing makes the first index the longest tile."><div class="walk-vars"><span class="tok acc">block 31 − 0 = 31</span></div></div>
+  <div data-line="756" data-step="Valid: 5 &lt; total_blocks 4,096."><div class="walk-vars"><span class="tok acc">is_valid True</span></div></div>
+  <div data-line="763-765" data-step="The work tile for CTA (5, 0, 0): rows 7936–8191 of head 5, batch 0, no split."><div class="walk-vars"><span class="tok acc">WorkTileInfo((31, 5, 0, 0), True)</span></div></div>
+</doc-anim>
+<table class="fw-t">
+<tr><th>Launch index t</th><th><code>blockIdx</code></th><th>Work tile (work_m, head, batch)</th><th>Key blocks</th></tr>
+<tr><td class="n">0</td><td>(0, 0, 0)</td><td>(31, 0, 0)</td><td class="n">64</td></tr>
+<tr class="hi"><td class="n">5</td><td>(5, 0, 0)</td><td>(31, 5, 0)</td><td class="n">64</td></tr>
+<tr><td class="n">8</td><td>(8, 0, 0)</td><td>(30, 0, 0)</td><td class="n">62</td></tr>
+<tr><td class="n">147</td><td>(19, 4, 0)</td><td>(13, 3, 0)</td><td class="n">28</td></tr>
+<tr><td class="n">256</td><td>(0, 8, 0)</td><td>(31, 8, 0)</td><td class="n">64</td></tr>
+<tr><td class="n">2,053</td><td>(5, 0, 2)</td><td>(31, 5, 2)</td><td class="n">64</td></tr>
+<tr><td class="n">4,095</td><td>(31, 31, 3)</td><td>(0, 31, 3)</td><td class="n">2</td></tr>
+</table>
+<p>The first 148 indices, one per <span class="tip">SM<template><h5>SM (streaming multiprocessor)</h5><p>One of the GPU's compute units: an H100 has 132. Each SM runs several thread blocks at once and has its own shared memory (on-chip static RAM, SRAM).</p><p class="tip-more"><a href="03-flash-attention-in-vllm.html#the-gpu-words-you-need">More ›</a></p></template></span>, are work tiles 31 down to 13 of heads 0–7 in batch 0: the whole first wave reads one 32 MiB L2 section. When a CTA finishes a tile, it does not exit. Its load <span class="tip">warp<template><h5>Warp</h5><p>32 GPU threads that execute the same instruction together. Kernels often hand out work per warp, for example one warp per key/value (KV) head.</p></template></span> asks the hardware for a CTA that has not started yet (Cluster Launch Control) and runs that index's tile instead (<a href="08-code-3-producers.html#load-warp">Code 3 §2</a>).</p>
+<div class="why"><ul>
+<li><b>Why longest first.</b> Causal tiles have 2 to 64 key blocks. Starting the long ones first leaves the short ones to fill the gaps at the end (<a href="08b-fa4-sm100-forward.html#fa4b-sched">8B §9</a> has the numbers and #3062's measurement).</li>
+</ul></div>
+<div class="fw-vllm"><b>vLLM's copy</b><p>The fork has the CLC changes (#3034, #3062), so dense <span class="tip">E8K<template><h5>E8K (running example)</h5><p><code>flash_attn_func</code> on q, k, v of shape (4, 8192, 32, 128) in BF16, causal, on a B200: the dense prefill example of 8B and the code walk. One CTA, blockIdx (5,0,0), owns rows 7936–8191 of head 5, batch 0.</p><p class="tip-more"><a href="08b-fa4-sm100-forward.html#fa4b-example">More ›</a></p></template></span> maps the same way there. vLLM's own call is <span class="tip">varlen<template><h5>Varlen</h5><p>Variable-length: one kernel call over several sequences of different lengths packed end to end, described by cumulative offsets such as <code>cu_seqlens_q</code>.</p></template></span>, which picks <code>SingleTileVarlenScheduler</code> (line 439) instead: <a href="08-code-5-input-features.html#varlen">Code 5 §1</a>.</p></div>
+
+<!-- ═════════════════════ 6 launch ═════════════════════ -->
+<h2 id="launch">6 · Shared memory, the scale, the launch</h2>
+<p class="lead">The last host steps size the shared-memory struct, check it fits, fold log₂e into the softmax scale and launch. After the launch the host returns <code>out</code> and <code>lse</code>; the GPU fills them asynchronously on the current stream.</p>
+<doc-code src="flash_attn/cute/flash_fwd_sm100.py" lines="1078-1115" collapsed caption="The shared-memory struct: mbarriers first, then sScale and the scheduler buffers, then the 1024-byte-aligned tiles.">
+  <doc-pin line="1081" title="mbar_load_KV">kv_stage · 2 = 6 mbarriers: a full and an empty one per slot.</doc-pin>
+  <doc-pin line="1082" title="S/P/O">2 stages · 2: the S-ready / P-written handshake (Code 3 §4).</doc-pin>
+  <doc-pin line="1097" tone="info" title="sScale">Per row: α or ℓ, and the row max for the LSE (Code 4).</doc-pin>
+  <doc-pin line="1106" title="sO">64 KiB.</doc-pin>
+  <doc-pin line="1109" title="sQ">64 KiB.</doc-pin>
+  <doc-pin line="1112" tone="info" title="sK">96 KiB: the K/V ring; sV is a second view of it.</doc-pin>
+</doc-code>
+<div class="fw-calc">sO 65,536 + sQ 65,536 + K/V ring 98,304 + barriers, sScale, scheduler 3,072 = 232,448 B
+= SM100_SMEM_BYTES (config.py:1308): the assert at flash_fwd_sm100.py:1125 passes with 0 bytes to spare</div>
+<doc-code src="flash_attn/cute/flash_fwd_sm100.py" lines="1130-1130" caption="Without score_mod, log₂e is folded in: scale_log2 = 0.08838835 × 1.44269504 = 0.12751743 (utils.py:274)."></doc-code>
+<doc-code src="flash_attn/cute/flash_fwd_sm100.py" lines="1198-1204" caption="The launch: one CTA per work tile, 16 warps each.">
+  <doc-pin line="1199" tone="info" title="grid">(32, 32, 4) from §5.</doc-pin>
+  <doc-pin line="1200" title="block">[512, 1, 1]: 16 warps.</doc-pin>
+  <doc-pin line="1201" title="No cluster">cluster_shape_mnk is (1, 1, 1) without the 2-CTA MMA.</doc-pin>
+  <doc-pin line="1203" title="min_blocks_per_mp">1: one CTA per SM; 227 KiB of SMEM allows no more anyway.</doc-pin>
+</doc-code>
+<p>Back in <code>_flash_attn_fwd</code>, nothing remains for <span class="tip">E8K<template><h5>E8K (running example)</h5><p><code>flash_attn_func</code> on q, k, v of shape (4, 8192, 32, 128) in BF16, causal, on a B200: the dense prefill example of 8B and the code walk. One CTA, blockIdx (5,0,0), owns rows 7936–8191 of head 5, batch 0.</p><p class="tip-more"><a href="08b-fa4-sm100-forward.html#fa4b-example">More ›</a></p></template></span>: the <span class="tip">split-KV<template><h5>Split-KV</h5><p>Several thread blocks share one query (Q) tile's keys, each taking a range of key/value (K/V) tiles. Each writes a partial output and its log-sum-exp, and a combine kernel merges them. It helps long decodes use all streaming multiprocessors (SMs). Also called flash-decoding.</p><p class="tip-more"><a href="03-flash-attention-in-vllm.html#fa-kv-split">More ›</a></p></template></span> combine (<a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/interface.py#L2054-L2077">:2054–2077</a>) is skipped because <code>num_splits</code> is 1, and it returns <code>(out, lse, None, None, None)</code> at line 2078. The 4,096 <span class="tip">CTAs<template><h5>CTA (cooperative thread array)</h5><p>CUDA's thread block, as CUTLASS and the FA4 code name it: up to 1,024 threads on one SM that share its shared memory. FA4's SM100 kernel runs 16 warps (512 threads) per CTA; E8K launches 4,096 CTA slots.</p><p class="tip-more"><a href="../cuda-tutorial/01-cuda-basics.html#cb-launch">More ›</a></p></template></span> start on the GPU. <a href="08-code-3-producers.html">Code 3</a> follows CTA (5, 0, 0).</p>
+
+<!-- ═════════════════════ pitfalls ═════════════════════ -->
+<h2 id="pitfalls">Easy to get wrong</h2>
+<p class="lead">Four host-side assumptions that do not hold.</p>
+<div class="fw-wr"><div class="w"><b>Wrong</b>A new seqlen means a new compile.</div><div class="r"><b>Right</b>Sizes are not in the compile key. A new seqlen recompiles only if <code>select_fwd_config</code> returns a different codegen config (§3).</div></div>
+<div class="fw-wr"><div class="w"><b>Wrong</b><code>num_splits=1</code> and <code>num_splits=4</code> compile different kernels.</div><div class="r"><b>Right</b><code>fwd_codegen_config</code> caps the count at 2: every split count above 1 shares one kernel (§3).</div></div>
+<div class="fw-wr"><div class="w"><b>Wrong</b>The grid is persistent: 148 <span class="tip">CTAs<template><h5>CTA (cooperative thread array)</h5><p>CUDA's thread block, as CUTLASS and the FA4 code name it: up to 1,024 threads on one SM that share its shared memory. FA4's SM100 kernel runs 16 warps (512 threads) per CTA; E8K launches 4,096 CTA slots.</p><p class="tip-more"><a href="../cuda-tutorial/01-cuda-basics.html#cb-launch">More ›</a></p></template></span> loop over tiles.</div><div class="r"><b>Right</b>For <span class="tip">E8K<template><h5>E8K (running example)</h5><p><code>flash_attn_func</code> on q, k, v of shape (4, 8192, 32, 128) in BF16, causal, on a B200: the dense prefill example of 8B and the code walk. One CTA, blockIdx (5,0,0), owns rows 7936–8191 of head 5, batch 0.</p><p class="tip-more"><a href="08b-fa4-sm100-forward.html#fa4b-example">More ›</a></p></template></span> the grid has all 4,096 CTAs. <span class="tip">CLC<template><h5>CLC (Cluster Launch Control)</h5><p>Blackwell hardware scheduling: a CTA that finishes its work tile asks the GPU to cancel a CTA that has not started yet and takes over that CTA's tile. E8K launches one slot per tile (4,096), but only about 148 CTAs ever run, each looping over tiles.</p></template></span> lets a running CTA take over a CTA that has not started (§5).</div></div>
+<div class="fw-wr"><div class="w"><b>Wrong</b>K and V each have their own shared-memory buffers.</div><div class="r"><b>Right</b><code>sK</code> and <code>sV</code> are two views of one 3-slot ring; a slot holds either a K or a V tile (§4, §6).</div></div>
+
+<!-- ═════════════════════ glossary ═════════════════════ -->
+<h2 id="gloss">Glossary</h2>
+<p class="lead">Host-side terms of this page.</p>
+<dl class="glossary">
+<dt><code>FwdConfig</code></dt><dd>The selector's result: every tuning choice for one call.</dd>
+<dt>Compile key</dt><dd>49-entry tuple naming one compiled kernel.</dd>
+<dt><code>cute.compile</code></dt><dd>Traces a <code>@cute.jit</code> function and compiles it to a callable.</dd>
+<dt>TVM-FFI</dt><dd>The calling convention that lets the compiled function take PyTorch tensors directly.</dd>
+<dt>Mode</dt><dd>One dimension of a CuTe layout; reordering modes is a view.</dd>
+<dt>K-major / MN-major</dt><dd>Which dimension of an MMA operand is contiguous in memory.</dd>
+<dt>SW128</dt><dd>The 128-byte shared-memory swizzle.</dd>
+<dt><code>tma_copy_bytes</code></dt><dd>Bytes one TMA tile copy delivers; the mbarrier's expected transaction count.</dd>
+<dt>L2 section</dt><dd>Group of 8 heads scheduled together so their K/V share L2.</dd>
+<dt>Launch index</dt><dd>Flattened <code>blockIdx</code>: x + 32·(y + 32·z).</dd>
+<dt>bf16</dt><dd>16-bit floating point with float32's exponent range: 2 bytes per number.</dd>
+<dt>CLC (Cluster Launch Control)</dt><dd>Blackwell hardware scheduling: a CTA that finishes its work tile asks the GPU to cancel a CTA that has not started yet and takes over that CTA's tile.</dd>
+<dt>CTA (cooperative thread array)</dt><dd>CUDA's thread block, as CUTLASS and the FA4 code name it: up to 1,024 threads on one SM that share its shared memory.</dd>
+<dt>CUTLASS</dt><dd>NVIDIA's C++ template library for GEMM and attention kernels.</dd>
+<dt>E8K (running example)</dt><dd><code>flash_attn_func</code> on q, k, v of shape (4, 8192, 32, 128) in BF16, causal, on a B200: the dense prefill example of 8B and the code walk.</dd>
+<dt>FA4 (FlashAttention-4)</dt><dd>FlashAttention for Blackwell (2026), written in CuTe DSL: TMEM accumulators, a software exp2, lazy rescaling and 2-CTA MMAs. vLLM's FLASH_ATTN backend uses it on SM100.</dd>
+<dt>FP32</dt><dd>32-bit IEEE floating point, 4 bytes.</dd>
+<dt>FP8</dt><dd>8-bit floating point, 1 byte per number.</dd>
+<dt>LSE (log-sum-exp)</dt><dd>log Σ exp(sⱼ) over the scores a split saw.</dd>
+<dt>MLA (multi-head latent attention)</dt><dd>DeepSeek's attention: K and V are compressed into one small latent vector per token (512 + 64 numbers), so the key/value (KV) cache is far smaller.</dd>
+<dt>MMA (matrix multiply-accumulate)</dt><dd>One tensor-core instruction family: D = A × B + D on a tile.</dd>
+<dt>SM (streaming multiprocessor)</dt><dd>One of the GPU's compute units: an H100 has 132.</dd>
+<dt>Split-KV</dt><dd>Cut one sequence's keys into several ranges, run each range in its own CTA, then merge the partial outputs with their LSEs in a combine kernel.</dd>
+<dt>Swizzle</dt><dd>A bit-XOR on the shared-memory address so that 32 threads reading one column hit 32 different banks.</dd>
+<dt>Varlen</dt><dd>Variable-length: one kernel call over several sequences of different lengths packed end to end, described by cumulative offsets such as <code>cu_seqlens_q</code>.</dd>
+<dt>Work tile</dt><dd>One unit of output a CTA computes: (m_block, head, batch), plus a split index under split-KV.</dd>
+</dl>
+
+<!-- ═════════════════════ read ═════════════════════ -->
+<h2 id="read">Read the code</h2>
+<p class="lead">In call order; all in <code>flash_attn/cute/</code> at <code>928cdea0</code>.</p>
+<ol class="read-path">
+<li><a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/interface.py#L640-L1000"><code>interface.py:640–1000</code></a>: shapes, outputs, config.</li>
+<li><a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/interface.py#L1322-L1388"><code>:1322–1388</code></a> compile key, <a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/interface.py#L1620-L1651"><code>:1620–1651</code></a> kernel object, <a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/interface.py#L1828-L1880"><code>:1828–1880</code></a> compile, <a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/interface.py#L1998-L2053"><code>:1998–2053</code></a> call.</li>
+<li><a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/flash_fwd_sm100.py#L217-L554"><code>flash_fwd_sm100.py:217–554</code></a> <code>__init__</code>; <a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/flash_fwd_sm100.py#L556-L1205"><code>:556–1205</code></a> <code>__call__</code>.</li>
+<li><a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/tile_scheduler.py#L531-L790"><code>tile_scheduler.py:531–790</code></a> <code>SingleTileLPTScheduler</code>.</li>
+</ol>
+
+<h2 id="refs">References</h2>
+<p class="lead">Sources for this page.</p>
+<ul>
+<li>Dao-AILab/flash-attention at <a href="https://github.com/Dao-AILab/flash-attention/tree/928cdea0aaa96ea99a366109cc64d4207a69b84d">928cdea0</a>; PRs <a href="https://github.com/Dao-AILab/flash-attention/pull/3027">#3027</a> (tensor-wise FP8 scales API), <a href="https://github.com/Dao-AILab/flash-attention/pull/3034">#3034</a> and <a href="https://github.com/Dao-AILab/flash-attention/pull/3062">#3062</a> (CLC).</li>
+<li>Page <a href="08a-fa4-cute-dsl.html#fa4a-refs">8A References</a> for the <span class="tip">CuTe DSL<template><h5>CuTe DSL</h5><p>CUTLASS's Python front end for writing kernels. FlashAttention-4 is written in it.</p></template></span> and TMA documentation.</li>
+<li>vLLM design doc on <span class="tip">attention backends<template><h5>Attention backend</h5><p>The class that runs attention for a layer: FlashAttention, FlashInfer, <code>TRITON_ATTN</code>, the MLA (multi-head latent attention) backends and others. Picked per GPU and model, or with <code>--attention-backend</code>.</p><p class="tip-more"><a href="03-flash-attention-in-vllm.html#is-it-only-paged-and-flash-attention">More ›</a></p></template></span>: <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/design/attention_backends.md">docs/design/attention_backends.md</a>.</li>
+<li>Script <code>W/UFA4/w1/gen/trace.py</code> (grid mapping, SMEM bytes, config at <code>928cdea0</code>).</li>
+</ul>
+
+</main>
+</body>
+</html>

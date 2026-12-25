@@ -1,0 +1,716 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="code-base" content="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/">
+<title>The Hybrid KV Cache</title>
+<link rel="stylesheet" href="/home/wangh/.claude/skills/html-design/runtime/htmlplan.css">
+<link rel="stylesheet" href="/home/wangh/.claude/skills/html-design/runtime/htmldesign.css">
+<script src="/home/wangh/.claude/skills/html-design/runtime/htmlplan.js" defer></script>
+<script src="/home/wangh/.claude/skills/html-design/runtime/htmldesign.js" defer></script>
+<style>
+/* hk: hybrid KV cache figures */
+.hk-fig { margin: 16px 0 20px; overflow-x: auto; }
+.hk-fig figcaption { font-size: 13.5px; color: var(--ink-3); margin-top: 6px; }
+.hk-svg { width: 100%; min-width: 600px; height: auto; display: block; }
+.hk-svg text { font: 430 13px var(--sans); fill: var(--ink-2); }
+.hk-svg .t-t { font-weight: 650; font-size: 14px; fill: var(--ink); }
+.hk-svg .t-n { font: 650 12.5px var(--mono); fill: var(--ink); text-anchor: middle; }
+.hk-svg .t-s { font-size: 10.5px; fill: var(--ink-3); text-anchor: middle; }
+.hk-svg rect { stroke-width: 1.3; }
+.hk-svg .sw { fill: var(--amber-soft); stroke: var(--amber); }
+.hk-svg .fa { fill: var(--blue-soft); stroke: var(--blue); }
+.hk-svg .gdn { fill: var(--green-soft); stroke: var(--green); }
+.hk-svg .cached { fill: var(--purple-soft); stroke: var(--purple); }
+.hk-svg .free { fill: var(--card); stroke: var(--ink-3); stroke-dasharray: 4 3; }
+.hk-svg .null { fill: var(--sunk); stroke: var(--line); }
+.hk-svg g[data-tip]:hover rect { stroke-width: 2.6; }
+.hk-row { display: flex; align-items: center; gap: 10px; margin: 6px 0; }
+.hk-lab { flex: none; width: 150px; font: 600 12.5px var(--sans); color: var(--ink-3); }
+.hk-row .blocks { flex: 1; margin: 0; }
+</style>
+<body class="design">
+<main>
+<header>
+  <p class="kicker">vLLM inference · deep dive 2A of 15 · read after deep dive 2</p>
+  <h1>The Hybrid KV Cache: One Block Pool for Many Layer Types</h1>
+  <p class="dek">Hybrid models mix layer types with very different KV memory needs. Full attention keeps every token, a sliding window keeps the last 128, a Gated DeltaNet layer keeps one fixed state. By the end you can say how vLLM splits such a model into KV cache groups and why every group gets the same page size. You can also say where a block id lives in GPU memory, and how prefix hits, admission and eviction stay consistent across groups.</p>
+  <p class="meta">Code as of <code>2cff1686</code> (vLLM main, 2026-12-22) · builds on <a href="02-kv-cache-manager.html">deep dive 2</a> (block pool, prefix caching, admission) · older behaviour: <a href="02-kv-cache-manager_legacy.html">legacy page 2</a> · NVIDIA GPU, FlashAttention, bf16 · the pictures use <code>block_size = 4</code>; the real models use 64 and 832</p>
+  <nav class="pt-series">KV cache: <a href="02-kv-cache-manager.html">2 · the manager</a> · <b>2A · hybrid models</b> · <a href="02-kv-cache-manager_legacy.html">2 · legacy</a> · next: <a href="03a-model-architecture.html">3A · the model vLLM runs</a></nav>
+</header>
+
+<div class="overview">
+  <h4>In one screen</h4>
+  <p><b>What it does.</b> One <span class="tip">block pool<template><h5>Block pool</h5><p>Owns every key/value (KV) block: the free queue, the hash → block map used by prefix caching, and each block's reference count.</p><p class="tip-more"><a href="02-kv-cache-manager.html#the-block-pool-a-free-queue-and-reference-counts">More ›</a></p></template></span> serves every layer of a hybrid model. Layers are split into <b>KV cache groups</b>. Each group gets its own <span class="tip">block table<template><h5>Block table</h5><p>Per request, the ids of the blocks that hold its key/value (KV) cache, in order. A's is [1, 3, 4, 2]; key position p sits in block <code>table[p // block_size]</code>. The PagedAttention paper's operating-system analogy calls it a page table, and FlashAttention's code calls it <code>page_table</code>.</p><p class="tip-more"><a href="00-vllm-inference.html#block-table-read">More ›</a></p></template></span> per request and takes only the blocks its layer type needs. Every block has the same size in bytes.</p>
+  <ol>
+    <li><b>KV cache group</b> (<code>KVCacheGroup</code>): layers with the same allocation policy and block size. Qwen3.8-27B has four: three groups of 16 Gated DeltaNet layers and one of 16 full-attention layers (<a href="#grouping">§3</a>).</li>
+    <li><b>One page size</b>: a block of any group occupies the same bytes, so a freed block can go to any group. Qwen3.8-27B gets 832-token attention blocks for that (<a href="#page-size">§4</a>).</li>
+    <li><b>One manager per group</b>: <code>FullAttentionManager</code>, <code>SlidingWindowManager</code>, <code>MambaManager</code>. Each knows how many blocks its layers need and what counts as a cache hit (<a href="#lookup">§7</a>, <a href="#mamba">§8</a>).</li>
+    <li><b><code>HybridKVCacheCoordinator</code></b>: adds up the groups' block counts for admission, reconciles their hits into one length, and orders a request's blocks across groups when it is freed (<a href="#admission">§9</a>, <a href="#free-order">§10</a>).</li>
+    <li><b>One GPU buffer</b>: every group's layers are views of the same bytes. That is safe because a block id belongs to one group at a time (<a href="#tables">§5</a>).</li>
+  </ol>
+  <doc-flow id="ov-map" stack="gdn full g02 g3 coord pool mem" caption="Qwen3.8-27B in the hybrid KV cache. Hover or tap a box; click it for its section.">
+<script type="text/plain">
+legend: muted = model layers; accent = KV cache groups (§3); plain = scheduler-side objects; db = GPU memory
+gdn   = 48 Gated DeltaNet layers / linear attention [muted href=#example]
+  note: one fixed 3.06 MiB state per layer per request
+full  = 16 full-attention layers / every 4th layer [muted href=#example]
+  note: K and V for every token: 4 KiB per token per layer
+g02   = groups 0, 1, 2 / 16 GDN layers each [accent href=#grouping]
+  note: MambaManager; layers [i::3] of the GDN bucket
+g3    = group 3 / 16 full-attention layers [accent href=#grouping]
+  note: FullAttentionManager; 832-token blocks
+coord = HybridKVCacheCoordinator / one hit, one free order [href=#lookup]
+  note: hit = the longest prefix every group can serve
+pool  = BlockPool / one free queue [href=#tables]
+  note: cache map keyed by (block hash, group id)
+mem   = one GPU buffer / 16 layer regions [db href=#tables]
+  note: page 3,407,872 B for every group; groups overlay
+| gdn   | full |
+| g02   | g3   |
+| coord | pool |
+| .     | mem  |
+gdn -> g02 : split in 3
+full -> g3
+g02 -> coord
+g3 -> coord
+coord -> pool : block ids
+pool -> mem : id → page
+</script>
+  </doc-flow>
+  <p><b>The examples.</b> A toy model T (one full-attention and one sliding-window layer, <span class="tip"><code>block_size</code><template><h5>block_size</h5><p>Tokens per key/value (KV) block: 64 by default, unless the attention backend needs another size. These pages use 4 to keep the pictures small. FlashAttention's code calls it <code>page_size</code>.</p></template></span> 4) for the pictures. For the real arithmetic, <b>gpt-oss-20b</b> (12 sliding-window + 12 full-attention layers) and <b>Qwen3.8-27B</b> (48 Gated DeltaNet + 16 full-attention layers) (<a href="#example">§2</a>). <a href="#follow">§6</a> follows two requests through both groups of T.</p>
+</div>
+
+<h2 id="why-groups">Why hybrid models need KV cache groups <span class="eli5-tag">ELI5</span></h2>
+<p class="lead">Layer types differ in how much KV memory a request needs. Full attention grows with every token, a sliding window stops growing at its window, and a Gated DeltaNet layer needs one fixed state. One pool that treats every layer alike wastes most of the memory, and separate pools per type split the GPU at start-up. vLLM keeps one pool and gives each group what its layer type needs.</p>
+<details class="eli5"><summary>Like one shelf of equal boxes shared by three kinds of reader</summary><p>Some readers keep a copy of every page they have read (full attention). Some keep only the last few pages and throw older ones back (sliding window). Some keep a single summary notebook (<span class="tip">Mamba<template><h5>Mamba</h5><p>A state-space layer: instead of a key/value (KV) cache that grows, it keeps one fixed-size state per request. Hybrid models mix it with attention layers.</p></template></span> / Gated DeltaNet). The library has one shelf of identical boxes. Each reader takes the boxes their habit needs. If the boxes came in three sizes, a box returned by one kind of reader would be useless to the others.</p></details>
+<p><b>Three layer types.</b> A <span class="tip">sliding-window<template><h5>Sliding-window attention</h5><p>Each token attends only to the previous W − 1 tokens and itself (W = 128 in gpt-oss). K and V older than that are never read again, so their blocks can be freed while the request runs.</p><p class="tip-more"><a href="#lookup">More ›</a></p></template></span> layer reads only the last W tokens. A <span class="tip">Gated DeltaNet<template><h5>Gated DeltaNet (GDN)</h5><p>A linear-attention layer: instead of a growing key/value cache it keeps one fixed-size recurrent state per request (a 48 × 128 × 128 float32 matrix plus a short convolution history in Qwen3.8-27B). vLLM manages it with the Mamba code, so its specs are <code>MambaSpec</code>.</p><p class="tip-more"><a href="../qwen3-from-zero/07-qwen3.8-27b-vs-8b.html#hybrid">More ›</a></p></template></span> (GDN) layer, a kind of <b>linear attention</b> that vLLM manages with its Mamba code, keeps one state per request whatever the length. Per layer, at 8,192 tokens, in <span class="tip">bf16<template><h5>bf16</h5><p>16-bit floating point with float32's exponent range: 2 bytes per number. Most models are served in it.</p></template></span>:</p>
+<table>
+  <tr><th>layer type (model)</th><th>KV bytes per token</th><th>held for an 8,192-token request</th><th>grows with length?</th></tr>
+  <tr><td>full attention (gpt-oss-20b)</td><td>2 (K, V) × 8 heads × 64 × 2 B = 2,048 B</td><td>8,192 × 2,048 B = 16 MiB</td><td>yes</td></tr>
+  <tr><td>sliding window, W = 128 (gpt-oss-20b)</td><td>2,048 B, last 127 tokens only</td><td>2 blocks × 64 × 2,048 B = 256 KiB</td><td>no</td></tr>
+  <tr><td>full attention (Qwen3.8-27B)</td><td>2 × 4 heads × 256 × 2 B = 4,096 B</td><td>8,192 × 4,096 B = 32 MiB</td><td>yes</td></tr>
+  <tr><td>Gated DeltaNet (Qwen3.8-27B)</td><td>none per token</td><td>3,145,728 B state + 61,440 B conv = 3,207,168 B (3.06 MiB)</td><td>no</td></tr>
+</table>
+<p><b>What goes wrong with one uniform pool.</b> The simplest pool gives every layer a block for every token. That is what <code>--disable-hybrid-kv-cache-manager</code> does to sliding-window layers. <code>unify_hybrid_kv_cache_specs()</code> turns them into full-attention specs and logs that it "do[es] not enable any optimizations for saving KV cache memory (e.g., dropping the KV cache outside the sliding window)" (<code>vllm/v1/core/kv_cache_planning.py:695</code>).</p>
+<div class="example" data-label="Worked example · gpt-oss-20b, one 8,192-token request, block_size 64">
+  <table>
+    <tr><th>pool</th><th>full-attention layers</th><th>sliding-window layers</th><th>total</th></tr>
+    <tr><td>uniform: every layer keeps every token</td><td>12 × 16 MiB = 192 MiB</td><td>12 × 16 MiB = 192 MiB</td><td><b>384 MiB</b> (48 KiB per token)</td></tr>
+    <tr><td>hybrid: two groups</td><td>128 blocks × 1.5 MiB = 192 MiB</td><td>2 blocks × 1.5 MiB = 3 MiB</td><td><b>195 MiB</b> (about half)</td></tr>
+  </table>
+  <p>A block of either group holds 64 tokens for the group's 12 layers: 64 × 2,048 B × 12 = 1.5 MiB. The window needs ⌈127 / 64⌉ = 2 blocks once the prompt is in (§9 adds the in-flight steps).</p>
+</div>
+<p>For a GDN layer a per-token pool does not work at all: the state is not per token. The other simple design, one pool per layer type, fixes the split between them at start-up, so one pool can run out while the other is idle. Qwen3.8-27B shows why a fixed split fails: its GDN states take 146.8 MiB per request whatever the length, its attention KV takes 64 KiB per token (<a href="../qwen3-from-zero/07-qwen3.8-27b-vs-8b.html#cache">Qwen3 page 7</a>).</p>
+<div class="why"><ul>
+  <li><b>One pool, one page size.</b> The design doc: "We use a single memory pool for all layer types. The memory pool is split into multiple blocks with the same page size" (<a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/design/hybrid_kv_cache_manager.md">hybrid_kv_cache_manager.md</a>). The grouping docstring gives the reason for equal pages: different block sizes in bytes are "non-trivial due to memory fragmentation concerns" (<code>vllm/v1/core/kv_cache_planning.py:298</code>).</li>
+  <li><b>Trade-off.</b> Equal pages force padding when layer types do not divide evenly: padding layers in a group (§3), or a padded Mamba page (§4). Both waste a few percent, which vLLM logs at start-up.</li>
+</ul></div>
+
+<h2 id="example">The running examples</h2>
+<p class="lead">One toy model for the pictures and two real models for the arithmetic. The toy T has one layer of each kind so every block fits in a picture. gpt-oss-20b is the common sliding-window case. Qwen3.8-27B is the Gated DeltaNet case with the largest page-size gap.</p>
+<table>
+  <tr><th></th><th>toy T (pictures)</th><th>gpt-oss-20b</th><th>Qwen3.8-27B</th></tr>
+  <tr><td>layers</td><td>layer 0 full attention, layer 1 sliding window</td><td>24: even layers sliding window (layer 0 first), odd layers full (<code>vllm/model_executor/models/gpt_oss.py:179</code>)</td><td>64: every 4th layer full attention (3, 7, …, 63), the other 48 Gated DeltaNet</td></tr>
+  <tr><td>window / state</td><td>W = 8 tokens</td><td>W = 128 tokens</td><td>GDN state 3,207,168 B per layer, float32 recurrent part</td></tr>
+  <tr><td>KV per token per attention layer</td><td>(any)</td><td>2 × 8 × 64 × 2 B = 2,048 B</td><td>2 × 4 × 256 × 2 B = 4,096 B</td></tr>
+  <tr><td><code>block_size</code></td><td>4</td><td>64 (the default)</td><td>832 (§4)</td></tr>
+  <tr><td>KV cache groups</td><td>group 0 full, group 1 sliding window</td><td>group 0: 12 sliding-window layers; group 1: 12 full</td><td>groups 0–2: 16 GDN layers each; group 3: 16 full</td></tr>
+  <tr><td>source</td><td>made up, in the shape of PR <a href="https://github.com/vllm-project/vllm/pull/63851">#63851</a>'s tests</td><td>Hugging Face <code>openai/gpt-oss-20b</code> config at <code>6cee5e81</code>; attention is bf16, only the <span class="tip">MoE<template><h5>MoE (mixture of experts)</h5><p>The MLP (multilayer perceptron) is replaced by many small MLPs (experts), and a router picks a few per token. Qwen3-30B-A3B has 128 experts per layer and uses 8 per token.</p><p class="tip-more"><a href="04-moe-vs-dense.html#dense-and-moe-in-one-layer">More ›</a></p></template></span> weights are <span class="tip">MXFP4<template><h5>MXFP4</h5><p>The Open Compute Project (OCP) Microscaling 4-bit float: E2M1 values (2 exponent bits, 1 mantissa bit) in blocks of 32, each with a power-of-two scale (E8M0: 8 exponent bits, no mantissa). gpt-oss ships in it.</p><p class="tip-more"><a href="15-quantization.html#fmt-fp4">More ›</a></p></template></span></td><td>config used on <a href="../qwen3-from-zero/07-qwen3.8-27b-vs-8b.html#config">Qwen3 page 7</a></td></tr>
+</table>
+<div class="example" data-label="Running example · toy T, requests A and B">
+  <p>T's pool has the <span class="tip">null block<template><h5>Null block</h5><p>Block <code>#0</code>, a placeholder that is never freed or cached. A sliding-window or Mamba block table puts it where the request needs no real block, so table index i still means tokens 4i to 4i + 3.</p><p class="tip-more"><a href="02-kv-cache-manager.html#bp-free">More ›</a></p></template></span> <code>#0</code> and blocks <code>#1</code>–<code>#12</code>. Scheduling is synchronous, so a block leaves the window as soon as its step ends.</p>
+  <ul>
+    <li><b>A</b>: a 16-token prompt <code>a0 … a15</code>, <code>max_tokens = 1</code>. One engine step prefills it, samples one token, and A finishes.</li>
+    <li><b>B</b>: A's 16 tokens plus <code>b16 … b19</code>, <code>max_tokens = 2</code>. It arrives after A finished, so it can hit A's cached blocks.</li>
+  </ul>
+  <p>In T, a token at position p reads positions p − 7 … p in the sliding-window layer. So once 16 tokens are computed, tokens 0–8 are never read again.</p>
+</div>
+<p>Every later section reuses these names: A, B, blocks <code>#1</code>–<code>#12</code>, and the hashes <code>h1</code>–<code>h5</code> of T's full blocks (deep dive 2 explains <a href="02-kv-cache-manager.html#prefix-caching-finding-blocks-by-hash">block hashes</a>).</p>
+
+<h2 id="grouping">How layers become groups</h2>
+<p class="lead">Start-up puts layers that can share a block table into buckets, then cuts every bucket into groups with the same number of layers. Equal layer counts give every group the same bytes per block. A request then gets one block table per group, and all layers of a group use it.</p>
+<p><b>Three steps</b>, in <code>_get_kv_cache_groups_uniform_page_size()</code> (<code>vllm/v1/core/kv_cache_planning.py:298</code>):</p>
+<ol>
+  <li><b>Bucket.</b> <code>_bucket_layers()</code> walks the layers in order and puts each into the first bucket it can share a block table with. That needs the same <span class="tip"><code>ManagerConfig</code><template><h5>ManagerConfig</h5><p>Names the per-type manager (full attention, sliding window, Mamba…) that allocates blocks for a group of layers.</p></template></span> (manager class and its parameters, such as the window), the same <code>block_size</code> and the same context-parallel sharding (<code>can_share_block_table()</code>, line 143). gpt-oss gives two buckets of 12; Qwen3.8-27B gives GDN (48) and full attention (16).</li>
+  <li><b>Pick a group size.</b> The smallest bucket's size, unless the largest bucket is less than 1.5 times that; then the largest. gpt-oss: 12 and 12, so 12. Qwen3.8-27B: 16 and 48 (48 ≥ 24), so 16.</li>
+  <li><b>Split.</b> A bucket of n layers becomes ⌈n / group size⌉ groups, and group i takes <code>layers[i::num_groups]</code>, every num_groups-th layer. Qwen's GDN bucket becomes three groups of 16.</li>
+</ol>
+<figure class="hk-fig" id="hk-layer-map">
+<svg class="hk-svg" viewBox="0 0 760 236" role="img" aria-label="Layer to KV cache group map for gpt-oss-20b and Qwen3.8-27B">
+<text class="t-t" x="0" y="16">gpt-oss-20b · 24 layers</text>
+<g data-tip="Layer 0: sliding window, W = 128. KV cache group 0."><rect class="sw" x="0" y="26" width="28" height="28" rx="4"/><text class="t-n" x="14.0" y="45">0</text></g>
+<text class="t-s" x="14.0" y="67">0</text>
+<g data-tip="Layer 1: full attention. KV cache group 1."><rect class="fa" x="31" y="26" width="28" height="28" rx="4"/><text class="t-n" x="45.0" y="45">1</text></g>
+<g data-tip="Layer 2: sliding window, W = 128. KV cache group 0."><rect class="sw" x="62" y="26" width="28" height="28" rx="4"/><text class="t-n" x="76.0" y="45">0</text></g>
+<g data-tip="Layer 3: full attention. KV cache group 1."><rect class="fa" x="93" y="26" width="28" height="28" rx="4"/><text class="t-n" x="107.0" y="45">1</text></g>
+<g data-tip="Layer 4: sliding window, W = 128. KV cache group 0."><rect class="sw" x="124" y="26" width="28" height="28" rx="4"/><text class="t-n" x="138.0" y="45">0</text></g>
+<text class="t-s" x="138.0" y="67">4</text>
+<g data-tip="Layer 5: full attention. KV cache group 1."><rect class="fa" x="155" y="26" width="28" height="28" rx="4"/><text class="t-n" x="169.0" y="45">1</text></g>
+<g data-tip="Layer 6: sliding window, W = 128. KV cache group 0."><rect class="sw" x="186" y="26" width="28" height="28" rx="4"/><text class="t-n" x="200.0" y="45">0</text></g>
+<g data-tip="Layer 7: full attention. KV cache group 1."><rect class="fa" x="217" y="26" width="28" height="28" rx="4"/><text class="t-n" x="231.0" y="45">1</text></g>
+<g data-tip="Layer 8: sliding window, W = 128. KV cache group 0."><rect class="sw" x="248" y="26" width="28" height="28" rx="4"/><text class="t-n" x="262.0" y="45">0</text></g>
+<text class="t-s" x="262.0" y="67">8</text>
+<g data-tip="Layer 9: full attention. KV cache group 1."><rect class="fa" x="279" y="26" width="28" height="28" rx="4"/><text class="t-n" x="293.0" y="45">1</text></g>
+<g data-tip="Layer 10: sliding window, W = 128. KV cache group 0."><rect class="sw" x="310" y="26" width="28" height="28" rx="4"/><text class="t-n" x="324.0" y="45">0</text></g>
+<g data-tip="Layer 11: full attention. KV cache group 1."><rect class="fa" x="341" y="26" width="28" height="28" rx="4"/><text class="t-n" x="355.0" y="45">1</text></g>
+<g data-tip="Layer 12: sliding window, W = 128. KV cache group 0."><rect class="sw" x="372" y="26" width="28" height="28" rx="4"/><text class="t-n" x="386.0" y="45">0</text></g>
+<text class="t-s" x="386.0" y="67">12</text>
+<g data-tip="Layer 13: full attention. KV cache group 1."><rect class="fa" x="403" y="26" width="28" height="28" rx="4"/><text class="t-n" x="417.0" y="45">1</text></g>
+<g data-tip="Layer 14: sliding window, W = 128. KV cache group 0."><rect class="sw" x="434" y="26" width="28" height="28" rx="4"/><text class="t-n" x="448.0" y="45">0</text></g>
+<g data-tip="Layer 15: full attention. KV cache group 1."><rect class="fa" x="465" y="26" width="28" height="28" rx="4"/><text class="t-n" x="479.0" y="45">1</text></g>
+<g data-tip="Layer 16: sliding window, W = 128. KV cache group 0."><rect class="sw" x="496" y="26" width="28" height="28" rx="4"/><text class="t-n" x="510.0" y="45">0</text></g>
+<text class="t-s" x="510.0" y="67">16</text>
+<g data-tip="Layer 17: full attention. KV cache group 1."><rect class="fa" x="527" y="26" width="28" height="28" rx="4"/><text class="t-n" x="541.0" y="45">1</text></g>
+<g data-tip="Layer 18: sliding window, W = 128. KV cache group 0."><rect class="sw" x="558" y="26" width="28" height="28" rx="4"/><text class="t-n" x="572.0" y="45">0</text></g>
+<g data-tip="Layer 19: full attention. KV cache group 1."><rect class="fa" x="589" y="26" width="28" height="28" rx="4"/><text class="t-n" x="603.0" y="45">1</text></g>
+<g data-tip="Layer 20: sliding window, W = 128. KV cache group 0."><rect class="sw" x="620" y="26" width="28" height="28" rx="4"/><text class="t-n" x="634.0" y="45">0</text></g>
+<text class="t-s" x="634.0" y="67">20</text>
+<g data-tip="Layer 21: full attention. KV cache group 1."><rect class="fa" x="651" y="26" width="28" height="28" rx="4"/><text class="t-n" x="665.0" y="45">1</text></g>
+<g data-tip="Layer 22: sliding window, W = 128. KV cache group 0."><rect class="sw" x="682" y="26" width="28" height="28" rx="4"/><text class="t-n" x="696.0" y="45">0</text></g>
+<g data-tip="Layer 23: full attention. KV cache group 1."><rect class="fa" x="713" y="26" width="28" height="28" rx="4"/><text class="t-n" x="727.0" y="45">1</text></g>
+<text class="t-s" x="727.0" y="67">23</text>
+<text x="0" y="88">group 0 = layers 0, 2, …, 22 (12 sliding-window layers) · group 1 = layers 1, 3, …, 23 (12 full-attention layers)</text>
+<text class="t-t" x="0" y="118">Qwen3.8-27B · 64 layers (layers 0–15 and 60–63 shown)</text>
+<g data-tip="Layer 0: Gated DeltaNet. KV cache group 0."><rect class="gdn" x="0" y="128" width="28" height="28" rx="4"/><text class="t-n" x="14.0" y="147">0</text></g>
+<text class="t-s" x="14.0" y="169">0</text>
+<g data-tip="Layer 1: Gated DeltaNet. KV cache group 1."><rect class="gdn" x="31" y="128" width="28" height="28" rx="4"/><text class="t-n" x="45.0" y="147">1</text></g>
+<text class="t-s" x="45.0" y="169">1</text>
+<g data-tip="Layer 2: Gated DeltaNet. KV cache group 2."><rect class="gdn" x="62" y="128" width="28" height="28" rx="4"/><text class="t-n" x="76.0" y="147">2</text></g>
+<text class="t-s" x="76.0" y="169">2</text>
+<g data-tip="Layer 3: full attention. KV cache group 3."><rect class="fa" x="93" y="128" width="28" height="28" rx="4"/><text class="t-n" x="107.0" y="147">3</text></g>
+<text class="t-s" x="107.0" y="169">3</text>
+<g data-tip="Layer 4: Gated DeltaNet. KV cache group 0."><rect class="gdn" x="124" y="128" width="28" height="28" rx="4"/><text class="t-n" x="138.0" y="147">0</text></g>
+<text class="t-s" x="138.0" y="169">4</text>
+<g data-tip="Layer 5: Gated DeltaNet. KV cache group 1."><rect class="gdn" x="155" y="128" width="28" height="28" rx="4"/><text class="t-n" x="169.0" y="147">1</text></g>
+<text class="t-s" x="169.0" y="169">5</text>
+<g data-tip="Layer 6: Gated DeltaNet. KV cache group 2."><rect class="gdn" x="186" y="128" width="28" height="28" rx="4"/><text class="t-n" x="200.0" y="147">2</text></g>
+<text class="t-s" x="200.0" y="169">6</text>
+<g data-tip="Layer 7: full attention. KV cache group 3."><rect class="fa" x="217" y="128" width="28" height="28" rx="4"/><text class="t-n" x="231.0" y="147">3</text></g>
+<text class="t-s" x="231.0" y="169">7</text>
+<g data-tip="Layer 8: Gated DeltaNet. KV cache group 0."><rect class="gdn" x="248" y="128" width="28" height="28" rx="4"/><text class="t-n" x="262.0" y="147">0</text></g>
+<text class="t-s" x="262.0" y="169">8</text>
+<g data-tip="Layer 9: Gated DeltaNet. KV cache group 1."><rect class="gdn" x="279" y="128" width="28" height="28" rx="4"/><text class="t-n" x="293.0" y="147">1</text></g>
+<text class="t-s" x="293.0" y="169">9</text>
+<g data-tip="Layer 10: Gated DeltaNet. KV cache group 2."><rect class="gdn" x="310" y="128" width="28" height="28" rx="4"/><text class="t-n" x="324.0" y="147">2</text></g>
+<text class="t-s" x="324.0" y="169">10</text>
+<g data-tip="Layer 11: full attention. KV cache group 3."><rect class="fa" x="341" y="128" width="28" height="28" rx="4"/><text class="t-n" x="355.0" y="147">3</text></g>
+<text class="t-s" x="355.0" y="169">11</text>
+<g data-tip="Layer 12: Gated DeltaNet. KV cache group 0."><rect class="gdn" x="372" y="128" width="28" height="28" rx="4"/><text class="t-n" x="386.0" y="147">0</text></g>
+<text class="t-s" x="386.0" y="169">12</text>
+<g data-tip="Layer 13: Gated DeltaNet. KV cache group 1."><rect class="gdn" x="403" y="128" width="28" height="28" rx="4"/><text class="t-n" x="417.0" y="147">1</text></g>
+<text class="t-s" x="417.0" y="169">13</text>
+<g data-tip="Layer 14: Gated DeltaNet. KV cache group 2."><rect class="gdn" x="434" y="128" width="28" height="28" rx="4"/><text class="t-n" x="448.0" y="147">2</text></g>
+<text class="t-s" x="448.0" y="169">14</text>
+<g data-tip="Layer 15: full attention. KV cache group 3."><rect class="fa" x="465" y="128" width="28" height="28" rx="4"/><text class="t-n" x="479.0" y="147">3</text></g>
+<text class="t-s" x="479.0" y="169">15</text>
+<text class="t-t" x="534" y="147">· · ·</text>
+<g data-tip="Layer 60: Gated DeltaNet. KV cache group 0."><rect class="gdn" x="620" y="128" width="28" height="28" rx="4"/><text class="t-n" x="634.0" y="147">0</text></g>
+<text class="t-s" x="634.0" y="169">60</text>
+<g data-tip="Layer 61: Gated DeltaNet. KV cache group 1."><rect class="gdn" x="651" y="128" width="28" height="28" rx="4"/><text class="t-n" x="665.0" y="147">1</text></g>
+<text class="t-s" x="665.0" y="169">61</text>
+<g data-tip="Layer 62: Gated DeltaNet. KV cache group 2."><rect class="gdn" x="682" y="128" width="28" height="28" rx="4"/><text class="t-n" x="696.0" y="147">2</text></g>
+<text class="t-s" x="696.0" y="169">62</text>
+<g data-tip="Layer 63: full attention. KV cache group 3."><rect class="fa" x="713" y="128" width="28" height="28" rx="4"/><text class="t-n" x="727.0" y="147">3</text></g>
+<text class="t-s" x="727.0" y="169">63</text>
+<text x="0" y="190">groups 0, 1, 2 = GDN layers at positions 0, 1, 2 of each block of 4 (16 layers each) · group 3 = layers 3, 7, …, 63</text>
+<rect class="sw" x="0" y="211" width="16" height="14" rx="3"/><text x="22" y="222">sliding window</text>
+<rect class="fa" x="150" y="211" width="16" height="14" rx="3"/><text x="172" y="222">full attention</text>
+<rect class="gdn" x="300" y="211" width="16" height="14" rx="3"/><text x="322" y="222">Gated DeltaNet</text>
+<text x="450" y="222">the number in a box = its KV cache group</text>
+</svg>
+<figcaption>Which KV cache group each layer lands in. Hover a box for the layer. gpt-oss alternates two groups; in Qwen3.8-27B each group is one position of the repeating 4-layer pattern.</figcaption>
+</figure>
+<doc-code src="vllm/v1/core/kv_cache_planning.py" lines="392-430" hl="392-395,403,413,426" caption="_get_kv_cache_groups_uniform_page_size(): the group size, the padding warning, and the strided split.">
+  <doc-pin line="392" tone="info" title="The n in n : 1">The smallest bucket. Qwen3.8-27B: 16 full-attention layers.</doc-pin>
+  <doc-pin line="395" tone="info" title="1.5 rule">gpt-oss + an EAGLE drafter has 12 sliding + 13 full: pad to 13 + 13, not 12 + 24.</doc-pin>
+  <doc-pin line="408" tone="warn" title="Padding is logged">A bucket that does not divide evenly leaves some groups short.</doc-pin>
+  <doc-pin line="426" tone="info" title="Strided">Group 0 of Qwen's GDN bucket: layers 0, 4, 8, …, 60.</doc-pin>
+</doc-code>
+<p><b>Why strided.</b> The comment above line 425 gives the reason: with <span class="tip">pipeline parallelism<template><h5>PP (pipeline parallelism)</h5><p>Consecutive layers go to different GPUs (stages), and hidden states pass from stage to stage. Little communication, so it works across nodes.</p><p class="tip-more"><a href="05-distributed.html#pipeline-parallelism-layers-in-stages">More ›</a></p></template></span> each stage holds a slice of the layers. Strided groups give every stage a share of every group, so no stage ends up with a whole group of padding.</p>
+<div class="example" data-label="Worked example · Gemma-3-27B (from the design doc): 52 sliding-window + 10 full-attention layers">
+  <p>Group size = 10. The sliding-window bucket becomes ⌈52 / 10⌉ = 6 groups and start-up warns "Add 8 padding layers, may waste at most 15.38% KV cache memory" (8 / 52). With <code>layers[i::6]</code> the six groups have 9, 9, 9, 9, 8 and 8 layers. A block is sized for the largest group (10 layers), so a block owned by a 9-layer group leaves one layer-page unused.</p>
+</div>
+<doc-note tone="warn"><strong>The design doc draws the padding differently.</strong> <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/design/hybrid_kv_cache_manager.md#case-3-same-kv_hidden_size-and-no-regular-pattern">hybrid_kv_cache_manager.md, case 3</a> shows five full sliding-window groups and a sixth with 2 layers plus 8 padding layers. The code splits with a stride, so the 8 missing layers are spread over six groups. The total waste is the same; this page follows the code.</doc-note>
+<p><b>When no grouping happens.</b> <code>get_kv_cache_groups()</code> (<code>vllm/v1/core/kv_cache_planning.py:924</code>) returns one group when all layers can share one table (Llama: every layer full attention). With <code>--disable-hybrid-kv-cache-manager</code> it first turns sliding-window specs into full-attention specs, so gpt-oss also becomes one group of 24 layers.</p>
+
+<h2 id="page-size">One page size for every group</h2>
+<p class="lead">A block id must mean the same number of bytes in every group. gpt-oss's two groups already match: 64 tokens × 2,048 B in both. A GDN state is 3.06 MiB, far more than one token's KV. So vLLM raises the attention <code>block_size</code> until an attention page holds at least one state, then pads the state page to the same size.</p>
+<p><b>Page</b> here means <code>KVCacheSpec.page_size_bytes</code>: one block of one layer (<code>vllm/v1/kv_cache_interface.py:248</code>). For attention it is <code>block_size</code> × KV bytes per token; for a GDN layer it is one whole state. The design doc multiplies by the layers too; this page follows the code.</p>
+<div class="example" data-label="Worked example · Qwen3.8-27B at TP 1, bf16, FlashAttention, prefix caching on">
+  <table>
+    <tr><th>step</th><th>arithmetic</th><th>result</th></tr>
+    <tr><td>attention bytes per token, one layer</td><td>4 <span class="tip">KV heads<template><h5>KV head</h5><p>A key/value head. With grouped-query attention (GQA) there are fewer KV heads than query heads: Llama-3-8B stores 8 KV heads of 128 numbers per token per layer.</p></template></span> × (256 + 256) × 2 B</td><td>4,096 B</td></tr>
+    <tr><td>GDN state, one layer</td><td>48 × 128 × 128 × 4 B (recurrent, float32) + 3 × 10,240 × 2 B (conv history)</td><td>3,207,168 B</td></tr>
+    <tr><td>alignment</td><td>lcm(max(<span class="tip">FlashAttention<template><h5>FlashAttention</h5><p>An exact attention algorithm that works on tiles held in shared memory (on-chip static RAM, SRAM) with an online softmax, so the score matrix never goes to high-bandwidth memory (HBM). vLLM's default attention kernel on most NVIDIA GPUs (FlashInfer first on B200).</p><p class="tip-more"><a href="../attention-tutorial/03-flash-attention-in-vllm.html#naive-attention-vs-flashattention-in-pytorch">More ›</a></p></template></span>'s smallest kernel block 16, default block 64), GDN checkpoint alignment 64)</td><td>64 tokens</td></tr>
+    <tr><td>attention block size</td><td>64 × ⌈3,207,168 / (64 × 4,096)⌉ = 64 × ⌈12.23⌉ = 64 × 13</td><td><b>832 tokens</b></td></tr>
+    <tr><td>attention page</td><td>832 × 4,096 B</td><td>3,407,872 B</td></tr>
+    <tr><td>GDN page, padded</td><td>3,407,872 − 3,207,168 = 200,704 B extra</td><td>+6.26 %</td></tr>
+  </table>
+  <p>Start-up logs "Setting attention block size to 832 tokens…" and "Padding mamba page size by 6.26%…". With <span class="tip">prefix caching<template><h5>Prefix caching</h5><p>Reusing the key/value (KV) blocks of an identical earlier prefix instead of recomputing them. Blocks are found by a hash that covers every token up to the end of the block. vLLM's docs call it automatic prefix caching (APC).</p><p class="tip-more"><a href="02-kv-cache-manager.html#prefix-caching-finding-blocks-by-hash">More ›</a></p></template></span> on, <code>mamba_block_size</code> is set to 832 too, so a GDN state block and an attention block cover the same 832 tokens.</p>
+</div>
+<doc-code src="vllm/platforms/interface.py" lines="1231-1273" hl="1232-1235,1240,1248,1262" collapsed caption="_align_hybrid_block_size(): grow the attention block until its page holds a Mamba state, then pad the state page to match.">
+  <doc-pin line="1232" tone="info" title="Smallest fitting block">Qwen3.8-27B: 64 × ⌈3,207,168 / 262,144⌉ = 832.</doc-pin>
+  <doc-pin line="1240" tone="info" title="Only grows">A larger user block size is kept.</doc-pin>
+  <doc-pin line="1248" tone="info" title="Same token span">With prefix caching a state block covers one attention block of tokens.</doc-pin>
+  <doc-pin line="1262" tone="warn" title="Padding">3,207,168 → 3,407,872 B: 6.26 % of every GDN block is unused.</doc-pin>
+</doc-code>
+<p><b>Attention layers with different pages.</b> When two attention types have different bytes per token (for example a <span class="tip">drafter<template><h5>Speculator (drafter, proposer)</h5><p>The cheap component that guesses the next K tokens: an EAGLE head, MTP (multi-token prediction) layers, an n-gram matcher or a small model. Model Runner V2's classes are named after it: <code>EagleSpeculator</code>, <code>MTPSpeculator</code>.</p><p class="tip-more"><a href="07-speculative-decoding.html#proposing">More ›</a></p></template></span> with more KV heads), <code>unify_kv_cache_spec_page_size()</code> (<code>vllm/v1/core/kv_cache_planning.py:216</code>) unifies them. It multiplies the smaller page's block size by the ratio when it divides evenly, and pads the page otherwise.</p>
+<div class="why"><ul>
+  <li><b>Why grow the attention block, not split the state.</b> A GDN layer reads and writes a request's whole state at one block id: its <span class="tip">metadata builder<template><h5>Metadata builder</h5><p>A per-backend class that turns the common attention metadata into what its kernel needs. FlashAttention's builder also plans FlashAttention-3's work split ahead of time.</p><p class="tip-more"><a href="03-model-execution.html#ew-meta">More ›</a></p></template></span> takes the state indices from the group's block table (<code>vllm/v1/attention/backends/gdn_attn.py:458</code>). A state split over blocks would need a gather in every step. So the design doc's case 4 grows the attention block instead and pads the state.</li>
+  <li><b>Cost.</b> An 832-token block means prefix hits come in steps of 832 tokens. The last block of a request is also half empty on average: about 416 × 4 KiB × 16 layers = 26 MiB per request. The design doc already noted that this "can lead to more than 400 <code>block_size</code> for attention layers, which is too large".</li>
+</ul></div>
+<p>The same page-size rule, with Qwen3-Next's 576-token and Qwen3.8-Flash-Next's 1,600-token blocks, is on <a href="03c-qwen-architectures.html#page-size">deep dive 3C</a>.</p>
+
+<h2 id="tables">One block table per group, one memory pool</h2>
+<p class="lead">A request has one block table per group, and every id in them comes from the same pool. In GPU memory every group's layers are views of one buffer, all starting at byte 0. So block 7 of group 0 and block 7 of group 1 are the same bytes. That is safe because a block id belongs to one group at a time.</p>
+<figure class="hk-fig" id="hk-tables-fig">
+<svg class="hk-svg" viewBox="0 0 760 300" role="img" aria-label="Request B block tables for both groups and the shared page row">
+<text class="t-t" x="0" y="16">B's block tables after its prefill step (toy T, block_size 4)</text>
+<text class="t-t" x="0" y="40">group 0 · full attention (layer 0)</text>
+<g data-tip="Table index 0: tokens 0–3. Block #1."><rect class="fa" x="0" y="48" width="64" height="34" rx="5"/><text class="t-n" x="32.0" y="69">#1</text></g>
+<text class="t-s" x="32.0" y="95">0–3</text>
+<g data-tip="Table index 1: tokens 4–7. Block #2."><rect class="fa" x="68" y="48" width="64" height="34" rx="5"/><text class="t-n" x="100.0" y="69">#2</text></g>
+<text class="t-s" x="100.0" y="95">4–7</text>
+<g data-tip="Table index 2: tokens 8–11. Block #3."><rect class="fa" x="136" y="48" width="64" height="34" rx="5"/><text class="t-n" x="168.0" y="69">#3</text></g>
+<text class="t-s" x="168.0" y="95">8–11</text>
+<g data-tip="Table index 3: tokens 12–15. Block #4."><rect class="fa" x="204" y="48" width="64" height="34" rx="5"/><text class="t-n" x="236.0" y="69">#4</text></g>
+<text class="t-s" x="236.0" y="95">12–15</text>
+<g data-tip="Table index 4: tokens 16–19. Block #9."><rect class="fa" x="272" y="48" width="64" height="34" rx="5"/><text class="t-n" x="304.0" y="69">#9</text></g>
+<text class="t-s" x="304.0" y="95">16–19</text>
+<text x="0" y="114">every token has a block</text>
+<text class="t-t" x="390" y="40">group 1 · sliding window W = 8 (layer 1)</text>
+<g data-tip="Table index 0: tokens 0–3. Null block: this group needs no KV for these tokens."><rect class="null" x="390" y="48" width="64" height="34" rx="5"/><text class="t-n" x="422.0" y="69">#0 null</text></g>
+<text class="t-s" x="422.0" y="95">0–3</text>
+<g data-tip="Table index 1: tokens 4–7. Null block: this group needs no KV for these tokens."><rect class="null" x="458" y="48" width="64" height="34" rx="5"/><text class="t-n" x="490.0" y="69">#0 null</text></g>
+<text class="t-s" x="490.0" y="95">4–7</text>
+<g data-tip="Table index 2: tokens 8–11. Block #7."><rect class="sw" x="526" y="48" width="64" height="34" rx="5"/><text class="t-n" x="558.0" y="69">#7</text></g>
+<text class="t-s" x="558.0" y="95">8–11</text>
+<g data-tip="Table index 3: tokens 12–15. Block #8."><rect class="sw" x="594" y="48" width="64" height="34" rx="5"/><text class="t-n" x="626.0" y="69">#8</text></g>
+<text class="t-s" x="626.0" y="95">12–15</text>
+<g data-tip="Table index 4: tokens 16–19. Block #10."><rect class="sw" x="662" y="48" width="64" height="34" rx="5"/><text class="t-n" x="694.0" y="69">#10</text></g>
+<text class="t-s" x="694.0" y="95">16–19</text>
+<text x="390" y="114">tokens 0–8 are out of the window: null</text>
+<text class="t-t" x="0" y="180">one GPU buffer: page b of layer 0 and page b of layer 1 are the same bytes</text>
+<g data-tip="Block #0: the null block, never written."><rect class="null" x="0" y="190" width="56" height="34" rx="4"/><text class="t-n" x="28.0" y="205">#0</text><text class="t-s" x="28.0" y="218">null</text></g>
+<g data-tip="Block #1: owned by B in group 0."><rect class="fa" x="58" y="190" width="56" height="34" rx="4"/><text class="t-n" x="86.0" y="205">#1</text><text class="t-s" x="86.0" y="218">B·g0</text></g>
+<g data-tip="Block #2: owned by B in group 0."><rect class="fa" x="116" y="190" width="56" height="34" rx="4"/><text class="t-n" x="144.0" y="205">#2</text><text class="t-s" x="144.0" y="218">B·g0</text></g>
+<g data-tip="Block #3: owned by B in group 0."><rect class="fa" x="174" y="190" width="56" height="34" rx="4"/><text class="t-n" x="202.0" y="205">#3</text><text class="t-s" x="202.0" y="218">B·g0</text></g>
+<g data-tip="Block #4: owned by B in group 0."><rect class="fa" x="232" y="190" width="56" height="34" rx="4"/><text class="t-n" x="260.0" y="205">#4</text><text class="t-s" x="260.0" y="218">B·g0</text></g>
+<g data-tip="Block #5: free, still cached as (h1, group 1). A’s old sliding-window block for tokens 0–3."><rect class="cached" x="290" y="190" width="56" height="34" rx="4"/><text class="t-n" x="318.0" y="205">#5</text><text class="t-s" x="318.0" y="218">h1·g1</text></g>
+<g data-tip="Block #6: free, still cached as (h2, group 1)."><rect class="cached" x="348" y="190" width="56" height="34" rx="4"/><text class="t-n" x="376.0" y="205">#6</text><text class="t-s" x="376.0" y="218">h2·g1</text></g>
+<g data-tip="Block #7: owned by B in group 1."><rect class="sw" x="406" y="190" width="56" height="34" rx="4"/><text class="t-n" x="434.0" y="205">#7</text><text class="t-s" x="434.0" y="218">B·g1</text></g>
+<g data-tip="Block #8: owned by B in group 1."><rect class="sw" x="464" y="190" width="56" height="34" rx="4"/><text class="t-n" x="492.0" y="205">#8</text><text class="t-s" x="492.0" y="218">B·g1</text></g>
+<g data-tip="Block #9: owned by B in group 0."><rect class="fa" x="522" y="190" width="56" height="34" rx="4"/><text class="t-n" x="550.0" y="205">#9</text><text class="t-s" x="550.0" y="218">B·g0</text></g>
+<g data-tip="Block #10: owned by B in group 1."><rect class="sw" x="580" y="190" width="56" height="34" rx="4"/><text class="t-n" x="608.0" y="205">#10</text><text class="t-s" x="608.0" y="218">B·g1</text></g>
+<g data-tip="Block #11: free, empty."><rect class="free" x="638" y="190" width="56" height="34" rx="4"/><text class="t-n" x="666.0" y="205">#11</text><text class="t-s" x="666.0" y="218">free</text></g>
+<g data-tip="Block #12: free, empty."><rect class="free" x="696" y="190" width="56" height="34" rx="4"/><text class="t-n" x="724.0" y="205">#12</text><text class="t-s" x="724.0" y="218">free</text></g>
+<rect class="fa" x="0" y="251" width="16" height="14" rx="3"/><text x="22" y="262">owned in group 0</text>
+<rect class="sw" x="150" y="251" width="16" height="14" rx="3"/><text x="172" y="262">owned in group 1</text>
+<rect class="cached" x="300" y="251" width="16" height="14" rx="3"/><text x="322" y="262">free, cached</text>
+<rect class="free" x="450" y="251" width="16" height="14" rx="3"/><text x="472" y="262">free, empty</text>
+<rect class="null" x="600" y="251" width="16" height="14" rx="3"/><text x="622" y="262">null block</text>
+<text x="0" y="288">Block #7 is one page of layer 0 and one page of layer 1. Only group 1 owns it now, so only layer 1 writes it.</text>
+</svg>
+<figcaption>Per-group block tables side by side, and the pool they draw from. Hover a box for its tokens or owner.</figcaption>
+</figure>
+<p><b>Scheduler side.</b> Each group's manager keeps <code>req_to_blocks[request_id]</code>, the request's table for that group. Table index i always means the same tokens (4i to 4i + 3 in T), so a sliding-window table keeps <span class="tip">null blocks<template><h5>Null block</h5><p>Block <code>#0</code>, a placeholder that is never freed or cached. A sliding-window or Mamba block table puts it where the request needs no real block, so table index i still means tokens 4i to 4i + 3.</p><p class="tip-more"><a href="02-kv-cache-manager.html#bp-free">More ›</a></p></template></span> at the front instead of shifting. The cache map is keyed by (<span class="tip">block hash<template><h5>Block hash</h5><p>hash(parent block's hash, this block's token ids, extra keys such as LoRA (low-rank adaptation) or image ids). Because of the chain, equal hashes mean equal whole prefixes.</p><p class="tip-more"><a href="02-kv-cache-manager.html#kw-hash">More ›</a></p></template></span>, group id), so the same 4 tokens can be cached once per group: <code>(h3, 0) → #3</code> and <code>(h3, 1) → #7</code>.</p>
+<doc-code src="vllm/v1/core/block_pool.py" lines="196-207" caption="BlockPool.get_cached_block(): one lookup per group id; a miss in any group is a miss.">
+  <doc-pin line="198" tone="info" title="Group in the key">The same block hash maps to a different block in each group.</doc-pin>
+  <doc-pin line="205" tone="warn" title="All or nothing">Groups looked up together must all hit.</doc-pin>
+</doc-code>
+<p><b>GPU side.</b> Start-up writes one <code>KVCacheTensor</code> per group (per spec inside a group), all with the same size and offset 0 inside one backing allocation (<code>vllm/v1/worker/utils.py:627</code> asserts the single size). The docstring gives the address rule and why overlaying is sound:</p>
+<doc-code src="vllm/v1/kv_cache_interface.py" lines="747-767" hl="751-752,757-759" caption="KVCacheTensor: where layer l's page for block b starts.">
+  <doc-pin line="752" tone="info" title="The address">offset + l × layer_stride + b × block_stride.</doc-pin>
+  <doc-pin line="759" tone="ok" title="Why overlaying is safe">A block id is owned by one group at a time.</doc-pin>
+</doc-code>
+<div class="example" data-label="Worked example · gpt-oss-20b, layer-outer layout (LBNHC, the default on CUDA with FlashAttention), say N = 10,000 blocks">
+  <table>
+    <tr><th>quantity</th><th>arithmetic</th><th>value</th></tr>
+    <tr><td>page (one layer, one block)</td><td>64 tokens × 2,048 B</td><td>131,072 B = 128 KiB</td></tr>
+    <tr><td>block_stride</td><td>one page</td><td>131,072 B</td></tr>
+    <tr><td>layer_stride</td><td>page × N</td><td>1,310,720,000 B</td></tr>
+    <tr><td>buffer size</td><td>12 layers × page × N (the larger group's layers)</td><td>15,728,640,000 B ≈ 14.6 GiB</td></tr>
+    <tr><td>layer 6 (group 0, its 4th layer, l = 3), block #7</td><td>0 + 3 × 1,310,720,000 + 7 × 131,072</td><td>byte 3,933,077,504</td></tr>
+    <tr><td>layer 7 (group 1, l = 3), block #7</td><td>the same formula</td><td>the same byte</td></tr>
+  </table>
+  <p>If group 0 owns #7, only the 12 sliding-window layers write it; the 12 full-attention layers never see #7 in a table until it has been freed and handed to group 1.</p>
+</div>
+<doc-code src="vllm/v1/core/kv_cache_planning.py" lines="534-575" collapsed caption="get_kv_cache_config_from_groups(): every group's tensors start at byte 0 of the same allocation.">
+  <doc-pin line="536" tone="info" title="The layout picture">Groups alias from byte 0; layer-outer gives each layer a region.</doc-pin>
+</doc-code>
+<doc-note tone="warn"><strong>The design doc counts buffers differently.</strong> <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/design/hybrid_kv_cache_manager.md#memory-layout">hybrid_kv_cache_manager.md, Memory Layout</a> describes m buffers, each shared by one layer of every group. At <code>2cff1686</code> there is one allocation and one <code>KVCacheTensor</code> per group (and spec), overlaid from byte 0. The bytes each block id reaches are the same; the bookkeeping differs. This page follows the code.</doc-note>
+<p><b>Worker side.</b> <span class="tip">Model Runner<template><h5>Model runner</h5><p>The object inside each worker that turns a <code>SchedulerOutput</code> into GPU tensors, runs the model and samples. The current one is <code>GPUModelRunner</code> from Model Runner V2.</p><p class="tip-more"><a href="../arch-overview-tutorial/arch-overview-tutorial.html#the-model-runner-prepare-run-sample">More ›</a></p></template></span> V2 keeps one int32 table of shape <code>[max_num_reqs, max_num_blocks]</code> per group (<code>vllm/v1/worker/gpu/block_table.py:81</code>). Its slot-mapping kernel runs once per group and request, with the group's own block size: <code>slot = block_id × block_size + offset</code> (<code>compute_slot_mappings()</code>, line 242). Each attention layer receives its group's table and slots.</p>
+
+<h2 id="follow">Follow two requests through both groups</h2>
+<p class="lead">Two requests on toy T show every hybrid rule once. Both groups allocate for a prompt, and the window group frees blocks as the window moves. A later request hits in both groups with different scans. A finished request's blocks go back in an order that keeps a common prefix.</p>
+<doc-anim id="hk-follow" caption="Press play or step with ›: requests A and B in toy T (block_size 4, window 8). Green = taken this step, blue = held, purple = cached and free, grey = null.">
+  <div data-step="Start: both groups draw from one pool of 12 blocks. Neither request has a table yet.">
+    <div class="hk-row"><span class="hk-lab">group 0 · full</span><div class="blocks"><div class="blk free"><b>—</b>no table</div></div></div>
+    <div class="hk-row"><span class="hk-lab">group 1 · window</span><div class="blocks"><div class="blk free"><b>—</b>no table</div></div></div>
+    <p class="frame-note">free queue (front first): <code>#1 #2 #3 #4 #5 #6 #7 #8 #9 #10 #11 #12</code></p>
+  </div>
+  <div data-step="Engine step 1: A prefills its 16 tokens. Group 0 takes #1–#4, then group 1 takes #5–#8: a window layer needs every prompt token while the prompt is computed.">
+    <div class="hk-row"><span class="hk-lab">group 0 · full</span><div class="blocks"><div class="blk new"><b>#1 · h1</b>0–3</div><div class="blk new"><b>#2 · h2</b>4–7</div><div class="blk new"><b>#3 · h3</b>8–11</div><div class="blk new"><b>#4 · h4</b>12–15</div></div></div>
+    <div class="hk-row"><span class="hk-lab">group 1 · window</span><div class="blocks"><div class="blk new"><b>#5 · h1</b>0–3</div><div class="blk new"><b>#6 · h2</b>4–7</div><div class="blk new"><b>#7 · h3</b>8–11</div><div class="blk new"><b>#8 · h4</b>12–15</div></div></div>
+    <p class="frame-note">free queue (front first): <code>#9 #10 #11 #12</code></p>
+    <p class="frame-note">cache map: <code>(h1, 0) → #1</code> … <code>(h4, 0) → #4</code> and <code>(h1, 1) → #5</code> … <code>(h4, 1) → #8</code></p>
+  </div>
+  <div data-step="A samples its one token and finishes. Its 8 blocks keep their hashes and go to the back, ordered by token end, latest first (§10).">
+    <div class="hk-row"><span class="hk-lab">group 0 · full</span><div class="blocks"><div class="blk cached"><b>#1 · ref 0</b>h1</div><div class="blk cached"><b>#2 · ref 0</b>h2</div><div class="blk cached"><b>#3 · ref 0</b>h3</div><div class="blk cached"><b>#4 · ref 0</b>h4</div></div></div>
+    <div class="hk-row"><span class="hk-lab">group 1 · window</span><div class="blocks"><div class="blk cached"><b>#5 · ref 0</b>h1</div><div class="blk cached"><b>#6 · ref 0</b>h2</div><div class="blk cached"><b>#7 · ref 0</b>h3</div><div class="blk cached"><b>#8 · ref 0</b>h4</div></div></div>
+    <p class="frame-note">free queue (front first): <code>#9 #10 #11 #12 | #8 #4 #7 #3 #6 #2 #5 #1</code></p>
+    <p class="frame-note">order from <code>_order_blocks_for_free()</code>: window tail #8, full tail #4, then #7, #3, …</p>
+  </div>
+  <div data-step="B arrives: A's 16 tokens plus 4. Full attention scans left to right and hits h1–h4. The window scans right to left and needs only ⌈7 / 4⌉ = 2 blocks: #8, #7.">
+    <div class="hk-row"><span class="hk-lab">group 0 · full</span><div class="blocks"><div class="blk cached"><b>#1 · hit</b>h1</div><div class="blk cached"><b>#2 · hit</b>h2</div><div class="blk cached"><b>#3 · hit</b>h3</div><div class="blk cached"><b>#4 · hit</b>h4</div></div></div>
+    <div class="hk-row"><span class="hk-lab">group 1 · window</span><div class="blocks"><div class="blk null"><b>#0</b>0–3</div><div class="blk null"><b>#0</b>4–7</div><div class="blk cached"><b>#7 · hit</b>h3</div><div class="blk cached"><b>#8 · hit</b>h4</div></div></div>
+    <p class="frame-note">free queue (front first): <code>#9 #10 #11 #12 | #8 #4 #7 #3 #6 #2 #5 #1</code></p>
+    <p class="frame-note">hit = 16 tokens in both groups (B's cap is 19); nothing is taken yet</p>
+  </div>
+  <div data-step="B's first step computes b16–b19. touch() takes the six hit blocks out of the queue; each group takes one new block for table index 4.">
+    <div class="hk-row"><span class="hk-lab">group 0 · full</span><div class="blocks"><div class="blk used"><b>#1 · ref 1</b>0–3</div><div class="blk used"><b>#2 · ref 1</b>4–7</div><div class="blk used"><b>#3 · ref 1</b>8–11</div><div class="blk used"><b>#4 · ref 1</b>12–15</div><div class="blk new"><b>#9 · h5</b>16–19</div></div></div>
+    <div class="hk-row"><span class="hk-lab">group 1 · window</span><div class="blocks"><div class="blk null"><b>#0</b>0–3</div><div class="blk null"><b>#0</b>4–7</div><div class="blk used"><b>#7 · ref 1</b>8–11</div><div class="blk used"><b>#8 · ref 1</b>12–15</div><div class="blk new"><b>#10 · h5</b>16–19</div></div></div>
+    <p class="frame-note">free queue (front first): <code>#11 #12 | #6 #5</code></p>
+    <p class="frame-note">#5 and #6 stay cached for group 1: another request could still hit them</p>
+  </div>
+  <div data-step="B decodes b20. Now 20 tokens are computed: tokens 0–12 are out of the window, so table index 2 (#7) is freed, keeping its hash. Index 5 needs a block in each group.">
+    <div class="hk-row"><span class="hk-lab">group 0 · full</span><div class="blocks"><div class="blk used"><b>#1</b>0–3</div><div class="blk used"><b>#2</b>4–7</div><div class="blk used"><b>#3</b>8–11</div><div class="blk used"><b>#4</b>12–15</div><div class="blk used"><b>#9</b>16–19</div><div class="blk new"><b>#11</b>20–23</div></div></div>
+    <div class="hk-row"><span class="hk-lab">group 1 · window</span><div class="blocks"><div class="blk null"><b>#0</b>0–3</div><div class="blk null"><b>#0</b>4–7</div><div class="blk null"><b>#0</b>8–11</div><div class="blk used"><b>#8</b>12–15</div><div class="blk used"><b>#10</b>16–19</div><div class="blk new"><b>#12</b>20–23</div></div></div>
+    <p class="frame-note">free queue (front first): <code>#6 #5 #7</code></p>
+    <p class="frame-note">group 1 now holds 3 live blocks (tokens 12–23); group 0 keeps all 6</p>
+  </div>
+  <div data-step="B samples b21 and finishes. #11 and #12 are partial, so they go to the front; the rest keep hashes and go to the back, latest token end first.">
+    <div class="hk-row"><span class="hk-lab">group 0 · full</span><div class="blocks"><div class="blk cached"><b>#1</b>h1</div><div class="blk cached"><b>#2</b>h2</div><div class="blk cached"><b>#3</b>h3</div><div class="blk cached"><b>#4</b>h4</div><div class="blk cached"><b>#9</b>h5</div><div class="blk free"><b>#11</b>empty</div></div></div>
+    <div class="hk-row"><span class="hk-lab">group 1 · window</span><div class="blocks"><div class="blk null"><b>#0</b>0–3</div><div class="blk null"><b>#0</b>4–7</div><div class="blk null"><b>#0</b>8–11</div><div class="blk cached"><b>#8</b>h4</div><div class="blk cached"><b>#10</b>h5</div><div class="blk free"><b>#12</b>empty</div></div></div>
+    <p class="frame-note">free queue (front first): <code>#12 #11 | #6 #5 #7 #10 #9 #8 #4 #3 #2 #1</code></p>
+    <p class="frame-note">a later request that starts with B's 20 prompt tokens would hit all 20: h1–h5 in group 0, #8 and #10 in group 1</p>
+  </div>
+</doc-anim>
+<div class="example" data-label="Running example · blocks per group at each point">
+  <table>
+    <tr><th>moment</th><th>group 0 (full) holds</th><th>group 1 (window) holds</th><th>pool free</th></tr>
+    <tr><td>A, after engine step 1</td><td>4</td><td>4</td><td>4</td></tr>
+    <tr><td>B, after its first step (hit 16)</td><td>5 (4 shared from the cache)</td><td>3 live + 2 null</td><td>4 (2 empty, 2 cached)</td></tr>
+    <tr><td>B, after decoding b20</td><td>6</td><td>3 live + 3 null</td><td>3 (all cached)</td></tr>
+  </table>
+  <p>Without groups, T's window layer would hold a block for every token, like layer 0: 12 blocks for B instead of 9.</p>
+</div>
+<doc-note tone="info"><strong>Synchronous scheduling is a simplification.</strong> With <span class="tip">async scheduling<template><h5>Async scheduling</h5><p>The CPU plans step N+1 while the GPU still runs step N, so the GPU never waits for the scheduler. On by default.</p><p class="tip-more"><a href="01-continuous-batching.html#two-steps-in-flight-async-scheduling">More ›</a></p></template></span> (the default) the window frees on the processed-token basis: <span class="tip"><code>allocate_slots()</code><template><h5>allocate_slots()</h5><p>The key/value (KV) cache manager's admission check: find or allocate blocks for a request's new tokens. It returns None when not enough blocks are free.</p><p class="tip-more"><a href="02-kv-cache-manager.html#kw-alloc">More ›</a></p></template></span> passes <code>total_computed_tokens − num_in_flight_tokens</code> to <code>remove_skipped_blocks()</code> (<code>vllm/v1/core/kv_cache_manager.py:728</code>), so #7 would be freed one step later. §9 counts those in-flight tokens in the admission cap.</doc-note>
+
+<h2 id="lookup">Prefix caching across groups</h2>
+<p class="lead">A hybrid hit is the longest prefix every group can serve. Each layer type has its own rule. Full attention needs every block from the start; a window needs only the blocks it reads just before the hit's end; a Mamba group needs one state block at the end. The coordinator starts with full attention and shrinks the length until every group agrees.</p>
+<table>
+  <tr><th>manager</th><th>a hit of length L needs</th><th>scan</th><th>B in toy T (cap 19)</th></tr>
+  <tr><td><code>FullAttentionManager</code></td><td>every block from block 0 up to L</td><td>left to right, stop at the first miss</td><td>h1–h4 → #1–#4, L = 16</td></tr>
+  <tr><td><code>SlidingWindowManager</code></td><td>the last ⌈(W − 1) / block_size⌉ blocks before L, contiguous; nulls before them</td><td>right to left, stop at the first long-enough run</td><td>#8, #7 (2 blocks), L = 16</td></tr>
+  <tr><td><code>MambaManager</code></td><td>one cached state block ending exactly at L; nulls before it</td><td>right to left, stop at the first hit</td><td>(§8)</td></tr>
+</table>
+<p><b>Why a window looks backwards.</b> A window layer computing token L reads only tokens L − (W − 1) … L − 1. So a hit at 16 in T needs tokens 9–15, which sit in table indices 2 and 3, and nothing before. Earlier blocks may be evicted and the hit still holds. Scanning from the right finds the longest such L first; scanning from the left would have to try every L.</p>
+<div class="example" data-label="Worked example · the design doc's window case (W = 4, block_size 1, a 15-token prompt)">
+  <p>A hit of length L needs the W − 1 = 3 tokens before L. The doc lists three possible hits: 5 (needs tokens 2–4), 6 (needs 3–5) and 14 (needs 11–13). The right-to-left scan meets 13, 12 and 11 first: three contiguous cached tokens, so the hit is 14 and only token 14 is computed. A left-to-right scan would have found 5 first.</p>
+</div>
+<p>The full-attention rule is downward-closed: if L is a hit, every shorter block boundary is too. The window rule is not: 14 can be a hit while 10 is not. That is why the coordinator asks full attention first and the other groups only up to its length.</p>
+<doc-seq id="hk-lookup-seq" caption="B's lookup in toy T, called from KVCacheManager.get_computed_blocks(). Full attention bounds the length; the window confirms it from the right; one pass is enough for one full-attention group plus one other.">
+<script type="text/plain">
+participants: sched "Scheduler" coord "Coordinator" pool "BlockPool"
+sched -> coord : find_longest_cache_hit(h1..h5, 19)
+coord -> pool : full: (h1,0) (h2,0) (h3,0) (h4,0)
+pool --> coord : #1 #2 #3 #4, L = 16
+coord -> pool : window, from the right: (h4,1) (h3,1)
+pool --> coord : #8 #7: 2 blocks, L = 16
+note over coord: 16 < 19 and simple hybrid: stop
+coord --> sched : [#1..#4], [null, null, #7, #8], 16
+</script>
+</doc-seq>
+<p>Only the full-attention scan runs once. If any other group shrinks the length, the loop runs again with the shorter length, because a window or Mamba hit at the old length says nothing about a shorter one. It stops when a whole pass leaves the length unchanged; the length only falls, so it always ends.</p>
+<doc-anim id="hk-lookup-walk" bubble caption="Click the code or press › : HybridKVCacheCoordinator.find_longest_cache_hit() on B, then on a three-type variant.">
+<doc-code src="vllm/v1/core/kv_cache_coordinator.py" lines="847-886"></doc-code>
+  <div data-line="847" data-step="T has two lookup groups, full attention first: the simple hybrid case (line 843). gpt-oss and Qwen3.8-27B are simple too.">
+    <div class="walk-vars"><span class="tok acc">is_simple_hybrid True</span><span class="tok">hit_length 19</span></div>
+  </div>
+  <div data-line="848" data-step="Each pass starts from the current bound, B's cap of 19 tokens.">
+    <div class="walk-vars"><span class="tok acc">curr_hit_length 19</span></div>
+  </div>
+  <div data-line="863-865" data-step="Full attention: left to right over h1–h4. All four hit.">
+    <div class="walk-vars"><span class="tok">group 0</span><span class="tok acc">_new_hit_length 16</span></div>
+  </div>
+  <div data-line="876" data-step="The bound for the next group is now 16.">
+    <div class="walk-vars"><span class="tok acc">curr_hit_length 16</span></div>
+  </div>
+  <div data-line="863-865" data-step="Window: right to left from block 3. #8 and #7 are cached: 2 blocks, enough for a 7-token reach.">
+    <div class="walk-vars"><span class="tok">group 1</span><span class="tok acc">_new_hit_length 16</span></div>
+  </div>
+  <div data-line="882-886" data-step="16 is less than 19, so the bound moved; but in the simple case the window just checked the full-attention length, so stop.">
+    <div class="walk-vars"><span class="tok acc">hit_length 16</span><span class="tok">break</span></div>
+  </div>
+  <div data-line="854-861" data-step="Variant with a Mamba group too: Mamba returned 12, so a second pass runs. Full attention is skipped; its blocks are cut to 12 later.">
+    <div class="walk-vars"><span class="tok">hit_length 12</span><span class="tok acc">full: continue</span></div>
+  </div>
+  <div data-line="882-883" data-step="In the second pass the window confirms 12 and Mamba keeps 12. Nothing moved, so the loop ends at 12.">
+    <div class="walk-vars"><span class="tok acc">curr 12 ≥ 12</span><span class="tok">break</span></div>
+  </div>
+</doc-anim>
+<doc-code src="vllm/v1/core/single_type_kv_cache_manager.py" lines="1286-1330" hl="1288-1290,1305,1321,1326" collapsed caption="SlidingWindowManager.find_longest_cache_hit(): right to left, stop at the first run long enough for the window.">
+  <doc-pin line="1288" tone="info" title="Blocks needed">⌈(W − 1 + extra) / block_size⌉: T 2, gpt-oss ⌈127 / 64⌉ = 2.</doc-pin>
+  <doc-pin line="1305" tone="info" title="From the right">Starts at the last full block inside the bound.</doc-pin>
+  <doc-pin line="1326" tone="ok" title="Trim">Blocks after the run are dropped; nulls stay before it.</doc-pin>
+</doc-code>
+<doc-note tone="info"><strong>Lookup groups are not KV cache groups.</strong> <code>prefix_lookup_groups()</code> (<code>vllm/v1/kv_cache_interface.py:927</code>) puts groups with the same manager policy, block size and sharding into one lookup. Qwen3.8-27B's groups 0–2 are one lookup with <code>group_ids [0, 1, 2]</code>, and <code>get_cached_block()</code> must hit in all three. So Qwen is "simple" too: two lookups.</doc-note>
+<doc-note tone="warn"><strong>The design doc and a docstring describe an older limit.</strong> <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/design/hybrid_kv_cache_manager.md#implementation">hybrid_kv_cache_manager.md</a> says <code>HybridKVCacheCoordinator</code> "Handles exactly two KV cache groups" and does not support models without full attention; item 6 of the grouping docstring (<code>vllm/v1/core/kv_cache_planning.py:298</code>) says the same. The code at <code>2cff1686</code> runs the fixed-point loop above for any number of lookup groups, and sets <code>full_attention_group_id = None</code> when there is no full attention (<code>vllm/v1/core/kv_cache_coordinator.py:734</code>). This page follows the code.</doc-note>
+<p><b>The uncached shared prefix.</b> When one group cached more than the reconciled length, the difference is returned as <code>num_uncached_common_prefix_tokens</code>. <span class="tip"><code>get_computed_blocks()</code><template><h5>get_computed_blocks()</h5><p>The prefix-cache lookup for a waiting request: the longest run of cached blocks whose hashes match, and how many tokens they cover. It does not change ref_cnt yet.</p><p class="tip-more"><a href="02-kv-cache-manager.html#kw-lookup">More ›</a></p></template></span> turns it into a <code>shared_prefix_boundary</code>, so a sparse-retention group (Mamba, or a window with a retention interval) keeps a state at that boundary for the next request (<code>vllm/v1/core/kv_cache_manager.py:412</code>).</p>
+
+<h2 id="mamba">Mamba groups: state blocks and checkpoints</h2>
+<p class="lead">A Gated DeltaNet or Mamba group holds a request's state, not its tokens. With prefix caching on, the state after each block boundary can be cached as that block, so a hit needs one state block: the one ending exactly at the hit length. This section covers only what the coordinator sees; the state kernels, ReplaySSM and fused <span class="tip">MTP<template><h5>MTP (multi-token prediction)</h5><p>Extra layers trained with the model to predict tokens further ahead (DeepSeek-V3, Qwen3-Next, GLM). vLLM uses them as a built-in speculator.</p><p class="tip-more"><a href="07-speculative-decoding.html#proposing">More ›</a></p></template></span> are on <a href="03d-gdn-replayssm.html">deep dive 3D</a>.</p>
+<table>
+  <tr><th>Qwen3.8-27B, per request, per GDN group</th><th>blocks</th><th>bytes (52 MiB per block id: 16 layers × 3,407,872 B)</th></tr>
+  <tr><td>prefix caching off</td><td>1 (+ one per speculative token)</td><td>3 groups × 52 MiB = 156 MiB, against 146.8 MiB of real state</td></tr>
+  <tr><td>prefix caching on</td><td>up to 2: the state copied from and the state written (+ speculative, + one <span class="tip">prefill<template><h5>Prefill</h5><p>Computing the keys and values (K/V) for the prompt's tokens, many in one step. Decode then adds one token per step. vLLM runs both in one batch.</p><p class="tip-more"><a href="01-continuous-batching.html#prefill-decode">More ›</a></p></template></span> checkpoint)</td><td>up to 312 MiB while crossing a boundary</td></tr>
+</table>
+<p>The counts come from <code>MambaManager.max_allocated_blocks_per_request()</code> (<code>vllm/v1/core/single_type_kv_cache_manager.py:2118</code>). The two blocks with prefix caching are "previous state copied from, and current state"; <code>remove_skipped_blocks()</code> frees the older one two steps later (line 2385).</p>
+<p><b>The block-slot invariant.</b> Since PR <a href="https://github.com/vllm-project/vllm/pull/70994">#70994</a> (2026-12-04), slot i of a Mamba table always belongs to tokens (i × B, (i + 1) × B]. A Mamba table is mostly nulls: only the live state and the cached boundary states are real.</p>
+<div class="example" data-label="Worked example · the aliasing bug: B = 64, hash block 16, a 50-token prompt preempted and resumed to 95 tokens">
+  <p>From PR <a href="https://github.com/vllm-project/vllm/pull/70994">#70994</a>, which fixed issue <a href="https://github.com/vllm-project/vllm/issues/70066">#70066</a>.</p>
+  <table>
+    <tr><th></th><th><code>req_to_blocks[0]</code>, tokens (0, 64]</th><th><code>req_to_blocks[1]</code>, tokens (64, 128]</th><th>checkpoint</th></tr>
+    <tr><td>before</td><td>held state@80, written into slot <code>cdiv(95, 64) − 2 = 0</code></td><td>running state@95</td><td>in slot 0; on free it was hashed as state@64</td></tr>
+    <tr><td>after</td><td>null</td><td>running state@95</td><td>state@48 in a detached block, cached under the hash at 48</td></tr>
+  </table>
+  <p>A later request hitting "state@64" would have resumed from the state after token 80: wrong output, no error. The PR body lists three symptoms of that aliasing and removes the special cases (−31 lines net). It was validated end to end on NVIDIA GB200 with Qwen3-Next-80B-A3B-Instruct-FP8.</p>
+</div>
+<doc-code src="vllm/v1/core/single_type_kv_cache_manager.py" lines="2286-2311" caption="MambaManager.find_longest_cache_hit(): right to left, the first cached state wins; nulls fill the slots before it.">
+  <doc-pin line="2289" tone="info" title="From the right">Qwen3.8-27B checks boundaries 832 × k, largest first.</doc-pin>
+  <doc-pin line="2306" tone="info" title="Nulls before">Slot i keeps meaning tokens up to (i + 1) × 832.</doc-pin>
+  <doc-pin line="2309" tone="ok" title="One block is enough">A state summarises the whole prefix.</doc-pin>
+</doc-code>
+<div class="example" data-label="Worked example · Qwen3.8-27B, a 3,000-token prompt with a cached 2,500-token prefix">
+  <p>Hits come in 832-token steps. Full attention hits ⌊2,500 / 832⌋ = 3 blocks = 2,496 tokens, if all three are cached. The GDN lookup, run on groups 0–2 together, then looks for a state at 2,496, then 1,664, then 832.</p>
+  <p>If the state at 2,496 is cached in all three groups, the hit is 2,496 and 504 tokens are computed. If only the state at 1,664 survived, the hit falls to 1,664, and full attention's third block is cut off.</p>
+</div>
+<p><b>Retention.</b> Caching a state at every boundary would fill the pool with states nobody resumes from. Three rules keep the useful ones:</p>
+<ul>
+  <li><b>Superseded states sink.</b> When a finished request caches a deeper state, the state two turns back (t − 2) moves to the middle zone of the <span class="tip">free queue<template><h5>Free queue</h5><p>Blocks with ref_cnt 0, in reuse order. New allocations take from the front; cached blocks wait at the back so later requests can still hit them.</p><p class="tip-more"><a href="02-kv-cache-manager.html#the-block-pool-a-free-queue-and-reference-counts">More ›</a></p></template></span>. It is evicted after empty blocks and before normal cached blocks (design doc, case 3). PR <a href="https://github.com/vllm-project/vllm/pull/74537">#74537</a> (2026-12-16) made this reuse <code>BlockPool.deprioritize_blocks()</code> (<a href="02-kv-cache-manager.html#kvm-zones">deep dive 2, the three zones</a>).</li>
+  <li><b>A decode state on the common grid.</b> PR <a href="https://github.com/vllm-project/vllm/pull/70838">#70838</a> (2026-12-02) keeps the latest decode state at a boundary every group shares, for when attention blocks are larger than state blocks (decode <span class="tip">context parallelism<template><h5>CP (context parallelism)</h5><p>One long sequence's tokens or key/value (KV) cache are split across GPUs.</p><p class="tip-more"><a href="05-distributed.html#context-parallelism-splitting-one-long-sequence">More ›</a></p></template></span>). Its NVIDIA B200 test (Qwen3.5-0.8B, <span class="tip">TP<template><h5>TP (tensor parallelism)</h5><p>Every layer's weights are split across GPUs; each GPU computes a slice, and an all-reduce adds the partial results. It needs fast links such as NVLink.</p><p class="tip-more"><a href="05-distributed.html#tensor-parallelism-slicing-every-layer">More ›</a></p></template></span> 4, <span class="tip">DCP<template><h5>DCP (decode context parallelism)</h5><p>Each request's key/value (KV) cache is spread over several GPUs. Each attends over its part, and the partial results are merged.</p><p class="tip-more"><a href="06-distributed-vllm.html#context-parallelism-dcp-and-pcp">More ›</a></p></template></span> 2) had a cached prefix of 2,304 tokens after generation instead of 832. The cost is a third state block per request.</li>
+  <li><b>No speculative state blocks on prefill nodes.</b> PR <a href="https://github.com/vllm-project/vllm/pull/70829">#70829</a> (2026-12-08) lets a <span class="tip">disaggregated prefill<template><h5>Disaggregated prefill</h5><p>Prefill and decode run on separate instances. The prefill instance computes the prompt's key/value (KV) cache and ships it to a decode instance. Also called P/D (prefill/decode) disaggregation.</p><p class="tip-more"><a href="05-distributed.html#disaggregated-prefill-two-kinds-of-instance">More ›</a></p></template></span> instance skip the k speculative state blocks per request (<code>disable_draft_verification</code>). On Qwen3.5-0.8B with MTP k = 3 and a 256 MiB cache, peak requests per step went from 2 to 7. Producer throughput went from 43.7 to 155.2 requests/s; the PR body does not name the GPU.</li>
+</ul>
+<p>How the GDN kernels write those checkpoints, ReplaySSM's rings and the fused MTP state are the subject of deep dive 3D: <a href="03d-gdn-replayssm.html#checkpoints">checkpoints</a>, <a href="03d-gdn-replayssm.html#replayssm">ReplaySSM</a>, <a href="03d-gdn-replayssm.html#fused-mtp">fused MTP</a>.</p>
+
+<h2 id="admission">Allocation and admission, group by group</h2>
+<p class="lead">Admission asks every group how many blocks it still needs and adds the answers; a request fits only if the sum is free. A window group's answer is capped at what the window can ever hold. Since PR <a href="https://github.com/vllm-project/vllm/pull/75724">#75724</a> (2026-12-22) that cap subtracts only the live blocks the request holds alone, not the null padding of a skipped prefix.</p>
+<p><b>The sum.</b> <code>KVCacheCoordinator.get_num_blocks_to_allocate()</code> loops over the managers and adds their counts (<code>vllm/v1/core/kv_cache_coordinator.py:205</code>). <code>allocate_slots()</code> compares that one number with the free blocks, minus reservations and the <span class="tip">watermark<template><h5>Watermark</h5><p>A reserve of free blocks kept back when admitting new or preempted requests, so running requests can still grow. It is a fraction of all blocks; the default 0.0 turns it off.</p></template></span> (<a href="02-kv-cache-manager.html#allocate-slots">deep dive 2, §5</a>). Hit blocks that sit in the free queue count too: taking them removes them from the queue.</p>
+<div class="example" data-label="Running example · B's admission in toy T (hit 16, 20 tokens)">
+  <table>
+    <tr><th>group</th><th>blocks for 20 tokens</th><th>already covered</th><th>new</th><th>hit blocks taken from the free queue</th><th>total</th></tr>
+    <tr><td>0 · full</td><td>⌈20 / 4⌉ = 5</td><td>4 hit</td><td>1</td><td>4 (#1–#4)</td><td>5</td></tr>
+    <tr><td>1 · window</td><td>5</td><td>2 null (skipped 9 tokens) + 2 hit</td><td>1</td><td>2 (#7, #8)</td><td>3</td></tr>
+    <tr><td colspan="5">sum, against 12 free</td><td><b>8: fits</b></td></tr>
+  </table>
+</div>
+<p><b>The window cap.</b> Each window manager gets <code>max_admission_blocks_per_request</code> at start-up, from <code>SlidingWindowManager.max_admission_blocks()</code>:</p>
+<p style="text-align:center"><code>cap = ⌈min(W − 1 + extra_retained_tokens + max_in_flight_tokens, max_model_len) / block_size⌉ + 1</code></p>
+<p><span class="tip"><code>max_in_flight_tokens</code><template><h5>max_in_flight_tokens</h5><p>Tokens scheduled but not yet settled: max_concurrent_batches × max_num_batched_tokens. With async scheduling (the default) two batches are in flight, so 2 × the token budget. A window frees blocks only for processed tokens, so in-flight steps keep theirs.</p></template></span> is the number of tokens scheduled but not processed yet (<code>vllm/config/vllm.py:703</code>); window blocks are freed only for processed tokens, so those steps keep theirs. The + 1 is for a window that does not start on a block boundary.</p>
+<doc-code src="vllm/v1/core/single_type_kv_cache_manager.py" lines="335-352" hl="340-352" caption="SingleTypeKVCacheManager.get_num_blocks_to_allocate(): the capped estimate.">
+  <doc-pin line="340" tone="info" title="Held, but only live and alone">Null padding is not held; shared blocks do not return to the pool.</doc-pin>
+  <doc-pin line="351" tone="ok" title="min(uncapped, cap − recyclable)">PR <a href="https://github.com/vllm-project/vllm/pull/75724">#75724</a>'s window cap.</doc-pin>
+</doc-code>
+<doc-code src="vllm/v1/core/single_type_kv_cache_manager.py" lines="408-415" caption="_num_recyclable_blocks(): live blocks at the end of the table with ref_cnt 1, stopping at the first null.">
+</doc-code>
+<div class="example" data-label="Worked example · a parked async load in a window model (test_async_load_reserves_sliding_window_blocks_for_inflight)">
+  <p>The regression test of PR <a href="https://github.com/vllm-project/vllm/pull/75724">#75724</a> for bug 2.</p>
+  <p>Toy shape: one full-attention and one window group, <code>block_size</code> 16, W = 32, a 256-token budget, async scheduling on (2 batches), 160 blocks, <span class="tip"><code>max_model_len</code><template><h5>max_model_len</h5><p>The longest a request may grow, prompt plus output, in tokens.</p></template></span> 10,000. Three 1,280-token requests each get a 1,024-token (64-block) remote prefix load; request 1 is parked while its load runs, and the scheduler reserves what it still needs.</p>
+  <table>
+    <tr><th>quantity</th><th>arithmetic</th><th>value</th></tr>
+    <tr><td>window cap</td><td>⌈min(31 + 2 × 256, 10,000) / 16⌉ + 1 = ⌈543 / 16⌉ + 1</td><td>35 blocks</td></tr>
+    <tr><td>full group still needs</td><td>⌈1,280 / 16⌉ − 64 held</td><td>16</td></tr>
+    <tr><td>window table while parked</td><td>62 null + the last ⌈31 / 16⌉ = 2 live blocks of the load</td><td>64 entries, 2 live</td></tr>
+    <tr><td>window, uncapped</td><td>80 − 64</td><td>16</td></tr>
+    <tr><td>window, new cap</td><td>min(16, 35 − 2 live blocks held alone)</td><td>16</td></tr>
+    <tr><td>window, old cap</td><td>min(16, max(35 − 64 table entries, 0))</td><td><b>0</b></td></tr>
+    <tr><td>reservation</td><td>new 16 + 16; old 16 + 0</td><td><b>32</b> (asserted) vs 16</td></tr>
+  </table>
+  <p>With the old 16, requests 2 and 3 could be admitted into blocks request 1 still needed for its window; then none could run. Now they wait, and the test finishes all three with 0 stalled steps. The cap does not bind in this test: the fix is that 64 null entries no longer count as held.</p>
+</div>
+<div class="why"><ul>
+  <li><b>Why the cap.</b> A window request never holds more than its window plus the in-flight steps, however long the prompt, so its full-sequence estimate would overstate what it needs. The cap is "the startup pool sizer's bound" (comment in <code>get_num_blocks_to_allocate()</code>): admission and start-up memory sizing use one number.</li>
+  <li><b>Why the old cap broke.</b> PR <a href="https://github.com/vllm-project/vllm/pull/75724">#75724</a>'s body, bug 2: "The admission cap subtracted the request's block-table length, which includes null padding for a skipped prefix. After a long load, a parked load's reservation collapsed to about 0, later loads took its blocks, and none could run" (<a href="https://github.com/vllm-project/vllm/pull/70256">#70256</a>, <a href="https://github.com/vllm-project/vllm/issues/66724">#66724</a>; the author believes it also explains <a href="https://github.com/vllm-project/vllm/issues/65938">#65938</a>). The PR's results ran on NVIDIA GB200 nodes; the two window tests failed before and pass after.</li>
+  <li><b>Shared blocks.</b> A block with <code>ref_cnt &gt; 1</code> is not credited: freeing it would not return it to the pool. And when a new request hits blocks a parked load would recycle, the load's remaining need grows, so the scheduler refreshes its reservation (<code>num_recyclable_hit_blocks()</code>, <code>vllm/v1/core/kv_cache_coordinator.py:494</code>).</li>
+</ul></div>
+<p>The same rule for a single-group model (one estimate: full sequence plus the first decode step) is on <a href="02-kv-cache-manager.html#kvm-admit">deep dive 2, §5</a>; the older three estimates are on the <a href="02-kv-cache-manager_legacy.html#kvl-admit">legacy page, §3</a>.</p>
+<doc-code src="vllm/v1/core/single_type_kv_cache_manager.py" lines="1142-1168" collapsed caption="SlidingWindowManager.max_admission_blocks(): the window cap, also used to size the pool at start-up.">
+</doc-code>
+
+<h2 id="free-order">Free and eviction order across groups</h2>
+<p class="lead">A hybrid hit needs every group, so the blocks a finished request returns are ordered across groups by the token position where each block ends, latest first. Under memory pressure all groups then lose their tail together, and the start of the prefix survives in all of them. Before PR <a href="https://github.com/vllm-project/vllm/pull/63851">#63851</a> (2026-12-18) each group returned its own blocks in turn.</p>
+<p>The problem, in the PR's words: "A hybrid prefix hit needs all participating KV cache groups. When a request finishes, the scheduler returns its blocks to the free queue one group at a time. Under pressure, the pool can evict every full-attention block before it evicts any sliding-window blocks. This loses the entire prefix even when half the blocks remain cached."</p>
+<doc-anim id="hk-evict" caption="Press play: A's 8 cached blocks in the free queue (front on the left), then memory pressure, then B's lookup. Top: the old order; bottom: today's. F = group 0 (full), S = group 1 (window).">
+  <div data-step="A finishes. Both orders put the same 8 cached blocks behind the 4 empty ones (#9–#12); only their order differs.">
+    <div class="hk-row"><span class="hk-lab">group by group (≤ 6d779a4f)</span><div class="blocks"><div class="blk cached"><b>#4</b>F4 · h4</div><div class="blk cached"><b>#3</b>F3 · h3</div><div class="blk cached"><b>#2</b>F2 · h2</div><div class="blk cached"><b>#1</b>F1 · h1</div><div class="blk cached"><b>#8</b>S4 · h4</div><div class="blk cached"><b>#7</b>S3 · h3</div><div class="blk cached"><b>#6</b>S2 · h2</div><div class="blk cached"><b>#5</b>S1 · h1</div></div></div>
+    <p class="frame-note">each manager freed its own table, reversed: all of F, then all of S</p>
+    <div class="hk-row"><span class="hk-lab">by token end (PR <a href="https://github.com/vllm-project/vllm/pull/63851">#63851</a>)</span><div class="blocks"><div class="blk cached"><b>#8</b>S4 · h4</div><div class="blk cached"><b>#4</b>F4 · h4</div><div class="blk cached"><b>#7</b>S3 · h3</div><div class="blk cached"><b>#3</b>F3 · h3</div><div class="blk cached"><b>#6</b>S2 · h2</div><div class="blk cached"><b>#2</b>F2 · h2</div><div class="blk cached"><b>#5</b>S1 · h1</div><div class="blk cached"><b>#1</b>F1 · h1</div></div></div>
+    <p class="frame-note">interleaved by the token position where each block ends, latest first</p>
+  </div>
+  <div data-step="A new request P with 16 unrelated tokens needs 4 + 4 = 8 blocks. It takes #9–#12, then evicts the first 4 cached blocks.">
+    <div class="hk-row"><span class="hk-lab">group by group (≤ 6d779a4f)</span><div class="blocks"><div class="blk free"><b>#4</b>evicted</div><div class="blk free"><b>#3</b>evicted</div><div class="blk free"><b>#2</b>evicted</div><div class="blk free"><b>#1</b>evicted</div><div class="blk cached"><b>#8</b>S4 · h4</div><div class="blk cached"><b>#7</b>S3 · h3</div><div class="blk cached"><b>#6</b>S2 · h2</div><div class="blk cached"><b>#5</b>S1 · h1</div></div></div>
+    <p class="frame-note">evicted: F4 F3 F2 F1, the whole full-attention table</p>
+    <div class="hk-row"><span class="hk-lab">by token end (PR <a href="https://github.com/vllm-project/vllm/pull/63851">#63851</a>)</span><div class="blocks"><div class="blk free"><b>#8</b>evicted</div><div class="blk free"><b>#4</b>evicted</div><div class="blk free"><b>#7</b>evicted</div><div class="blk free"><b>#3</b>evicted</div><div class="blk cached"><b>#6</b>S2 · h2</div><div class="blk cached"><b>#2</b>F2 · h2</div><div class="blk cached"><b>#5</b>S1 · h1</div><div class="blk cached"><b>#1</b>F1 · h1</div></div></div>
+    <p class="frame-note">evicted: S4 F4 S3 F3, the tail of both groups</p>
+  </div>
+  <div data-step="B looks up A's prefix. Full attention needs h1 first; the window needs the 2 blocks before the hit end.">
+    <div class="hk-row"><span class="hk-lab">group by group (≤ 6d779a4f)</span><div class="blocks"><div class="blk free"><b>#4</b>evicted</div><div class="blk free"><b>#3</b>evicted</div><div class="blk free"><b>#2</b>evicted</div><div class="blk free"><b>#1</b>evicted</div><div class="blk cached"><b>#8</b>S4 · h4</div><div class="blk cached"><b>#7</b>S3 · h3</div><div class="blk cached"><b>#6</b>S2 · h2</div><div class="blk cached"><b>#5</b>S1 · h1</div></div></div>
+    <p class="frame-note">full attention misses h1: hit 0, although S1–S4 are still cached</p>
+    <div class="hk-row"><span class="hk-lab">by token end (PR <a href="https://github.com/vllm-project/vllm/pull/63851">#63851</a>)</span><div class="blocks"><div class="blk free"><b>#8</b>evicted</div><div class="blk free"><b>#4</b>evicted</div><div class="blk free"><b>#7</b>evicted</div><div class="blk free"><b>#3</b>evicted</div><div class="blk cached"><b>#6</b>S2 · h2</div><div class="blk cached"><b>#2</b>F2 · h2</div><div class="blk cached"><b>#5</b>S1 · h1</div><div class="blk cached"><b>#1</b>F1 · h1</div></div></div>
+    <p class="frame-note">full: h1, h2 → 8 tokens; window from the right within 8: S2, S1 → hit <b>8</b></p>
+  </div>
+</doc-anim>
+<p><b>How the order is built.</b> <code>free()</code> pops every group's table, asks <code>_order_blocks_for_free()</code> for one list, and gives it to <code>BlockPool.free_blocks()</code> in a single call (<code>vllm/v1/core/kv_cache_coordinator.py:421</code>). The pool appends blocks with a hash to the back in list order, so the first block in the list is evicted first (<a href="02-kv-cache-manager.html#bp-free">deep dive 2, §8</a>). The hybrid coordinator merges the other groups into the longest table instead of sorting everything:</p>
+<doc-anim id="hk-order-walk" bubble caption="Click the code or press › : HybridKVCacheCoordinator._order_blocks_for_free() on A's tables in toy T.">
+<doc-code src="vllm/v1/core/kv_cache_coordinator.py" lines="783-806"></doc-code>
+  <div data-line="783" data-step="Count each table's leading nulls. A's window table has none: A finished right after its prefill.">
+    <div class="walk-vars"><span class="tok">F [#1 #2 #3 #4]</span><span class="tok">S [#5 #6 #7 #8]</span><span class="tok acc">starts [0, 0]</span></div>
+  </div>
+  <div data-line="784-786" data-step="The base is the table with the most live blocks; on a tie the first group. Its blocks are never sorted.">
+    <div class="walk-vars"><span class="tok acc">base 0 (F)</span><span class="tok">base_size 4</span></div>
+  </div>
+  <div data-line="787-794" data-step="Every live block of the other groups, with its token end (i + 1) × its group's block size, latest first.">
+    <div class="walk-vars"><span class="tok acc">inserts (16,#8) (12,#7) (8,#6) (4,#5)</span></div>
+  </div>
+  <div data-line="798-804" data-step="#8 ends at 16. Base blocks from index 16 / 4 = 4 on: none. Emit #8.">
+    <div class="walk-vars"><span class="tok">lo 4, hi 4</span><span class="tok acc">ordered #8</span></div>
+  </div>
+  <div data-line="800-804" data-step="#7 ends at 12. Base blocks ending after 12: index 3 (#4). Emit #4, then #7.">
+    <div class="walk-vars"><span class="tok">lo 3</span><span class="tok acc">ordered #8 #4 #7</span></div>
+  </div>
+  <div data-line="800-804" data-step="Same for #6 (end 8) and #5 (end 4): #3 before #6, #2 before #5.">
+    <div class="walk-vars"><span class="tok acc">ordered #8 #4 #7 #3 #6 #2 #5</span><span class="tok">hi 1</span></div>
+  </div>
+  <div data-line="805" data-step="The rest of the base, reversed: #1, the start of the prompt, goes last and is evicted last.">
+    <div class="walk-vars"><span class="tok acc">#8 #4 #7 #3 #6 #2 #5 #1</span></div>
+  </div>
+</doc-anim>
+<div class="example" data-label="Worked example · groups with different block sizes (the shape of the PR's second test, scaled down): full attention with 8-token blocks, a window with 4-token blocks, 16 tokens">
+  <table>
+    <tr><th>group</th><th>table</th><th>token ends</th></tr>
+    <tr><td>full, block 8</td><td><code>[F1, F2]</code></td><td>8, 16</td></tr>
+    <tr><td>window, block 4</td><td><code>[S1, S2, S3, S4]</code></td><td>4, 8, 12, 16</td></tr>
+  </table>
+  <p>The window table is the base (4 live blocks). Result: <code>F2 S4 S3 F1 S2 S1</code>. At equal ends the inserted block goes first. Table indices, not positions in a list without nulls, keep a skipped window prefix lined up with the full table. The PR body: "It keeps the original table indices so skipped sliding-window blocks and unequal group block sizes map to the right positions".</p>
+</div>
+<p><b>Validation.</b> The PR ran CPU unit tests only. With one full-attention and two window groups and half the cached blocks evicted, the hit went from 0 to 64 tokens. With 32-token full-attention blocks next to 16-token window blocks after <span class="tip">chunked prefill<template><h5>Chunked prefill</h5><p>Splitting a long prompt over several steps, one budget-sized chunk at a time, so decodes keep running in between. On by default. The pooling code calls such a step a partial prefill.</p><p class="tip-more"><a href="01-continuous-batching.html#the-budget-in-real-numbers">More ›</a></p></template></span>, it went from 0 to 96. It reports no GPU serving benchmark.</p>
+<p>The PR also fixed the deferred free path, which "reverses a flat list of groups, so it evicts the groups in the opposite order". That path now uses the same order (<code>pop_blocks_for_free()</code>, line 430).</p>
+<doc-note tone="warn"><strong>Easy to get wrong: only blocks freed together are ordered.</strong> The PR: "Blocks already released by a sliding window or still held by another request have their own lifetimes." In <a href="#follow">§6</a>, B's window blocks #5, #6 and #7 left earlier. They sit ahead of B's finish-time blocks, so pressure evicts them first. A window hit at a shorter length needs exactly those blocks, so after B's tail is evicted a shorter hybrid hit may be impossible anyway.</doc-note>
+<p>The single-group order, and the old manager-by-manager free step by step, are on <a href="02-kv-cache-manager.html#bp-free">deep dive 2, §8</a> and the <a href="02-kv-cache-manager_legacy.html#kvl-free">legacy page, §2</a>.</p>
+
+<h2 id="why-table">Why it is built this way</h2>
+<p class="lead">Every choice on this page trades a little memory or simplicity for one shared pool that never has to be split at start-up. The table lists each choice, the alternative, and where the reason is written down.</p>
+<table>
+  <tr><th>choice</th><th>rejected alternative</th><th>why (source)</th><th>cost</th></tr>
+  <tr><td>one pool, one page size for all groups</td><td>a pool per layer type, or pages of several sizes</td><td>"non-trivial due to memory fragmentation concerns" (grouping docstring, <code>kv_cache_planning.py:298</code>); single pool (design doc)</td><td>padding layers (§3), padded Mamba pages (§4)</td></tr>
+  <tr><td>groups of equal layer count, split with a stride</td><td>one group per layer; contiguous splits</td><td>fewer allocator calls (design doc, case 2); strided groups survive pipeline parallelism (comment above line 425)</td><td>Gemma-3-27B: 8 padding layers, at most 15.38 %</td></tr>
+  <tr><td>grow the attention block to fit a Mamba state</td><td>split a state over blocks</td><td>a state is read at one block id (design doc, case 4)</td><td>Qwen3.8-27B: 832-token blocks, 6.26 % padding</td></tr>
+  <tr><td>groups overlay one buffer from byte 0</td><td>a separate region per group</td><td>a block id is owned by one group at a time (<code>KVCacheTensor</code> docstring)</td><td>none in bytes; the tables must never share an id</td></tr>
+  <tr><td>full attention first, then shrink to a fixed point</td><td>find every group's possible hits and intersect</td><td>"more efficient … because our approach can exit early" (design doc, case 2)</td><td>a window scan is O(blocks) when nothing hits</td></tr>
+  <tr><td>Mamba slot i owns tokens (iB, (i + 1)B]; checkpoints in detached blocks</td><td>write a checkpoint into the slot before the live one</td><td>the old slot held a later state and was hashed as an earlier one (PR <a href="https://github.com/vllm-project/vllm/pull/70994">#70994</a>, issue <a href="https://github.com/vllm-project/vllm/issues/70066">#70066</a>)</td><td>one detached block held until the step fence</td></tr>
+  <tr><td>window cap minus live, unshared blocks</td><td>cap minus the table length</td><td>null padding made parked reservations collapse to about 0 (PR <a href="https://github.com/vllm-project/vllm/pull/75724">#75724</a>)</td><td>none; admission and start-up sizing share one bound</td></tr>
+  <tr><td>free order by token end across groups</td><td>group by group</td><td>"loses the entire prefix even when half the blocks remain cached" (PR <a href="https://github.com/vllm-project/vllm/pull/63851">#63851</a>)</td><td>one sort of the shorter tables per free</td></tr>
+</table>
+
+<h2 id="pitfalls">Easy to get wrong</h2>
+<p class="lead">Most surprises come from two facts: a table index means the same tokens in every group, and a hit or a free has to make sense for all groups at once.</p>
+<doc-note tone="warn"><strong>A window layer allocates for the whole prompt chunk.</strong> In engine step 1 of §6, A's window group takes 4 blocks, not 2. The window shrinks only after the chunk is computed. During a long chunked prefill a window group holds up to its admission cap (§9).</doc-note>
+<doc-note tone="warn"><strong>Null blocks are not held blocks.</strong> A window or Mamba table is mostly <code>#0</code>. Code that counts <code>len(table)</code> as "blocks held" is wrong; that was bug 2 of PR <a href="https://github.com/vllm-project/vllm/pull/75724">#75724</a>.</doc-note>
+<doc-note tone="warn"><strong>Group order does not mean lookup order.</strong> gpt-oss's group 0 is the window group (layer 0 is a window layer), but the coordinator sorts full attention first for lookups (<code>verify_and_split_kv_cache_groups()</code>, <code>vllm/v1/core/kv_cache_coordinator.py:734</code>). Allocation runs in group order.</doc-note>
+<doc-note tone="warn"><strong>Hits come in steps of the scheduler block.</strong> The coordinator requires the scheduler block size to be a multiple of every group's block size (<code>vllm/v1/core/kv_cache_coordinator.py:118</code>). For Qwen3.8-27B that is 832 tokens: a 1,000-token shared prefix gives an 832-token hit.</doc-note>
+<doc-note tone="warn"><strong>A full-attention hit is not the hybrid hit.</strong> Full attention may cache 2,496 tokens while the GDN groups have a state only at 1,664: the hit is 1,664. Per-group lengths are only reported to <span class="tip">KV connectors<template><h5>KV connector</h5><p>A plug-in that moves key/value (KV) cache between instances or to other storage: NIXL for prefill-to-decode transfer, LMCache for offloading.</p><p class="tip-more"><a href="06-distributed-vllm.html#disaggregated-prefill-kv-connectors-and-nixl">More ›</a></p></template></span> (<code>get_computed_blocks_for_connector()</code>, <code>vllm/v1/core/kv_cache_manager.py:476</code>).</doc-note>
+<doc-note tone="warn"><strong>The design doc is older than the code.</strong> It says the hybrid coordinator handles exactly two groups, draws padding layers at the end, and describes m buffers. The code has a fixed-point loop for any number of lookups, strided padding, and overlaid tensors (§3, §5, §7).</doc-note>
+<details class="quiz"><summary>gpt-oss-20b, a 1,000-token prompt fully cached, block_size 64. How many window blocks does the hit need, and which?</summary><p>The cap is 999 tokens, so full attention can hit ⌊999 / 64⌋ = 15 blocks = 960 tokens. The window needs ⌈127 / 64⌉ = 2 blocks before 960: table indices 13 and 14 (tokens 832–959). Indices 0–12 are null.</p></details>
+<details class="quiz"><summary>Why does <code>_order_blocks_for_free()</code> put #8 before #4 when both end at token 16?</summary><p>Ties go to the inserted (non-base) group: a base block is emitted only when it ends strictly after the inserted block. Either order keeps a common prefix; this one avoids sorting the base table.</p></details>
+
+<h2 id="walks">Appendix: the coordinator, line by line</h2>
+<p class="lead">The coordinator is thin: most methods loop over the per-group managers. The work is in four places: picking the coordinator, the two-phase adoption of hits, the hybrid lookup (§7) and the free order (§10). Each block below uses the running example's values.</p>
+<h3 id="walk-pick">Which coordinator</h3>
+<p><code>get_kv_cache_coordinator()</code> (<code>vllm/v1/core/kv_cache_coordinator.py:969</code>): prefix caching off gives <code>KVCacheCoordinatorNoPrefixCache</code> (line 982); one group gives <code>UnitaryKVCacheCoordinator</code> (line 994); anything else, including gpt-oss and Qwen3.8-27B, gives <code>HybridKVCacheCoordinator</code> (line 1007). All three share the base class below.</p>
+<doc-code src="vllm/v1/core/kv_cache_coordinator.py" lines="118-157" caption="KVCacheCoordinator.__init__(): one BlockPool, one manager per group.">
+  <doc-pin line="118" tone="info" title="Scheduler block">The LCM of the group block sizes; Qwen3.8-27B: 832.</doc-pin>
+  <doc-pin line="132" tone="info" title="One pool">Every manager gets this same BlockPool.</doc-pin>
+  <doc-pin line="141" tone="info" title="One manager per group">T: FullAttentionManager, SlidingWindowManager. Qwen: 3 × MambaManager, FullAttentionManager.</doc-pin>
+  <doc-pin line="156" tone="info" title="group_block_sizes">Used by the free order: T (4, 4).</doc-pin>
+</doc-code>
+<h3 id="walk-count">Counting blocks for admission</h3>
+<doc-code src="vllm/v1/core/kv_cache_coordinator.py" lines="205-248" hl="205-206,233-248" collapsed caption="get_num_blocks_to_allocate(): the sum over groups; Mamba and cross-attention get extra arguments.">
+  <doc-pin line="206" tone="info" title="Every group answers">B in T: 5 from group 0, 3 from group 1.</doc-pin>
+  <doc-pin line="248" tone="ok" title="One number">8, compared with free − reserved in allocate_slots().</doc-pin>
+</doc-code>
+<h3 id="walk-adopt">Adopting hit blocks: two phases</h3>
+<doc-code src="vllm/v1/core/kv_cache_coordinator.py" lines="275-301" hl="282-292" caption="allocate_new_computed_blocks(): touch every group's hits before any group allocates new blocks.">
+  <doc-pin line="282" tone="warn" title="Why two phases">An earlier group's new block could evict a later group's untouched hit (PR <a href="https://github.com/vllm-project/vllm/pull/33775">#33775</a>).</doc-pin>
+  <doc-pin line="287" tone="info" title="Phase 1">B: touch #1–#4 in group 0, then #7, #8 in group 1.</doc-pin>
+  <doc-pin line="295" tone="info" title="Phase 2">Only for tokens a KV connector loads.</doc-pin>
+</doc-code>
+<div class="example" data-label="Why the order matters, in T">
+  <p>If B had a 4-token connector load as well, group 0 would take a new block from the front of the free queue. With #9–#12 used up, the front would be the cached #8, which is B's own window hit. Phase 1 takes #7 and #8 out of the queue first, so phase 2 cannot evict them.</p>
+</div>
+<h3 id="walk-free">Freeing: pop, order, free once</h3>
+<doc-code src="vllm/v1/core/kv_cache_coordinator.py" lines="421-444" caption="free(), pop_blocks_for_free() and the single-group order.">
+  <doc-pin line="428" tone="info" title="One pool call">The order is decided before any ref_cnt changes.</doc-pin>
+  <doc-pin line="437" tone="info" title="Cache first">A Mamba group may cache its final state before its table is popped.</doc-pin>
+  <doc-pin line="444" tone="info" title="Base class order">Each table reversed, group after group: still right for one group. The hybrid class overrides it (§10).</doc-pin>
+</doc-code>
+<h3 id="walk-skip">Freeing out-of-window blocks while running</h3>
+<doc-code src="vllm/v1/core/kv_cache_coordinator.py" lines="446-467" collapsed caption="remove_skipped_blocks(): each manager frees what its layer type will not read again.">
+  <doc-pin line="465" tone="info" title="Per type">Full: nothing. Window: tokens before n − (W − 1). Mamba: all but the last state.</doc-pin>
+</doc-code>
+<p>The managers' own rules are in <code>SlidingWindowManager.get_num_skipped_tokens()</code> (<code>vllm/v1/core/single_type_kv_cache_manager.py:1418</code>; its docstring example: W = 4, 7 computed tokens, 4 skipped) and <code>MambaManager.get_num_skipped_tokens()</code> (line 2836: <code>num_computed_tokens − 1</code>).</p>
+
+<!-- ═ refs -->
+<h2 id="references">References</h2>
+<p class="lead">Everything about vLLM on this page comes from its code, design docs and pull requests at <code>2cff1686</code>. Where the design doc and the code disagree, the page follows the code and says so.</p>
+<ul>
+  <li>vLLM design docs at the pin: <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/design/hybrid_kv_cache_manager.md">hybrid_kv_cache_manager.md</a> (<a href="https://docs.vllm.ai/en/latest/design/hybrid_kv_cache_manager.html">docs.vllm.ai</a>; written at commit 458e74, older than the code: see §3, §5, §7) and <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/design/prefix_caching.md">prefix_caching.md</a> (<a href="https://docs.vllm.ai/en/latest/design/prefix_caching.html">docs.vllm.ai</a>).</li>
+  <li>vLLM feature doc: <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/features/automatic_prefix_caching.md">automatic_prefix_caching.md</a> (<a href="https://docs.vllm.ai/en/latest/features/automatic_prefix_caching.html">docs.vllm.ai</a>), for superseded Mamba states.</li>
+  <li>vLLM pull requests (merge date):<ul><li><a href="https://github.com/vllm-project/vllm/pull/63851">#63851</a> hybrid free order (2026-12-18)</li><li><a href="https://github.com/vllm-project/vllm/pull/75724">#75724</a> one admission estimate and the window cap (2026-12-22)</li><li><a href="https://github.com/vllm-project/vllm/pull/70994">#70994</a> Mamba block slots and detached checkpoints (2026-12-04)</li><li><a href="https://github.com/vllm-project/vllm/pull/70838">#70838</a> decode states on the common grid (2026-12-02)</li><li><a href="https://github.com/vllm-project/vllm/pull/70829">#70829</a> no speculative Mamba blocks on prefill nodes (2026-12-08)</li><li><a href="https://github.com/vllm-project/vllm/pull/74537">#74537</a> <code>deprioritize_blocks()</code> for superseded states (2026-12-16)</li><li><a href="https://github.com/vllm-project/vllm/pull/74292">#74292</a> <code>SparseSlidingWindowManager</code> (2026-12-15)</li><li><a href="https://github.com/vllm-project/vllm/pull/74986">#74986</a> layout filtering in <code>KVCacheConfigBuilder</code> (2026-12-18)</li><li><a href="https://github.com/vllm-project/vllm/pull/69899">#69899</a> unmaterialized blocks (2026-12-10)</li><li><a href="https://github.com/vllm-project/vllm/pull/73405">#73405</a> evicting uncomputed blocks on preemption (2026-12-17).)</li></ul></li>
+  <li>Issues: <a href="https://github.com/vllm-project/vllm/issues/70066">#70066</a> (a Mamba state cached at the wrong position), <a href="https://github.com/vllm-project/vllm/issues/66724">#66724</a> and <a href="https://github.com/vllm-project/vllm/issues/65938">#65938</a> (window under-reservation; PR <a href="https://github.com/vllm-project/vllm/pull/70256">#70256</a> was an earlier fix).</li>
+  <li>Also: PR <a href="https://github.com/vllm-project/vllm/pull/33775">#33775</a>, the fix for a group's allocation evicting another group's hit; the code comment calls it "issue <a href="https://github.com/vllm-project/vllm/pull/33775">#33775</a>".</li>
+  <li>Model configs: Hugging Face <a href="https://huggingface.co/openai/gpt-oss-20b/blob/6cee5e81ee83917806bbde320786a8fb61efebee/config.json">openai/gpt-oss-20b config.json</a> at <code>6cee5e81</code>; Qwen3.8-27B as on <a href="../qwen3-from-zero/07-qwen3.8-27b-vs-8b.html#config">Qwen3 page 7</a>.</li>
+  <li>On this site, for more: <a href="02-kv-cache-manager.html">2 · the KV cache manager</a>, <a href="02-kv-cache-manager_legacy.html">2 · legacy</a>, <a href="03c-qwen-architectures.html#hybrid-groups">3C · Qwen architectures, hybrid groups</a>, <a href="../qwen3-from-zero/07-qwen3.8-27b-vs-8b.html#cache">Qwen3 page 7, the cache</a>. <a href="03d-gdn-replayssm.html">3D · GDN state and ReplaySSM</a>.</li>
+</ul>
+<!-- ═════════════════════ glossary ═════════════════════ -->
+<h2>Glossary</h2>
+<dl class="glossary">
+  <dt>KV cache group</dt><dd>Layers that share one allocation policy (<code>ManagerConfig</code>) and one block size, and so one block table per request. <code>KVCacheGroup</code>.</dd>
+  <dt>hybrid model</dt><dd>A model whose layers need different KV policies: full attention with sliding-window, chunked-local or Mamba / linear-attention layers.</dd>
+  <dt>sliding window (W)</dt><dd>Each token attends to itself and the previous W − 1 tokens. W = 128 in gpt-oss-20b, 8 in toy T.</dd>
+  <dt>Gated DeltaNet (GDN)</dt><dd>A linear-attention layer with one fixed recurrent state per request; vLLM manages it as a Mamba layer.</dd>
+  <dt>page</dt><dd>One block of one layer in bytes (<code>page_size_bytes</code>). Equal for every group.</dd>
+  <dt>block_size</dt><dd>Tokens per block. 64 by default; 832 for Qwen3.8-27B so an attention page holds a GDN state.</dd>
+  <dt>padding layer</dt><dd>An empty layer slot in a group that has fewer layers than the group size; its page is allocated but unused.</dd>
+  <dt>null block</dt><dd>Block <code>#0</code>, never freed or cached. Fills table slots a group needs no block for.</dd>
+  <dt>block table</dt><dd>A request's list of block ids for one group; index i means the same tokens in every group.</dd>
+  <dt>KVCacheTensor</dt><dd>Where a set of layers sits in the backing allocation: offset, layer stride, block stride. Groups overlay from byte 0.</dd>
+  <dt>coordinator</dt><dd>The object between <code>KVCacheManager</code> and the per-group managers: <code>HybridKVCacheCoordinator</code> for more than one group with prefix caching on.</dd>
+  <dt>lookup group</dt><dd>KV cache groups with the same policy, block size and sharding, looked up together (<code>PrefixLookupGroup</code>).</dd>
+  <dt>simple hybrid</dt><dd>Two lookup groups, one of them full attention: the hybrid lookup needs one pass.</dd>
+  <dt>block-slot invariant</dt><dd>Mamba table slot i belongs to tokens (i × B, (i + 1) × B]; checkpoints go to detached blocks (PR <a href="https://github.com/vllm-project/vllm/pull/70994">#70994</a>).</dd>
+  <dt>admission cap</dt><dd><code>max_admission_blocks_per_request</code>: the most blocks a window request can hold, including in-flight steps.</dd>
+  <dt>recyclable block</dt><dd>A live block at the end of a table with <code>ref_cnt</code> 1: freeing it returns it to the pool.</dd>
+  <dt>token end</dt><dd>(i + 1) × the group's block size for table index i: the order key of the hybrid free.</dd>
+  <dt>reservation</dt><dd>Blocks a parked async load still needs; later async loads must leave them free.</dd>
+</dl>
+
+<!-- ═════════════════════ read the code ═════════════════════ -->
+<h2>Read the code</h2>
+<ol class="read-path">
+  <li><code>vllm/v1/kv_cache_interface.py:801</code> — <code>KVCacheGroup</code>, then <code>KVCacheTensor</code> at line 747 and <code>prefix_lookup_groups()</code> at line 927.</li>
+  <li><code>vllm/v1/core/kv_cache_planning.py:924</code> — <code>get_kv_cache_groups()</code>, then <code>_get_kv_cache_groups_uniform_page_size()</code> at line 298 and <code>get_kv_cache_config_from_groups()</code> at line 505.</li>
+  <li><code>vllm/platforms/interface.py:1013</code> — <code>_align_hybrid_block_size()</code>: the 832-token block.</li>
+  <li><code>vllm/v1/core/kv_cache_coordinator.py:969</code> — which coordinator; then the base class at line 97 and <code>HybridKVCacheCoordinator</code> at line 643 (lookup at 808, free order at 773).</li>
+  <li><code>vllm/v1/core/single_type_kv_cache_manager.py:1100</code> — <code>SlidingWindowManager</code>: <code>max_admission_blocks()</code>, <code>find_longest_cache_hit()</code> at 1259, <code>get_num_skipped_tokens()</code> at 1418.</li>
+  <li><code>vllm/v1/core/single_type_kv_cache_manager.py:2079</code> — <code>MambaManager</code>: the block-slot docstring, <code>find_longest_cache_hit()</code> at 2241.</li>
+  <li><code>vllm/v1/core/single_type_kv_cache_manager.py:296</code> — <code>get_num_blocks_to_allocate()</code> with the window cap.</li>
+  <li><code>vllm/v1/worker/gpu/block_table.py:34</code> — <code>BlockTables</code>: one table and one slot mapping per group on the GPU.</li>
+  <li><code>tests/v1/core/test_prefix_caching.py:3715</code> — PR <a href="https://github.com/vllm-project/vllm/pull/63851">#63851</a>'s two eviction tests; <code>tests/v1/kv_connector/unit/test_remote_prefill_lifecycle.py:1125</code> — PR <a href="https://github.com/vllm-project/vllm/pull/75724">#75724</a>'s window reservation test.</li>
+  <li><code>docs/design/hybrid_kv_cache_manager.md</code> — the design doc; read it after this page and mind the differences noted here.</li>
+</ol>
+<p class="page-nav">← Previous: <a href="02-kv-cache-manager.html">2 · The KV cache manager</a> · Next: <a href="03a-model-architecture.html">3A · The model vLLM runs</a> →</p>
+
+</main>
+</body>
+</html>

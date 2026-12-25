@@ -1,0 +1,691 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="code-base" content="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/">
+<title>Asynchronous Batching: the Hugging Face Post, Checked Against vLLM</title>
+<link rel="stylesheet" href="/home/wangh/.claude/skills/html-design/runtime/htmlplan.css">
+<link rel="stylesheet" href="/home/wangh/.claude/skills/html-design/runtime/htmldesign.css">
+<script src="/home/wangh/.claude/skills/html-design/runtime/htmlplan.js" defer></script>
+<script src="/home/wangh/.claude/skills/html-design/runtime/htmldesign.js" defer></script>
+<style>
+.uh-fig { margin: 18px 0 22px; overflow-x: auto; }
+.uh-svg { width: 100%; max-width: 860px; height: auto; display: block; }
+.uh-svg.tl-svg { min-width: 600px; max-width: none; }
+.uh-svg text { font: 430 14px var(--sans); fill: var(--ink-2); }
+.uh-svg .t-t { font-weight: 600; font-size: 15px; fill: var(--ink); }
+.uh-svg .t-l { font-weight: 600; font-size: 14px; fill: var(--ink); }
+.uh-svg .t-b { font: 500 12px var(--sans); fill: var(--ink); }
+.uh-svg .t-s { font: 12px var(--mono); fill: var(--ink); }
+.uh-svg .t-n { font-size: 13px; fill: var(--ink-3); }
+.uh-svg .plan { fill: var(--accent-soft); stroke: var(--accent); }
+.uh-svg .apply { fill: var(--purple-soft); stroke: var(--purple); }
+.uh-svg .gpu { fill: var(--green-soft); stroke: var(--green); }
+.uh-svg .idle { fill: none; stroke: var(--ink-3); stroke-dasharray: 4 3; }
+.uh-svg .wait { fill: var(--sunk); stroke: var(--line); }
+.uh-svg .hot { stroke: var(--amber); stroke-width: 2.5; }
+.uh-svg .mem { fill: var(--card); stroke: var(--line); }
+.uh-svg .memhi { fill: var(--blue-soft); stroke: var(--blue); }
+.uh-svg .ph { fill: var(--amber-soft); stroke: var(--amber); }
+.uh-svg .axis { stroke: var(--ink-3); }
+.uh-svg .end { stroke: var(--ink-3); stroke-dasharray: 2 3; }
+.uh-svg .arr { stroke: var(--ink-2); fill: none; stroke-width: 1.6; marker-end: url(#hf2-ah); }
+.uh-svg .arr2 { stroke: var(--purple); fill: none; stroke-width: 1.6; stroke-dasharray: 5 3; marker-end: url(#hf2-ah2); }
+.uh-svg .grp { fill: none; stroke: var(--line); stroke-dasharray: 3 3; }
+.uh-svg [data-tip]:focus { outline: 2px solid var(--accent); }
+.uh-legend { display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: 14px; color: var(--ink-2); margin: 4px 0 10px; }
+.uh-legend i { display: inline-block; width: 14px; height: 14px; border: 1px solid; border-radius: 3px; vertical-align: -2px; margin-right: 5px; }
+.uh-legend .lg-plan { background: var(--accent-soft); border-color: var(--accent); }
+.uh-legend .lg-apply { background: var(--purple-soft); border-color: var(--purple); }
+.uh-legend .lg-gpu { background: var(--green-soft); border-color: var(--green); }
+.uh-legend .lg-wait { background: var(--sunk); border-color: var(--line); }
+.uh-legend .lg-idle { border: 1px dashed var(--ink-3); }
+.uh-legend .lg-hot { border: 2px solid var(--amber); }
+.uh-legend .lg-mem { background: var(--blue-soft); border-color: var(--blue); }
+.uh-legend .lg-ph { background: var(--amber-soft); border-color: var(--amber); }
+.blog { border: 1px solid var(--line); border-left: 4px solid var(--purple); border-radius: var(--r-sm); padding: 10px 14px; margin: 14px 0; background: var(--card); }
+.blog > h4 { margin: 0 0 6px; font-size: 15px; color: var(--purple); }
+.differs { border: 1px solid var(--line); border-left: 4px solid var(--green); border-radius: var(--r-sm); padding: 10px 14px; margin: 16px 0; background: var(--card); }
+.differs > h4 { margin: 0 0 6px; font-size: 15px; }
+.differs > h4::before { content: "vLLM · "; color: var(--green); }
+.whydiff { border: 1px solid var(--line); border-left: 4px solid var(--amber); border-radius: var(--r-sm); padding: 10px 14px; margin: 16px 0; background: var(--card); }
+.whydiff > h4 { margin: 0 0 6px; font-size: 15px; }
+.whydiff > h4::before { content: "Where vLLM differs, and why · "; color: var(--amber); }
+.hf2-tab td, .hf2-tab th { font-size: 14px; vertical-align: top; }
+.hf2-tab td.hl { background: var(--amber-soft); }
+.ctr { font: 13px var(--mono); }
+.ctr td, .ctr th { padding: 2px 8px; }
+.ctr td:nth-child(2) { white-space: nowrap; }
+.anim-h { font-weight: 600; margin: 4px 0; }
+.anim-q { font-size: 14px; color: var(--ink-3); margin: 4px 0; }
+.src-note { font-size: 14px; color: var(--ink-3); }
+q.hfq { font-style: italic; }
+</style>
+<body class="design">
+<header>
+  <p class="kicker">vLLM inference · deep dive 1, companion C</p>
+  <h1>Asynchronous Batching: Keeping the GPU Busy While the CPU Plans, from the Hugging Face Post to vLLM</h1>
+  <p class="dek">Continuous batching packs the GPU well, but a plain loop still makes the CPU and the GPU take turns. The Hugging Face post builds asynchronous batching from scratch: streams, events, double buffers, carry-over. This page follows the same path in its own words and shows, at each step, what vLLM's code does today and why it chose differently.</p>
+  <p class="meta">vLLM code as of <code>2cff1686</code> (main, 2026-12-22) · after the Hugging Face blog post <a href="https://huggingface.co/blog/continuous_async">"Unlocking asynchronicity in continuous batching"</a> (<code>huggingface/blog@cceb2c79</code>) · running example from <a href="01-continuous-batching.html#cbx">page 01</a>: A (12-token prompt, <code>max_tokens</code> 5), B (3, 8), C (9, 3, arrives at engine step 3), budget 8 tokens, 12 usable blocks, one GPU</p>
+  <nav class="pt-series">Continuous batching: <a href="01-continuous-batching.html">1 · the engine loop</a> · <a href="01a-continuous-batching-first-principles.html">1A · first principles</a> · <a href="01b-continuous-batching-architecture.html">1B · architecture, HF vs vLLM</a> · <b>1C · asynchronous batching</b> · <a href="02-kv-cache-manager.html">2 · KV cache manager</a></nav>
+</header>
+
+<main>
+<doc-note tone="info"><p><b>Where this page comes from.</b></p>
+<ul>
+  <li><b>Source.</b> The purple boxes follow, section by section and point by point, the Hugging Face blog post <a href="https://huggingface.co/blog/continuous_async">"Unlocking asynchronicity in continuous batching"</a> by ror, Pedro Cuenca (pcuenq) and Aritra Roy Gosthipaty (ariG23498) (<a href="https://github.com/huggingface/blog/blob/cceb2c79d38f7fbba17a11f24144c8aea0a641f1/continuous_async.md">source at cceb2c79</a>). It is the second post of their series; the first is carried over on <a href="01a-continuous-batching-first-principles.html">page 1A</a>.</li>
+  <li><b>Our own words.</b> The post carries no licence, so the purple boxes retell it in our words. The few short quotes are marked with quotation marks and italics. The figures are redrawn from scratch with page 01's example and our own numbers; the post's images are neither copied nor linked.</li>
+  <li><b>What is checked.</b> Everything in the green "vLLM ·" and amber "Where vLLM differs" boxes is checked against vLLM's code at <code>2cff1686</code>. Each "why" comes from a pull request, a commit or a code comment; where none was found, the box says so. The Transformers side is the post's description, not checked against Transformers' code.</li>
+</ul></doc-note>
+
+<div class="overview">
+  <h4>In one screen</h4>
+  <p>Between two steps the CPU must read the sampled tokens, update every request and plan the next batch. If the GPU waits for that, it idles once per step. Asynchronous batching removes the wait in five moves, and vLLM has an answer to each:</p>
+  <ol>
+    <li><b>The gap</b> — the synchronous loop alternates CPU and GPU work; vLLM still has that loop, <code>EngineCore.step()</code>, but uses it only when <span class="tip">async scheduling<template><h5>Async scheduling</h5><p>The CPU plans step N+1 while the GPU still runs step N, so the GPU never waits for the scheduler. On by default.</p><p class="tip-more"><a href="01-continuous-batching.html#two-steps-in-flight-async-scheduling">More ›</a></p></template></span> is off (§1).</li>
+    <li><b>Concurrency</b> — queue GPU work on non-default <span class="tip">CUDA streams<template><h5>CUDA stream</h5><p>An ordered queue of GPU work. Work on different streams may overlap; the offloading connectors copy on their own streams so the copies overlap the forward pass.</p></template></span> so the CPU gets control back; vLLM uses a main stream and a copy stream (§2).</li>
+    <li><b>Ordering</b> — <span class="tip">CUDA events<template><h5>CUDA event</h5><p>A marker recorded into a stream. Another stream can wait for it, or the CPU can block on it until the GPU reaches it.</p><p class="tip-more"><a href="#events">More ›</a></p></template></span> make one stream wait for another; in vLLM, stream order plus one copy event per step (§3).</li>
+    <li><b>Filling the gap</b> — prepare step N + 1 during step N without corrupting buffers, and feed in tokens not yet seen. The post uses two buffer slots and a carry-over add; vLLM rotates pinned host buffers and keeps the token on the GPU, counting it on the CPU as a <span class="tip">placeholder<template><h5>Placeholder</h5><p>Under async scheduling, a token counted for a step whose token has not reached the CPU yet. It is resolved when the token arrives.</p><p class="tip-more"><a href="01-continuous-batching.html#two-steps-in-flight-async-scheduling">More ›</a></p></template></span> (§4).</li>
+    <li><b>The loop</b> — plan and launch step N + 1, then wait for step N; vLLM's batch queue of 2 (§5). <b>Result</b>: the post's numbers and vLLM's (§6).</li>
+  </ol>
+  <doc-flow id="arc" stack="gap conc ev race carry loop res" caption="The post's path, with vLLM's version of each step. Hover or tap a box; click it for its section.">
+<script type="text/plain">
+legend: plain = a step of the Hugging Face post, with vLLM's answer in the note; accent = the loop vLLM runs by default
+gap   = Synchronous batching / the CPU gap [href=#sync]
+  note: vLLM: EngineCore.step(), used when async scheduling is off.
+conc  = Streams / queue and walk away [href=#concurrency]
+  note: vLLM: a non-default main stream + a D2H copy stream.
+ev    = Events / order across streams [href=#events]
+  note: vLLM: copy_event per step; the CPU blocks only on it.
+race  = Race conditions / two buffer slots [href=#races]
+  note: vLLM: pinned host buffers rotate; GPU buffers ordered by the stream.
+carry = Carry-over / token N into input N+1 [href=#carry-over]
+  note: vLLM: last_sampled_tokens on the GPU; placeholders on the CPU.
+loop  = The full async loop / two steps in flight [accent href=#loop]
+  note: vLLM: step_with_batch_queue(), batch queue of 2.
+res   = Does it work? / measured gains [href=#results]
+  note: HF: 300.6 s → 234.5 s. vLLM PRs: 3–15% throughput (#19970).
+gap -> conc
+conc -> ev
+ev -> race
+race -> carry
+carry -> loop
+loop -> res
+</script>
+  </doc-flow>
+</div>
+
+<div class="example" id="example" data-label="Running example · page 01's three requests, one GPU">
+  <p>The same requests as <a href="01-continuous-batching.html#cbx">page 01's end-to-end figure</a>, with 12 usable KV blocks (no <span class="tip">preemption<template><h5>Preemption</h5><p>When blocks run out, the scheduler takes the newest running request out, frees its blocks and puts it back in the waiting queue. It is recomputed later, not swapped out.</p><p class="tip-more"><a href="01-continuous-batching.html#preemption-when-the-blocks-run-out">More ›</a></p></template></span>):</p>
+  <table class="hf2-tab">
+    <tr><th>request</th><th>prompt tokens</th><th><code>max_tokens</code></th><th>arrives</th><th>output tokens (page 01's names)</th></tr>
+    <tr><td>A</td><td>12 ("… France is")</td><td>5</td><td>engine step 1</td><td><code>" Paris"</code>, <code>","</code>, t3, t4, t5</td></tr>
+    <tr><td>B</td><td>3</td><td>8</td><td>engine step 1 (admitted in step 2)</td><td>b1 … b8</td></tr>
+    <tr><td>C</td><td>9</td><td>3</td><td>engine step 3</td><td>c1, c2, c3</td></tr>
+  </table>
+  <p>Budget <span class="tip"><code>max_num_batched_tokens</code><template><h5>Token budget (max_num_batched_tokens)</h5><p>The most tokens one step may process across all requests: 8,192 by default for <code>vllm serve</code> on an H100. Decodes take 1 each; prefill chunks take the rest.</p><p class="tip-more"><a href="01-continuous-batching.html#the-budget-in-real-numbers">More ›</a></p></template></span> = 8 tokens per step. The 9 <a href="00-vllm-inference.html#example-steps">engine steps</a> schedule these tokens (A's prompt is chunked 8 + 4; C's 6 + 3):</p>
+  <table class="hf2-tab">
+    <tr><th>engine step</th><td>1</td><td>2</td><td>3</td><td>4</td><td>5</td><td>6</td><td>7</td><td>8</td><td>9</td></tr>
+    <tr><th>tokens</th><td>A 8</td><td>A 4, B 3</td><td>A 1, B 1, C 6</td><td>A 1, B 1, C 3</td><td>A 1, B 1, C 1</td><td>A 1, B 1, C 1</td><td>B 1</td><td>B 1</td><td>B 1</td></tr>
+    <tr><th>samples</th><td>—</td><td>A, B</td><td>A, B</td><td>A, B, C</td><td>A, B, C</td><td>A, B, C (A, C last)</td><td>B</td><td>B</td><td>B (last)</td></tr>
+  </table>
+  <p>One GPU, so the worker runs inside the <span class="tip">EngineCore<template><h5>EngineCore</h5><p>The process that owns the scheduler, the key/value (KV) cache manager and the executor. It loops schedule → execute → update; the front end talks to it over ZMQ.</p><p class="tip-more"><a href="../arch-overview-tutorial/arch-overview-tutorial.html#the-processes-and-who-does-what">More ›</a></p></template></span> process (<span class="tip"><code>UniProcExecutor</code><template><h5>UniProcExecutor</h5><p>For a single GPU: the worker lives inside the EngineCore process, and every call is a plain method call.</p></template></span>, <code>vllm/config/parallel.py:1433-1434</code>): one CPU thread schedules, prepares inputs and launches kernels, as in the post.</p>
+</div>
+
+<!-- ═════════════════════ 1 sync ═════════════════════ -->
+<h2 id="sync">Synchronous batching: the CPU and the GPU take turns</h2>
+<p class="lead">In a plain loop the GPU waits while the CPU reads the last tokens and plans the next batch, and the CPU waits while the GPU computes. The Hugging Face post measured that gap at nearly a quarter of the run.</p>
+<div class="blog"><h4>The Hugging Face post · in our words</h4>
+<p>GPU time is expensive: the post opens with an H200 at about $5 an hour on Hugging Face Inference Endpoints, $120 for a day. Continuous batching already stops wasting compute on padding. A second waste remains: by default the loop is synchronous.</p>
+<p>One step of that loop goes like this. The CPU builds the batch: it picks the requests, updates the KV cache table, removes requests that finished, and admits new ones into the freed room. It sends the inputs to the GPU. The GPU runs the forward pass and samples one new token per request. The tokens go back to the CPU, which needs them to know what each request produced, and the cycle starts again.</p>
+<p>So the two take turns. When the GPU finishes, it idles until the CPU has handled the outputs, updated the requests and re-planned the batch. When the CPU works, the GPU waits. At hundreds of steps per second these small gaps add up.</p>
+<p>The post profiles generating 8K tokens at batch size 32 with an 8B model. The run takes 300.6 s, and for 24.0% of it the GPU waits for the CPU. Seen the other way, removing the CPU overhead would cut the run to about 228 s with no new kernel and no model change (numbers checked in <a href="#results">§6</a>).</p>
+<p>The fix is to prepare batch N + 1 while batch N computes. That raises three questions, which the rest of the post answers:</p>
+<ol>
+  <li>How can the CPU launch GPU work and get control back at once? (§2)</li>
+  <li>How do we make sure each task's data is ready when the task starts? (§3)</li>
+  <li>How can batch N + 1 be prepared when it depends on what batch N predicts? (§4)</li>
+</ol>
+<p class="src-note">The post builds the answer from scratch, in the same steps as its implementation in Transformers' continuous batching.</p>
+</div>
+
+<p>Here is the gap on page 01's example. Both rows run the same 9 engine steps; the top row is the synchronous loop, the bottom row vLLM's default.</p>
+<!-- gen:hf2-tl:start -->
+<figure class="uh-fig" id="fig-tl">
+<svg viewBox="0 0 1038 381" class="uh-svg tl-svg" role="img" aria-label="CPU and GPU lanes for page 01's example, 9 engine steps, synchronous and async.">
+<text x="10" y="22" class="t-t">Synchronous: EngineCore.step(), one step in flight</text>
+<text x="10" y="60" class="t-l">CPU</text><text x="10" y="110" class="t-l">GPU</text>
+<g data-tip="plan 1: schedule()&#10;prepare 1: execute_model() + sample_tokens() launch" tabindex="0"><rect x="70.0" y="40" width="25.3" height="30" rx="4" class="plan"/><text x="83.6" y="60" class="t-b" text-anchor="middle">p1</text></g>
+<g><rect x="70.0" y="90" width="25.3" height="30" rx="4" class="idle"/></g>
+<g data-tip="run 1: 8 tokens (A 8)" tabindex="0"><rect x="97.3" y="90" width="62.5" height="30" rx="4" class="gpu"/><text x="129.5" y="110" class="t-b" text-anchor="middle">run 1 · 8</text></g>
+<g><rect x="97.3" y="40" width="62.5" height="30" rx="4" class="wait"/></g>
+<g data-tip="apply 1: update_from_output() for step 1&#10;plan 2: schedule()&#10;prepare 2: execute_model() + sample_tokens() launch" tabindex="0"><rect x="161.8" y="40" width="38.9" height="30" rx="4" class="plan"/><text x="182.2" y="60" class="t-b" text-anchor="middle">a1 p2</text></g>
+<g><rect x="161.8" y="90" width="38.9" height="30" rx="4" class="idle"/></g>
+<g data-tip="run 2: 7 tokens (A 4 · B 3)" tabindex="0"><rect x="202.7" y="90" width="62.5" height="30" rx="4" class="gpu"/><text x="234.9" y="110" class="t-b" text-anchor="middle">run 2 · 7</text></g>
+<g><rect x="202.7" y="40" width="62.5" height="30" rx="4" class="wait"/></g>
+<g data-tip="apply 2: update_from_output() for step 2&#10;plan 3: schedule()&#10;prepare 3: execute_model() + sample_tokens() launch" tabindex="0"><rect x="267.2" y="40" width="38.9" height="30" rx="4" class="plan"/><text x="287.6" y="60" class="t-b" text-anchor="middle">a2 p3</text></g>
+<g><rect x="267.2" y="90" width="38.9" height="30" rx="4" class="idle"/></g>
+<g data-tip="run 3: 8 tokens (A 1 · B 1 · C 6)" tabindex="0"><rect x="308.1" y="90" width="62.5" height="30" rx="4" class="gpu"/><text x="340.3" y="110" class="t-b" text-anchor="middle">run 3 · 8</text></g>
+<g><rect x="308.1" y="40" width="62.5" height="30" rx="4" class="wait"/></g>
+<g data-tip="apply 3: update_from_output() for step 3&#10;plan 4: schedule()&#10;prepare 4: execute_model() + sample_tokens() launch" tabindex="0"><rect x="372.6" y="40" width="38.9" height="30" rx="4" class="plan"/><text x="393.0" y="60" class="t-b" text-anchor="middle">a3 p4</text></g>
+<g><rect x="372.6" y="90" width="38.9" height="30" rx="4" class="idle"/></g>
+<g data-tip="run 4: 5 tokens (A 1 · B 1 · C 3)" tabindex="0"><rect x="413.5" y="90" width="62.5" height="30" rx="4" class="gpu"/><text x="445.7" y="110" class="t-b" text-anchor="middle">run 4 · 5</text></g>
+<g><rect x="413.5" y="40" width="62.5" height="30" rx="4" class="wait"/></g>
+<g data-tip="apply 4: update_from_output() for step 4&#10;plan 5: schedule()&#10;prepare 5: execute_model() + sample_tokens() launch" tabindex="0"><rect x="478.0" y="40" width="38.9" height="30" rx="4" class="plan"/><text x="498.4" y="60" class="t-b" text-anchor="middle">a4 p5</text></g>
+<g><rect x="478.0" y="90" width="38.9" height="30" rx="4" class="idle"/></g>
+<g data-tip="run 5: 3 tokens (A 1 · B 1 · C 1)" tabindex="0"><rect x="518.9" y="90" width="62.5" height="30" rx="4" class="gpu"/><text x="551.1" y="110" class="t-b" text-anchor="middle">run 5 · 3</text></g>
+<g><rect x="518.9" y="40" width="62.5" height="30" rx="4" class="wait"/></g>
+<g data-tip="apply 5: update_from_output() for step 5&#10;plan 6: schedule()&#10;prepare 6: execute_model() + sample_tokens() launch" tabindex="0"><rect x="583.4" y="40" width="38.9" height="30" rx="4" class="plan"/><text x="603.8" y="60" class="t-b" text-anchor="middle">a5 p6</text></g>
+<g><rect x="583.4" y="90" width="38.9" height="30" rx="4" class="idle"/></g>
+<g data-tip="run 6: 3 tokens (A 1 · B 1 · C 1)" tabindex="0"><rect x="624.3" y="90" width="62.5" height="30" rx="4" class="gpu"/><text x="656.5" y="110" class="t-b" text-anchor="middle">run 6 · 3</text></g>
+<g><rect x="624.3" y="40" width="62.5" height="30" rx="4" class="wait"/></g>
+<g data-tip="apply 6: A and C get their last tokens, check_stop() finishes both&#10;plan 7: only B is left" tabindex="0"><rect x="688.8" y="40" width="38.9" height="30" rx="4" class="plan hot"/><text x="709.2" y="60" class="t-b" text-anchor="middle">a6 p7</text></g>
+<g><rect x="688.8" y="90" width="38.9" height="30" rx="4" class="idle"/></g>
+<g data-tip="run 7: 1 tokens (B 1)" tabindex="0"><rect x="729.7" y="90" width="62.5" height="30" rx="4" class="gpu"/><text x="761.9" y="110" class="t-b" text-anchor="middle">run 7 · 1</text></g>
+<g><rect x="729.7" y="40" width="62.5" height="30" rx="4" class="wait"/></g>
+<g data-tip="apply 7: update_from_output() for step 7&#10;plan 8: schedule()&#10;prepare 8: execute_model() + sample_tokens() launch" tabindex="0"><rect x="794.2" y="40" width="38.9" height="30" rx="4" class="plan"/><text x="814.6" y="60" class="t-b" text-anchor="middle">a7 p8</text></g>
+<g><rect x="794.2" y="90" width="38.9" height="30" rx="4" class="idle"/></g>
+<g data-tip="run 8: 1 tokens (B 1)" tabindex="0"><rect x="835.1" y="90" width="62.5" height="30" rx="4" class="gpu"/><text x="867.3" y="110" class="t-b" text-anchor="middle">run 8 · 1</text></g>
+<g><rect x="835.1" y="40" width="62.5" height="30" rx="4" class="wait"/></g>
+<g data-tip="apply 8: update_from_output() for step 8&#10;plan 9: schedule()&#10;prepare 9: execute_model() + sample_tokens() launch" tabindex="0"><rect x="899.6" y="40" width="38.9" height="30" rx="4" class="plan"/><text x="920.0" y="60" class="t-b" text-anchor="middle">a8 p9</text></g>
+<g><rect x="899.6" y="90" width="38.9" height="30" rx="4" class="idle"/></g>
+<g data-tip="run 9: 1 tokens (B 1)" tabindex="0"><rect x="940.5" y="90" width="62.5" height="30" rx="4" class="gpu"/><text x="972.7" y="110" class="t-b" text-anchor="middle">run 9 · 1</text></g>
+<g><rect x="940.5" y="40" width="62.5" height="30" rx="4" class="wait"/></g>
+<g data-tip="apply 9: B's 8th token, B finishes" tabindex="0"><rect x="1005.0" y="40" width="11.6" height="30" rx="4" class="apply"/><text x="1011.8" y="60" class="t-b" text-anchor="middle">a9</text></g>
+<text x="70" y="145" class="t-n">grey dashed = GPU idle while the CPU applies the last output and plans the next step (8 gaps); hatched = the CPU waits for the GPU</text>
+<text x="10" y="197" class="t-t">Async: EngineCore.step_with_batch_queue(), two steps in flight</text>
+<text x="10" y="235" class="t-l">CPU</text><text x="10" y="285" class="t-l">GPU</text>
+<g data-tip="plan 1: schedule() with placeholders&#10;prepare 1: execute_model() + sample_tokens() launch, no wait" tabindex="0"><rect x="70.0" y="215" width="25.3" height="30" rx="4" class="plan"/><text x="83.6" y="235" class="t-b" text-anchor="middle">p1</text></g>
+<g data-tip="run 1: 8 tokens (A 8)" tabindex="0"><rect x="97.3" y="265" width="62.5" height="30" rx="4" class="gpu"/><text x="129.5" y="285" class="t-b" text-anchor="middle">run 1 · 8</text></g>
+<g data-tip="plan 2: schedule() with placeholders&#10;prepare 2: execute_model() + sample_tokens() launch, no wait" tabindex="0"><rect x="97.3" y="215" width="25.3" height="30" rx="4" class="plan"/><text x="110.9" y="235" class="t-b" text-anchor="middle">p2</text></g>
+<g data-tip="run 2: 7 tokens (A 4 · B 3)" tabindex="0"><rect x="161.8" y="265" width="62.5" height="30" rx="4" class="gpu"/><text x="194.0" y="285" class="t-b" text-anchor="middle">run 2 · 7</text></g>
+<g data-tip="wait for step 1: copy_event.synchronize()" tabindex="0"><rect x="124.6" y="215" width="35.2" height="30" rx="4" class="wait"/></g>
+<g data-tip="apply 1: update_from_output() for step 1" tabindex="0"><rect x="161.8" y="215" width="11.6" height="30" rx="4" class="apply"/><text x="168.6" y="235" class="t-b" text-anchor="middle">a1</text></g>
+<g data-tip="plan 3: schedule() with placeholders&#10;prepare 3: execute_model() + sample_tokens() launch, no wait" tabindex="0"><rect x="175.4" y="215" width="25.3" height="30" rx="4" class="plan"/><text x="189.0" y="235" class="t-b" text-anchor="middle">p3</text></g>
+<g data-tip="run 3: 8 tokens (A 1 · B 1 · C 6)" tabindex="0"><rect x="226.2" y="265" width="62.5" height="30" rx="4" class="gpu"/><text x="258.5" y="285" class="t-b" text-anchor="middle">run 3 · 8</text></g>
+<g data-tip="wait for step 2: copy_event.synchronize()" tabindex="0"><rect x="202.7" y="215" width="21.6" height="30" rx="4" class="wait"/></g>
+<g data-tip="apply 2: update_from_output() for step 2" tabindex="0"><rect x="226.2" y="215" width="11.6" height="30" rx="4" class="apply"/><text x="233.1" y="235" class="t-b" text-anchor="middle">a2</text></g>
+<g data-tip="plan 4: schedule() with placeholders&#10;prepare 4: execute_model() + sample_tokens() launch, no wait" tabindex="0"><rect x="239.9" y="215" width="25.3" height="30" rx="4" class="plan"/><text x="253.5" y="235" class="t-b" text-anchor="middle">p4</text></g>
+<g data-tip="run 4: 5 tokens (A 1 · B 1 · C 3)" tabindex="0"><rect x="290.7" y="265" width="62.5" height="30" rx="4" class="gpu"/><text x="323.0" y="285" class="t-b" text-anchor="middle">run 4 · 5</text></g>
+<g data-tip="wait for step 3: copy_event.synchronize()" tabindex="0"><rect x="267.2" y="215" width="21.6" height="30" rx="4" class="wait"/></g>
+<g data-tip="apply 3: update_from_output() for step 3" tabindex="0"><rect x="290.7" y="215" width="11.6" height="30" rx="4" class="apply"/><text x="297.5" y="235" class="t-b" text-anchor="middle">a3</text></g>
+<g data-tip="plan 5: schedule() with placeholders&#10;prepare 5: execute_model() + sample_tokens() launch, no wait" tabindex="0"><rect x="304.4" y="215" width="25.3" height="30" rx="4" class="plan"/><text x="318.0" y="235" class="t-b" text-anchor="middle">p5</text></g>
+<g data-tip="run 5: 3 tokens (A 1 · B 1 · C 1)" tabindex="0"><rect x="355.2" y="265" width="62.5" height="30" rx="4" class="gpu"/><text x="387.4" y="285" class="t-b" text-anchor="middle">run 5 · 3</text></g>
+<g data-tip="wait for step 4: copy_event.synchronize()" tabindex="0"><rect x="331.6" y="215" width="21.6" height="30" rx="4" class="wait"/></g>
+<g data-tip="apply 4: update_from_output() for step 4" tabindex="0"><rect x="355.2" y="215" width="11.6" height="30" rx="4" class="apply"/><text x="362.0" y="235" class="t-b" text-anchor="middle">a4</text></g>
+<g data-tip="plan 6: schedule() with placeholders&#10;prepare 6: execute_model() + sample_tokens() launch, no wait" tabindex="0"><rect x="368.8" y="215" width="25.3" height="30" rx="4" class="plan"/><text x="382.5" y="235" class="t-b" text-anchor="middle">p6</text></g>
+<g data-tip="run 6: 3 tokens (A 1 · B 1 · C 1)" tabindex="0"><rect x="419.7" y="265" width="62.5" height="30" rx="4" class="gpu"/><text x="451.9" y="285" class="t-b" text-anchor="middle">run 6 · 3</text></g>
+<g data-tip="wait for step 5: copy_event.synchronize()" tabindex="0"><rect x="396.1" y="215" width="21.6" height="30" rx="4" class="wait"/></g>
+<g data-tip="apply 5: update_from_output() for step 5" tabindex="0"><rect x="419.7" y="215" width="11.6" height="30" rx="4" class="apply"/><text x="426.5" y="235" class="t-b" text-anchor="middle">a5</text></g>
+<g data-tip="p7 skips A and C: _needs_no_more_steps()&#10;A: 16 + (1 + 1) − 1 = 17 ≥ 12 + 5&#10;C: 11 + (1 + 1) − 1 = 12 ≥ 9 + 3&#10;their last tokens are still in run 6" tabindex="0"><rect x="433.3" y="215" width="25.3" height="30" rx="4" class="plan hot"/><text x="447.0" y="235" class="t-b" text-anchor="middle">p7</text></g>
+<g data-tip="run 7: 1 tokens (B 1)" tabindex="0"><rect x="484.2" y="265" width="62.5" height="30" rx="4" class="gpu"/><text x="516.4" y="285" class="t-b" text-anchor="middle">run 7 · 1</text></g>
+<g data-tip="wait for step 6: copy_event.synchronize()" tabindex="0"><rect x="460.6" y="215" width="21.6" height="30" rx="4" class="wait"/></g>
+<g data-tip="apply 6: A and C get their last tokens and finish&#10;(after plan 7, which had skipped them)" tabindex="0"><rect x="484.2" y="215" width="11.6" height="30" rx="4" class="apply hot"/><text x="491.0" y="235" class="t-b" text-anchor="middle">a6</text></g>
+<g data-tip="plan 8: schedule() with placeholders&#10;prepare 8: execute_model() + sample_tokens() launch, no wait" tabindex="0"><rect x="497.8" y="215" width="25.3" height="30" rx="4" class="plan"/><text x="511.4" y="235" class="t-b" text-anchor="middle">p8</text></g>
+<g data-tip="run 8: 1 tokens (B 1)" tabindex="0"><rect x="548.6" y="265" width="62.5" height="30" rx="4" class="gpu"/><text x="580.9" y="285" class="t-b" text-anchor="middle">run 8 · 1</text></g>
+<g data-tip="wait for step 7: copy_event.synchronize()" tabindex="0"><rect x="525.1" y="215" width="21.6" height="30" rx="4" class="wait"/></g>
+<g data-tip="apply 7: update_from_output() for step 7" tabindex="0"><rect x="548.6" y="215" width="11.6" height="30" rx="4" class="apply"/><text x="555.5" y="235" class="t-b" text-anchor="middle">a7</text></g>
+<g data-tip="plan 9: schedule() with placeholders&#10;prepare 9: execute_model() + sample_tokens() launch, no wait" tabindex="0"><rect x="562.3" y="215" width="25.3" height="30" rx="4" class="plan"/><text x="575.9" y="235" class="t-b" text-anchor="middle">p9</text></g>
+<g data-tip="run 9: 1 tokens (B 1)" tabindex="0"><rect x="613.1" y="265" width="62.5" height="30" rx="4" class="gpu"/><text x="645.4" y="285" class="t-b" text-anchor="middle">run 9 · 1</text></g>
+<g data-tip="wait for step 8: copy_event.synchronize()" tabindex="0"><rect x="589.6" y="215" width="21.6" height="30" rx="4" class="wait"/></g>
+<g data-tip="apply 8: update_from_output() for step 8" tabindex="0"><rect x="613.1" y="215" width="11.6" height="30" rx="4" class="apply"/><text x="619.9" y="235" class="t-b" text-anchor="middle">a8</text></g>
+<g><rect x="626.8" y="215" width="48.8" height="30" rx="4" class="wait"/></g>
+<g data-tip="apply 9: update_from_output() for step 9" tabindex="0"><rect x="677.6" y="215" width="11.6" height="30" rx="4" class="apply"/><text x="684.4" y="235" class="t-b" text-anchor="middle">a9</text></g>
+<text x="70" y="320" class="t-n">GPU steps back to back after run 1; the CPU plans step k while the GPU still runs step k − 1</text>
+<line x1="70" y1="355" x2="1019" y2="355" class="axis"/>
+<text x="1019" y="371" class="t-n" text-anchor="end">time → (schematic widths: plan, prepare and apply 22 units each, a GPU step 104; not measured)</text>
+<line x1="691" y1="207" x2="691" y2="299" class="end"/>
+<line x1="1019" y1="32" x2="1019" y2="124" class="end"/>
+</svg>
+<div class="uh-legend"><span><i class="lg-plan"></i>CPU: plan (<code>schedule()</code>) + prepare and launch</span><span><i class="lg-apply"></i>CPU: apply (<code>update_from_output()</code>)</span><span><i class="lg-gpu"></i>GPU: forward pass + sampling</span><span><i class="lg-wait"></i>CPU waits</span><span><i class="lg-idle"></i>GPU idle</span><span><i class="lg-hot"></i>hover: the moment the placeholder rule matters</span></div>
+<figcaption>Page 01's example (12 usable blocks, 9 engine steps) on two lanes, drawn in the style of the Hugging Face post's CPU/GPU timelines (redrawn, not copied). Same 9 steps in both rows; only the order of "apply step k − 1" and "plan step k" differs. With these schematic widths the async run ends at 1002 units instead of 1530: 528 units = the 8 gaps of 66 units between GPU steps. Hover a box.</figcaption>
+</figure>
+<!-- gen:hf2-tl:end -->
+
+<div class="differs"><h4>the synchronous loop still exists</h4>
+<p><code>EngineCore.step()</code> (<code>vllm/v1/engine/core.py:700-730</code>) is the post's synchronous loop: <code>schedule()</code> (line 710), launch the forward pass (line 713), wait for it (line 716), sample (line 718), then <code>update_from_output()</code> (lines 724-726). The CPU work that sits in the gap is the apply of step k − 1, the plan of step k and the worker's input preparation (<code>GPUModelRunner.prepare_inputs()</code>, <code>vllm/v1/worker/gpu/model_runner.py:1580</code>).</p>
+<p>It runs only when async scheduling is off. <code>SchedulerConfig.async_scheduling</code> defaults to <code>None</code> (<code>vllm/config/scheduler.py:306</code>), which <code>VllmConfig</code> turns into <code>True</code> unless the model is a pooling model, the executor cannot do it, or ROCm <span class="tip">DeepEP<template><h5>DeepEP</h5><p>DeepSeek's all-to-all kernels for expert parallelism (EP), with a high-throughput mode for prefill and a low-latency mode for decode.</p></template></span> high-throughput <span class="tip">DBO<template><h5>DBO (dual-batch overlap)</h5><p>Split a batch into two micro-batches, so one computes while the other's all-to-all is on the wire.</p><p class="tip-more"><a href="06-distributed-vllm.html#dbo-overlapping-the-all-to-all">More ›</a></p></template></span> is on (<code>vllm/config/vllm.py:2012-2039</code>). Then the scheduler class is <code>AsyncScheduler</code> (<code>vllm/config/scheduler.py:336-344</code>) and the busy loop calls <code>step_with_batch_queue()</code> instead of <code>step()</code> (<code>vllm/v1/engine/core.py:277-279</code>).</p>
+<p>Page 01 walks both loops: <a href="01-continuous-batching.html#one-engine-step">one engine step</a> and <a href="01-continuous-batching.html#two-steps-in-flight-async-scheduling">two steps in flight</a>.</p></div>
+
+<div class="whydiff"><h4>even the sync loop overlaps a little, and async is the default</h4>
+<ul>
+  <li><b>Overlap inside one step.</b> <code>step()</code> sends <code>execute_model()</code> without waiting and builds the <span class="tip">structured-output<template><h5>Structured output</h5><p>Forcing the output to match a grammar, such as a JSON schema or a regex, by masking disallowed tokens at every step.</p><p class="tip-more"><a href="09-cpu-gpu-overlap.html#structured-output">More ›</a></p></template></span> <span class="tip">grammar bitmask<template><h5>Grammar bitmask</h5><p>For structured output (a JSON schema, a regex), one bit per vocabulary token: allowed or not. Disallowed logits are set to −∞ before sampling.</p><p class="tip-more"><a href="09-cpu-gpu-overlap.html#structured-output">More ›</a></p></template></span> while the forward pass runs (<code>vllm/v1/engine/core.py:713-714</code>). The post's loop has no such work; <a href="09-cpu-gpu-overlap.html#sync-loop">deep dive 9</a> draws it.</li>
+  <li><b>Async from the start, by default later.</b> Async scheduling arrived as an experimental flag in <a href="https://github.com/vllm-project/vllm/pull/19970">#19970</a> (2025-07-15). Its description cites the NanoFlow paper and makes <q>the scheduler operate one step ahead of the current execution</q>. <a href="https://github.com/vllm-project/vllm/pull/27614">#27614</a> (2025-12-29) turned it on by default once <q>all blockers have now been resolved</q>.</li>
+  <li><b>Why pooling models stay synchronous.</b> The code comment says the current implementation <q>negatively impacts performance of pooling models</q> (<code>vllm/config/vllm.py:2018-2019</code>; <a href="https://github.com/vllm-project/vllm/pull/39592">#39592</a>).</li>
+</ul></div>
+
+<!-- ═════════════════════ 2 concurrency ═════════════════════ -->
+<h2 id="concurrency">Creating concurrency: streams <span class="eli5-tag">ELI5</span></h2>
+<p class="lead">GPU work only runs next to CPU work if the CPU can queue it and walk away. CUDA streams give that, as long as nothing lands on the synchronizing default stream.</p>
+<details class="eli5"><summary>Like order slips in a kitchen</summary>
+  <p>The waiter (the CPU) pins order slips on rails (streams) and goes back to the tables. Each cook (the GPU) works one rail's slips top to bottom, and different rails are cooked side by side. One special rail, the default stream, says "stop the whole kitchen until every other rail is empty, and let nobody start until I am done".</p>
+  <p>Where the picture stops being true: the slips on two rails know nothing about each other. If the dessert must wait for the main course, someone has to say so; that is §3.</p>
+</details>
+
+<div class="blog"><h4>The Hugging Face post · in our words</h4>
+<p>The goal is CPU and GPU work running at the same time. That needs a way to tell the machine which operations may run together; CUDA streams are that way.</p>
+<p><b>What a stream is.</b> A stream is a queue of GPU work, such as kernels, copies and waits, that runs strictly in the order it was queued. Every GPU operation is in some stream. Inside one stream the next operation starts only when the previous one is done. Operations in different streams do not wait for each other and can overlap: three operations on three streams start together.</p>
+<p>Nearly together: the CPU starts every GPU operation, and each launch costs a little time to find the kernel, issue the call and send the command over. With this <b>CPU launch overhead</b> the three starts are staggered. The post keeps drawing these launches because they show what is launched when. A stream is <b>flushed</b> once all its queued operations have run.</p>
+<p><b>Default and non-default streams.</b> A typical PyTorch script never names a stream, and GPU work there does not feel asynchronous: it looks as if the CPU waits for each GPU operation. The reason is the <b>default stream</b>, where every operation without an explicit stream lands. It synchronizes: an operation on it starts only after all other streams are flushed, and an operation on any other stream starts only after the default stream is flushed.</p>
+<p>So copying a default-stream result to the CPU blocks the CPU until the whole GPU is idle, even with a copy meant to be non-blocking. That kills any overlap.</p>
+<p>On a non-default stream, queuing a kernel or a non-blocking copy returns to the CPU at once while the GPU works in the background. This answers question 1. From here on every copy is non-blocking, so ordering is our job.</p>
+<p><b>Which streams.</b> One step does three GPU things: copy the inputs to the GPU, compute, copy the outputs back. Hence three streams: <b>H2D</b> (host to device; in CUDA's terms the CPU is the host and the GPU is the device), compute, and <b>D2H</b>. The two copy directions are independent, so each gets its own.</p>
+<p><b>A first try fails.</b> Prepare the inputs on the CPU, copy them on the H2D stream, compute on the compute stream, copy back on the D2H stream, read the results. The results come back almost at once and are wrong.</p>
+<p>Since the streams are independent, all three operations started together: the forward pass read whatever was in GPU memory before the copy, and the output copy took values not yet computed. Each operation was fine alone; nobody said "compute after H2D, D2H after compute".</p>
+</div>
+
+<div class="differs"><h4>one main stream and one copy stream</h4>
+<ul>
+  <li><b>No default stream.</b> vLLM never runs the model on the default stream. <code>current_stream()</code> creates a dedicated stream per process the first time it is called and makes it current (<code>vllm/utils/torch_utils.py:860-875</code>). The <span class="tip">model runner<template><h5>Model runner</h5><p>The object inside each worker that turns a <code>SchedulerOutput</code> into GPU tensors, runs the model and samples. The current one is <code>GPUModelRunner</code> from Model Runner V2.</p><p class="tip-more"><a href="../arch-overview-tutorial/arch-overview-tutorial.html#the-model-runner-prepare-run-sample">More ›</a></p></template></span>'s <code>main_stream</code> is that stream (<code>vllm/v1/worker/gpu/model_runner.py:722-724</code>): forward pass, sampler and the input-preparation kernels all run on it.</li>
+  <li><b>A D2H stream.</b> The model runner creates one copy stream for outputs (<code>vllm/v1/worker/gpu/model_runner.py:269</code>, <code>new_d2h_stream()</code> at <code>vllm/v1/worker/gpu/async_utils.py:379-389</code>). Its docstring asks that it <q>must only carry copies</q>.</li>
+  <li><b>No H2D stream.</b> Input copies are queued on the main stream itself: <code>async_tensor_h2d()</code> stages the data in pinned host memory and copies with <code>non_blocking=True</code> on the current stream (<code>vllm/utils/torch_utils.py:772-798</code>). Many small inputs are not copied at all: <span class="tip">UVA<template><h5>UVA (unified virtual addressing)</h5><p>A GPU-side view of pinned host memory. A kernel reads the CPU's buffer directly over PCIe or NVLink-C2C, so no separate copy is queued. MRV2 uses it for settings and prompt tokens.</p><p class="tip-more"><a href="09-cpu-gpu-overlap.html#no-sync">More ›</a></p></template></span> buffers give kernels a GPU view of pinned host memory (<code>vllm/v1/worker/gpu/buffer_utils.py:39-48</code>).</li>
+</ul>
+<doc-code src="vllm/utils/torch_utils.py" lines="860-875" caption="current_stream(): the first call replaces the default stream with a dedicated one.">
+  <doc-pin line="865" tone="info" title="Why not the default stream">CUDA graphs are captured and replayed on one stream, and the default stream cannot capture.</doc-pin>
+  <doc-pin line="873" tone="info" title="An event under the hood">The new stream waits for work already queued on the old one.</doc-pin>
+</doc-code>
+<p>In the example, step 3's inputs (<code>idx_mapping</code>, <span class="tip"><code>query_start_loc</code><template><h5>query_start_loc (cu_seqlens_q)</h5><p>Cumulative row offsets per request in the ragged batch. [0, 1, 2, 8] means A is row 0, B row 1 and C rows 2–7.</p></template></span> = <code>[0, 1, 2, 8]</code>, C's 6 prompt tokens read through UVA) are queued on the main stream behind step 2's forward pass. They cannot overtake it, so the post's failed first try cannot happen.</p>
+</div>
+
+<div class="whydiff"><h4>two streams instead of three</h4>
+<ul>
+  <li><b>Why no default stream:</b> the code comment gives two reasons. On ROCm the default stream with RCCL <q>is hurting performance</q>. On CUDA <q>the default stream cannot be used for cudagraph capture</q>, while vLLM captures and replays on the same stream (<code>vllm/utils/torch_utils.py:863-869</code>; same stream for capture and replay since <a href="https://github.com/vllm-project/vllm/pull/29207">#29207</a>). The post's reason, avoiding a synchronizing stream, is not named there.</li>
+  <li><b>Why the inputs share the compute stream:</b> no pull request or comment found states it. The <span class="tip">Model Runner V2<template><h5>MRV2 (Model Runner V2)</h5><p>The rewritten GPU model runner in <code>vllm/v1/worker/gpu/</code>. It keeps per-request state on the GPU and builds each step's inputs with Triton kernels.</p><p class="tip-more"><a href="../arch-overview-tutorial/arch-overview-tutorial.html#model-runner-v2-compared-with-the-first-v1-runne">More ›</a></p></template></span> design doc describes the goal: <q>the core model execution loop is a CUDA stream with no CPU synchronization points</q>, where <q>CPU entrypoints queue work onto the stream</q> (<a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/design/model_runner_v2.md#2-async-first">model_runner_v2.md §2</a>, <a href="https://docs.vllm.ai/en/latest/design/model_runner_v2.html">docs.vllm.ai</a>). The trade-off is visible in the code: stream order replaces the post's <code>h2d_done</code> event, but an input copy cannot overlap the previous step's compute.</li>
+  <li><b>Implicit syncs.</b> The same doc warns that an <q>unpinned <code>.to("cuda")</code></q> is a hidden sync (§3 of the doc). That is why <code>async_tensor_h2d()</code> copies unpinned data into a fresh pinned buffer first (<code>vllm/utils/torch_utils.py:785-789</code>).</li>
+</ul></div>
+
+<!-- ═════════════════════ 3 events ═════════════════════ -->
+<h2 id="events">Enforcing synchronization: events</h2>
+<p class="lead">Streams run independently, so the order "copy in, compute, copy out" has to be stated. Events state it on the GPU side; the CPU blocks only once, when it reads the results.</p>
+<div class="blog"><h4>The Hugging Face post · in our words</h4>
+<p><b>What an event is.</b> A CUDA event is a marker put into a stream. When the GPU reaches it, the event counts as complete, and other streams can be told to wait for it. Two calls do it: <code>stream.record(event)</code> puts the marker at the stream's current end, and <code>stream.wait(event)</code> holds a stream until the event completes. The wait holds only that stream. The CPU call returns at once, and other streams keep going.</p>
+<p>In the post's picture the CPU issues three quick calls: launch input preparation on stream 1, record an event on stream 1, make stream 2 wait for it. Then the CPU moves on. Stream 2 sits at the wait marker until stream 1's work finishes and the event completes; only then does its compute start. The ordering happens entirely on the GPU.</p>
+<p><b>Applied to the batch.</b> After queuing the H2D copy, record <code>h2d_done</code> on the H2D stream; before queuing the forward pass, make the compute stream wait for it. Likewise record <code>compute_done</code> after <code>model.forward</code> and make the D2H stream wait for it before the output copy. The pipeline now has an explicit order: H2D copy, then compute, then D2H copy. The CPU queues all of it and never blocks, and each stream starts as soon as its dependency is met.</p>
+<p><b>The one blocking point.</b> To read the results, record a third event, <code>d2h_done</code>, after the output copy and call <code>synchronize()</code> on it: the CPU waits until the D2H stream reaches the marker. This is the only place in the step where the CPU blocks. Before, it blocked after every operation; now it is free while the GPU works. But nothing has improved for the GPU yet: the CPU still needs something useful to do in that time (§4).</p>
+</div>
+
+<div class="differs"><h4>one ordering per step, in <code>AsyncOutput</code></h4>
+<p>vLLM needs no <code>h2d_done</code> (inputs share the main stream, §2). The other two orderings are in <code>AsyncOutput</code>, created by <code>sample_tokens()</code> right after the sampler (<code>vllm/v1/worker/gpu/model_runner.py:2517-2528</code>):</p>
+<table class="hf2-tab">
+  <tr><th>the post</th><th>vLLM at <code>2cff1686</code></th></tr>
+  <tr><td><code>h2d_done</code> recorded, compute stream waits</td><td>not needed: input copies and compute are on one stream, in order</td></tr>
+  <tr><td><code>compute_done</code> recorded, D2H stream waits</td><td><code>copy_stream.wait_stream(main_stream)</code> (<code>vllm/v1/worker/gpu/async_utils.py:169</code>): PyTorch records an event on the main stream and makes the copy stream wait for it</td></tr>
+  <tr><td><code>d2h_done</code> recorded after the output copy</td><td><code>self.copy_event.record(copy_stream)</code> (<code>vllm/v1/worker/gpu/async_utils.py:211</code>)</td></tr>
+  <tr><td><code>d2h_done.synchronize()</code> on the CPU</td><td><code>copy_event.synchronize()</code> in <code>get_output()</code> (<code>vllm/v1/worker/gpu/async_utils.py:218-220</code>)</td></tr>
+</table>
+<doc-code src="vllm/v1/worker/gpu/async_utils.py" lines="160-171" caption="AsyncOutput.__init__(): queue the D2H copy of step 2's tokens behind the sampler, and return.">
+  <doc-pin line="161" tone="info" title="d2h_done">One event per step, recorded at line 211 after all copies.</doc-pin>
+  <doc-pin line="169" tone="info" title="compute_done + wait">The copy stream waits for everything queued on the main stream so far: the forward pass and the sampler.</doc-pin>
+  <doc-pin line="171" tone="info" title="Step 2's tokens">Tensor[int64, (2, 1)] = [[id(" Paris")], [b1]] for A and B, copied into a numpy array in pinned memory.</doc-pin>
+</doc-code>
+<p><b>Who blocks.</b> With one GPU, the EngineCore <span class="tip">thread blocks<template><h5>Thread block</h5><p>A group of up to 1,024 threads that runs on one streaming multiprocessor (SM) and shares a slice of its shared memory. A kernel launches a grid of them; the cache-write kernel launches one per new token. CUTLASS and the FlashAttention-3/4 papers call it a CTA (cooperative thread array); CUDA code often says just "block". Not a block of the key/value (KV) cache.</p></template></span> when it takes the oldest step out of the batch queue (<code>vllm/v1/engine/core.py:844-846</code>): <code>AsyncOutputFuture.result()</code> calls <code>get_output()</code> (<code>vllm/v1/executor/uniproc_executor.py:29-39</code>). With several GPU worker processes, each worker hands its output to a <code>WorkerAsyncOutputCopy</code> thread (<code>vllm/v1/executor/multiproc_executor.py:869-878</code>), which does the blocking (<code>vllm/v1/executor/multiproc_executor.py:1222-1237</code>), so the worker's main thread is free for the next step.</p>
+</div>
+
+<div class="whydiff"><h4>where the CPU waits, and how</h4>
+<ul>
+  <li><b>A thread does the waiting.</b> <a href="https://github.com/vllm-project/vllm/pull/23569">#23569</a> (2025-09-06) let the model runner return a GPU tensor of sampled ids instead of Python lists. An <q>output worker thread</q> blocks until the value is ready, so <q>the model runner can run ahead to handle new inputs</q> before the GPU has finished the previous step. It expected a 5–10% speed-up over the async scheduling of the time.</li>
+  <li><b>Copy first, then the GPU-side bookkeeping.</b> <code>AsyncOutput</code> is created before <code>postprocess_sampled()</code> on purpose, so that the copy event is recorded first and the D2H copy <q>does not need to wait for the postprocess to finish</q> (<code>vllm/v1/worker/gpu/model_runner.py:2554-2558</code>).</li>
+  <li><b>Sleep, do not spin.</b> The comment calls it a <q>Blocking (sleep) event to avoid busy-polling the accelerator driver lock</q> (<code>vllm/v1/worker/gpu/async_utils.py:160-161</code>).</li>
+  <li><b>Why sleep:</b> <a href="https://github.com/vllm-project/vllm/pull/47081">#47081</a> found that spinning threads delayed a <span class="tip">tensor-parallel<template><h5>TP (tensor parallelism)</h5><p>Every layer's weights are split across GPUs; each GPU computes a slice, and an all-reduce adds the partial results. It needs fast links such as NVLink.</p><p class="tip-more"><a href="05-distributed.html#tensor-parallelism-slicing-every-layer">More ›</a></p></template></span> <span class="tip">all-reduce<template><h5>All-reduce</h5><p>Every rank contributes a tensor and every rank gets the sum. Tensor parallelism (TP) needs one after <code>o_proj</code> and one after <code>down_proj</code> in every layer.</p><p class="tip-more"><a href="05-distributed.html#how-an-all-reduce-actually-runs-the-ring">More ›</a></p></template></span>: on a TP=4 <span class="tip">MoE<template><h5>MoE (mixture of experts)</h5><p>The MLP (multilayer perceptron) is replaced by many small MLPs (experts), and a router picks a few per token. Qwen3-30B-A3B has 128 experts per layer and uses 8 per token.</p><p class="tip-more"><a href="04-moe-vs-dense.html#dense-and-moe-in-one-layer">More ›</a></p></template></span> <span class="tip">decode<template><h5>Decode</h5><p>Generating one new token per request per step, attending to all the request's cached keys and values (K/V).</p><p class="tip-more"><a href="01-continuous-batching.html#prefill-decode">More ›</a></p></template></span>, the eager all-reduce's p99 went from 11.9 ms to 0.5 ms. That PR also reported that <code>torch.Event(blocking=True)</code> then ignored the flag on CUDA; the pin uses <code>torch.Event</code> again since <a href="https://github.com/vllm-project/vllm/pull/67724">#67724</a>, which states that CUDA behaviour is unchanged. This page did not test which is true for the pinned PyTorch.</li>
+</ul></div>
+<doc-note tone="warn"><p><b>Easy to get wrong: freeing a tensor that a side stream still copies.</b> The copy runs on another stream than the one that made the tensor. PyTorch's caching allocator could hand its memory to new work on the main stream before the copy reads it. <code>AsyncOutput</code> keeps references to the GPU tensors for that reason (<code>vllm/v1/worker/gpu/async_utils.py:150-154</code>). Wrong: copy <code>sampled_token_ids</code> on the copy stream and drop the <code>SamplerOutput</code>. Right: hold it until <code>get_output()</code> has synchronized.</p></doc-note>
+
+<!-- ═════════════════════ 4 vacuum ═════════════════════ -->
+<h2 id="vacuum">Filling the vacuum: plan step N + 1 while step N runs</h2>
+<p class="lead">The free CPU time goes to preparing the next step. Two problems come with it: the next step must not overwrite memory the GPU still reads, and it needs tokens that do not exist yet.</p>
+<div class="blog"><h4>The Hugging Face post · in our words</h4>
+<p>The CPU is free between launching batch N and launching batch N + 1. The obvious use: prepare batch N + 1's inputs, send them over, and have them waiting when batch N's compute ends.</p>
+<p>Batch N + 1 can be built from the same CPU-side objects as batch N: the request list, the cache state, the host buffers. Two things need care:</p>
+<ul>
+  <li><b>Data corruption.</b> Batch N + 1 cannot use the same GPU input buffers as batch N, or it would overwrite data the GPU is still reading.</li>
+  <li><b>Data transmission.</b> A request in both batches produces a token in batch N that is its input in batch N + 1.</li>
+</ul>
+</div>
+
+<h3 id="races">Race conditions: two buffer slots, or ordered buffers</h3>
+<div class="blog"><h4>The Hugging Face post · in our words</h4>
+<p>If both batches share the GPU input buffers and batch N + 1's H2D copy starts while batch N computes, the GPU may read half-overwritten inputs: a <b>race condition</b>. The host side has the same risk: refilling the copy's source buffer while batch N's copy is still running corrupts that copy.</p>
+<p>The fix is two sets of tensors, used in turn. While the GPU runs batch N from slot A, the CPU applies batch N − 1's results and prepares batch N + 1 in slot B; next step they swap. This doubles the CPU and GPU memory of the input and output tensors. The post finds that acceptable, especially with <span class="tip">FlashAttention<template><h5>FlashAttention</h5><p>An exact attention algorithm that works on tiles held in shared memory (on-chip static RAM, SRAM) with an online softmax, so the score matrix never goes to high-bandwidth memory (HBM). vLLM's default attention kernel on most NVIDIA GPUs (FlashInfer first on B200).</p><p class="tip-more"><a href="../attention-tutorial/03-flash-attention-in-vllm.html#naive-attention-vs-flashattention-in-pytorch">More ›</a></p></template></span>, which needs no attention mask, by far the largest input.</p>
+<p>Two slots clash with <b>CUDA graphs</b>. A graph is a recorded sequence of GPU operations tied to fixed memory addresses, so a graph captured on slot A cannot replay on slot B: two graphs are needed. If each had its own memory, VRAM would double again.</p>
+<p>The answer is a <b>memory pool</b> both graphs allocate from. Graphs in one pool must never run at the same time, and they do not, since batch N ends before batch N + 1 starts. Both graphs then take about the memory of one; only the capture is done twice, at start-up. Any number of graphs can share the pool, and the memory is that of the largest.</p>
+</div>
+
+<div class="differs"><h4>one set of GPU buffers, rotating pinned host buffers</h4>
+<ul>
+  <li><b>GPU side: one set, kept safe by the stream.</b> <code>InputBuffers</code> holds a single <code>input_ids</code> (<code>Tensor[int32, (max_num_tokens,)]</code>), <code>positions</code>, <code>query_start_loc</code> and <span class="tip"><code>seq_lens</code><template><h5>seq_lens (seqused_k)</h5><p>Per request, how many tokens have keys and values (K/V) once this step's are written: [13, 4, 6]. Attention reads that many keys.</p></template></span> (<code>vllm/v1/worker/gpu/input_batch.py:23-39</code>). Every write to them for step 3 (copies and preparation kernels) is queued on the main stream after step 2's forward pass, so it runs only once step 2 is done. The post needs two slots because its H2D copies run on their own stream.</li>
+  <li><b>Host side: rotating pinned buffers.</b> A <code>UvaBufferPool</code> keeps <code>max_concurrency</code> pinned buffers and moves to the next one at every fill (<code>vllm/v1/worker/gpu/buffer_utils.py:89-121</code>). The default is 2, and the comment says it <q>Must be &gt;= the number of concurrent in-flight steps</q> (<code>vllm/v1/worker/gpu/buffer_utils.py:22-24</code>). The model runner sets it to <code>max_concurrent_batches</code> before any pool is built (<code>vllm/v1/worker/gpu/model_runner.py:278-280</code>). So step 3's staged writes go to the other buffer than step 2's, which a step-2 kernel may still read through UVA.</li>
+  <li><b>One-off copies</b> such as <code>idx_mapping</code> go through <code>async_tensor_h2d()</code>, which stages into a fresh pinned tensor on every call (<code>vllm/utils/torch_utils.py:785-791</code>), so no buffer is reused.</li>
+  <li><b>CUDA graphs.</b> One graph per batch shape, keyed by <code>BatchExecutionDescriptor</code> (<code>vllm/v1/worker/gpu/cudagraph_utils.py:218</code>), all captured into one global pool (<code>vllm/v1/worker/gpu/cudagraph_utils.py:219</code>, <code>vllm/platforms/interface.py:1535-1540</code>). With one set of GPU buffers there is no second graph per shape.</li>
+</ul></div>
+
+<div class="whydiff"><h4>order the GPU buffers instead of doubling them</h4>
+<ul>
+  <li><b>Why:</b> the Model Runner V2 design doc names the race: the CPU modifies a pinned buffer <q>while GPU is still reading from it via async copy</q>. It says the first V1 runner guarded such code with an <q>async barrier</q>. It lists that barrier's drawbacks: it is easy to miss a protected buffer, all CPU work must stay inside the barrier, and synchronization can cost overlap. MRV2 instead keeps the persistent CPU state apart from the copied tensor (<a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/design/model_runner_v2.md#3-removing-async-barrier">model_runner_v2.md §3</a>, <a href="https://docs.vllm.ai/en/latest/design/model_runner_v2.html">docs.vllm.ai</a>).</li>
+  <li><b>Doc vs code.</b> The doc's sketch pins a fresh temporary copy each step. The code does that in <code>async_tensor_h2d()</code>, but the long-lived tables use fixed rotating pools instead. Their depth follows <code>max_concurrent_batches</code> since <a href="https://github.com/vllm-project/vllm/pull/42187">#42187</a> (<span class="tip">pipeline parallelism<template><h5>PP (pipeline parallelism)</h5><p>Consecutive layers go to different GPUs (stages), and hidden states pass from stage to stage. Little communication, so it works across nodes.</p><p class="tip-more"><a href="05-distributed.html#pipeline-parallelism-layers-in-stages">More ›</a></p></template></span>, which needs more steps in flight), and <a href="https://github.com/vllm-project/vllm/pull/64145">#64145</a> notes that a deeper queue costs <q>a little pinned host memory</q>.</li>
+  <li><b>Why one graph pool:</b> no comment or pull request found states it. The post's argument fits vLLM too: steps run one after another on the main stream, so no two graphs replay at once.</li>
+</ul></div>
+<doc-note tone="warn"><p><b>Easy to get wrong: more steps in flight than buffers.</b> With <code>async_scheduling_depth = 3</code> three steps can be in flight. A pool of 2 would let step 4 refill the buffer that step 2's kernels may still read. Wrong: raising the depth and keeping 2 slots. Right: the pools take <code>max_concurrent_batches</code> = 3 slots, which <code>set_default_max_concurrency()</code> arranges (<code>vllm/v1/worker/gpu/buffer_utils.py:34-36</code>).</p></doc-note>
+
+<h3 id="carry-over">Carry-over: the token of step N becomes an input of step N + 1</h3>
+<div class="blog"><h4>The Hugging Face post · in our words</h4>
+<p>A request in batch N and batch N + 1 produces a token in batch N that is its input in batch N + 1. When batch N + 1's inputs are built, that token does not exist yet. So the post puts a <b>placeholder</b> token, 0, in its place, and swaps in the real token after batch N finishes and before batch N + 1's forward pass. That swap is the <b>carry-over</b>.</p>
+<p>It needs three tensors: batch N's output ids, batch N + 1's input ids, and a <b>carry-over mask</b>. The mask gives each output token its destination in the new input, or −1 for "do not carry". Four cheap operations apply it. Pick the tokens to carry from the outputs into a tensor T, zero the ones not carried, cut T to the new input's length, and add T to the new input ids. The add is why the placeholder is 0.</p>
+<p>The carry-over runs at the start of each batch and is captured in the CUDA graph. If the mask is all −1, the add adds zeros. That is rare, because decoding requests usually run in consecutive batches.</p>
+</div>
+
+<p>The figure puts both designs on page 01's engine step 3 (A 1, B 1, C 6). A's and B's inputs are the tokens step 2 sampled; C's six prompt tokens are known in advance.</p>
+<figure class="uh-fig" id="fig-carry">
+<svg viewBox="0 0 940 502" class="uh-svg" role="img" aria-label="Top: the post's carry-over with placeholder zeros and an add. Bottom: vLLM keeps the sampled token on the GPU, writes it into the next input with a kernel, and copies it to the CPU on a side stream for the scheduler.">
+<defs><marker id="hf2-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="var(--ink-2)"/></marker>
+<marker id="hf2-ah2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="var(--purple)"/></marker></defs>
+<text x="10" y="22" class="t-t">The post: placeholder 0, then a carry-over add (sketch from its description)</text>
+<g data-tip="batch 2's sampled tokens, one per request that sampled&#10;A: &quot; Paris&quot;, B: b1" tabindex="0"><rect x="20" y="40" width="190" height="56" rx="6" class="memhi"/><text x="115" y="62" text-anchor="middle">batch 2 outputs</text><text x="115" y="84" class="t-s" text-anchor="middle">[ Paris, b1 ]</text></g>
+<g data-tip="carry-over mask: destination of each output in batch 3's input&#10;A's token → position 0, B's → position 1&#10;−1 would mean: do not carry" tabindex="0"><rect x="250" y="40" width="190" height="56" rx="6" class="mem"/><text x="345" y="62" text-anchor="middle">carry-over mask</text><text x="345" y="84" class="t-s" text-anchor="middle">[ 0, 1 ]</text></g>
+<g data-tip="batch 3's inputs, built while batch 2 runs&#10;positions 0 and 1 hold the placeholder 0&#10;positions 2–7: C's 6 prompt tokens" tabindex="0"><rect x="480" y="40" width="200" height="56" rx="6" class="ph"/><text x="580" y="62" text-anchor="middle">batch 3 inputs, early</text><text x="580" y="84" class="t-s" text-anchor="middle">[ 0, 0, c·×6 ]</text></g>
+<g data-tip="after select → zero → truncate → add&#10;0 + Paris = Paris, 0 + b1 = b1&#10;captured in the CUDA graph, before the forward pass" tabindex="0"><rect x="720" y="40" width="200" height="56" rx="6" class="memhi"/><text x="820" y="62" text-anchor="middle">after the add</text><text x="820" y="84" class="t-s" text-anchor="middle">[ Paris, b1, c·×6 ]</text></g>
+<path d="M210,68 L246,68" class="arr"/><path d="M440,68 L476,68" class="arr"/><path d="M680,68 L716,68" class="arr"/>
+<text x="20" y="122" class="t-n">Four tensor operations inside batch 3's graph write the carried tokens; the CPU prepared the rest early.</text>
+<line x1="10" y1="146" x2="930" y2="146" class="end"/>
+<text x="10" y="172" class="t-t">vLLM: the token goes GPU → GPU at once, and GPU → CPU one loop turn later</text>
+<rect x="10" y="186" width="640" height="200" rx="8" class="grp"/><text x="22" y="378" class="t-n">GPU memory, main stream, in queue order</text>
+<rect x="664" y="186" width="266" height="200" rx="8" class="grp"/><text x="676" y="378" class="t-n">CPU, EngineCore</text>
+<g data-tip="sampler output of step 2&#10;Tensor[int64, (2, 1)] = [[id(&quot; Paris&quot;)], [b1]]&#10;rows: A, B (C was not in step 2)" tabindex="0"><rect x="25" y="232" width="180" height="56" rx="6" class="memhi"/><text x="115" y="254" text-anchor="middle">sampled_tokens, step 2</text><text x="115" y="276" class="t-s" text-anchor="middle">[[Paris], [b1]]</text></g>
+<g data-tip="RequestState.last_sampled_tokens: Tensor[int64, (max_num_reqs, 1)]&#10;written by _post_update_kernel (input_batch.py:647)&#10;row 1023 (A) = id(&quot; Paris&quot;), row 1022 (B) = b1" tabindex="0"><rect x="245" y="232" width="190" height="56" rx="6" class="memhi"/><text x="340" y="254" text-anchor="middle">last_sampled_tokens</text><text x="340" y="276" class="t-s" text-anchor="middle">A: Paris · B: b1</text></g>
+<g data-tip="InputBuffers.input_ids for step 3: Tensor[int32, (8,)]&#10;positions 0, 1 written by the combine kernel (input_batch.py:499)&#10;positions 2–7: C's prompt tokens 0–5 (prepare_prefill_inputs)&#10;query_start_loc = [0, 1, 2, 8]" tabindex="0"><rect x="470" y="232" width="170" height="56" rx="6" class="memhi"/><text x="555" y="254" text-anchor="middle">input_ids, step 3</text><text x="555" y="276" class="t-s" text-anchor="middle">[Paris, b1, c·×6]</text></g>
+<g data-tip="RequestState.all_token_ids: C's 9 prompt tokens&#10;pinned host memory read through UVA by default" tabindex="0"><rect x="470" y="306" width="170" height="56" rx="6" class="mem"/><text x="555" y="328" text-anchor="middle">all_token_ids</text><text x="555" y="350" class="t-s" text-anchor="middle">C's prompt</text></g>
+<path d="M205,260 L241,260" class="arr"/><path d="M435,260 L466,260" class="arr"/><path d="M555,306 L555,292" class="arr"/>
+<text x="223" y="226" class="t-n" text-anchor="middle">post_update</text><text x="452" y="226" class="t-n" text-anchor="middle">combine</text>
+<g data-tip="AsyncOutput: copy on the copy stream after copy_stream.wait_stream(main_stream)&#10;numpy array in pinned memory" tabindex="0"><rect x="680" y="232" width="236" height="56" rx="6" class="mem"/><text x="798" y="254" text-anchor="middle">pinned copy (D2H stream)</text><text x="798" y="276" class="t-s" text-anchor="middle">[[Paris], [b1]]</text></g>
+<g data-tip="loop turn 3, after plan 3:&#10;get_output() → copy_event.synchronize()&#10;update_from_output(): A output_token_ids = [Paris]&#10;A num_output_placeholders 2 → 1" tabindex="0"><rect x="680" y="312" width="236" height="56" rx="6" class="apply"/><text x="798" y="334" text-anchor="middle">update_from_output()</text><text x="798" y="356" class="t-s" text-anchor="middle">A += [Paris], ph 2 → 1</text></g>
+<path d="M115,232 L115,204 L798,204 L798,228" class="arr2"/><text x="440" y="199" class="t-n" text-anchor="middle">D2H copy + copy_event (§3)</text>
+<path d="M798,288 L798,308" class="arr"/>
+<text x="20" y="412" class="t-n">The scheduler never sends A's or B's new token to the worker: its plan for step 3</text><text x="20" y="432" class="t-n">carries only counts (A 1, B 1, C 6) and block ids. So input_ids holds no placeholder and needs no add:</text>
+<text x="20" y="452" class="t-n">the combine kernel writes the real token, because post_update ran earlier on the same stream.</text>
+<text x="20" y="476" class="t-n">vLLM's placeholder is a count on the CPU (num_output_placeholders): next subsection.</text>
+</svg>
+<div class="uh-legend"><span><i class="lg-mem"></i>holds the carried tokens</span><span><i class="lg-ph"></i>placeholder zeros (the post only)</span><span><i class="lg-apply"></i>CPU applies the token</span><span>dashed purple arrow: the side copy to the CPU</span></div>
+<figcaption>Engine step 3 of page 01's example under both designs. The top row is our sketch of the post's description (Transformers' code not checked); the bottom row follows vLLM's code at <code>2cff1686</code>. Hover a box for the values.</figcaption>
+</figure>
+
+<div class="differs"><h4>the token is fed back on the GPU, and the scheduler never sends it</h4>
+<ol>
+  <li><b>Store.</b> After sampling step 2, <code>postprocess_sampled()</code> runs <code>_post_update_kernel</code>, which stores each request's last sampled token in <code>last_sampled_tokens</code> at the request's row (<code>vllm/v1/worker/gpu/input_batch.py:641-648</code>; called from <code>vllm/v1/worker/gpu/model_runner.py:1933-1947</code>).</li>
+  <li><b>Feed.</b> <code>prepare_inputs()</code> for step 3 calls <code>combine_sampled_and_draft_tokens()</code> (<code>vllm/v1/worker/gpu/model_runner.py:1699-1712</code>), whose kernel copies that token into <code>input_ids</code> at the request's last query row:</li>
+</ol>
+<doc-code src="vllm/v1/worker/gpu/input_batch.py" lines="488-499" caption="_combine_sampled_and_draft_tokens_kernel(): one program per request; here for step 3.">
+  <doc-pin line="490" tone="info" title="C: still prefilling">C: seq_len 6 ≤ prefill_len 9, so return; its input ids came from the prompt.</doc-pin>
+  <doc-pin line="495" tone="info" title="A: first logit position">A: seq_len 13 − 1 logit = 12 ≥ prefill_len 12, so this row is a generated token.</doc-pin>
+  <doc-pin line="499" tone="ok" title="The carry-over">A: input_ids[0] = last_sampled_tokens[1023] = id(" Paris"); B: input_ids[1] = b1.</doc-pin>
+</doc-code>
+<p><b>No token in the plan.</b> For running requests the scheduler sends counts and new block ids. The token list stays empty except with pipeline parallelism and synchronous scheduling (<code>vllm/v1/core/sched/scheduler.py:2274-2289</code>; the field's note at <code>vllm/v1/core/sched/output.py:176-178</code>). Page 01 follows the token to all four places it goes: <a href="01-continuous-batching.html#append-repeat">the four places the token goes</a>.</p>
+</div>
+
+<div class="whydiff"><h4>no placeholder token, no mask, no add</h4>
+<ul>
+  <li><b>Why the GPU feeds itself:</b> <a href="https://github.com/vllm-project/vllm/pull/23569">#23569</a> kept <q>a reference to the previous <code>sampled_token_ids</code></q> and copied the ids <q>into <code>self.input_ids</code> during the next step's <code>prepare_inputs</code> phase</q>, so the model runner no longer needed the token on the CPU.</li>
+  <li><b>Made permanent:</b> Model Runner V2 (<a href="https://github.com/vllm-project/vllm/pull/25266">#25266</a>) keeps that per-request state on the GPU. Its design doc says GPU-side input preparation lets the <q>GPU derive values (for example with <span class="tip">speculative decoding<template><h5>Speculative decoding</h5><p>A fast speculator (drafter) guesses the next few tokens; the model checks them all in one step and keeps the ones it agrees with. The output is unchanged, and a decode step can yield several tokens.</p><p class="tip-more"><a href="07-speculative-decoding.html#why-guessing-helps">More ›</a></p></template></span>) that CPU may not know yet</q> (<a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/design/model_runner_v2.md#5-gpu-native-input-metadata-preparation-and-output-processing">model_runner_v2.md §5</a>).</li>
+  <li><b>What it costs:</b> #23569 lists the drawbacks. The step code must stay free of GPU-to-CPU syncs, which is <q>not so easy to maintain</q>. Methods that need the token on the CPU, such as n-gram speculative decoding, did not fit at first. vLLM later added a GPU n-gram <span class="tip">drafter<template><h5>Speculator (drafter, proposer)</h5><p>The cheap component that guesses the next K tokens: an EAGLE head, MTP (multi-token prediction) layers, an n-gram matcher or a small model. Model Runner V2's classes are named after it: <code>EagleSpeculator</code>, <code>MTPSpeculator</code>.</p><p class="tip-more"><a href="07-speculative-decoding.html#proposing">More ›</a></p></template></span> (<a href="https://github.com/vllm-project/vllm/pull/29184">#29184</a>).</li>
+  <li><b>A row reused by the next request.</b> <code>last_sampled_tokens</code> outlives a request in its row. <a href="https://github.com/vllm-project/vllm/pull/39833">#39833</a> fixed a 13% GSM8K accuracy drop. A request that arrived fully prefilled (<span class="tip">disaggregated prefill<template><h5>Disaggregated prefill</h5><p>Prefill and decode run on separate instances. The prefill instance computes the prompt's key/value (KV) cache and ships it to a decode instance. Also called P/D (prefill/decode) disaggregation.</p><p class="tip-more"><a href="05-distributed.html#disaggregated-prefill-two-kinds-of-instance">More ›</a></p></template></span>) read the previous occupant's token. At the pin the kernel itself guards the row: it writes <code>last_sampled_tokens</code> only into a slot past the request's <code>prefill_len</code>, so prompt-tail slots keep their prompt token (<code>vllm/v1/worker/gpu/input_batch.py:494-499</code>; guard added by <a href="https://github.com/vllm-project/vllm/pull/47466">#47466</a>).</li>
+</ul></div>
+
+<h3 id="placeholders">The CPU side of carry-over: placeholders</h3>
+<p>The post fills the unknown token's slot with 0. vLLM's scheduler has no token slot to fill: it plans in counts. What it must know is that A will have one more token than it has seen, so that A still gets a step. That count is <code>Request.num_output_placeholders</code> (<code>vllm/v1/request.py:177-180</code>). <code>AsyncScheduler</code> adds to it right after each plan, for every request whose step will sample:</p>
+<doc-code src="vllm/v1/core/sched/async_scheduler.py" lines="29-55" caption="AsyncScheduler._update_after_schedule(): count the tokens the planned step will sample. Runs inside schedule(), after the base class advanced num_computed_tokens.">
+  <doc-pin line="31" tone="info" title="Prefill chunk: no token">A in step 1 (8 of 12 prompt tokens) samples nothing, so no placeholder.</doc-pin>
+  <doc-pin line="45" tone="info" title="One per sampled token">A in step 2: 0 → 1. Plus the draft tokens with speculative decoding.</doc-pin>
+  <doc-pin line="48" tone="info" title="Steps in flight">How many in-flight steps added placeholders; used by the skip rule below.</doc-pin>
+  <doc-pin line="51" tone="info" title="Draft placeholders">With speculative decoding the draft ids are also unknown: −1 here, real ids on the worker.</doc-pin>
+</doc-code>
+<p>The plan then treats the placeholders as tokens the request already has. The running loop gives A <code>num_tokens_with_spec + num_output_placeholders − num_computed_tokens</code> new tokens (<code>vllm/v1/core/sched/scheduler.py:910-914</code>). <code>update_from_output()</code> removes them when the real tokens arrive: one placeholder step at <code>vllm/v1/core/sched/scheduler.py:2858-2862</code>, one placeholder per token at <code>vllm/v1/core/sched/scheduler.py:3434-3437</code>. Step through A:</p>
+
+<doc-anim id="ph-anim" caption="Press play: request A's counters on the CPU and its row on the GPU, loop turn by loop turn, with async scheduling. Highlighted cells changed in that frame.">
+  <div data-step="Turn 2 plans step 2: gap = 12 tokens + 0 placeholders − 8 computed = 4. A gets its last 4 prompt tokens; that step will sample, so one placeholder.">
+    <p class="anim-h">Loop turn 2 · plan step 2</p>
+    <table class="ctr"><tr><th>Request A (CPU)</th><th>value</th><th>GPU</th></tr>
+    <tr><td>num_tokens</td><td>12</td><td rowspan="5">running step 1 (A 8); step 2 (A 4, B 3) now queued behind it</td></tr>
+    <tr><td>num_computed_tokens</td><td class="hl">8 → 12</td></tr>
+    <tr><td>num_output_placeholders</td><td class="hl">0 → 1</td></tr>
+    <tr><td>num_output_placeholder_steps</td><td class="hl">0 → 1</td></tr>
+    <tr><td>output_token_ids</td><td>[]</td></tr></table>
+  </div>
+  <div data-step="Turn 2 then waits for step 1 and applies it: A was mid-prompt, nothing to append. The GPU runs step 2 and stores &quot; Paris&quot; in last_sampled_tokens; the CPU has not seen it.">
+    <p class="anim-h">Loop turn 2 · apply step 1 · GPU runs step 2</p>
+    <table class="ctr"><tr><th>Request A (CPU)</th><th>value</th><th>GPU</th></tr>
+    <tr><td>num_tokens</td><td>12</td><td rowspan="5">step 2 samples A's first token; <code>post_update</code>: <code>last_sampled_tokens[1023]</code> = <b>id(" Paris")</b>, GPU computed 8 → 12</td></tr>
+    <tr><td>num_computed_tokens</td><td>12</td></tr>
+    <tr><td>num_output_placeholders</td><td>1</td></tr>
+    <tr><td>num_output_placeholder_steps</td><td>1</td></tr>
+    <tr><td>output_token_ids</td><td>[]</td></tr></table>
+  </div>
+  <div data-step="Turn 3 plans step 3 without knowing &quot; Paris&quot;: gap = 12 + 1 − 12 = 1, so A decodes position 12. Step 3 will sample too: a second placeholder.">
+    <p class="anim-h">Loop turn 3 · plan step 3</p>
+    <table class="ctr"><tr><th>Request A (CPU)</th><th>value</th><th>GPU</th></tr>
+    <tr><td>num_tokens</td><td>12</td><td rowspan="5">step 3 queued; its combine kernel will read <code>last_sampled_tokens[1023]</code> = " Paris" into <code>input_ids[0]</code></td></tr>
+    <tr><td>num_computed_tokens</td><td class="hl">12 → 13</td></tr>
+    <tr><td>num_output_placeholders</td><td class="hl">1 → 2</td></tr>
+    <tr><td>num_output_placeholder_steps</td><td class="hl">1 → 2</td></tr>
+    <tr><td>output_token_ids</td><td>[]</td></tr></table>
+  </div>
+  <div data-step="Turn 3 waits for step 2 and applies it: &quot; Paris&quot; is appended, one placeholder and one placeholder step are resolved. check_stop(): 1 of 5 tokens, go on.">
+    <p class="anim-h">Loop turn 3 · apply step 2 · GPU runs step 3</p>
+    <table class="ctr"><tr><th>Request A (CPU)</th><th>value</th><th>GPU</th></tr>
+    <tr><td>num_tokens</td><td class="hl">12 → 13</td><td rowspan="5">step 3 samples ","</td></tr>
+    <tr><td>num_computed_tokens</td><td>13</td></tr>
+    <tr><td>num_output_placeholders</td><td class="hl">2 → 1</td></tr>
+    <tr><td>num_output_placeholder_steps</td><td class="hl">2 → 1</td></tr>
+    <tr><td>output_token_ids</td><td class="hl">[" Paris"]</td></tr></table>
+  </div>
+  <div data-step="Turns 4 to 6 repeat it: each plan adds a placeholder, each apply removes one, and every gap is 1. After turn 6 the CPU has 4 of A's tokens; t5 is in step 6 on the GPU.">
+    <p class="anim-h">Loop turns 4–6 · after apply step 5</p>
+    <table class="ctr"><tr><th>Request A (CPU)</th><th>value</th><th>GPU</th></tr>
+    <tr><td>num_tokens</td><td class="hl">16</td><td rowspan="5">step 6 samples t5, A's last token</td></tr>
+    <tr><td>num_computed_tokens</td><td class="hl">16</td></tr>
+    <tr><td>num_output_placeholders</td><td>1</td></tr>
+    <tr><td>num_output_placeholder_steps</td><td>1</td></tr>
+    <tr><td>output_token_ids</td><td class="hl">[" Paris", ",", t3, t4]</td></tr></table>
+  </div>
+  <div data-step="Turn 7 plans step 7. The gap is still 1, but the in-flight step already brings A to 5 tokens: 16 + (1 + 1) − 1 = 17 ≥ 12 + 5. A is skipped (rule below).">
+    <p class="anim-h">Loop turn 7 · plan step 7 · <code>_needs_no_more_steps(A)</code> = True</p>
+    <table class="ctr"><tr><th>Request A (CPU)</th><th>value</th><th>GPU</th></tr>
+    <tr><td>num_tokens</td><td>16</td><td rowspan="5">step 7 queued with B only (1 token); C was skipped the same way</td></tr>
+    <tr><td>num_computed_tokens</td><td>16</td></tr>
+    <tr><td>num_output_placeholders</td><td>1</td></tr>
+    <tr><td>num_output_placeholder_steps</td><td>1</td></tr>
+    <tr><td>output_token_ids</td><td>[" Paris", ",", t3, t4]</td></tr></table>
+  </div>
+  <div data-step="Turn 7 applies step 6: t5 arrives, check_stop() sees max_tokens 5 and finishes A. The last placeholder is resolved and A's 4 blocks are freed.">
+    <p class="anim-h">Loop turn 7 · apply step 6 · A finishes</p>
+    <table class="ctr"><tr><th>Request A (CPU)</th><th>value</th><th>GPU</th></tr>
+    <tr><td>num_tokens</td><td class="hl">17</td><td rowspan="5">step 7 runs B; A's row is removed when the next plan reports A finished</td></tr>
+    <tr><td>num_computed_tokens</td><td>16</td></tr>
+    <tr><td>num_output_placeholders</td><td class="hl">1 → 0</td></tr>
+    <tr><td>num_output_placeholder_steps</td><td class="hl">1 → 0</td></tr>
+    <tr><td>output_token_ids</td><td class="hl">[" Paris", ",", t3, t4, t5]</td></tr></table>
+  </div>
+  <div data-step="For contrast, the synchronous loop: every plan comes after the apply, so A never has a placeholder and Scheduler, not AsyncScheduler, plans.">
+    <p class="anim-h">Synchronous loop · plan step 3 (after apply step 2)</p>
+    <table class="ctr"><tr><th>Request A (CPU)</th><th>value</th><th>GPU</th></tr>
+    <tr><td>num_tokens</td><td>13</td><td rowspan="5">idle until step 3 is launched</td></tr>
+    <tr><td>num_computed_tokens</td><td>12 → 13</td></tr>
+    <tr><td>num_output_placeholders</td><td>0</td></tr>
+    <tr><td>num_output_placeholder_steps</td><td>0</td></tr>
+    <tr><td>output_token_ids</td><td>[" Paris"]</td></tr></table>
+  </div>
+</doc-anim>
+<p>Page 01 tabulates the same counters for plans 2–6 in the 8-block run (<a href="01-continuous-batching.html#cbx-e2">Extra 2</a>), and its <a href="01-continuous-batching.html#cw-async">trace A7</a> steps through turns 2–4 line by line.</p>
+
+<h3 id="skip">A request whose last token is in flight gets no step</h3>
+<p>In turn 7 the gap rule alone would give A one more token: 16 + 1 − 16 = 1. But that token's input would be t5, A's last output, and nothing after it is needed. The scheduler checks this before the gap:</p>
+<doc-code src="vllm/v1/core/sched/scheduler.py" lines="3851-3861" caption="_needs_no_more_steps(): called first for every running request (vllm/v1/core/sched/scheduler.py:885-890).">
+  <doc-pin line="3853" tone="info" title="Only with tokens in flight">Synchronous scheduling never has placeholders, so this is always False there.</doc-pin>
+  <doc-pin line="3858" tone="info" title="Sure tokens">1 for the token this step would sample, plus at least 1 per in-flight sampling step, even if every draft is rejected.</doc-pin>
+  <doc-pin line="3860" tone="ok" title="A at plan 7">16 + (1 + 1) − 1 = 17 ≥ 12 + 5 → skip. C: 11 + (1 + 1) − 1 = 12 ≥ 9 + 3 → skip. B: 7 + 2 − 1 = 8 &lt; 3 + 8 → B runs.</doc-pin>
+</doc-code>
+<div class="example" data-label="Running example · what the rule saves in engine step 7">
+  <p><b>With the rule:</b> step 7 runs B alone, 1 token. <b>Without it:</b> step 7 would run A 1, B 1, C 1. A's input at position 16 would need a fifth KV block (positions 16–19 with <span class="tip"><code>block_size</code><template><h5>block_size</h5><p>Tokens per key/value (KV) block: 64 by default, unless the attention backend needs another size. These pages use 4 to keep the pictures small. FlashAttention's code calls it <code>page_size</code>.</p></template></span> 4). Both results would be thrown away, because step 6's output finishes A and C first and <code>update_from_output()</code> skips finished requests (<code>vllm/v1/core/sched/scheduler.py:2836-2844</code>).</p>
+</div>
+<div class="whydiff"><h4>the post has no step-skipping, vLLM has to</h4>
+<ul>
+  <li><b>Why the rule exists:</b> <a href="https://github.com/vllm-project/vllm/pull/27922">#27922</a> (2025-11-04): the first async scheduler had a comment about this case but no length check. So it was <q>scheduling one more step than necessary for requests that finish due to max_tokens length</q>.</li>
+  <li><b>Why "sure" tokens and whole steps:</b> with speculative decoding drafts may be rejected, so the rule counts only tokens that will surely come (<code>vllm/v1/core/sched/scheduler.py:3854-3856</code>). It does not schedule a shortened draft either. The comment says that <q>prevents uniform decode optimizations</q> (<code>vllm/v1/core/sched/scheduler.py:886-888</code>). <a href="https://github.com/vllm-project/vllm/pull/29759">#29759</a> traced a large slow-down of async <span class="tip">EAGLE<template><h5>EAGLE</h5><p>A speculator: a small head that predicts the next tokens from the target model's hidden states.</p><p class="tip-more"><a href="07-speculative-decoding.html#proposing">More ›</a></p></template></span> speculative decoding to <q>differing numbers of tokens per decode requests</q>, which disabled those optimizations.</li>
+  <li><b>What it cannot catch:</b> stops the CPU cannot predict, such as an <span class="tip">EOS<template><h5>EOS</h5><p>The end-of-sequence token. When the model samples it, the request stops, unless <code>ignore_eos</code> is set.</p></template></span> token or a stop string, are seen one step late, so one step is spent on a finished request. Page 01 lists this cost in <a href="01-continuous-batching.html#two-steps-in-flight-async-scheduling">two steps in flight</a>. A preemption while tokens are in flight marks them stale instead (<a href="https://github.com/vllm-project/vllm/pull/48245">#48245</a>). Page 01's <a href="01-continuous-batching.html#cbx-e2">Extra 2</a> runs that case, and <a href="01-continuous-batching.html#bug-stale">bug 4</a> is what went wrong before.</li>
+</ul></div>
+<details class="quiz"><summary>At plan 7, why does B still get a step, and how many tokens?</summary><p>B has 3 prompt tokens, 4 known outputs and 1 placeholder, and 7 computed. The rule gives 7 + (1 + 1) − 1 = 8, less than 3 + 8 = 11, so B is not done. Its gap is 7 + 1 − 7 = 1 token: position 7, whose input is b5, still on the GPU.</p></details>
+<details class="quiz"><summary>Why does the post need a placeholder value of 0 while vLLM needs none?</summary><p>The post builds the next input tensor on the CPU and patches it on the GPU with an add. So the unknown slot must hold a neutral value. vLLM's CPU never builds that slot: the combine kernel writes the real token from <code>last_sampled_tokens</code>, which the previous step stored on the same stream.</p></details>
+
+<!-- ═════════════════════ 5 loop ═════════════════════ -->
+<h2 id="loop">The full async loop</h2>
+<p class="lead">After a cold first step, every loop turn plans and launches one step, then waits for the step before it and applies its tokens. vLLM's <code>step_with_batch_queue()</code> is that loop.</p>
+<div class="blog"><h4>The Hugging Face post · in our words</h4>
+<p><b>Step 0</b> is a cold start. With nothing in flight, the CPU fills slot A with batch 0 and launches it as the synchronous loop would. No overlap yet.</p>
+<p><b>Step 1</b> starts the overlap. While the GPU runs batch 0 from slot A, the CPU prepares batch 1 in slot B. It removes finished requests, admits new ones, updates the KV cache table and builds the carry-over mask. Then it queues batch 1's H2D copy, the event records and waits for compute and D2H, and moves on.</p>
+<p>Two things now happen on the GPU at once. Slot A finishes computing and sets <code>compute_done</code>, which releases batch 0's output copy. Slot B's input copy runs; when it ends, <code>h2d_done</code> lets batch 1's compute start, beginning with the carry-over from batch 0. The two slots do not share memory, so all of this overlaps.</p>
+<p>Meanwhile the CPU blocks on batch 0's <code>d2h_done</code>. Then it handles batch 0's outputs, updates those requests and starts planning batch 2. From here every step repeats the pattern. The post's full figure colours each slot's CPU work, GPU work and events, and leaves out the launch calls, which take little time next to the rest.</p>
+<p>As long as batch N + 1's inputs are on the GPU when batch N ends, the GPU never idles between batches. That holds when the CPU finishes before the GPU, which is the usual case: models keep growing, while planning a batch stays fairly cheap.</p>
+</div>
+
+<p>vLLM's loop is <code>EngineCore.step_with_batch_queue()</code>. The sequence chart shows its first three loop turns on page 01's example, with one GPU, so one CPU thread does the planning and the launching.</p>
+<doc-seq id="seq-loop" caption="Loop turns 1–3 of step_with_batch_queue() on the example. Each turn plans and launches a step first, then waits for the oldest step and applies it. Solid: a call or launch; dashed: data coming back.">
+<script type="text/plain">
+participants: core "EngineCore" sched "Scheduler" main "main stream" copy "copy stream"
+--- turn 1: cold start ---
+core -> sched : schedule() → step 1: A 8
+core -> main : inputs, forward, sample: step 1
+main -> copy : copy step 1's ids after sampler
+note over core: queue 1 of 2: return
+--- turn 2 ---
+core -> sched : schedule() → step 2: A 4, B 3
+core -> main : launch step 2 (queued)
+copy --> core : step 1 ids (none) at copy_event
+core -> sched : update_from_output(step 1)
+--- turn 3 ---
+core -> sched : schedule() → step 3: A 1, B 1, C 6
+core -> main : launch step 3; combine reads Paris
+copy --> core : step 2 ids [[Paris], [b1]]
+core -> sched : update_from_output(step 2)
+note over sched: A: output [Paris], placeholders 2 → 1
+</script>
+</doc-seq>
+
+<div class="differs"><h4>the batch queue, line by line</h4>
+<p>The EngineCore keeps a <span class="tip">batch queue<template><h5>Batch queue</h5><p>EngineCore's list of steps sent to the workers but not finished yet: 2 deep with async scheduling, so the next step is always ready.</p><p class="tip-more"><a href="09-cpu-gpu-overlap.html#async">More ›</a></p></template></span> of launched steps, <code>deque(maxlen=max_concurrent_batches)</code> (<code>vllm/v1/engine/core.py:236-242</code>), 2 by default: <code>pipeline_parallel_size + async_scheduling_depth − 1</code> = 1 + 2 − 1 (<code>vllm/config/vllm.py:694-700</code>).</p>
+<doc-code src="vllm/v1/engine/core.py" lines="786-797" caption="step_with_batch_queue(), first half: plan and launch, without waiting.">
+  <doc-pin line="789" tone="info" title="Plan first">Turn 3: step 3 = A 1, B 1, C 6, planned before step 2's tokens are on the CPU.</doc-pin>
+  <doc-pin line="791" tone="info" title="Launch, do not wait">The worker queues step 3's inputs and forward pass on the main stream behind step 2.</doc-pin>
+</doc-code>
+<doc-code src="vllm/v1/engine/core.py" lines="823-831" caption="Queue the step; return at once while the queue still has room (turn 1).">
+  <doc-pin line="825" tone="info" title="Newest on the left">After turn 3's launch: deque([step 3, step 2]).</doc-pin>
+  <doc-pin line="826" tone="info" title="Cold start">Turn 1: 1 &lt; 2, so return without waiting; the post's step 0.</doc-pin>
+</doc-code>
+<doc-code src="vllm/v1/engine/core.py" lines="843-859" caption="Second half: wait for the oldest step and apply it; the post's d2h_done.synchronize() and output processing.">
+  <doc-pin line="844" tone="info" title="Oldest step">Turn 3 takes step 2 off the right end.</doc-pin>
+  <doc-pin line="846" tone="info" title="The one wait">Blocks on step 2's copy_event while the GPU runs step 3.</doc-pin>
+  <doc-pin line="857" tone="ok" title="Apply">A gets " Paris", B gets b1; placeholders resolved (§4).</doc-pin>
+</doc-code>
+</div>
+
+<div class="whydiff"><h4>a configurable depth, deferred grammar steps, one late turn</h4>
+<ul>
+  <li><b>Depth.</b> The post overlaps exactly one step. vLLM's <code>async_scheduling_depth</code> (default 2, at least 2) allows more steps in flight. Its docstring says a deeper queue <q>helps when the host round trip is longer than a GPU step</q> (<code>vllm/config/scheduler.py:311-319</code>). <a href="https://github.com/vllm-project/vllm/pull/64145">#64145</a> (2026-11-19) measured one request on DeepSeek-V4.1-Flash, TP8 over two GB300 trays with 7 <span class="tip">draft tokens<template><h5>Draft tokens</h5><p>Tokens guessed by the speculator. The target model verifies them in the next step.</p></template></span>. It got 885 tok/s at depth 2, 1,212 at 3, 1,263 at 4 and 1,359 at 6. Each extra pipeline stage adds one more step (<code>vllm/config/vllm.py:695-699</code>).</li>
+  <li><b>Structured output.</b> A grammar's next bitmask needs the previous token, so the step's sampling is deferred. The comment says <q>We need to defer sampling until we have processed the model outputs from the prior steps</q> (<code>vllm/v1/engine/core.py:818-821</code>). The forward pass still overlaps; the bitmask and sampling follow after the apply (<code>vllm/v1/engine/core.py:868-889</code>). <a href="09-cpu-gpu-overlap.html#deferred">Deep dive 9</a> draws it.</li>
+  <li><b>Time to first token.</b> <a href="https://github.com/vllm-project/vllm/pull/19970">#19970</a> reports that async scheduling generally lowers the time per output token but <q>slightly increases TTFT</q>, because a new request <q>must wait for an additional scheduling step</q>.</li>
+  <li><b>Late frees.</b> A request's blocks are freed when its last output is applied, which is now after the next plan. With 8 blocks instead of 12, page 01 shows C coming back one step later because of that: <a href="01-continuous-batching.html#cbx-e2">Extra 2</a>.</li>
+</ul></div>
+<doc-note tone="warn"><p><b>Easy to get wrong: "the batch queue holds two steps on the GPU".</b> It holds steps launched but not yet applied on the CPU. Right after turn 3's launch it is <code>[step 3, step 2]</code>; step 2 may already be finished on the GPU and only its copy and apply remain. Popping it (<code>vllm/v1/engine/core.py:844</code>) leaves <code>[step 3]</code>.</p></doc-note>
+
+<!-- ═════════════════════ 6 results ═════════════════════ -->
+<h2 id="results">Does it work?</h2>
+<p class="lead">In the Hugging Face measurement the GPU went from 76.0% to 99.4% busy and the run got 22% shorter. vLLM's own pull requests report smaller, setup-dependent gains; this page ran nothing.</p>
+<div class="blog"><h4>The Hugging Face post · in our words</h4>
+<p>The post reruns its experiment, 8K tokens at batch size 32 with an 8B model, with asynchronous batching. The timeline is now almost all "CPU and GPU busy at once". Short stretches show the GPU working while the CPU, already done, waits; nearly invisible marks are the sync points where the CPU blocks on batch N's outputs. </p>
+<p>The GPU is busy 99.4% of the time instead of 76.0%, and the run takes 234.5 s instead of 300.6 s, 22% faster. The post had predicted 24% for removing all CPU overhead and puts the small difference down to that sync point. No new kernels, no model change.</p>
+<p>Its conclusion: depend on data instead of on the schedule, and keep few sync points. Then CPU and GPU work in parallel and the GPU's queue stays full, with no loss of accuracy. The code is in Transformers' continuous batching (<code>continuous_api.py</code>, and the <code>ContinuousBatchingAsyncIOs</code> class). The next post in the series promises request offloading, decode-specific kernels and finer-grained compilation, aimed at generation lengths of 16K and more, as in reinforcement learning.</p>
+</div>
+
+<div class="example" data-label="The post's numbers, recomputed · Hugging Face Transformers, 8B model, batch 32, 8K tokens">
+<table class="hf2-tab">
+  <tr><th>quantity</th><th>synchronous</th><th>asynchronous</th><th>arithmetic</th></tr>
+  <tr><td>run time</td><td>300.6 s</td><td>234.5 s</td><td>from the post</td></tr>
+  <tr><td>GPU busy share</td><td>76.0%</td><td>99.4%</td><td>from the post</td></tr>
+  <tr><td>GPU busy time</td><td>228.5 s</td><td>233.1 s</td><td>300.6 × 0.760; 234.5 × 0.994</td></tr>
+  <tr><td>GPU idle time</td><td>72.1 s</td><td>1.4 s</td><td>300.6 × 0.240; 234.5 × 0.006</td></tr>
+  <tr><td>predicted best run</td><td colspan="2">228.5 s (the post rounds to 228)</td><td>300.6 − 72.1</td></tr>
+  <tr><td>time saved</td><td colspan="2">66.1 s = 22.0% of the run</td><td>300.6 − 234.5; 66.1 / 300.6</td></tr>
+  <tr><td>same work per second</td><td colspan="2">1.28 ×</td><td>300.6 / 234.5</td></tr>
+  <tr><td>share of the idle time won back</td><td colspan="2">91.6%</td><td>66.1 / 72.14 (idle time before rounding)</td></tr>
+  <tr><td class="hl">GPU busy time, change</td><td colspan="2" class="hl">+4.6 s (+2.0%)</td><td class="hl">233.1 − 228.5</td></tr>
+</table>
+<p>Of the 6.0 s between the async run and the predicted 228.5 s, 1.4 s is GPU idle time, which matches the post's sync points. The other 4.6 s is extra GPU busy time; the post does not discuss it. <b>Hardware:</b> the post does not name the GPU of this measurement (it opens with H200 prices, but does not say the profile ran on one). These are Transformers' numbers, not vLLM's.</p>
+</div>
+
+<div class="differs"><h4>what vLLM's pull requests measured</h4>
+<table class="hf2-tab">
+  <tr><th>pull request</th><th>change</th><th>reported result</th><th>setup, as stated</th></tr>
+  <tr><td><a href="https://github.com/vllm-project/vllm/pull/19970">#19970</a> (2025-07-15)</td><td>first async scheduler, behind a flag</td><td>throughput +3–15%, more with smaller models and larger batches; no gain at batch size 1; lower time per output token, slightly higher TTFT</td><td>hardware not stated in the text (results in an image)</td></tr>
+  <tr><td><a href="https://github.com/vllm-project/vllm/pull/23569">#23569</a> (2025-09-06)</td><td>model runner runs ahead; token fed back on the GPU</td><td><q>Expected speedup is 5-10% over the current async scheduling</q></td><td>profile: Llama-3.2-1B-Instruct, 1 × B200, batch 1, full CUDA graph</td></tr>
+  <tr><td><a href="https://github.com/vllm-project/vllm/pull/64145">#64145</a> (2026-11-19)</td><td><code>async_scheduling_depth</code></td><td>885 → 1,359 tok/s (depth 2 → 6)</td><td>DeepSeek-V4.1-Flash, TP8 on two GB300 trays, 7 draft tokens, one request</td></tr>
+</table>
+<p>These numbers do not compare with the post's 22%: other engine, models, hardware and baseline. This page measured nothing. To see the effect on a real setup, run <code>vllm bench serve</code> against a server started normally and one started with <code>--no-async-scheduling</code> (the flag named at <code>vllm/config/vllm.py:2005</code>).</p>
+</div>
+
+<div class="whydiff"><h4>why vLLM's gains look smaller</h4>
+<p>No pull request explains the difference to the post, so this page does not guess a cause. The one stated pattern is in <a href="https://github.com/vllm-project/vllm/pull/19970">#19970</a>: the gain grows with smaller models and larger batches and vanishes at batch size 1, where <q>scheduler overhead in those cases is already minimal</q>. That matches the post's argument in reverse: async batching hides CPU time, so it helps most when CPU time per step is large relative to GPU time.</p>
+</div>
+
+<!-- ═════════════════════ 7 pitfalls ═════════════════════ -->
+<h2 id="pitfalls">Easy to get wrong</h2>
+<p class="lead">The post's design and vLLM's solve the same problem with different parts; mixing them up gives wrong expectations.</p>
+<ul>
+  <li><b>"vLLM puts a placeholder token into the next input."</b> The placeholder is a count on the CPU (<code>num_output_placeholders</code>). The GPU input gets the real token from <code>last_sampled_tokens</code>; there is no 0 and no add (§4).</li>
+  <li><b>"vLLM double-buffers its GPU inputs, like the post's slots."</b> It has one set of GPU input buffers and orders writes on the main stream; only the pinned host buffers rotate, as many as steps in flight (§4).</li>
+  <li><b>"Async scheduling needs three streams."</b> vLLM uses two: the main stream for input copies, compute and sampling, and a copy stream for outputs (§2).</li>
+  <li><b>"With async scheduling the CPU never waits."</b> It waits once per loop turn, on the oldest step's <code>copy_event</code> (<code>vllm/v1/engine/core.py:846</code>); the point is that the GPU has the next step queued by then (§3, §5).</li>
+  <li><b>"The scheduler sends each new token to the worker."</b> Not for running requests without pipeline parallelism: the plan carries counts and block ids (<code>vllm/v1/core/sched/scheduler.py:2274-2289</code>).</li>
+  <li><b>"A request finishing by <code>max_tokens</code> costs an extra step under async scheduling."</b> No: <code>_needs_no_more_steps()</code> skips it. Wrong: step 7 = A 1, B 1, C 1. Right: step 7 = B 1. An EOS or stop string does cost one step, because it cannot be foreseen (§4).</li>
+  <li><b>"The post's 22% is what vLLM gains."</b> That is Transformers on the post's setup, with an unnamed GPU. vLLM's pull requests report 3–15% for the first version (#19970) (§6).</li>
+</ul>
+
+<!-- ═════════════════════ refs ═════════════════════ -->
+<h2>References</h2>
+<p class="lead">The arc and the purple boxes retell the Hugging Face post; everything about vLLM comes from its code, docs and pull requests at <code>2cff1686</code>.</p>
+<ul>
+  <li>ror, P. Cuenca, A. Roy Gosthipaty (Hugging Face), <a href="https://huggingface.co/blog/continuous_async">Unlocking asynchronicity in continuous batching</a> (Hugging Face blog; source <a href="https://github.com/huggingface/blog/blob/cceb2c79d38f7fbba17a11f24144c8aea0a641f1/continuous_async.md">huggingface/blog@cceb2c79</a>). Structure, points and measurements; no licence, so retold in our words, short quotes marked, figures redrawn. Its code: <a href="https://github.com/huggingface/transformers/blob/main/src/transformers/generation/continuous_batching/continuous_api.py">continuous_api.py</a> in Transformers (not checked here).</li>
+  <li>The first post of the series, <a href="https://huggingface.co/blog/continuous_batching">Continuous batching from first principles</a>, carried over on <a href="01a-continuous-batching-first-principles.html">page 1A</a>; Transformers' architecture docs on <a href="01b-continuous-batching-architecture.html">page 1B</a>.</li>
+  <li>vLLM design docs at the pin: <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/design/model_runner_v2.md">model_runner_v2.md</a> (<a href="https://docs.vllm.ai/en/latest/design/model_runner_v2.html">docs.vllm.ai</a>) §2 async-first, §3 removing the async barrier, §5 GPU-side input preparation; <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/design/arch_overview.md#async-scheduling">arch_overview.md, Async Scheduling</a> (<a href="https://docs.vllm.ai/en/latest/design/arch_overview.html#async-scheduling">docs.vllm.ai</a>); <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/design/cuda_graphs.md">cuda_graphs.md</a> (<a href="https://docs.vllm.ai/en/latest/design/cuda_graphs.html">docs.vllm.ai</a>).</li>
+  <li>vLLM pull requests: <a href="https://github.com/vllm-project/vllm/pull/19970">#19970</a> (async scheduler), <a href="https://github.com/vllm-project/vllm/pull/23569">#23569</a> (model runner runs ahead), <a href="https://github.com/vllm-project/vllm/pull/25266">#25266</a> (Model Runner V2), <a href="https://github.com/vllm-project/vllm/pull/27614">#27614</a> (on by default), <a href="https://github.com/vllm-project/vllm/pull/27922">#27922</a> and <a href="https://github.com/vllm-project/vllm/pull/29759">#29759</a> (no step past <code>max_tokens</code>), <a href="https://github.com/vllm-project/vllm/pull/29207">#29207</a> (one stream for capture and replay), <a href="https://github.com/vllm-project/vllm/pull/39592">#39592</a> (pooling stays synchronous), <a href="https://github.com/vllm-project/vllm/pull/39833">#39833</a> and <a href="https://github.com/vllm-project/vllm/pull/47466">#47466</a> (stale <code>last_sampled_tokens</code>), <a href="https://github.com/vllm-project/vllm/pull/42187">#42187</a> (pools sized by steps in flight), <a href="https://github.com/vllm-project/vllm/pull/47081">#47081</a> and <a href="https://github.com/vllm-project/vllm/pull/67724">#67724</a> (copy events), <a href="https://github.com/vllm-project/vllm/pull/48245">#48245</a> (stale output after preemption), <a href="https://github.com/vllm-project/vllm/pull/64145">#64145</a> (<code>async_scheduling_depth</code>).</li>
+  <li>NanoFlow (Zhu et al., <a href="https://arxiv.org/abs/2408.12757">arXiv 2408.12757</a>), the approach #19970 cites.</li>
+  <li>On this site: <a href="01-continuous-batching.html#two-steps-in-flight-async-scheduling">01 · two steps in flight</a> and <a href="01-continuous-batching.html#cbx-e2">Extra 2</a>, <a href="09-cpu-gpu-overlap.html">09 · CPU–GPU overlap</a> (structured output under async scheduling), <a href="03-model-execution.html">03 · model execution</a> (CUDA graphs).</li>
+</ul>
+
+<!-- ═════════════════════ glossary ═════════════════════ -->
+<h2>Glossary</h2>
+<dl class="glossary">
+  <dt>synchronous batching</dt><dd>A loop where the CPU plans, the GPU computes, and each waits for the other: <code>EngineCore.step()</code>.</dd>
+  <dt>async scheduling</dt><dd>vLLM's name for asynchronous batching: plan and launch step N + 1 before step N's tokens reach the CPU. On by default (<code>async_scheduling</code>).</dd>
+  <dt>CUDA stream</dt><dd>An ordered queue of GPU work. vLLM: a dedicated main stream per process and a D2H copy stream.</dd>
+  <dt>default stream</dt><dd>The stream PyTorch uses when none is set; it synchronizes with all others, so vLLM replaces it.</dd>
+  <dt>CUDA event</dt><dd>A marker in a stream that another stream or the CPU can wait for: <code>AsyncOutput.copy_event</code>.</dd>
+  <dt>H2D / D2H</dt><dd>Host to device (CPU → GPU) / device to host (GPU → CPU) copies.</dd>
+  <dt>pinned memory</dt><dd>Page-locked host memory; needed for truly non-blocking copies and for UVA.</dd>
+  <dt>UVA buffer</dt><dd>Pinned host memory that GPU kernels read directly; <code>UvaBufferPool</code> rotates several.</dd>
+  <dt>slot (the post)</dt><dd>One of two sets of input/output tensors used in turn; vLLM rotates only its pinned host buffers.</dd>
+  <dt>carry-over</dt><dd>Getting step N's sampled token into step N + 1's input. The post: placeholder 0 plus an add; vLLM: <code>last_sampled_tokens</code> and the combine kernel.</dd>
+  <dt>placeholder</dt><dd>The post: the token 0 in the next input. vLLM: <code>num_output_placeholders</code>, a count of tokens in flight.</dd>
+  <dt>batch queue</dt><dd><code>EngineCore.batch_queue</code>: steps launched but not yet applied; <code>max_concurrent_batches</code> long.</dd>
+  <dt><code>async_scheduling_depth</code></dt><dd>Steps in flight on one pipeline stage, default 2.</dd>
+</dl>
+
+<!-- ═════════════════════ read the code ═════════════════════ -->
+<h2>Read the code</h2>
+<ol class="read-path">
+  <li><code>vllm/v1/engine/core.py:762</code> — <code>step_with_batch_queue()</code>: plan at line 789, wait at 846, apply at 857; the synchronous <code>step()</code> at 700.</li>
+  <li><code>vllm/v1/core/sched/async_scheduler.py:18</code> — placeholders added after each plan.</li>
+  <li><code>vllm/v1/core/sched/scheduler.py:880</code> — the running loop: <code>_needs_no_more_steps()</code> at 885 (defined at 3851), the gap at 910.</li>
+  <li><code>vllm/v1/worker/gpu/input_batch.py:455</code> — the combine kernel that feeds <code>last_sampled_tokens</code> into <code>input_ids</code>; <code>_post_update_kernel</code> at 610.</li>
+  <li><code>vllm/v1/worker/gpu/async_utils.py:135</code> — <code>AsyncOutput</code>: the copy stream, <code>copy_event</code>, <code>get_output()</code>.</li>
+  <li><code>vllm/v1/worker/gpu/buffer_utils.py:89</code> — <code>UvaBufferPool</code>: rotating pinned buffers.</li>
+  <li><code>vllm/config/vllm.py:694</code> — <code>max_concurrent_batches</code>; default resolution of <code>async_scheduling</code> at 2012.</li>
+</ol>
+<p class="page-nav">← Previous: <a href="01b-continuous-batching-architecture.html">1B · Continuous batching architecture: HF Transformers vs vLLM</a> · Next: <a href="02-kv-cache-manager.html">2 · The KV cache manager</a> →</p>
+</main>
+</body>
+</html>

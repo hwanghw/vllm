@@ -1,0 +1,613 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="code-base" content="https://github.com/deepseek-ai/DeepInfer/blob/cdd32f0ce5827ccdb817745d961d27c5353ec61e/">
+<title>The engine and the C++ scheduler</title>
+<link rel="stylesheet" href="runtime/htmlplan.css">
+<link rel="stylesheet" href="runtime/htmldesign.css">
+<script src="runtime/htmlplan.js" defer></script>
+<script src="runtime/htmldesign.js" defer></script>
+<!-- gen:dt-css:start (shared toy-widget styles; keep in sync across pages) -->
+<style>
+.dt-w { border: 1px solid var(--line); border-radius: var(--r); background: var(--card); padding: 12px 14px; margin: 14px 0 18px; font: 14px/1.45 var(--sans); }
+.dt-w code { font: 12.5px var(--mono); }
+.dt-toy { display: inline-block; font: 600 11px var(--mono); text-transform: uppercase; letter-spacing: .04em; color: var(--amber); border: 1px solid var(--amber); border-radius: 4px; padding: 0 5px; margin-right: 6px; }
+.dt-real { display: inline-block; font: 600 11px var(--mono); text-transform: uppercase; letter-spacing: .04em; color: var(--blue); border: 1px solid var(--blue); border-radius: 4px; padding: 0 5px; margin-right: 6px; }
+.dt-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; margin: 6px 0 10px; }
+.dt-bar label { display: inline-flex; align-items: center; gap: 6px; font-size: 13.5px; }
+.dt-bar select, .dt-bar input[type=number], .dt-bar input[type=text] { font: 13px var(--mono); padding: 2px 4px; border: 1px solid var(--line-2); border-radius: 6px; background: var(--paper); color: var(--ink); }
+.dt-bar input[type=number] { width: 6.5em; }
+.dt-bar input[type=range] { width: 150px; accent-color: var(--accent); }
+.dt-bar output { font: 600 13px var(--mono); min-width: 3.2em; }
+.dt-btn { font: 12.5px var(--mono); padding: 3px 10px; border: 1px solid var(--line-2); border-radius: 6px; background: var(--paper); color: var(--ink); cursor: pointer; }
+.dt-btn:hover { border-color: var(--accent); }
+.dt-btn.go { background: var(--accent-soft); border-color: var(--accent); font-weight: 600; }
+.dt-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px; margin: 8px 0; }
+.dt-box { border: 1px solid var(--line); border-radius: var(--r-sm); padding: 6px 8px; background: var(--paper); min-height: 56px; }
+.dt-box h6 { margin: 0 0 4px; font: 600 11.5px var(--mono); text-transform: uppercase; letter-spacing: .03em; color: var(--ink-3); }
+.dt-req { display: inline-flex; gap: 4px; align-items: baseline; font: 12.5px var(--mono); padding: 1px 6px; margin: 2px 3px 2px 0; border-radius: 6px; border: 1px solid var(--line-2); background: var(--card); }
+.dt-req.A { border-color: var(--blue); } .dt-req.B { border-color: var(--purple); } .dt-req.C { border-color: var(--green); }
+.dt-req small { color: var(--ink-3); font-size: 10.5px; }
+.dt-blocks { display: flex; flex-wrap: wrap; gap: 3px; margin-top: 4px; }
+.dt-blk { width: 34px; height: 22px; border-radius: 4px; border: 1px solid var(--line-2); font: 10.5px/20px var(--mono); text-align: center; background: var(--sunk); color: var(--ink-3); }
+.dt-blk.A { background: var(--blue-soft); border-color: var(--blue); color: var(--ink); }
+.dt-blk.B { background: var(--purple-soft); border-color: var(--purple); color: var(--ink); }
+.dt-blk.C { background: var(--green-soft); border-color: var(--green); color: var(--ink); }
+.dt-log { font: 12.5px/1.5 var(--mono); max-height: 220px; overflow: auto; border-top: 1px solid var(--line); margin-top: 8px; padding-top: 6px; }
+.dt-log div { padding: 1px 0; }
+.dt-log .p { color: var(--amber); } .dt-log .d { color: var(--blue); } .dt-log .x { color: var(--red); } .dt-log .f { color: var(--green); }
+.dt-out { font: 12.5px/1.55 var(--mono); white-space: pre-wrap; background: var(--sunk); border-radius: var(--r-sm); padding: 8px 10px; margin-top: 8px; }
+.dt-ok { color: var(--green); font-weight: 600; } .dt-bad { color: var(--red); font-weight: 600; } .dt-warn { color: var(--amber); font-weight: 600; }
+.dt-note { font-size: 13.5px; color: var(--ink-2); margin-top: 8px; }
+table.dt-tab td, table.dt-tab th { vertical-align: top; }
+.dt-bars { display: grid; grid-template-columns: 9em 1fr 4.5em; gap: 3px 8px; align-items: center; font: 12.5px var(--mono); }
+.dt-bars .bar { height: 14px; border-radius: 3px; background: var(--accent); min-width: 1px; }
+.dt-bars .bar.off { background: var(--line-2); }
+.dt-bars .bar.pick { background: var(--green); }
+.page-nav { margin-top: 28px; padding-top: 10px; border-top: 1px solid var(--line); }
+</style>
+<!-- gen:dt-css:end -->
+<style>
+.sc-ranks { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 10px; }
+.sc-rank { border: 1px dashed var(--line-2); border-radius: var(--r-sm); padding: 6px 8px; }
+.sc-rank > h6 { margin: 0 0 4px; font: 600 12px var(--mono); }
+.dt-req.D { border-color: var(--amber); } .dt-req.E { border-color: var(--red); }
+.dt-blk.D { background: var(--amber-soft, #fff3d6); border-color: var(--amber); color: var(--ink); }
+.dt-blk.E { background: var(--red-soft, #fde8e8); border-color: var(--red); color: var(--ink); }
+</style>
+<body class="design">
+
+<header>
+  <p class="kicker">DeepInfer architecture · page 02 of 08</p>
+  <h1>The Engine and the C++ Scheduler</h1>
+  <p class="dek">What <code>LLMEngine.step()</code> asks the C++ <code>Scheduler</code> for, how the DP ranks vote on prefill or decode, which requests get in, which get stopped, and how outputs come back. A toy copy of the scheduler with two DP ranks runs in your browser.</p>
+  <p class="meta">Code as of <code>cdd32f0</code>; links go to that commit on <code>deepseek-ai/DeepInfer</code>. NVIDIA GPUs and CUDA only. Hub: <a href="00-deepinfer-inference.html">How DeepInfer does inference</a>. Previous: <a href="01-processes-and-parallelism.html">processes and parallelism</a>. Next: <a href="03-kv-and-state-cache.html">the KV cache and the state cache</a></p>
+</header>
+
+<main>
+
+<div class="overview" id="in-one-screen">
+  <h4>In one screen</h4>
+  <p>The scheduler is a C++ <code>struct Scheduler</code> (<code>csrc/engine/scheduler.hpp:81</code>) that lives in the engine's process. Each call to <code>schedule()</code> returns one batch that is <b>all prefill or all decode</b>, plus per-request <span class="tip"><code>SequenceMetadata</code><template><h5>SequenceMetadata</h5><p>A pooled C++ object the scheduler builds for each scheduled request every step: token ids, <code>seqlen_q</code>, <code>seqlen_k</code>, block table, state slot, drafts. The worker turns the list into input tensors; it is released one step later.</p><p class="tip-more"><a href="#schedule-output">More ›</a></p></template></span> for the worker.</p>
+  <ol>
+    <li><b>The engine step</b>: schedule, clone or zero state if needed, run the worker, collect outputs (§1).</li>
+    <li><b>The data</b>: four queues of <code>Sequence</code> objects and two <span class="tip"><code>BlockManager</code><template><h5>BlockManager</h5><p>The C++ allocator for KV blocks (and, in a second instance, for per-request state slots). <code>DEEPINFER_KV_BLOCK_ALLOCATOR</code> picks <code>freelist</code> (default) or <code>buddy</code>.</p><p class="tip-more"><a href="03-kv-and-state-cache.html#block-allocators">More ›</a></p></template></span>s (§2).</li>
+    <li><b>The vote</b>: at ALL and ANY points, <span class="tip">DP<template><h5>DP (data parallelism)</h5><p>Several engine replicas, each with its own requests and scheduler. In DeepInfer the attention part runs data-parallel while the MoE experts are shared through expert parallelism; DP ranks vote on the step type every vote point.</p><p class="tip-more"><a href="01-processes-and-parallelism.html#attention-dp-moe-ep">More ›</a></p></template></span> ranks all-reduce whether to prefill; a second vote confirms (§3).</li>
+    <li><b>Prefill</b>: whole prompts get every <span class="tip">KV block<template><h5>KV block</h5><p>One row of the KV pool: 128 tokens of compressed keys and index keys for the four layers that own a cache. 113,920 bytes of data, padded to 114,048.</p><p class="tip-more"><a href="03-kv-and-state-cache.html#block-layout">More ›</a></p></template></span> up front; at most one chunked prompt per step (§4).</li>
+    <li><b>Decode</b>: every running request, newest first; the longest output is stopped when no block is free (§5).</li>
+    <li><b>Outputs</b>: <code>process_outputs()</code> appends accepted tokens and checks stop conditions (§7, state machine in §8).</li>
+  </ol>
+  <doc-flow id="scheduler-map" stack="engine sched vote prefill decode meta outputs" dashed="collective over the DP group" caption="One schedule() call and what happens around it. Hover a box for what it does; click it for its section.">
+<script type="text/plain">
+legend: accent = Python engine; amber = C++ scheduler; blue = handed to the worker; muted = other DP ranks; --> = collective over the DP group
+engine  = LLMEngine.step() / llm_engine.py [accent href=#engine-step]
+  note: Calls schedule(), then the driver worker, then returns outputs.
+sched   = Scheduler.schedule() / scheduler.hpp:715 [amber href=#schedule-output]
+  note: Picks the step type and requests; builds SequenceMetadata.
+vote    = _schedule() vote / ALL and ANY points [amber href=#dp-vote]
+  note: decode_step % 70 or % 100: prefill if the vote passes.
+peers   = Other DP ranks / same vote [muted href=#dp-vote]
+  note: Must run the same kind of step; idle ranks run placeholders.
+prefill = _schedule_prefill() / waiting → running [amber href=#prefill-pass]
+  note: Blocks for the whole prompt; chunk at most one prompt.
+decode  = _schedule_decode() / running, sorted [amber href=#decode-pass]
+  note: One more block if needed; preempt the longest output.
+meta    = SequenceMetadata × n / seqlen_q · seqlen_k [blue href=#schedule-output]
+  note: Pooled objects the worker turns into input tensors.
+outputs = process_outputs() / append · stop [amber href=#process-outputs]
+  note: Accepted drafts + 1 token per request; EOS, max_tokens.
+| engine  | .     |
+| sched   | .     |
+| vote    | peers |
+| prefill | decode |
+| meta    | outputs |
+engine -> sched : schedule()
+sched -> vote : NORMAL
+vote --> peers : all-reduce MIN
+vote -> prefill : do_prefill
+vote -> decode : else
+prefill -> meta : seqs
+decode -> meta : seqs
+meta -> outputs : after the step
+</script>
+  </doc-flow>
+  <p><b>Running example.</b> <code>examples/offline_inference.py</code> on DP rank 0: requests <code>"0"</code> to <code>"4"</code>, <code>max_num_seqs=4</code>, <code>max_num_batched_tokens=32768</code>, <code>max_model_len=32768</code>, <code>chunked_prefill=True</code>, five <span class="tip">drafts<template><h5>Draft tokens</h5><p>Tokens guessed ahead by the DFlash draft layers and verified on the next decode step. <code>DEEPINFER_USE_NEXTN_DECODE</code> sets how many (default 5; 0 turns drafting off).</p><p class="tip-more"><a href="../deepseek-from-zero/08-head-and-dspark-drafter.html#block">More ›</a></p></template></span> per decode step. Request <code>"1"</code> is the 41-token English prompt ending in "Who wrote Romeo and Juliet? Answer:". The toy in §10 uses smaller made-up numbers and says so.</p>
+</div>
+
+<!-- ═════════════════════ 1 ═════════════════════ -->
+<h2 id="engine-step">The engine step around the scheduler</h2>
+<p class="lead"><code>LLMEngine.step()</code> calls <code>Scheduler.schedule()</code> once, runs any state or block copies the scheduler asked for, and hands the batch to the <span class="tip">driver worker<template><h5>Driver worker</h5><p>CP rank 0's <code>Worker</code>, built inside the engine process. Other CP ranks run in spawned processes and execute whatever method the driver broadcasts.</p><p class="tip-more"><a href="01-processes-and-parallelism.html#cp-broadcast">More ›</a></p></template></span>. The worker calls back into the engine to process the previous step's outputs.</p>
+
+<doc-calls id="engine-step-calls" title="One LLMEngine.step()" caption="Tap a row to see its code. C++ rows run in deepinfer._C with the GIL released.">
+<script type="text/plain">
+  LLMEngine.step()                                   @ deepinfer/engine/llm_engine.py:889
+    Scheduler.schedule()                             @ csrc/engine/scheduler.hpp:715 -- C++
+      Scheduler._schedule_zos_prologue()             @ csrc/engine/scheduler.hpp:926 -- last step's prefill seqs land
+      Scheduler._schedule()                          @ csrc/engine/scheduler.hpp:320 -- vote, then one of:
+        Scheduler._schedule_prefill()                @ csrc/engine/scheduler.hpp:396
+        Scheduler._schedule_decode()                 @ csrc/engine/scheduler.hpp:603
+    Worker.clone_and_zero_states_and_blocks_on_default_stream() @ deepinfer/worker/base.py:156 -- only for forks
+    LLMEngine._execute_model_async_step()            @ deepinfer/engine/llm_engine.py:980
+      Worker.execute_model_step()                    @ deepinfer/worker/worker.py:90
+        LLMEngine.post_process()                     @ deepinfer/engine/llm_engine.py:1003 -- previous step
+          Scheduler.process_outputs()                @ csrc/engine/scheduler.hpp:958
+        LLMEngine.pre_sampler_sync()                 @ deepinfer/engine/llm_engine.py:859 -- free finished seqs
+</script>
+</doc-calls>
+
+<doc-code id="engine-step-code" src="deepinfer/engine/llm_engine.py" lines="910-932" hl="914-916,919-929" caption="LLMEngine.step(), the scheduling part: one C++ call, then copies for forked requests, then a hook.">
+  <doc-pin line="914" title="One call">Returns (seq_metadata_list, scheduler_outputs).</doc-pin>
+  <doc-pin line="919" tone="info" title="Forks only">Clone pairs appear only when a forked request is admitted (§9).</doc-pin>
+  <doc-pin line="929" title="Unpin later">The copy sources are unpinned later in this step, in pre_sampler_sync().</doc-pin>
+  <doc-pin line="932" title="Hook">post_schedule() is empty in this release.</doc-pin>
+</doc-code>
+
+<p>The rest of the step runs the worker (<code>deepinfer/engine/llm_engine.py:971</code>). <code>is_prompt</code> is the scheduler's <span class="tip"><code>prompt_run</code><template><h5>prompt_run</h5><p>The flag on <code>SchedulerOutputs</code> that says this step is a prefill step. Every request in the step is then a prefill chunk.</p><p class="tip-more"><a href="00-deepinfer-inference.html#step-type">More ›</a></p></template></span> flag, and <code>is_placeholder</code> is true when the batch is empty (<code>:990-991</code>). Page 04 follows the worker; this page stays with the scheduler.</p>
+
+<doc-note id="vllm-step" tone="info"><b>How vLLM does this.</b> vLLM's <code>EngineCore.step()</code> also calls <code>schedule()</code>, runs the model, then <code>update_from_output()</code>. But it runs in a separate engine-core process, with a Python scheduler (<a href="../../vllm-inference/01-continuous-batching.html#one-engine-step">one engine step</a>, <a href="../../vllm-inference/01-continuous-batching.html#cb-step">step 3 as a trace</a>). DeepInfer's scheduler is C++, called through pybind in the engine's own process.</doc-note>
+
+<!-- ═════════════════════ 2 ═════════════════════ -->
+<h2 id="scheduler-classes">What the scheduler owns</h2>
+<p class="lead">The scheduler holds requests as shared pointers to C++ <code>Sequence</code> objects in four queues. It borrows two <code>BlockManager</code>s: one for KV blocks and one for per-request <span class="tip">state slots<template><h5>State slot</h5><p>One fixed-size row of the state pool per running request: the 144-token window ring of each of 43 layers plus the C2 compressor state, 3,478,464 bytes after padding. There are int(max_num_seqs × 1.2) + 1 slots; slot 0 is reserved.</p><p class="tip-more"><a href="03-kv-and-state-cache.html#state-slots">More ›</a></p></template></span>. Each step it returns a <span class="tip"><code>SchedulerOutputs</code><template><h5>SchedulerOutputs</h5><p>The C++ result of one <code>schedule()</code> call: the scheduled requests, whether it is a prompt run, the query lengths, and the finished and ignored requests.</p><p class="tip-more"><a href="#schedule-output">More ›</a></p></template></span> and one pooled <code>SequenceMetadata</code> per scheduled request.</p>
+
+<doc-class id="scheduler-class-diagram" caption="The scheduler's data. Sequence groups its state into small structs; the two that scheduling reads most are shown.">
+<script type="text/plain">
+class Scheduler @ csrc/engine/scheduler.hpp:81 [amber]  # One per DP rank
+  !waiting: deque&lt;SequencePtr&gt;
+  !running: vector&lt;SequencePtr&gt;
+  prompted: deque&lt;(seq, forked)&gt;
+  _prefill_inflight
+  decode_step
+class Sequence @ csrc/engine/sequence.hpp:276 [accent]
+  cache: KvCacheState
+  schedule: SequenceScheduleState
+  get_num_blocks()
+class KvCacheState @ csrc/engine/sequence.hpp:201
+  num_tokens
+  block_table: vector&lt;int&gt;
+  state_id = -1
+class SequenceScheduleState @ csrc/engine/sequence.hpp:236
+  status = WAITING
+  schedulable = false
+  total_inflight_tokens
+class BlockManager @ csrc/engine/block_manager.hpp:29 [blue]
+  num_blocks
+  can_allocate_nolock(n)
+class SchedulerOutputs @ csrc/engine/scheduler.hpp:44 [blue]
+  scheduled_seqs
+  !prompt_run
+  seqlens_q
+Scheduler o-- Sequence : queues
+Scheduler o-- BlockManager : block_manager, state_manager
+Sequence *-- KvCacheState : cache
+Sequence *-- SequenceScheduleState : schedule
+Scheduler ..> SchedulerOutputs : creates
+| Scheduler    | BlockManager |
+| Sequence     | SchedulerOutputs |
+| KvCacheState | SequenceScheduleState |
+</script>
+</doc-class>
+
+<table class="dt-tab" id="queue-table">
+  <tr><th>Queue</th><th>Holds</th><th>Filled by</th><th>Drained by</th></tr>
+  <tr><td><code>waiting</code> (deque)</td><td>Requests that need prefill, including the rest of a chunked prompt (at the front)</td><td><code>add_sequence()</code> (<code>csrc/engine/scheduler.hpp:146-153</code>); requeue after a chunk (<code>:1112</code>, <code>:951</code>)</td><td><code>_schedule_prefill()</code></td></tr>
+  <tr><td><code>running</code> (vector)</td><td>Requests with all their prompt KV, decoded every decode step</td><td><code>process_outputs()</code> or the <span class="tip">ZOS<template><h5>Asynchronous scheduling (ZOS)</h5><p>While the GPU runs step N, the CPU post-processes step N−1 and schedules step N+1. Set by <code>DEEPINFER_ZERO_OVERHEAD_SCHEDULING</code>; <code>EngineArgs</code> turns it on by default for the NORMAL and COMPLETION engines.</p><p class="tip-more"><a href="../deepinfer-features/03-async-scheduling.html#order">More ›</a></p></template></span> prologue after a prefill (<code>:1045</code>, <code>:946</code>)</td><td><code>_schedule_decode()</code>; finished ones by <code>free_finished_seqs()</code> (<code>:798-809</code>)</td></tr>
+  <tr><td><span class="tip"><code>prompted</code><template><h5>prompted</h5><p>The scheduler's queue of requests whose prompt is already computed elsewhere, such as forked requests. A decode step admits them before serving <code>running</code>.</p><p class="tip-more"><a href="#scheduler-classes">More ›</a></p></template></span> (deque)</td><td>Forked requests whose prefix is already computed</td><td><code>fork_seq()</code> (<code>:1212</code>)</td><td>The head of <code>_schedule_decode()</code> (<code>:639-664</code>)</td></tr>
+  <tr><td><code>_prefill_inflight</code></td><td>Last step's prefill batch while its outputs are still on the GPU (ZOS)</td><td><code>schedule()</code> after a prompt step (<code>:776-780</code>)</td><td><code>_schedule_zos_prologue()</code> (<code>:926-956</code>)</td></tr>
+</table>
+
+<div class="example" data-label="Running example · the queues after generate() adds the requests">
+  <p><code>LLM.generate()</code> calls <code>_add_request()</code> five times. Each builds a <code>Sequence</code> with request ids <code>"0"</code> … <code>"4"</code> and calls <code>scheduler.add_sequence()</code> (<code>deepinfer/engine/llm_engine.py:644-656</code>). So <code>waiting = ["0", "1", "2", "3", "4"]</code>, <code>running = []</code>, <code>decode_step = 0</code>.</p>
+  <p>All five start with <code>schedulable = false</code>, even text-only <code>"0"</code> and <code>"1"</code>. The model has an image processor, so each request carries a multimodal dict. A new <code>Sequence</code> is schedulable only if it has none (<code>csrc/engine/pybind_sequence.cpp:36</code>). The image worker's answer flips it via <code>set_schedulable()</code> (<code>deepinfer/ve/multimodal_processor.py:302</code>, <code>csrc/engine/scheduler.hpp:1148-1153</code>).</p>
+</div>
+
+<!-- ═════════════════════ 3 ═════════════════════ -->
+<h2 id="dp-vote">Prefill or decode: the DP vote <span class="eli5-tag">ELI5</span></h2>
+<p class="lead">In the NORMAL engine every DP rank must run the same kind of step, because each <span class="tip">MoE<template><h5>MoE (mixture of experts)</h5><p>The MLP is replaced by many small MLPs (experts), and a router picks a few per token. DeepSeek-V4.1-Flash has 384 routed experts per layer, picks 6 per token, and adds 1 shared expert.</p><p class="tip-more"><a href="../deepseek-from-zero/07-moe.html#why">More ›</a></p></template></span> layer is a collective across ranks. So at fixed decode-step counts the ranks vote. ALL points need every rank to want a prefill; ANY points need only one. A second vote checks that some rank really scheduled something.</p>
+
+<details class="eli5"><summary>Like a convoy of buses deciding when to stop for passengers</summary>
+  <p>Buses (DP ranks) drive in a convoy. Every 70 stops the drivers radio: "everyone has passengers waiting?" If all say yes, they all stop and board (prefill). Every 100 stops, one yes is enough. A bus with nobody waiting still stops and idles, so the convoy stays together.</p>
+  <p>Where it stops being true: a nearly full bus (<span class="tip">KV cache<template><h5>KV cache</h5><p>Saved attention keys and values of earlier tokens, so each step computes only new ones. DeepInfer hands it out in blocks of 128 tokens; DeepSeek-V4.1-Flash stores compressed KV in FP4 and window KV in MXFP8.</p><p class="tip-more"><a href="03-kv-and-state-cache.html#block-layout">More ›</a></p></template></span> above 90 %) says "no" even with passengers waiting. And if every bus that said yes finds its doors jammed (no slot or block free), the convoy drives on instead of idling forever: that is the second vote.</p>
+</details>
+
+<doc-code id="dp-vote-code" src="csrc/engine/scheduler.hpp" lines="353-387" hl="353-354,358,360-364,377-380,385" caption="Scheduler._schedule(), NORMAL engine: the vote, the prefill attempt and the second vote.">
+  <doc-pin line="353" title="ANY point">Every prefill_any_attempt_interval decode steps (default 100), but never at decode_step 0.</doc-pin>
+  <doc-pin line="354" title="ALL point">Every prefill_attempt_interval decode steps (default 70), including 0.</doc-pin>
+  <doc-pin line="358" tone="warn" title="Want">KV usage at most 90 % and the head of waiting is schedulable.</doc-pin>
+  <doc-pin line="361" title="ANY vote">MIN of (want ? 0 : 1) is 0 if any rank wants.</doc-pin>
+  <doc-pin line="363" title="ALL vote">MIN of (want ? 1 : 0) is 1 only if all want.</doc-pin>
+  <doc-pin line="377" tone="info" title="Second vote">If no rank scheduled anything, everyone decodes, or the vote would repeat forever.</doc-pin>
+  <doc-pin line="385" title="Ride along">A rank with nothing to prefill runs an empty prompt step.</doc-pin>
+</doc-code>
+
+<doc-anim id="dp-vote-anim" caption="Press play: two DP ranks at three vote points. Rank 0 has prompts waiting; rank 1 has none until the third point.">
+  <div data-step="decode_step 70 is an ALL point. Rank 0 wants a prefill, rank 1 does not (its waiting deque is empty). MIN(1, 0) = 0: no prefill. Both decode.">
+    <div class="tok-row"><span class="tok-label">rank 0</span><span class="tok acc">want = 1</span><span class="tok">decode</span></div>
+    <div class="tok-row"><span class="tok-label">rank 1</span><span class="tok">want = 0</span><span class="tok">decode</span></div>
+  </div>
+  <div data-step="decode_step 100 is an ANY point. Rank 0 votes 0 (want), rank 1 votes 1. MIN = 0: prefill. Rank 0 schedules its prompts; rank 1 runs an empty prompt step.">
+    <div class="tok-row"><span class="tok-label">rank 0</span><span class="tok acc">want → 0</span><span class="tok new">prefill "4"</span></div>
+    <div class="tok-row"><span class="tok-label">rank 1</span><span class="tok">no want → 1</span><span class="tok gone">empty prompt step</span></div>
+  </div>
+  <div data-step="The prompt step resets decode_step to 0, which is an ALL point again. Rank 0 wants more, but rank 1 still has nothing: back to decode.">
+    <div class="tok-row"><span class="tok-label">rank 0</span><span class="tok acc">want = 1</span><span class="tok">decode</span></div>
+    <div class="tok-row"><span class="tok-label">rank 1</span><span class="tok">want = 0</span><span class="tok">decode</span></div>
+  </div>
+  <div data-step="At the next ALL point both ranks want, but every running slot on both is full. _schedule_prefill() returns nothing on both; the second vote says nobody scheduled, so both decode.">
+    <div class="tok-row"><span class="tok-label">rank 0</span><span class="tok acc">want = 1</span><span class="tok">slots full → nullptr</span><span class="tok">decode</span></div>
+    <div class="tok-row"><span class="tok-label">rank 1</span><span class="tok acc">want = 1</span><span class="tok">slots full → nullptr</span><span class="tok">decode</span></div>
+  </div>
+</doc-anim>
+
+<p>The intervals come from <code>DEEPINFER_PREFILL_ATTEMPT_INTERVAL</code> (70) and <code>DEEPINFER_PREFILL_ANY_ATTEMPT_INTERVAL</code> (100) (<code>deepinfer/environ.py:194-197</code>). The all-reduce runs on the <span class="tip">gloo<template><h5>gloo</h5><p>PyTorch's CPU communication backend. DeepInfer starts its <code>torch.distributed</code> world with gloo and uses a CPU data-parallel group for the scheduler's votes when asynchronous scheduling is on.</p></template></span> DP group when asynchronous scheduling is on and on the <span class="tip">NCCL<template><h5>NCCL</h5><p>NVIDIA's collective communication library: all-reduce, all-gather and the rest, over NVLink, PCIe or the network. <code>build.sh</code> force-installs <code>nvidia-nccl-cu13==2.32.3</code>.</p></template></span> group otherwise (<code>deepinfer/engine/llm_engine.py:314</code>, <code>csrc/engine/scheduler.hpp:186-207</code>). Every rank has the same <code>decode_step</code>, so every rank calls the all-reduce the same number of times.</p>
+
+<div class="example" data-label="Running example · step 0" id="example-step-0">
+  <p><code>decode_step = 0</code> is an ALL point. Rank 0's <code>want</code> is true once request <code>"0"</code> (the head) is schedulable. The other seven ranks also have prompts: rank <i>r</i> gets the five samples <i>r</i> + 1 times (<code>examples/_prompts.py:100</code>). So the vote passes and step 0 is a prefill step on every rank.</p>
+  <p>If the image worker has not answered for <code>"0"</code> yet, rank 0 votes no, the step becomes a decode step with nothing running (a placeholder), and <code>decode_step</code> becomes 1. The next chance is then <code>decode_step</code> 70. That follows from the code; how often it happens in practice was not measured.</p>
+</div>
+
+<doc-note id="vllm-dp-vote" tone="info"><b>How vLLM does this.</b> vLLM has no step types: every step mixes prefill chunks and decodes under one token budget (<a href="../../vllm-inference/01-continuous-batching.html#prefill-decode">why prefill and decode fit in one batch</a>). For MoE with DP, a DP coordinator keeps the engines in "waves" and pads every rank to the same batch size (<a href="../../vllm-inference/06-distributed-vllm.html#wave">the wave loop</a>, <a href="../../vllm-inference/06-distributed-vllm.html#padding-every-rank-runs-the-same-batch-size">padding</a>). DeepInfer gets lockstep from the vote and <span class="tip">placeholder steps<template><h5>Placeholder step</h5><p>A step a DP rank runs with no real request, one dummy token on block 0, so that its MoE all-to-all matches the other ranks.</p><p class="tip-more"><a href="#dp-vote">More ›</a></p></template></span> instead.</doc-note>
+
+<!-- ═════════════════════ 4 ═════════════════════ -->
+<h2 id="prefill-pass"><code>_schedule_prefill()</code>: who gets in</h2>
+<p class="lead">Prefill walks <code>waiting</code> from the front and stops at the first request that does not fit. A new request must get every KV block for its whole prompt, plus a state slot, before it is scheduled. At most one prompt per step is cut short (chunked), and it is always the last one.</p>
+
+<doc-code id="prefill-admit-code" src="csrc/engine/scheduler.hpp" lines="405-443" hl="414-416,420-443" caption="_schedule_prefill(), the first checks: dead requests, schedulable, prompt length, blocks and a state slot.">
+  <doc-pin line="408" title="Already dead">Aborted or failed requests leave as ignored, with their finish reason.</doc-pin>
+  <doc-pin line="414" tone="warn" title="FIFO">A non-schedulable head blocks everything behind it.</doc-pin>
+  <doc-pin line="423" title="Too long">Longer than prompt_limit: FINISHED_IGNORED, "prompt_length_exceeded".</doc-pin>
+  <doc-pin line="432" title="All blocks now">get_num_blocks() covers the whole prompt, plus one state slot.</doc-pin>
+  <doc-pin line="433" tone="info" title="LATER">Not enough free now: stop prefilling this step.</doc-pin>
+  <doc-pin line="435" tone="risk" title="NEVER">More blocks than exist: the request is ignored.</doc-pin>
+</doc-code>
+
+<p>The remaining checks, in order (<code>csrc/engine/scheduler.hpp:486-556</code>):</p>
+<ol id="prefill-checks">
+  <li>a running slot is free: <code>num_curr_seqs + 1 &gt; max_num_prompts</code> stops (<code>max_num_prompts = max_num_seqs</code>, <code>:125</code>);</li>
+  <li>the sum of prompt lengths stays under <code>prefill_max_sum_seqlen_k</code> (2 Mi tokens by default, <code>deepinfer/environ.py:9</code>);</li>
+  <li>the prompt fits the rest of the token budget; if not, it is cut to the rest (rounded down to <code>cp_align</code> = 2 × cp when cp &gt; 1);</li>
+  <li>a cut prompt is allowed only with <code>chunked_prefill</code>, and an image is never split (<code>_adjust_chunk_size()</code>, <code>csrc/engine/scheduler.hpp:280-305</code>);</li>
+  <li>the chunk is at least <code>max(lookahead_tokens, 1)</code> tokens.</li>
+</ol>
+
+<doc-code id="prefill-commit-code" src="csrc/engine/scheduler.hpp" lines="558-590" hl="563-571,577-589" caption="_schedule_prefill(), the commit: blocks and a state slot for a new request; RUNNING only when the whole prompt is in this step.">
+  <doc-pin line="564" title="allocate_seq">All blocks and one state slot at once (page 03).</doc-pin>
+  <doc-pin line="567" title="Last chunk">Only a complete prompt counts against max_num_seqs and becomes RUNNING.</doc-pin>
+  <doc-pin line="570" title="MTP slot">A slot in 1 … max_num_seqs for draft bookkeeping; 0 is padding.</doc-pin>
+  <doc-pin line="587" tone="info" title="One chunk per step">In NORMAL, a chunked prompt ends this step's list.</doc-pin>
+</doc-code>
+
+<div class="example" data-label="Running example · the prefill step" id="example-prefill">
+  <p><code>prompt_limit = max_model_len = 32,768</code> because chunking is on (<code>csrc/engine/scheduler.hpp:123</code>). Request <code>"1"</code> has 41 tokens: <code>get_num_blocks()</code> = ⌈41 / 128⌉ = 1 block, plus one state slot. Requests <code>"0"</code>–<code>"3"</code> are admitted in order; each prompt is far below the 32,768-token budget, so none is chunked. Request <code>"4"</code> stops the loop at check 1: four running slots are taken (<code>max_num_seqs=4</code>).</p>
+  <p>The step's <code>seqlens_q</code> are the four prompt lengths (41 for <code>"1"</code>; the image requests are longer by their image tokens). After the step, each of the four samples its first token.</p>
+</div>
+
+<doc-note id="vllm-admission" tone="info"><b>How vLLM does this.</b> vLLM admits a waiting request if <code>allocate_slots()</code> finds blocks for the tokens scheduled in this step, chunking any prompt to the remaining budget (<a href="../../vllm-inference/02-kv-cache-manager.html#allocate-slots">the admission check</a>, <a href="../../vllm-inference/01-continuous-batching.html#the-budget-in-real-numbers">the budget</a>). DeepInfer reserves the whole prompt's blocks on admission, and lets only one prompt per step be chunked.</doc-note>
+
+<!-- ═════════════════════ 5 ═════════════════════ -->
+<h2 id="decode-pass"><code>_schedule_decode()</code>: who runs, who is stopped</h2>
+<p class="lead">A decode step serves every running request, up to <span class="tip"><code>max_num_seqs</code><template><h5>max_num_seqs</h5><p>The most requests that may run at once. <code>EngineArgs</code> defaults it to 256; <code>offline_inference.py</code> passes 4.</p><p class="tip-more"><a href="../getting-started/02-offline-api.html#llm">More ›</a></p></template></span>. It sorts them by output length, serves from the shortest end, and gives each at most one new block. While no block is free, it stops the request with the longest output.</p>
+
+<doc-code id="decode-code" src="csrc/engine/scheduler.hpp" lines="666-700" hl="668-669,674-678,680,683,697" caption="_schedule_decode(): sort by output length, serve running[r-1], preempt running[l].">
+  <doc-pin line="668" title="Sort descending">running[0] has the longest output; running[r−1] the shortest.</doc-pin>
+  <doc-pin line="674" tone="warn" title="Any free block?">Asks whether one block is free at all, not whether this request needs one.</doc-pin>
+  <doc-pin line="675" tone="risk" title="Victim">running[l], the longest output, is preempted first.</doc-pin>
+  <doc-pin line="680" title="At most one block">_append_slot() adds a block if tokens + drafts need it, or frees surplus blocks.</doc-pin>
+  <doc-pin line="683" tone="risk" title="Last one">If only this request is left and nothing is free, it is preempted too.</doc-pin>
+  <doc-pin line="697" title="Per-request q">MTPVarlen fills seqlens_q: 1 + drafts to verify (6 with the defaults).</doc-pin>
+</doc-code>
+
+<doc-note id="preemption-mismatch" tone="warn"><b>The comment and the code disagree.</b> The comment above <code>_schedule_decode()</code> says it <span class="tip">preempts<template><h5>Preemption</h5><p>When no KV block is free at a decode step, the scheduler stops the running request with the longest output. In DeepInfer the request finishes with reason <code>"insufficient_system_resource"</code>; it is not recomputed.</p><p class="tip-more"><a href="#preemption">More ›</a></p></template></span> "the seq with the shortest output" (<code>csrc/engine/scheduler.hpp:601</code>). The code sorts by output length, longest first, and preempts <code>running[l]</code> from index 0: the <i>longest</i> output. This page follows the code, as <a href="../arch-overview-tutorial/arch-overview-tutorial.html#sched-decode">the architecture tour</a> does. The comment on <code>FINISHED_PREEMPTED</code> ("the task using the most KV cache is stopped", <code>csrc/engine/sequence.hpp:56</code>) agrees with the code.</doc-note>
+
+<h3 id="preemption">Preemption stops the request</h3>
+<p><code>_preempt()</code> has two branches (<code>csrc/engine/scheduler.hpp:812-836</code>). With <code>stop_preempted_request</code>, or for a structured-output request, the request finishes as <code>FINISHED_PREEMPTED</code> with reason <code>"insufficient_system_resource"</code> and its blocks are freed. The other branch would reset it and push it to the front of <code>waiting</code> to recompute. That branch is unreachable here: <code>LLM</code> sets <code>stop_preempted_request=True</code> (<code>deepinfer/entrypoints/llm.py:68</code>), <code>SchedulerConfig</code> asserts it (<code>deepinfer/config.py:224</code>), and the COMPLETION engine refuses to start without it (<code>csrc/engine/scheduler.hpp:103-106</code>).</p>
+
+<div class="example" data-label="Running example · a decode step" id="example-decode">
+  <p>After the prefill, requests <code>"0"</code>–<code>"3"</code> are running with 1 output token each. A decode step gives each <code>seqlen_q = 1 + 5 = 6</code>: the last token plus five drafts to verify, 24 query tokens in all. Request <code>"1"</code> needs ⌈(41 + 1 + 5) / 128⌉ = 1 block, so <code>_append_slot()</code> allocates nothing.</p>
+  <p>Its block count reaches 2 only when prompt + output + drafts passes 128 tokens; with <code>max_tokens=128</code> that happens around output token 83. The KV cache has thousands of blocks, so nobody is preempted.</p>
+</div>
+
+<doc-note id="vllm-preempt" tone="info"><b>How vLLM does this.</b> vLLM preempts the most recently admitted running request, frees its blocks and puts it at the front of <code>waiting</code> to be recomputed (<a href="../../vllm-inference/01-continuous-batching.html#preemption-when-the-blocks-run-out">preemption</a>, <a href="../../vllm-inference/01-continuous-batching.html#cb-preempt">the preemption trace</a>). DeepInfer stops the request with the longest output and returns what it has produced so far.</doc-note>
+
+<!-- ═════════════════════ 6 ═════════════════════ -->
+<h2 id="schedule-output"><code>schedule()</code>: metadata and in-flight tokens</h2>
+<p class="lead">After <code>_schedule()</code> picks the batch, <code>schedule()</code> updates <code>decode_step</code>, builds one <code>SequenceMetadata</code> per request from a pool, and records how many tokens each request has in flight on the GPU.</p>
+
+<doc-code id="schedule-code" src="csrc/engine/scheduler.hpp" lines="728-780" hl="728-732,741,749,752,758-759,769,776-779" collapsed caption="Scheduler.schedule(), after the choice: counters, metadata, in-flight bookkeeping.">
+  <doc-pin line="729" title="Reset">A prompt step resets decode_step to 0, an ALL point.</doc-pin>
+  <doc-pin line="731" title="New running">A decode step's scheduled list becomes running.</doc-pin>
+  <doc-pin line="741" title="Max q">nextn + 1 = 6 for a decode step.</doc-pin>
+  <doc-pin line="749" title="seqlen_k">Computed tokens + in-flight tokens + this step's q.</doc-pin>
+  <doc-pin line="753" tone="warn" title="Position bound">No position may pass runtime_max_model_len (RoPE tables).</doc-pin>
+  <doc-pin line="769" title="In flight">The GPU has these tokens until process_outputs commits them.</doc-pin>
+  <doc-pin line="779" tone="info" title="ZOS">Prefill seqs wait in _prefill_inflight until the next schedule().</doc-pin>
+</doc-code>
+
+<div class="example" data-label="Running example · request &quot;1&quot;'s metadata" id="example-metadata">
+  <table class="dt-tab">
+    <tr><th>Step</th><th><code>seqlen_q</code></th><th><code>seqlen_k</code></th><th><code>block_table</code></th><th>Positions</th></tr>
+    <tr><td>prefill (step 0)</td><td>41</td><td>0 + 0 + 41 = 41</td><td>[b] (1 block)</td><td>0 … 40</td></tr>
+    <tr><td>first decode</td><td>6</td><td>41 + 0 + 6 = 47</td><td>[b]</td><td>41 … 46</td></tr>
+  </table>
+  <p>The block id <i>b</i> depends on the allocator (page 03). With asynchronous scheduling the second row's <code>seqlen_k</code> is corrected on the GPU once the first token is known (<a href="04-worker-and-model-runner.html#zos-timeline">page 04</a>).</p>
+</div>
+
+<!-- ═════════════════════ 7 ═════════════════════ -->
+<h2 id="process-outputs"><code>process_outputs()</code>: append, stop, requeue</h2>
+<p class="lead">When a step's tokens are on the CPU, <code>process_outputs()</code> advances each request's computed-token count, appends the accepted drafts and the new token, and checks the stop conditions. A finished prefill joins <code>running</code>; an unfinished chunk goes back to the front of <code>waiting</code>.</p>
+
+<doc-code id="stop-check-code" src="csrc/engine/scheduler.hpp" lines="1129-1146" caption="_check_stop(): EOS, the model length, max_tokens. Stop strings are not handled here.">
+  <doc-pin line="1132" title="EOS">Unless ignore_eos; reason "stop".</doc-pin>
+  <doc-pin line="1137" title="Model length">Longer than max_model_len: "length".</doc-pin>
+  <doc-pin line="1142" title="max_tokens">The output length reached the limit: "length".</doc-pin>
+</doc-code>
+
+<p>A finished request is not freed here. It stays in <code>running</code> until <code>pre_sampler_sync()</code> calls <code>finalize_seq()</code> → <code>free_seq()</code> (<code>deepinfer/engine/llm_engine.py:873-875</code>, <code>:833-835</code>), and the next decode step drops it from <code>running</code> (<code>csrc/engine/scheduler.hpp:606</code>).</p>
+<p>With asynchronous scheduling on, a prefill step's outputs arrive one step late. So the next <code>schedule()</code> first runs <code>_schedule_zos_prologue()</code>. A request whose whole prompt is now in flight joins <code>running</code>; a chunk in progress returns to the front of <code>waiting</code> (<code>csrc/engine/scheduler.hpp:926-956</code>).</p>
+
+<doc-note id="vllm-stop" tone="info"><b>How vLLM does this.</b> vLLM checks <span class="tip">EOS<template><h5>EOS</h5><p>The end-of-sequence token, <code>&lt;｜end▁of▁sentence｜&gt;</code> (id 1 in the model's <code>config.json</code>). Sampling it stops the request with reason <code>"stop"</code>, unless <code>ignore_eos</code> is set.</p></template></span>, stop token ids, <code>max_tokens</code> and <span class="tip"><code>max_model_len</code><template><h5>max_model_len</h5><p>The longest request (prompt plus output) the engine accepts. Defaults to 4,096 when not given; <code>offline_inference.py</code> passes 32,768.</p><p class="tip-more"><a href="../getting-started/02-offline-api.html#llm">More ›</a></p></template></span> in the scheduler right after appending, and stop strings in the API server (<a href="../../vllm-inference/01-continuous-batching.html#stop-table">the stop table</a>). DeepInfer's scheduler checks the first three; this release has no stop strings.</doc-note>
+
+<!-- ═════════════════════ 8 ═════════════════════ -->
+<h2 id="seq-state-machine">A request's life</h2>
+<p class="lead">In the NORMAL engine a request goes from <code>WAITING</code> to <code>RUNNING</code> when its last prompt chunk is scheduled, and ends in one of four finished states. There is no path back from <code>RUNNING</code> to <code>WAITING</code> in this release.</p>
+
+<doc-machine id="seq-lifecycle" name="seq" caption="SequenceStatus values in the NORMAL engine. Tap a state; arrows out of it light up.">
+<script type="text/plain">
+machine seq initial waiting
+state waiting     # In the waiting deque; schedulable once the image worker answers.
+state running     # Has all prompt blocks, a state slot and an MTP slot.
+state stopped final   # FINISHED_STOPPED: sampled EOS ("stop").
+state length final    # FINISHED_LENGTH_CAPPED: max_tokens or max_model_len ("length").
+state preempted final # FINISHED_PREEMPTED: no free block ("insufficient_system_resource").
+state ignored final   # FINISHED_IGNORED: too long, or more blocks than exist.
+| waiting | running | stopped |
+| ignored | preempted | length |
+waiting -prefill-> running : last chunk scheduled
+waiting -chunk-> waiting : chunked prefill
+waiting -too_long-> ignored
+running -eos-> stopped
+running -max-> length
+running -no_block-> preempted
+</script>
+  <div data-state="preempted"><doc-note tone="warn">Its blocks and state slot go back at once; its output so far is still returned.</doc-note></div>
+  <div data-state="ignored"><doc-note tone="info">Ignored requests leave through <code>ignored_seqs</code> and never use a block.</doc-note></div>
+</doc-machine>
+
+<!-- ═════════════════════ 9 ═════════════════════ -->
+<h2 id="engine-types">Engine types and forked requests</h2>
+<p class="lead">The same scheduler runs three <span class="tip">engine types<template><h5>Engine type</h5><p><code>EngineType.NORMAL</code> (prefill and decode), <code>PROMPT</code> (prefill only) or <code>COMPLETION</code> (decode only). The last two are the halves of a disaggregated deployment.</p><p class="tip-more"><a href="#engine-types">More ›</a></p></template></span>. NORMAL votes as above. PROMPT only prefills and COMPLETION only decodes: they are the two halves of a disaggregated deployment, whose transfer code is not in this release.</p>
+
+<doc-code id="engine-type-code" src="deepinfer/engine/engine_type.py" lines="11-17" caption="EngineType: three values; asynchronous scheduling is on by default for NORMAL and COMPLETION.">
+  <doc-pin line="17" title="ZOS default">EngineArgs sets DEEPINFER_ZERO_OVERHEAD_SCHEDULING from this (deepinfer/engine/arg_utils.py:51-55).</doc-pin>
+</doc-code>
+
+<ul id="engine-type-list">
+  <li><b>PROMPT</b>: <code>_schedule()</code> calls <code>_schedule_prefill()</code> every step and returns even an empty result (<code>csrc/engine/scheduler.hpp:334-336</code>). Prefilled requests do not become RUNNING here; the empty hook <code>send_processed_prompts()</code> would hand them on.</li>
+  <li><b>COMPLETION</b>: <code>_schedule_decode()</code> every step. New work arrives through <code>prompted</code>, whose admission at the top of <code>_schedule_decode()</code> also clones state for forked requests.</li>
+  <li><b>Forked requests</b>: <code>fork_seq()</code> makes a new <code>Sequence</code> that shares the parent's blocks (pinned) and state slot (<code>csrc/engine/scheduler.hpp:1155-1216</code>). <code>examples/benchmark.py:337-357</code> uses it to copy a cached prefix many times. Page 03 shows the block side.</li>
+</ul>
+
+<p>The scheduler also owns a <code>FlopsEstimator</code> (<code>deepinfer/engine/llm_engine.py:319-323</code>). It only fills the FLOP fields of <code>SchedulerOutputs</code> when <code>log_stats</code> is on (<code>csrc/engine/scheduler.hpp:742</code>); it does not change any decision.</p>
+
+<!-- ═════════════════════ 10 ═════════════════════ -->
+<h2 id="scheduler-toy">Try it: a toy scheduler with two DP ranks <span class="dt-toy">toy</span></h2>
+<p class="lead">The widget runs the rules of <code>_schedule()</code>, <code>_schedule_prefill()</code> and <code>_schedule_decode()</code> for two DP ranks, so ALL and ANY points behave differently. Blocks come from a port of the <span class="tip">freelist allocator<template><h5>Freelist / buddy allocator</h5><p>The two ways a <code>BlockManager</code> picks block ids (<code>DEEPINFER_KV_BLOCK_ALLOCATOR</code>). freelist, the default, is a FIFO linked list. buddy keeps free runs of 2<sup>k</sup> aligned blocks, so a request's blocks tend to be contiguous. Block 0 is never handed out.</p><p class="tip-more"><a href="03-kv-and-state-cache.html#block-allocators">More ›</a></p></template></span>, so you see real block ids.</p>
+<p>Real values: block size 128, five drafts, the 90 % <span class="tip">watermark<template><h5>Watermark</h5><p>A rank wants a prefill step only while at most 90 % of its KV blocks are used (<code>GPU_CACHE_PREFILL_WATERMARK</code> = 0.9f).</p><p class="tip-more"><a href="../arch-overview-tutorial/arch-overview-tutorial.html#scheduler">More ›</a></p></template></span>, block 0 reserved. Toy values: the block count, the token budget, three running slots and vote intervals of 4 (ALL) and 6 (ANY). The prompts are made up, and accepted drafts repeat 2, 5, 1, 3, 0, 4. Asynchronous scheduling, images and forks are left out.</p>
+
+<div class="dt-w" id="scheduler-toy-widget">
+  <div class="dt-bar">
+    <span class="dt-toy">toy</span>
+    <label>KV blocks per rank <select id="sc-blocks"><option>9</option><option selected>12</option><option>20</option></select></label>
+    <label>token budget <select id="sc-budget"><option value="512" selected>512</option><option value="1024">1024</option></select></label>
+    <label>chunked_prefill <select id="sc-chunk"><option value="1" selected>True</option><option value="0">False</option></select></label>
+    <label>rank 1 gets E at <select id="sc-e"><option value="3">step 3</option><option value="9" selected>step 9</option><option value="99">never</option></select></label>
+    <button class="dt-btn go" id="sc-step">Step ›</button>
+    <button class="dt-btn" id="sc-run">Run 10</button>
+    <button class="dt-btn" id="sc-reset">Reset</button>
+  </div>
+  <div class="dt-out" id="sc-status"></div>
+  <div class="sc-ranks" id="sc-ranks"></div>
+  <div class="dt-log" id="sc-log"></div>
+  <p class="dt-note">Rank 0: A (300-token prompt, <code>max_tokens</code> 40), B (700, 60), C (200, 30, arrives at step 3). Rank 1: D (150, 50), E (900, 30). Block chips show the block id; the number under a request is its output length or prefill progress.</p>
+</div>
+
+<details class="quiz"><summary>With the defaults, C arrives at step 3 on rank 0 but is not prefilled at the ALL point that follows. Why?</summary><p>At an ALL point every rank must want a prefill. Rank 1 has nothing waiting until E arrives, so its vote is 0 and MIN is 0. C has to wait for the ANY point (decode_step 6), where rank 0's wish alone is enough, and rank 1 runs an empty prompt step.</p></details>
+<details class="quiz"><summary>Set the budget to 512 and keep <span class="tip">chunked prefill<template><h5>Chunked prefill</h5><p>Splitting a long prompt over several prefill steps to fit <code>max_num_batched_tokens</code>. The examples turn it on (<code>chunked_prefill=True</code>); <code>EngineArgs</code> defaults it to off.</p><p class="tip-more"><a href="#prefill-pass">More ›</a></p></template></span> on. How is B's 700-token prompt handled?</summary><p>After A's 300 tokens, 212 tokens of budget are left, so B gets a 212-token chunk and ends the step's list. It goes back to the front of <code>waiting</code> with all six of its blocks already allocated, and finishes at the next prefill step. With chunked prefill off, <code>prompt_limit</code> becomes min(max_model_len, budget) = 512 (<code>csrc/engine/scheduler.hpp:123</code>), so B is ignored with "prompt_length_exceeded".</p></details>
+<details class="quiz"><summary>With the defaults, A is preempted at step 8 although neither A nor B needs a new block. Why?</summary><p>After step 7 rank 0 has 0 free blocks (A 3, B 6, C 2 of 11). The decode loop asks "is any block free?" before serving each request, not "does this request need one?" (<code>csrc/engine/scheduler.hpp:674</code>). So it preempts <code>running[0]</code>, the longest output: A with 22 tokens. Try 20 blocks and nobody is preempted.</p></details>
+
+<!-- ═════════════════════ 11 ═════════════════════ -->
+<h2 id="vs-vllm">DeepInfer's scheduler and vLLM's, side by side</h2>
+<p class="lead">Both are continuous-batching schedulers over paged KV blocks. The differences are where they run, what a step may contain, and what happens when blocks run out.</p>
+
+<table class="dt-tab" id="vs-vllm-table">
+  <tr><th>Topic</th><th>DeepInfer</th><th>vLLM</th></tr>
+  <tr><td>Where it runs</td><td>C++ in the engine's process (<a href="#scheduler-classes">§2</a>)</td><td>Python in the EngineCore process (<a href="../../vllm-inference/01-continuous-batching.html#where-the-loop-runs">where the loop runs</a>)</td></tr>
+  <tr><td>Step contents</td><td>All prefill or all decode (<a href="#dp-vote">§3</a>)</td><td>Mixed under one token budget (<a href="../../vllm-inference/01-continuous-batching.html#prefill-decode">prefill and decode in one batch</a>)</td></tr>
+  <tr><td>DP lockstep</td><td>ALL/ANY vote + second vote + placeholder steps (<a href="#dp-vote-anim">animation</a>)</td><td>DP coordinator waves (<a href="../../vllm-inference/06-distributed-vllm.html#wave">wave loop</a>)</td></tr>
+  <tr><td>Admission</td><td>All prompt blocks up front; one chunk per step (<a href="#prefill-pass">§4</a>)</td><td><code>allocate_slots()</code> for this step's tokens (<a href="../../vllm-inference/02-kv-cache-manager.html#allocate-slots">admission</a>)</td></tr>
+  <tr><td>Preemption</td><td>Longest output stopped (<a href="#preemption">§5</a>)</td><td>Newest request recomputed (<a href="../../vllm-inference/01-continuous-batching.html#preemption-when-the-blocks-run-out">preemption</a>)</td></tr>
+  <tr><td>Drafts</td><td>Every decode step verifies 1 + 5 positions (<a href="#example-decode">example</a>)</td><td>Optional <span class="tip">speculative decoding<template><h5>Speculative decoding</h5><p>A cheap drafter guesses the next few tokens; the model checks them all in one step and keeps the ones it agrees with. DeepInfer's version is DSpark, with DFlash draft layers and a confidence head.</p><p class="tip-more"><a href="../deepseek-from-zero/08-head-and-dspark-drafter.html#why">More ›</a></p></template></span> (<a href="../../vllm-inference/07-speculative-decoding.html#one-step">one step</a>)</td></tr>
+  <tr><td>Stop checks</td><td>EOS, max_model_len, max_tokens (<a href="#process-outputs">§7</a>)</td><td>Same plus stop strings in the API server (<a href="../../vllm-inference/01-continuous-batching.html#stop-table">stop table</a>)</td></tr>
+</table>
+
+<!-- ═════════════════════ glossary ═════════════════════ -->
+<h2>Glossary</h2>
+<dl class="glossary">
+  <dt>prompt_run</dt><dd>The flag in <code>SchedulerOutputs</code> that says this step is a prefill step.</dd>
+  <dt>decode_step</dt><dd>Decode steps since the last prompt step; vote points are multiples of 70 (ALL) and 100 (ANY).</dd>
+  <dt>ALL point / ANY point</dt><dd>A vote that needs every DP rank / one DP rank to want a prefill.</dd>
+  <dt>want</dt><dd>A rank's wish to prefill: KV usage ≤ 90 % and a schedulable request at the head of <code>waiting</code>.</dd>
+  <dt>second vote</dt><dd>An all-reduce that checks whether any rank actually scheduled a prefill; if none did, all decode.</dd>
+  <dt>placeholder step</dt><dd>An empty step a rank runs to keep collectives matched with the other ranks.</dd>
+  <dt>chunked prefill</dt><dd>Prefilling a prompt over several steps; here at most one chunked prompt per step, last in the list.</dd>
+  <dt>AllocStatus</dt><dd>OK, LATER (not now) or NEVER (more blocks than exist), from <code>can_allocate_nolock()</code>.</dd>
+  <dt>preemption</dt><dd>Stopping the running request with the longest output when no KV block is free.</dd>
+  <dt>in-flight tokens</dt><dd>Tokens scheduled on the GPU whose results have not been processed yet.</dd>
+  <dt>prompted</dt><dd>The queue of forked requests whose prefix is already computed; admitted at the start of a decode step.</dd>
+</dl>
+
+<!-- ═════════════════════ read the code ═════════════════════ -->
+<h2>Read the code</h2>
+<ol class="read-path">
+  <li><code>deepinfer/engine/llm_engine.py:889</code> — <code>step()</code>, then <code>_create_scheduler()</code> at line 308.</li>
+  <li><code>csrc/engine/scheduler.hpp:81</code> — the constructor: limits, intervals, MTP slots.</li>
+  <li><code>csrc/engine/scheduler.hpp:320</code> — <code>_schedule()</code> and the vote.</li>
+  <li><code>csrc/engine/scheduler.hpp:396</code> — <code>_schedule_prefill()</code>; then <code>_schedule_decode()</code> at line 603.</li>
+  <li><code>csrc/engine/scheduler.hpp:715</code> — <code>schedule()</code>; then <code>process_outputs()</code> at line 958.</li>
+  <li><code>csrc/engine/sequence.hpp:276</code> — <code>Sequence</code> and <code>get_num_blocks()</code>.</li>
+  <li><code>csrc/engine/pybind_scheduler.cpp:85</code> — what Python can call.</li>
+</ol>
+
+<!-- ═════════════════════ refs ═════════════════════ -->
+<h2>References</h2>
+<p class="lead">Sources for the facts on this page.</p>
+<ul>
+  <li>DeepInfer at <code>cdd32f0</code>: the files cited above. Nothing here was run on GPUs; step-by-step values for the running example are derived from the code.</li>
+  <li>On this site: <a href="../arch-overview-tutorial/arch-overview-tutorial.html#scheduler">the architecture tour's scheduler section</a> and <a href="../../vllm-inference/01-continuous-batching.html#loop">vLLM's continuous batching</a>.</li>
+</ul>
+
+<p class="page-nav">← Previous: <a href="01-processes-and-parallelism.html">Processes and parallelism</a> · <a href="../README.html">README</a> · Next: <a href="03-kv-and-state-cache.html">The KV cache and the state cache</a> →</p>
+
+</main>
+
+<script>
+// Toy scheduler, two DP ranks: csrc/engine/scheduler.hpp _schedule (340-387), _schedule_prefill (405-590),
+// _schedule_decode (666-700), _append_slot (863-875), _preempt (812-826); FIFO freelist from csrc/engine/block_allocator.cpp:16-58.
+(() => {
+  const BS = 128, NEXTN = 5, WATERMARK = 0.9, MAXSEQS = 3, ALL = 4, ANY = 6, MAXLEN = 2048;
+  const ACC = [2, 5, 1, 3, 0, 4];
+  const $ = (id) => document.getElementById(id);
+  let S;
+  const cfg = () => ({ n: +$('sc-blocks').value, budget: +$('sc-budget').value, chunk: $('sc-chunk').value === '1', eAt: +$('sc-e').value });
+  function freelist(n) { // FifoBlockAllocator: head = 1, tail = n-1, block 0 reserved
+    const q = []; for (let i = 1; i < n; i++) q.push(i);
+    return { q, total: n, alloc() { return q.shift(); }, freeRun(ids) { for (let k = ids.length - 1; k >= 0; k--) q.push(ids[k]); }, free() { return q.length; } };
+  }
+  function reset() {
+    const c = cfg();
+    const mk = (id, prompt, max, arrive) => ({ id, prompt, max, arrive, cached: 0, out: 0, drafts: 0, blocks: [], status: 'NEW', reason: '' });
+    S = { step: 0, dstep: 0, accI: 0, log: [], ranks: [
+      { name: 'rank 0', fl: freelist(c.n), waiting: [], running: [], finished: [], reqs: [mk('A', 300, 40, 0), mk('B', 700, 60, 0), mk('C', 200, 30, 3)] },
+      { name: 'rank 1', fl: freelist(c.n), waiting: [], running: [], finished: [], reqs: [mk('D', 150, 50, 0), mk('E', 900, 30, c.eAt)] },
+    ] };
+    render();
+  }
+  const len = (r) => r.prompt + r.out;
+  const needBlocks = (r) => Math.ceil((Math.max(len(r), r.cached + 1) + r.drafts) / BS); // Sequence::get_num_blocks
+  const usage = (R) => (R.fl.total - R.fl.free()) / R.fl.total; // get_gpu_cache_usage (num_blocks includes block 0)
+  const log = (cls, t) => S.log.unshift([cls, `step ${S.step}: ${t}`]);
+  function freeAll(R, r) { R.fl.freeRun(r.blocks); r.blocks = []; }
+  function finish(R, r, status, reason) { r.status = status; r.reason = reason; freeAll(R, r); R.finished.push(r); }
+  function prefill(R, c) { // returns null when nothing was scheduled or ignored (NORMAL engine)
+    const sched = []; let used = 0, cur = R.running.length, ignored = 0;
+    const promptLimit = c.chunk ? MAXLEN : Math.min(MAXLEN, c.budget);
+    while (R.waiting.length) {
+      const r = R.waiting[0];
+      if (!r.blocks.length) {
+        if (len(r) > promptLimit) { R.waiting.shift(); finish(R, r, 'FINISHED_IGNORED', 'prompt_length_exceeded'); ignored++; log('x', `${R.name}: ${r.id} longer than prompt_limit ${promptLimit} → ignored`); continue; }
+        const need = needBlocks(r);
+        if (need >= R.fl.total) { R.waiting.shift(); finish(R, r, 'FINISHED_IGNORED', 'prompt_length_exceeded'); ignored++; log('x', `${R.name}: ${r.id} needs ${need} blocks ≥ num_blocks → NEVER, ignored`); continue; }
+        if (need > R.fl.free()) { log('p', `${R.name}: ${r.id} needs ${need} blocks, ${R.fl.free()} free → LATER, stop`); break; }
+      }
+      if (cur + 1 > MAXSEQS) { log('p', `${R.name}: no running slot for ${r.id} (max_num_seqs ${MAXSEQS})`); break; }
+      const rest = r.prompt - r.cached, q = Math.min(rest, c.budget - used);
+      if (q <= 0) break;
+      const chunked = q < rest;
+      if (chunked && !c.chunk) { log('p', `${R.name}: ${r.id} would need a chunk but chunked_prefill is off → stop`); break; }
+      if (!r.blocks.length) { const need = needBlocks(r); for (let i = 0; i < need; i++) r.blocks.push(R.fl.alloc()); }
+      used += q; if (!chunked) cur++;
+      sched.push([r, q, chunked]); R.waiting.shift();
+      if (chunked) break;
+    }
+    return sched.length || ignored ? sched : null;
+  }
+  function decode(R) {
+    const sched = [];
+    R.running.sort((a, b) => b.out - a.out);
+    let l = 0, rr = R.running.length;
+    while (l < rr && sched.length < MAXSEQS) {
+      const r = R.running[rr - 1];
+      while (R.fl.free() < 1 && rr - l > 1) { const v = R.running[l]; finish(R, v, 'FINISHED_PREEMPTED', 'insufficient_system_resource'); log('x', `${R.name}: no free block → preempt ${v.id} (longest output, ${v.out})`); l++; }
+      if (R.fl.free() >= 1) {
+        const need = needBlocks(r);
+        if (r.blocks.length < need) r.blocks.push(R.fl.alloc());
+        else if (r.blocks.length > need) { const extra = r.blocks.splice(need); R.fl.freeRun(extra); }
+        sched.push(r);
+      } else { finish(R, r, 'FINISHED_PREEMPTED', 'insufficient_system_resource'); log('x', `${R.name}: no free block → preempt ${r.id}`); }
+      rr--;
+    }
+    R.running = sched.slice();
+    return sched;
+  }
+  function step() {
+    const c = cfg();
+    for (const R of S.ranks) for (const r of R.reqs) if (r.arrive === S.step && r.status === 'NEW') { r.status = 'WAITING'; R.waiting.push(r); }
+    const isAny = S.dstep !== 0 && S.dstep % ANY === 0, isAll = S.dstep % ALL === 0;
+    let kinds = ['decode', 'decode'], outs = [null, null];
+    if (isAny || isAll) {
+      const want = S.ranks.map((R) => usage(R) <= WATERMARK && R.waiting.length > 0);
+      const doPrefill = isAny ? Math.min(...want.map((w) => (w ? 0 : 1))) === 0 : Math.min(...want.map((w) => (w ? 1 : 0))) === 1;
+      log('d', `${isAny ? 'ANY' : 'ALL'} point (decode_step ${S.dstep}): want = [${want.map(Number)}] → ${doPrefill ? 'prefill' : 'decode'}`);
+      if (doPrefill) {
+        outs = S.ranks.map((R, i) => (want[i] ? prefill(R, c) : null));
+        const any = outs.some((o) => o !== null);
+        if (!any) log('d', 'second vote: no rank scheduled a prefill → decode');
+        else kinds = ['prefill', 'prefill'];
+      }
+    }
+    if (kinds[0] === 'prefill') {
+      S.ranks.forEach((R, i) => {
+        const sched = outs[i];
+        if (!sched || !sched.length) { log('p', `${R.name}: empty prompt step (placeholder, keeps step type)`); return; }
+        const parts = [];
+        for (const [r, q, ch] of sched) {
+          r.cached += q; parts.push(`${r.id} ${q} tok${ch ? ' (chunk)' : ''} · blocks [${r.blocks.join(',')}]`);
+          if (r.cached >= r.prompt) { r.status = 'RUNNING'; r.out = 1; r.drafts = NEXTN; R.running.push(r); } else R.waiting.unshift(r);
+        }
+        log('p', `${R.name}: PREFILL ${parts.join('; ')}`);
+      });
+      S.dstep = 0;
+    } else {
+      const a = ACC[S.accI++ % ACC.length];
+      S.ranks.forEach((R) => {
+        const ds = decode(R);
+        if (!ds.length) { log('d', `${R.name}: decode step with nothing running (placeholder)`); return; }
+        const parts = [];
+        for (const r of ds) {
+          const gain = Math.min(1 + a, r.max - r.out); r.out += gain; r.cached = len(r) - 1;
+          parts.push(`${r.id} +${gain}`);
+          if (r.out >= r.max) { R.running.splice(R.running.indexOf(r), 1); finish(R, r, 'FINISHED_LENGTH_CAPPED', 'length'); log('f', `${R.name}: ${r.id} reached max_tokens → "length", blocks freed`); }
+        }
+        log('d', `${R.name}: DECODE q = 1 + ${NEXTN} each, ${a} drafts accepted → ${parts.join(', ')}`);
+      });
+      S.dstep += 1;
+    }
+    S.step += 1;
+    render();
+  }
+  const chip = (r) => `<span class="dt-req ${r.id}">${r.id}<small>${r.status === 'WAITING' || r.status === 'NEW' ? `prefilled ${r.cached}/${r.prompt}` : r.status === 'RUNNING' ? `out ${r.out}/${r.max} · ${r.blocks.length} blk` : r.reason}</small></span>`;
+  function render() {
+    $('sc-status').textContent = `next step ${S.step} · decode_step ${S.dstep} · next ALL point at a multiple of ${ALL}, ANY at a multiple of ${ANY} (not 0)`;
+    $('sc-ranks').innerHTML = S.ranks.map((R) => {
+      const owner = {}; for (const r of R.reqs) for (const b of r.blocks) owner[b] = r.id;
+      let grid = `<span class="dt-blk" title="reserved">0·rsv</span>`;
+      for (let b = 1; b < R.fl.total; b++) grid += `<span class="dt-blk ${owner[b] || ''}">${owner[b] ? owner[b] + b : b}</span>`;
+      return `<div class="sc-rank"><h6>${R.name} · KV ${R.fl.total - R.fl.free()}/${R.fl.total} used (${Math.round(usage(R) * 100)} %) · free list [${R.fl.q.join(',')}]</h6>
+        <div class="dt-grid"><div class="dt-box"><h6>waiting</h6>${R.waiting.map(chip).join('') || '<small>empty</small>'}</div>
+        <div class="dt-box"><h6>running (max ${MAXSEQS})</h6>${R.running.map(chip).join('') || '<small>empty</small>'}</div>
+        <div class="dt-box"><h6>finished</h6>${R.finished.map(chip).join('') || '<small>none</small>'}</div></div>
+        <div class="dt-blocks">${grid}</div></div>`;
+    }).join('');
+    $('sc-log').innerHTML = S.log.map(([c, t]) => `<div class="${c}">${t}</div>`).join('') || '<div>Press Step to run step 0.</div>';
+  }
+  function init() {
+    if (!$('scheduler-toy-widget')) return;
+    $('sc-step').onclick = step; $('sc-run').onclick = () => { for (let i = 0; i < 10; i++) step(); };
+    $('sc-reset').onclick = reset; for (const id of ['sc-blocks', 'sc-budget', 'sc-chunk', 'sc-e']) $(id).onchange = reset;
+    reset();
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init); else init();
+})();
+</script>
+</body>
+</html>

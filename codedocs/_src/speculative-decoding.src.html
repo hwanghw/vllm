@@ -1,7 +1,7 @@
 <!doctype html>
 <html lang="en">
 <meta charset="utf-8">
-<meta name="code-base" content="https://github.com/vllm-project/vllm/blob/6d779a4ff1f8d1e5dd4c7990bb8c314f40b9cba5/">
+<meta name="code-base" content="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/">
 <title>Speculative Decoding in vLLM</title>
 <link rel="stylesheet" href="/home/wangh/.claude/skills/html-design/runtime/htmlplan.css">
 <link rel="stylesheet" href="/home/wangh/.claude/skills/html-design/runtime/htmldesign.css">
@@ -10,6 +10,9 @@
 <style>
 .sd-tab td, .sd-tab th { font-size: 14px; }
 .sd-tab td.hi { background: var(--accent-soft); font-weight: 600; }
+.table-scroll { overflow-x: auto; }
+#drafters td, #drafters th { font-size: 13px; vertical-align: top; }
+.av-tab tr.pick td { background: var(--green-soft); font-weight: 600; }
 </style>
 <body class="design">
 
@@ -17,10 +20,18 @@
   <p class="kicker">vLLM inference · deep dive 7 of 15</p>
   <h1>Speculative Decoding in vLLM</h1>
   <p class="dek">A decode step reads every weight of the model to make one token per request. Speculative decoding guesses a few tokens cheaply, checks all of them in one forward pass, and keeps the ones the model agrees with. The output is exactly what the model alone would produce; only the speed changes.</p>
-  <p class="meta">Code as of <code>b2c69fecae</code> · Model Runner V2 (<code>vllm/v1/worker/gpu/spec_decode/</code>) · part of <a href="00-vllm-inference.html">How vLLM Does Inference</a></p>
+  <p class="meta">Code as of <code>2cff16864d</code> (2026-12-22) · Model Runner V2 (<code>vllm/v1/worker/gpu/spec_decode/</code>) · NVIDIA GPUs · part of <a href="00-vllm-inference.html">How vLLM Does Inference</a> · vLLM's own guide: <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/features/speculative_decoding/README.md">docs/features/speculative_decoding</a> (<a href="https://docs.vllm.ai/en/latest/features/speculative_decoding/">docs.vllm.ai</a>)</p>
 </header>
 
 <main>
+
+<doc-note tone="info"><strong>New since the previous version of this page (vLLM &lt;= 6d779a4f, 2026-11-29).</strong> The basic loop of §2–§7 did not change, so there is no legacy page: the walks only moved to new line numbers. The page now also covers the parts below.</doc-note>
+<ul>
+  <li><b>Adaptive verification</b> (§8): each step, vLLM picks how many drafts to verify from predicted acceptance and a profiled cost model. It predates the old pin (<a href="https://github.com/vllm-project/vllm/pull/47808">#47808</a>, 2026-08-12) but was missing here. Since <a href="https://github.com/vllm-project/vllm/pull/74608">#74608</a> (2026-12-22) the cost model prices KV reads apart from tokens.</li>
+  <li><b>Draft early exit</b> (§9): EAGLE and <span class="tip">MTP<template><h5>MTP (multi-token prediction)</h5><p>Extra layers trained with the model to predict tokens further ahead (DeepSeek-V3, Qwen3-Next, GLM). vLLM uses them as a built-in speculator.</p><p class="tip-more"><a href="#proposing">More ›</a></p></template></span> drafters stop drafting on the GPU when the next position is not worth its cost (<a href="https://github.com/vllm-project/vllm/pull/63030">#63030</a>, 2026-12-17; log line <a href="https://github.com/vllm-project/vllm/pull/75330">#75330</a>).</li>
+  <li><b>A drafters table</b> (§6) with every in-tree method, and how speculation meets async scheduling and hybrid (<span class="tip">Mamba<template><h5>Mamba</h5><p>A state-space layer: instead of a key/value (KV) cache that grows, it keeps one fixed-size state per request. Hybrid models mix it with attention layers.</p></template></span>, GDN) state (§7).</li>
+  <li>Smaller changes in the walks. A separate draft temperature (<a href="https://github.com/vllm-project/vllm/pull/72219">#72219</a>), target-only tokens kept when the draft vocabulary is narrower (<a href="https://github.com/vllm-project/vllm/pull/61152">#61152</a>). The old <code>vllm/v1/spec_decode/</code> package was folded into <span class="tip">Model Runner<template><h5>Model runner</h5><p>The object inside each worker that turns a <code>SchedulerOutput</code> into GPU tensors, runs the model and samples. The current one is <code>GPUModelRunner</code> from Model Runner V2.</p><p class="tip-more"><a href="../arch-overview-tutorial/arch-overview-tutorial.html#the-model-runner-prepare-run-sample">More ›</a></p></template></span> V2 (<a href="https://github.com/vllm-project/vllm/pull/75728">#75728</a>).</li>
+</ul>
 
 <div class="overview">
   <h4>In one screen</h4>
@@ -31,16 +42,25 @@
     <li><b>Accept</b> — the <span class="tip">rejection sampler<template><h5>Rejection sampling</h5><p>Accept each draft with probability min(1, p/q), where p is the target's distribution and q the speculator's. At the first rejection, draw a replacement from what p has left over. The output follows p exactly.</p><p class="tip-more"><a href="#rejection-sampling">More ›</a></p></template></span> keeps a prefix of the drafts and adds one token of its own, so the output follows the target's distribution exactly (§4).</li>
     <li><b>Roll back</b> — the scheduler subtracts the rejected drafts from <span class="tip"><code>num_computed_tokens</code><template><h5>num_computed_tokens</h5><p>How many of a request's tokens already have their keys and values (K/V) in the cache. Each step the scheduler closes the gap to the tokens the request has: A at 12 of 13 gets 1.</p><p class="tip-more"><a href="01-continuous-batching.html#schedule-step-by-step">More ›</a></p></template></span>; their KV slots are overwritten next step (§5).</li>
     <li><b>Propose</b> — right after sampling, still on the GPU, the speculator drafts the next <i>K</i> tokens (§6). With <span class="tip">async scheduling<template><h5>Async scheduling</h5><p>The CPU plans step N+1 while the GPU still runs step N, so the GPU never waits for the scheduler. On by default.</p><p class="tip-more"><a href="01-continuous-batching.html#two-steps-in-flight-async-scheduling">More ›</a></p></template></span> the CPU never sees them (§7).</li>
+    <li><b>Size</b> (opt-in) — <span class="tip">adaptive verification<template><h5>Adaptive verification (AV)</h5><p>Each step, vLLM verifies only the drafts most likely to pass, as many as maximize expected accepted tokens per millisecond. Off by default; <code>enable_adaptive_verification</code>.</p><p class="tip-more"><a href="#adaptive">More ›</a></p></template></span> trims the verify rows to the drafts worth checking (§8), and draft early exit stops the speculator before <i>K</i> drafts (§9).</li>
   </ol>
-  <doc-flow id="sd-loop" caption="One step. Drafts go from the speculator to the next step's verify batch without leaving the GPU; the scheduler only learns how many were kept." dashed="next step / back to the CPU">
+  <doc-flow id="sd-loop" stack="sched av target rej spec" caption="One step. Drafts go from the speculator to the next step's verify batch without leaving the GPU; the scheduler only learns how many were kept. Hover a box for request A's values; click it for its section." dashed="next step / back to the CPU">
 <script type="text/plain">
-sched  = Scheduler / 1 + K slots
-target = Target model / verify rows [accent]
-rej    = RejectionSampler / prefix + 1
-spec   = Speculator / next K drafts [accent]
+legend: plain = always on; accent = a model forward pass; muted = opt-in (off by default)
+sched  = Scheduler / 1 + K slots [href=#verify-batch]
+  note: A gets " Paris" + 3 drafts = 4 tokens and 4 + 3 lookahead KV slots.
+av     = Adaptive verification / opt-in budget [muted href=#adaptive]
+  note: Keeps the drafts worth checking: in §8's busy batch A keeps 2 of 3.
+target = Target model / verify rows [accent href=#verify-batch]
+  note: One forward pass over A's 4 rows: 4 logits rows.
+rej    = RejectionSampler / prefix + 1 [href=#rejection-sampling]
+  note: Keeps "," and " which", rejects " a", samples " is".
+spec   = Speculator / next K drafts [accent href=#proposing]
+  note: Drafts " also", " known", " as" on the GPU.
 | sched | target | rej |
-| .     | spec   | .   |
-sched -> target : SchedulerOutput
+| av    | spec   | .   |
+sched -> av : SchedulerOutput
+av -> target : rows to verify
 target -> rej : logits
 rej -> spec : accepted tokens
 spec --> target : drafts
@@ -75,6 +95,7 @@ rej --> sched : tokens, rejected
 </table>
 <p>This assumes each draft passes independently with the same α (Leviathan et al.). With α = 0.7 and <i>K</i> = 3, a step that costs about 1.1 plain steps yields 2.5 tokens: roughly 2.3 times fewer milliseconds per token, at low load.</p>
 <div class="why"><p><b>Why <i>K</i> stays small, and why it can hurt at high load.</b> Each extra draft survives less often, but it always costs drafting and a verify row. At high load the verify rows push the step past the memory-bound region: 256 decoding requests with <i>K</i> = 3 make 1,024 rows, so every rejected row is wasted math. vLLM's guide therefore recommends <span class="tip">speculative decoding<template><h5>Speculative decoding</h5><p>A fast speculator (drafter) guesses the next few tokens; the model checks them all in one step and keeps the ones it agrees with. The output is unchanged, and a decode step can yield several tokens.</p><p class="tip-more"><a href="#why-guessing-helps">More ›</a></p></template></span> for low to medium load. <code>num_speculative_tokens_per_batch_size</code> can lower <i>K</i> as the batch grows.</p></div>
+<p>Adaptive verification (§8) goes further: it decides every step, from predicted acceptance and measured step costs.</p>
 
 <!-- ═════════════════════ 2 ═════════════════════ -->
 <h2 id="one-step">Follow one step end to end</h2>
@@ -144,17 +165,78 @@ step One draft was rejected, so the scheduler rolls back: A now has 15 tokens wi
 </doc-anim>
 <p>One step produced 3 tokens instead of 1. Without speculation the same text would take three steps.</p>
 
+<h3 id="worked">The same step in token ids, logits rows and KV slots</h3>
+<p>Here is the same step as the tensors the code sees. The token ids are Llama-3's (tokenizer of <code>meta-llama/Meta-Llama-3-8B</code>); the blocks use <span class="tip"><code>block_size</code><template><h5>block_size</h5><p>Tokens per key/value (KV) block: 64 by default, unless the attention backend needs another size. These pages use 4 to keep the pictures small. FlashAttention's code calls it <code>page_size</code>.</p></template></span> 4 so the slots stay small (the real default is 16).</p>
+<div class="example" data-label="Example · A before the step (inputs)">
+  <table class="sd-tab">
+    <tr><th>what</th><th>value</th><th>where it lives</th></tr>
+    <tr><td>tokens with KV</td><td><code>num_computed_tokens</code> = 12 (positions 0–11, the prompt)</td><td><code>Request</code> on the scheduler</td></tr>
+    <tr><td>last sampled token</td><td>" Paris" = <code>12366</code> at position 12, no KV yet</td><td>GPU: <code>req_states.last_sampled_tokens</code></td></tr>
+    <tr><td>drafts from last step</td><td>"," <code>11</code>, " which" <code>902</code>, " a" <code>264</code></td><td>GPU: <code>req_states.draft_tokens[A]</code></td></tr>
+    <tr><td><span class="tip">block table<template><h5>Block table</h5><p>Per request, the ids of the blocks that hold its key/value (KV) cache, in order. A's is [1, 3, 4, 2]; key position p sits in block <code>table[p // block_size]</code>. The PagedAttention paper's operating-system analogy calls it a page table, and FlashAttention's code calls it <code>page_table</code>.</p><p class="tip-more"><a href="00-vllm-inference.html#block-table-read">More ›</a></p></template></span></td><td>[1, 3, 4, 2]; slot = block × 4 + offset</td><td>GPU block table, one row per request</td></tr>
+  </table>
+</div>
+<p><b>1 · Schedule.</b> The gap is (13 tokens + 3 drafts) − 12 = 4. <code>allocate_slots()</code> also reserves <code>num_lookahead_tokens</code> = <i>K</i> = 3 slots past the verify rows for the EAGLE head (<code>vllm/config/vllm.py:766</code>, <code>vllm/v1/worker/gpu/spec_decode/eagle/config.py:49</code>). Positions 16–18 need a fifth block; say the pool hands out block 10.</p>
+<p><b>2 · Verify.</b> The worker writes 4 rows. The target computes all 4 and writes their K and V, then <span class="tip"><code>lm_head</code><template><h5>lm_head</h5><p>The last linear layer: hidden state [4096] → logits [128,256] for Llama-3-8B. vLLM runs it only on the rows that need a token.</p><p class="tip-more"><a href="03-model-execution.html#logits-and-sampling">More ›</a></p></template></span> runs on every row in <code>logits_indices</code>.</p>
+<table class="sd-tab">
+  <tr><th>batch row</th><th>0</th><th>1</th><th>2</th><th>3</th></tr>
+  <tr><td><code>input_ids</code> (int32)</td><td>12366 " Paris"</td><td>11 ","</td><td>902 " which"</td><td>264 " a"</td></tr>
+  <tr><td><code>positions</code> (int64)</td><td>12</td><td>13</td><td>14</td><td>15</td></tr>
+  <tr><td>slot written (block 2)</td><td>8</td><td>9</td><td>10</td><td class="hi">11</td></tr>
+  <tr><td><code>logits_indices</code> (int64)</td><td>0</td><td>1</td><td>2</td><td>3</td></tr>
+  <tr><td>the row predicts position</td><td>13: checks ","</td><td>14: checks " which"</td><td>15: checks " a"</td><td>16: bonus row</td></tr>
+</table>
+<p>So the verify batch is <code>input_ids</code> = <code>Tensor[int32, (4,)]</code> = [12366, 11, 902, 264], with <code>cu_num_logits</code> = [0, 4]. The logits are <code>Tensor[(4, 128256)]</code>: one row per draft plus the bonus row. A plain decode step would have one row, <code>logits_indices</code> = [0].</p>
+<p><b>3 · Accept.</b> The rejection kernel walks rows 0–2 (§4). Rows 0 and 1 pass; row 2 fails, so position 15 gets " is" (<code>374</code>) drawn from the target's leftover distribution. Row 3 is computed but not used.</p>
+<div class="example" data-label="Example · what the sampler returns for A (outputs)">
+  <p><code>sampled_token_ids[A]</code> = [11, 902, 374, ·] (shape (1, 4); the last slot is unused), <code>num_sampled</code> = [3], <code>num_rejected</code> = [1].</p>
+</div>
+<doc-note tone="warn"><strong>Easy to get wrong: the extra token is not always the bonus token.</strong> Every step adds exactly one token of the target's own: here " is", the replacement drawn from row 2. The <b>bonus token</b> exists only when all <i>K</i> drafts pass: then row 3 is sampled and A gains 4 tokens, with nothing to roll back. Wrong: "accept 2, then the bonus token". Right: "accept 2, then one replacement token; the bonus row is wasted this step".</doc-note>
+<p><b>4 · Roll back.</b> The scheduler counted 16 tokens as computed and now subtracts the 1 rejected draft: 16 → 15. Slot 11 still holds the K and V of " a" (264). Nothing erases it; next step's first verify row is " is" at position 15, and the target overwrites slot 11 then.</p>
+<p><b>5 · Propose.</b> The EAGLE head's catch-up pass runs over the step's rows and writes its own K and V for positions 12–14 (slots 8–10 of its own layer). Row 2 gives the first draft " also" (<code>1101</code>).</p>
+<p>Draft step 1 runs at position 15 (slot 11) and gives " known" (<code>3967</code>). Draft step 2 runs at position 16 (block 10, slot 40) and gives " as" (<code>439</code>). Positions 17–18 stay reserved but unwritten this step.</p>
+<doc-anim id="sd-slots" caption="Press play: A's KV slots through one step. Blue = KV that stays, orange = written this step, red = stale, dashed = reserved.">
+  <div data-step="Before the step: blocks 1, 3, 4 hold the prompt's KV (positions 0–11). Block 2 is empty; ' Paris' (12366) has no KV yet.">
+    <div class="tok-row"><span class="tok-label">block 2</span><span class="tok free">8 · –</span><span class="tok free">9 · –</span><span class="tok free">10 · –</span><span class="tok free">11 · –</span></div>
+    <div class="tok-row"><span class="tok-label">computed</span><span class="tok hit">12</span></div>
+  </div>
+  <div data-step="Schedule: 4 tokens and 3 lookahead slots. A gets block 10 for positions 16–19. The scheduler already counts 16 tokens as computed.">
+    <div class="tok-row"><span class="tok-label">block 2</span><span class="tok free">8 · @12</span><span class="tok free">9 · @13</span><span class="tok free">10 · @14</span><span class="tok free">11 · @15</span></div>
+    <div class="tok-row"><span class="tok-label">block 10</span><span class="tok free">40 · @16</span><span class="tok free">41 · @17</span><span class="tok free">42 · @18</span><span class="tok free">43 · –</span></div>
+    <div class="tok-row"><span class="tok-label">computed</span><span class="tok acc">16</span></div>
+  </div>
+  <div data-step="Verify: one target pass writes K and V for all 4 rows: 12366, 11, 902, 264 at slots 8–11. lm_head runs on rows 0–3.">
+    <div class="tok-row"><span class="tok-label">block 2</span><span class="tok acc">8 · 12366</span><span class="tok acc">9 · 11</span><span class="tok acc">10 · 902</span><span class="tok acc">11 · 264</span></div>
+    <div class="tok-row"><span class="tok-label">logits rows</span><span class="tok">0</span><span class="tok">1</span><span class="tok">2</span><span class="tok">3 bonus</span></div>
+  </div>
+  <div data-step="Accept: 11 and 902 pass; 264 fails, so 374 (' is') replaces it. Row 3, the bonus row, is not used.">
+    <div class="tok-row"><span class="tok-label">sampled</span><span class="tok new">11</span><span class="tok new">902</span><span class="tok new">374</span><span class="tok free">·</span></div>
+  </div>
+  <div data-step="Roll back: 1 draft was rejected, so computed goes 16 → 15. Slot 11 keeps the stale K and V of 264.">
+    <div class="tok-row"><span class="tok-label">block 2</span><span class="tok hit">8 · 12366</span><span class="tok hit">9 · 11</span><span class="tok hit">10 · 902</span><span class="tok gone">11 · 264</span></div>
+    <div class="tok-row"><span class="tok-label">computed</span><span class="tok hit">15</span></div>
+  </div>
+  <div data-step="Propose: the head drafts 1101, 3967, 439. Its draft step 2 writes the head's own K and V at slot 40 (position 16); slots 41–42 stay reserved.">
+    <div class="tok-row"><span class="tok-label">drafts</span><span class="tok free">1101 " also"</span><span class="tok free">3967 " known"</span><span class="tok free">439 " as"</span></div>
+    <div class="tok-row"><span class="tok-label">block 10</span><span class="tok acc">40 · head</span><span class="tok free">41</span><span class="tok free">42</span><span class="tok free">43</span></div>
+  </div>
+  <div data-step="Next step: the verify rows are 374, 1101, 3967, 439 at positions 15–18. The target writes slot 11 again, so the stale 264 is gone.">
+    <div class="tok-row"><span class="tok-label">block 2</span><span class="tok hit">8</span><span class="tok hit">9</span><span class="tok hit">10</span><span class="tok acc">11 · 374</span></div>
+    <div class="tok-row"><span class="tok-label">block 10</span><span class="tok acc">40 · 1101</span><span class="tok acc">41 · 3967</span><span class="tok acc">42 · 439</span><span class="tok free">43</span></div>
+  </div>
+</doc-anim>
+
 <!-- ═════════════════════ 3 ═════════════════════ -->
 <h2 id="verify-batch">Scheduling the drafts and building the verify batch</h2>
 <p class="lead">Drafts are just more tokens in a request's gap. The scheduler counts them in the <span class="tip">token budget<template><h5>Token budget (max_num_batched_tokens)</h5><p>The most tokens one step may process across all requests: 8,192 by default for <code>vllm serve</code> on an H100. Decodes take 1 each; prefill chunks take the rest.</p><p class="tip-more"><a href="01-continuous-batching.html#the-budget-in-real-numbers">More ›</a></p></template></span> and reserves KV slots for them. The worker writes the draft ids into <code>input_ids</code> straight from GPU memory and asks for <span class="tip">logits<template><h5>Logits</h5><p>One raw score per vocabulary entry for the next token: 128,256 numbers for Llama-3. Softmax turns them into probabilities; the sampler picks from them.</p><p class="tip-more"><a href="03-model-execution.html#logits-and-sampling">More ›</a></p></template></span> at every row.</p>
-<p>The scheduler never asks "is this a draft?". A request's target is <span class="tip"><code>num_tokens_with_spec</code><template><h5>num_tokens_with_spec</h5><p>Prompt + output + draft tokens: all the tokens a request should have computed.</p></template></span>: prompt, output and <span class="tip">draft tokens<template><h5>Draft tokens</h5><p>Tokens guessed by the speculator. The target model verifies them in the next step.</p></template></span>. For A that is 13 + 3 = 16, and with 12 computed the gap is 4. The scheduler records the first 3 of those as <code>scheduled_spec_decode_tokens[A]</code> = [",", " which", " a"] (<code>vllm/v1/core/sched/scheduler.py:1028</code>).</p>
+<p>The scheduler never asks "is this a draft?". A request's target is <span class="tip"><code>num_tokens_with_spec</code><template><h5>num_tokens_with_spec</h5><p>Prompt + output + draft tokens: all the tokens a request should have computed.</p></template></span>: prompt, output and <span class="tip">draft tokens<template><h5>Draft tokens</h5><p>Tokens guessed by the speculator. The target model verifies them in the next step.</p></template></span>. For A that is 13 + 3 = 16, and with 12 computed the gap is 4. The scheduler records the first 3 of those as <code>scheduled_spec_decode_tokens[A]</code> = [",", " which", " a"] (<code>vllm/v1/core/sched/scheduler.py:1121</code>).</p>
 <div class="example" data-label="Example · A's KV slots for this step (block_size 4)">
-  <p><span class="tip"><code>allocate_slots()</code><template><h5>allocate_slots()</h5><p>The key/value (KV) cache manager's admission check: find or allocate blocks for a request's new tokens. It returns None when not enough blocks are free.</p><p class="tip-more"><a href="02-kv-cache-manager.html#kw-alloc">More ›</a></p></template></span> needs room for 12 computed + 4 new tokens, plus <code>num_lookahead_tokens</code> = 3. The EAGLE head writes its own KV for the positions it drafts, past the target's rows (<code>vllm/config/vllm.py:713</code>). That is 19 slots, so 5 blocks; A's 4 blocks [1, 3, 4, 2] get one more.</p>
+  <p><span class="tip"><code>allocate_slots()</code><template><h5>allocate_slots()</h5><p>The key/value (KV) cache manager's admission check: find or allocate blocks for a request's new tokens. It returns None when not enough blocks are free.</p><p class="tip-more"><a href="02-kv-cache-manager.html#kw-alloc">More ›</a></p></template></span> needs room for 12 computed + 4 new tokens, plus <code>num_lookahead_tokens</code> = 3. The EAGLE head writes its own KV for the positions it drafts, past the target's rows (<code>vllm/config/vllm.py:766</code>). That is 19 slots, so 5 blocks; A's 4 blocks [1, 3, 4, 2] get one more.</p>
   <table class="sd-tab">
-    <tr><th>block</th><th>#1</th><th>#3</th><th>#4</th><th>#2</th><th>new</th></tr>
+    <tr><th>block</th><th>#1</th><th>#3</th><th>#4</th><th>#2</th><th>#10 (new)</th></tr>
     <tr><td>positions</td><td>0–3</td><td>4–7</td><td>8–11</td><td class="hi">12–15</td><td>16–19</td></tr>
-    <tr><td>slots (block × 4 + offset)</td><td>4–7</td><td>12–15</td><td>16–19</td><td class="hi">8–11</td><td>4 × id … 4 × id + 3</td></tr>
-    <tr><td>this step</td><td>prompt KV</td><td>prompt KV</td><td>prompt KV</td><td class="hi">" Paris" + 3 drafts: target writes K/V</td><td>16–18: the head's lookahead KV; 19 unused</td></tr>
+    <tr><td>slots (block × 4 + offset)</td><td>4–7</td><td>12–15</td><td>16–19</td><td class="hi">8–11</td><td>40–43</td></tr>
+    <tr><td>this step</td><td>prompt KV</td><td>prompt KV</td><td>prompt KV</td><td class="hi">" Paris" + 3 drafts: target writes K/V</td><td>16–18 reserved for the head's lookahead; this step it writes only 16 (<a href="#worked">§2</a>); 19 unused</td></tr>
   </table>
 </div>
 <p>On the GPU, <code>combine_sampled_and_draft_tokens()</code> fills A's rows. Row 0 gets the token sampled last step and rows 1–3 the drafts, all read from GPU memory. All 4 rows go into <span class="tip"><code>logits_indices</code><template><h5>logits_indices</h5><p>The rows that need logits: the last row of each request, [0, 1, 7] in engine step 3. Only these rows go through <code>lm_head</code>.</p></template></span>.</p>
@@ -165,7 +247,7 @@ step One draft was rejected, so the scheduler rolls back: A now has 15 tokens wi
   <tr><td>position</td><td>12</td><td>13</td><td>14</td><td>15</td><td>3</td><td>4</td><td>5</td><td>6</td></tr>
   <tr><td>logits row</td><td>✓</td><td>✓</td><td>✓</td><td>✓ bonus</td><td>✓</td><td>✓</td><td>✓</td><td>✓ bonus</td></tr>
 </table>
-<p>When every request decodes with <i>K</i> drafts, each brings exactly 1 + <i>K</i> rows. That is a uniform batch, so it replays a FULL <span class="tip">CUDA graph<template><h5>CUDA graph</h5><p>A recording of a fixed sequence of GPU kernel launches with fixed shapes and memory addresses. Replaying it costs one launch instead of hundreds, which matters for small decode steps.</p><p class="tip-more"><a href="03-model-execution.html#capture-once-replay-every-step">More ›</a></p></template></span> captured for query length 1 + <i>K</i> (<code>decode_query_len</code>, <code>vllm/v1/worker/gpu/model_runner.py:475</code>). A <span class="tip">prefill<template><h5>Prefill</h5><p>Computing the keys and values (K/V) for the prompt's tokens, many in one step. Decode then adds one token per step. vLLM runs both in one batch.</p><p class="tip-more"><a href="01-continuous-batching.html#prefill-decode">More ›</a></p></template></span> chunk in the batch makes it a mixed batch, which takes the <span class="tip">PIECEWISE<template><h5>PIECEWISE</h5><p>CUDA graphs for the pieces between attention calls. Attention runs outside the graphs, so it can take any batch shape.</p><p class="tip-more"><a href="03-model-execution.html#three-ways-to-run-the-forward-pass">More ›</a></p></template></span> graphs as usual.</p>
+<p>When every request decodes with <i>K</i> drafts, each brings exactly 1 + <i>K</i> rows. That is a uniform batch, so it replays a FULL <span class="tip">CUDA graph<template><h5>CUDA graph</h5><p>A recording of a fixed sequence of GPU kernel launches with fixed shapes and memory addresses. Replaying it costs one launch instead of hundreds, which matters for small decode steps.</p><p class="tip-more"><a href="03-model-execution.html#capture-once-replay-every-step">More ›</a></p></template></span> captured for query length 1 + <i>K</i> (<code>decode_query_len</code>, <code>vllm/v1/worker/gpu/model_runner.py:516</code>). A <span class="tip">prefill<template><h5>Prefill</h5><p>Computing the keys and values (K/V) for the prompt's tokens, many in one step. Decode then adds one token per step. vLLM runs both in one batch.</p><p class="tip-more"><a href="01-continuous-batching.html#prefill-decode">More ›</a></p></template></span> chunk in the batch makes it a mixed batch, which takes the <span class="tip">PIECEWISE<template><h5>PIECEWISE</h5><p>CUDA graphs for the pieces between attention calls. Attention runs outside the graphs, so it can take any batch shape.</p><p class="tip-more"><a href="03-model-execution.html#three-ways-to-run-the-forward-pass">More ›</a></p></template></span> graphs as usual.</p>
 <p><b>Code walks:</b> <a href="#sw-sched">Appendix S1</a> schedules A's drafts and <a href="#sw-combine">S2</a> writes the verify rows, line by line.</p>
 
 <!-- ═════════════════════ 4 ═════════════════════ -->
@@ -201,8 +283,8 @@ if all K kept: emit y ~ p_K                                   the bonus token, f
     <tr><td>3</td><td>bonus</td><td>–</td><td>–</td><td>not used: a draft was rejected</td></tr>
   </table>
 </div>
-<doc-code src="vllm/v1/worker/gpu/spec_decode/rejection_sampler_utils.py" lines="710-716" caption="The acceptance test inside _rejection_kernel(), in log form.">
-  <doc-pin line="716" tone="info" title="p(x) &gt; u · q(x)">log p(x) &gt; log u + log q(x). With greedy drafting, log q = 0.</doc-pin>
+<doc-code src="vllm/v1/worker/gpu/spec_decode/rejection_sampler_utils.py" lines="727-733" caption="The acceptance test inside _rejection_kernel(), in log form.">
+  <doc-pin line="733" tone="info" title="p(x) &gt; u · q(x)">log p(x) &gt; log u + log q(x). With greedy drafting, log q = 0.</doc-pin>
 </doc-code>
 <p>The work runs in <span class="tip">Triton<template><h5>Triton</h5><p>A Python-like language for writing GPU kernels. Many of vLLM's small kernels are written in it: input preparation, sampling, the <code>TRITON_ATTN</code> attention backend.</p></template></span> kernels, one program per request. Statistics over the 128,256-word vocabulary (block maxima and sums) are computed in parallel first, so no kernel materialises a full softmax. <code>rejection_sample_method</code> can also select <code>block</code> (block verification, Sun et al. 2024), <code>synthetic</code> (fixed acceptance rates, for benchmarks) or <code>fly</code> (lossy). The default is <code>standard</code>, the rule above.</p>
 <p><b>Code walks:</b> <a href="#sw-call">Appendix S3</a> follows <code>RejectionSampler.__call__()</code> and <a href="#sw-rej">S4</a> the kernel, for A's three drafts.</p>
@@ -210,51 +292,63 @@ if all K kept: emit y ~ p_K                                   the bonus token, f
 <!-- ═════════════════════ 5 ═════════════════════ -->
 <h2 id="rollback">Rolling back the rejected drafts</h2>
 <p class="lead">The target computed K and V for all 4 rows, but only 3 tokens are real. The scheduler lowers <code>num_computed_tokens</code> by the rejected count. Nothing is erased: the stale KV slot is overwritten by next step's token.</p>
-<doc-code src="vllm/v1/core/sched/scheduler.py" lines="2516-2527" caption="update_from_output(): counting accepted and rejected drafts.">
-  <doc-pin line="2517" tone="info" title="Accepted">New tokens minus the one token every step samples.</doc-pin>
-  <doc-pin line="2525" tone="warn" title="Roll back">A: 16 → 15. Position 15 will be recomputed with " is".</doc-pin>
+<doc-code src="vllm/v1/core/sched/scheduler.py" lines="2873-2884" caption="update_from_output(): counting accepted and rejected drafts.">
+  <doc-pin line="2874" tone="info" title="Accepted">New tokens minus the one token every step samples.</doc-pin>
+  <doc-pin line="2882" tone="warn" title="Roll back">A: 16 → 15. Position 15 will be recomputed with " is".</doc-pin>
 </doc-code>
 <ul>
   <li><b>The block table does not change.</b> Slot 15 keeps the stale K and V of " a" until next step writes " is" there. Blocks reserved for lookahead stay with A for its next step.</li>
-  <li><b>Prefix caching never sees drafts.</b> <code>allocate_slots()</code> caches full blocks only up to <code>request.num_tokens</code>, which excludes drafts (<code>vllm/v1/core/kv_cache_manager.py:682</code>).</li>
-  <li><b>A stop inside the kept tokens trims the rest.</b> If "," were the end-of-sequence token, the " which" after it is dropped by <code>check_stop()</code>, and the count must drop with it (bug 1, §9).</li>
+  <li><b>Prefix caching never sees drafts.</b> <code>allocate_slots()</code> caches full blocks only up to <code>request.num_tokens</code>, which excludes drafts (<code>vllm/v1/core/kv_cache_manager.py:808</code>).</li>
+  <li><b>A stop inside the kept tokens trims the rest.</b> If "," were the end-of-sequence token, the " which" after it is dropped by <code>check_stop()</code>, and the count must drop with it (bug 1, §11).</li>
 </ul>
 <p><b>Code walk:</b> <a href="#sw-roll">Appendix S5</a> goes through the rollback for A.</p>
 
 <!-- ═════════════════════ 6 ═════════════════════ -->
 <h2 id="proposing">Proposing the next drafts</h2>
 <p class="lead">The speculator runs inside <code>sample_tokens()</code>, right after the rejection sampler, on the GPU. EAGLE runs its one-layer head once over the step's rows to catch up with the accepted tokens, then drafts the remaining tokens one per step.</p>
-<table class="sd-tab">
-  <tr><th><code>method</code></th><th>speculator class</th><th>where drafts come from</th><th>good for</th></tr>
-  <tr><td><code>ngram</code></td><td><code>NgramGPUSpeculator</code></td><td>find the last <i>n</i> tokens earlier in the text (<i>n</i> = 5 by default) and copy what followed; no model</td><td>summaries, code edits: text that repeats the prompt</td></tr>
-  <tr><td><code>suffix</code></td><td><code>SuffixSpeculator</code></td><td>a suffix tree over the prompt and earlier responses</td><td>agents and repeated tasks</td></tr>
-  <tr><td><code>draft_model</code></td><td><code>StandaloneARSpeculator</code></td><td>a small model with the same tokenizer, run K steps with its own KV cache</td><td>families with a small sibling</td></tr>
-  <tr><td><code>eagle</code>, <code>eagle3</code></td><td><code>EagleSpeculator</code></td><td>a one-layer head that reads the target's <span class="tip">hidden states<template><h5>Hidden state</h5><p>The vector that carries one token through the layers: 4,096 numbers for Llama-3-8B. Each layer reads it and adds its result back.</p><p class="tip-more"><a href="03-model-execution.html#hidden-states-and-the-kv-cache-across-the-layers">More ›</a></p></template></span></td><td>the general choice</td></tr>
-  <tr><td><code>mtp</code></td><td><code>MTPSpeculator</code></td><td>the model's own multi-token-prediction layers</td><td>DeepSeek-V3, Qwen3-Next, GLM and others that ship them</td></tr>
-</table>
-<p>Newer speculators such as <code>dflash</code> and <code>dspark</code> propose all <i>K</i> drafts in one parallel pass instead of one at a time.</p>
-<doc-class id="sd-classes" caption="The speculator family. EAGLE and MTP share everything except how the draft weights are loaded.">
+<p>The <code>method</code> key of <code>--speculative-config</code> picks a config class (<code>vllm/v1/worker/gpu/spec_decode/speculator_config.py:392-412</code>), and the config names the speculator class. A draft checkpoint can name a more specific config itself (<code>speculator_config_class</code>), so one method key covers several drafters: <code>dflash</code> also loads DFlash2, DSpine, LiLiCorr and XPress checkpoints.</p>
+<div class="table-scroll"><table class="sd-tab" id="drafters">
+  <tr><th><code>method</code></th><th>speculator (file:line)</th><th>how it proposes</th><th>fits</th><th>CUDA graphs for drafting</th><th>AV / early exit</th></tr>
+  <tr><td><code>eagle</code>, <code>eagle3</code></td><td><code>EagleSpeculator</code><br><a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/worker/gpu/spec_decode/eagle/speculator.py#L12"><code>eagle/speculator.py:12</code></a></td><td>a one-layer head on the target's <span class="tip">hidden states<template><h5>Hidden state</h5><p>The vector that carries one token through the layers: 4,096 numbers for Llama-3-8B. Each layer reads it and adds its result back.</p><p class="tip-more"><a href="03-model-execution.html#hidden-states-and-the-kv-cache-across-the-layers">More ›</a></p></template></span>; one catch-up pass, then 1 token per draft step</td><td>any target with a trained EAGLE head (Llama, Qwen, gpt-oss)</td><td>FULL for draft steps (<code>FULL_DECODE_ONLY</code>), else none (<a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/worker/gpu/spec_decode/autoregressive/speculator.py#L47-L53"><code>autoregressive/speculator.py:47-53</code></a>)</td><td>yes / yes</td></tr>
+  <tr><td><code>mtp</code></td><td><code>MTPSpeculator</code><br><a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/worker/gpu/spec_decode/mtp/speculator.py#L12"><code>mtp/speculator.py:12</code></a></td><td>the model's own multi-token-prediction layer, run like an EAGLE head</td><td>models that ship MTP layers: 31 model types (<code>vllm/config/speculative.py:79-111</code>): DeepSeek, Qwen3-Next and 3.5, GLM, MiMo, Nemotron-H …</td><td>as EAGLE</td><td>yes / yes</td></tr>
+  <tr><td><code>mtp</code> (several modules)</td><td><code>MultiModuleMTPSpeculator</code><br><a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/worker/gpu/spec_decode/multi_module_mtp/speculator.py#L29"><code>multi_module_mtp/speculator.py:29</code></a></td><td>a different MTP module for each draft position</td><td>checkpoints with one MTP module per position</td><td>FULL for draft decodes, else none (<a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/worker/gpu/spec_decode/multi_module_mtp/speculator.py#L107-L121"><code>:107-121</code></a>)</td><td>yes / no</td></tr>
+  <tr><td><code>mtp</code> (Gemma 4)</td><td><code>Gemma4Speculator</code><br><a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/worker/gpu/spec_decode/gemma4/speculator.py#L42"><code>gemma4/speculator.py:42</code></a></td><td>Gemma 4's MTP drafter</td><td>Gemma 4 (named by the checkpoint)</td><td>as EAGLE</td><td>yes / no</td></tr>
+  <tr><td><code>draft_model</code></td><td><code>StandaloneARSpeculator</code><br><a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/worker/gpu/spec_decode/standalone_ar/speculator.py#L32"><code>standalone_ar/speculator.py:32</code></a></td><td>a small model with the same tokenizer and its own KV cache, <i>K</i> steps</td><td>families with a small sibling</td><td>as EAGLE</td><td>yes / no</td></tr>
+  <tr><td><code>dflash</code></td><td><code>DFlashSpeculator</code><br><a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/worker/gpu/spec_decode/dflash/speculator.py#L42"><code>dflash/speculator.py:42</code></a></td><td>all <i>K</i> drafts in one parallel pass: one mask query per draft</td><td>Qwen3, Gemma-4-31B and others with a DFlash checkpoint</td><td>FULL for decodes or none (<a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/worker/gpu/spec_decode/dflash/speculator.py#L171-L192"><code>dflash/speculator.py:171-192</code></a>)</td><td>yes / no (one pass)</td></tr>
+  <tr><td><code>dspark</code></td><td><code>DSparkSpeculator</code><br><a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/worker/gpu/spec_decode/dspark/speculator.py#L54"><code>dspark/speculator.py:54</code></a></td><td>DFlash's parallel pass plus a <b>confidence head</b> that predicts each draft's acceptance</td><td>DeepSeek-V4-Flash, Qwen3, Kimi-K3, Mistral Large 4, Cohere</td><td>as DFlash</td><td>yes, the best fit / no</td></tr>
+  <tr><td><code>dfly</code></td><td>from the target model, e.g. <code>vllm/models/hy_v4/dfly_config.py:199</code></td><td>a parallel drafter built from the target's own layers</td><td>HY-V4, HY-V4-Flash</td><td>model-specific</td><td>refused (<a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/worker/gpu/spec_decode/dfly/config.py#L58"><code>dfly/config.py:58</code></a>) except HY-V4-Flash / no</td></tr>
+  <tr><td><code>single_forward</code>, <code>double_forward</code></td><td><code>SingleForwardSpeculator</code><br><code>vllm/models/zaya/nvidia/single_forward_speculator.py:71</code></td><td>no draft model: the target drafts from a "mask canvas" of extra rows, in the verify pass or in a second pass</td><td>targets whose config has a <code>single_forward</code> block (ZAYA)</td><td>FULL when decode graphs are FULL (<a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/models/zaya/nvidia/single_forward_speculator.py#L144"><code>:144</code></a>)</td><td>yes / no</td></tr>
+  <tr><td><code>ngram</code>, <code>ngram_gpu</code></td><td><code>NgramGPUSpeculator</code><br><a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/worker/gpu/spec_decode/ngram/speculator.py#L151"><code>ngram/speculator.py:151</code></a></td><td>find the last <i>n</i> tokens earlier in the text and copy what followed; no model</td><td>summaries, code edits: text that repeats the prompt</td><td>none needed: GPU kernels, no model (<a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/worker/gpu/spec_decode/ngram/speculator.py#L206-L207"><code>:206-207</code></a>)</td><td>no / no</td></tr>
+  <tr><td><code>suffix</code></td><td><code>SuffixSpeculator</code><br><a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/worker/gpu/spec_decode/suffix/speculator.py#L501"><code>suffix/speculator.py:501</code></a></td><td>a suffix tree over the prompt and earlier responses</td><td>agents and repeated tasks</td><td>none (<a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/worker/gpu/spec_decode/suffix/speculator.py#L621-L622"><code>:621-622</code></a>)</td><td>yes, from its match statistics (<a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/worker/gpu/spec_decode/suffix/speculator.py#L582"><code>:582</code></a>) / no</td></tr>
+  <tr><td><code>extract_hidden_states</code></td><td><code>ExtractHiddenStatesSpeculator</code><br><a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/worker/gpu/spec_decode/extract_hidden_states.py#L19"><code>extract_hidden_states.py:19</code></a></td><td>not a drafter: saves hidden states (for training drafters) and proposes nothing (<a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/worker/gpu/spec_decode/extract_hidden_states_config.py#L21"><code>extract_hidden_states_config.py:21</code></a>)</td><td>any</td><td>–</td><td>– / –</td></tr>
+</table></div>
+<p>Paths are under <code>vllm/v1/worker/gpu/spec_decode/</code> unless they start with <code>vllm/</code>. The <code>AV</code> column says whether <code>enable_adaptive_verification</code> works: it is on for every drafter with weights (<code>vllm/v1/worker/gpu/spec_decode/speculator.py:254-257</code>) and for suffix. Early exit is accepted only by EAGLE and single-module MTP (§9). vLLM's guide has a page per method: <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/features/speculative_decoding/README.md">docs/features/speculative_decoding/</a> (<a href="https://docs.vllm.ai/en/latest/features/speculative_decoding/">docs.vllm.ai</a>).</p>
+<doc-class id="sd-classes" caption="The speculator family. EAGLE and MTP share everything except how the draft weights are loaded; DFlash, DSpark and the other parallel drafters subclass DFlashSpeculator. The §6 table lists the rest.">
 <script type="text/plain">
-abstract BaseSpeculator @ vllm/v1/worker/gpu/spec_decode/speculator.py:74 # The interface the model runner calls
+abstract BaseSpeculator @ vllm/v1/worker/gpu/spec_decode/speculator.py:75 # The interface the model runner calls
   !propose(...) -> draft tokens
   capture()
-class DraftModelSpeculator @ vllm/v1/worker/gpu/spec_decode/speculator.py:165 # Drafters with weights and a KV cache
+class DraftModelSpeculator @ vllm/v1/worker/gpu/spec_decode/speculator.py:166 # Drafters with weights and a KV cache
   draft_attn_layer_names
-class AutoRegressiveSpeculator @ vllm/v1/worker/gpu/spec_decode/autoregressive/speculator.py:24 # Drafts one token per step
+  enable_adaptive_verification
+class AutoRegressiveSpeculator @ vllm/v1/worker/gpu/spec_decode/autoregressive/speculator.py:27 # Drafts one token per step
+  early_exit
   _multi_step_decode()
 class TargetDependentARSpeculator @ vllm/v1/worker/gpu/spec_decode/target_dependent_ar/speculator.py:23 [accent] # Reads the target's hidden states
   !propose(...)
 class EagleSpeculator @ vllm/v1/worker/gpu/spec_decode/eagle/speculator.py:12 [accent]
 class MTPSpeculator @ vllm/v1/worker/gpu/spec_decode/mtp/speculator.py:12
+class DFlashSpeculator @ vllm/v1/worker/gpu/spec_decode/dflash/speculator.py:42 # All K drafts in one pass
 class NgramGPUSpeculator @ vllm/v1/worker/gpu/spec_decode/ngram/speculator.py:151 # No model: token matching
 BaseSpeculator <|-- DraftModelSpeculator
 BaseSpeculator <|-- NgramGPUSpeculator
 DraftModelSpeculator <|-- AutoRegressiveSpeculator
+DraftModelSpeculator <|-- DFlashSpeculator
 AutoRegressiveSpeculator <|-- TargetDependentARSpeculator
 TargetDependentARSpeculator <|-- EagleSpeculator
 TargetDependentARSpeculator <|-- MTPSpeculator
 | BaseSpeculator | NgramGPUSpeculator | . |
-| DraftModelSpeculator | . | . |
+| DraftModelSpeculator | DFlashSpeculator | . |
 | AutoRegressiveSpeculator | . | . |
 | TargetDependentARSpeculator | . | . |
 | EagleSpeculator | MTPSpeculator | . |
@@ -267,10 +361,10 @@ TargetDependentARSpeculator <|-- MTPSpeculator
   <div class="tok-row"><span class="tok-label">hidden state</span><span class="tok ">h12</span><span class="tok ">h13</span><span class="tok ">h14</span><span class="tok free">–</span></div>
   <div class="tok-row"><span class="tok-label">speculator rows</span><span class="tok acc">","</span><span class="tok acc">" which"</span><span class="tok acc">" is"</span><span class="tok free">padding</span></div>
   <div class="tok-row"><span class="tok-label">drafts out</span><span class="tok new">row 2 → " also"</span><span class="tok new">draft step 1 → " known"</span><span class="tok new">draft step 2 → " as"</span></div>
-  <p>Row 3 stays in the batch as padding, so the batch keeps the target's shape. The speculator can then reuse the target's <span class="tip">attention metadata<template><h5>Attention metadata</h5><p>Per-step tensors that tell the attention kernel where each request's rows and keys are: query_start_loc, seq_lens, block table, slot_mapping and the longest lengths. Built once per step, shared by all layers.</p><p class="tip-more"><a href="03-model-execution.html#ew-meta">More ›</a></p></template></span>, and the CPU never waits to learn how many drafts were rejected (<code>target_dependent_ar/speculator.py:142</code>).</p>
+  <p>Row 3 stays in the batch as padding, so the batch keeps the target's shape. The speculator can then reuse the target's <span class="tip">attention metadata<template><h5>Attention metadata</h5><p>Per-step tensors that tell the attention kernel where each request's rows and keys are: query_start_loc, seq_lens, block table, slot_mapping and the longest lengths. Built once per step, shared by all layers.</p><p class="tip-more"><a href="03-model-execution.html#ew-meta">More ›</a></p></template></span>, and the CPU never waits to learn how many drafts were rejected (<a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/worker/gpu/spec_decode/target_dependent_ar/speculator.py#L142"><code>target_dependent_ar/speculator.py:142</code></a>).</p>
 </div>
 <ul>
-  <li><b>EAGLE-3</b> reads three of the target's layers, not just the last: layers 2, 16 and 29 of Llama-3-8B's 32 (<code>vllm/model_executor/models/interfaces.py:1860</code>). It fuses them into one vector per row.</li>
+  <li><b>EAGLE-3</b> reads three of the target's layers, not just the last: layers 2, 16 and 29 of Llama-3-8B's 32 (<code>vllm/model_executor/models/interfaces.py:1895</code>). It fuses them into one vector per row.</li>
   <li><b>The head has its own attention layer</b>, so it keeps its own K and V in the same <span class="tip">KV cache groups<template><h5>KV cache group</h5><p>Layers with the same cache spec share one block table. A model that mixes full and sliding-window layers has one group per kind.</p></template></span> as the target. That is why the scheduler reserves <code>num_lookahead_tokens</code> = <i>K</i> extra slots.</li>
   <li><b>Draft steps replay CUDA graphs.</b> After the catch-up pass each draft step is a uniform batch of 1 token per request, so it runs as one FULL graph replay.</li>
 </ul>
@@ -293,7 +387,7 @@ cpu -> cpu : fix computed and placeholders
 <ul>
   <li><b>Counting:</b> each scheduled step adds 1 + <i>K</i> to <code>num_output_placeholders</code>, the tokens the CPU expects but has not seen. The rollback in §5 lowers both counters by the rejected count.</li>
   <li><b>The real ids stay on the GPU</b> in <code>req_states.draft_tokens</code>. They are copied to the CPU only when a request uses <span class="tip">structured output<template><h5>Structured output</h5><p>Forcing the output to match a grammar, such as a JSON schema or a regex, by masking disallowed tokens at every step.</p><p class="tip-more"><a href="09-cpu-gpu-overlap.html#structured-output">More ›</a></p></template></span>, because the grammar must check drafts before they are verified (<code>vllm/v1/worker/gpu/spec_decode/utils.py:74</code>).</li>
-  <li><b>A −1 must always be rejected.</b> The <span class="tip">GPU kernel<template><h5>Kernel (GPU)</h5><p>A function that runs on the GPU across thousands of threads at once. One forward pass of Llama-3-8B launches several hundred of them.</p></template></span> checks <code>is_valid_draft</code>; the CPU backend's C++ sampler once did not (bug 3, §9).</li>
+  <li><b>A −1 must always be rejected.</b> The <span class="tip">GPU kernel<template><h5>Kernel (GPU)</h5><p>A function that runs on the GPU across thousands of threads at once. One forward pass of Llama-3-8B launches several hundred of them.</p></template></span> checks <code>is_valid_draft</code>; the CPU backend's C++ sampler once did not (bug 3, §11).</li>
 </ul>
 <div class="example" data-label="Example · A's counters through one step under async scheduling">
   <table class="sd-tab">
@@ -303,11 +397,229 @@ cpu -> cpu : fix computed and placeholders
     <tr><td>output arrives: 1 rejected</td><td class="hi">15</td><td>13</td><td>3</td></tr>
     <tr><td>3 tokens appended</td><td>15</td><td class="hi">16</td><td>0</td></tr>
   </table>
-  <p>The placeholders cover exactly the tokens in flight. The rollback (<code>scheduler.py:2527</code>) and the append (<code>scheduler.py:3043</code>) bring them back to 0, and the gap is again 1 token plus the next drafts. In steady state the next step is already planned, so its 4 placeholders remain.</p>
+  <p>The placeholders cover exactly the tokens in flight. The rollback (<code>vllm/v1/core/sched/scheduler.py:2884</code>) and the append (<code>vllm/v1/core/sched/scheduler.py:3436</code>) bring them back to 0, and the gap is again 1 token plus the next drafts. In steady state the next step is already planned, so its 4 placeholders remain.</p>
 </div>
 <p><b>Code walk:</b> <a href="#sw-async">Appendix S9</a> walks the placeholder bookkeeping.</p>
 
+<h3 id="async-av">Adaptive verification inside the async pipeline</h3>
+<p>Adaptive verification (§8) is invisible to the scheduler. The scheduler still books <i>K</i> drafts per request; the worker decides how many to verify. Drafts it trims come back as rejected, because the scheduler computes <code>num_rejected</code> = scheduled − accepted (<code>vllm/v1/core/sched/scheduler.py:2875</code>). So the same rollback frees their slots and placeholders, and no new CPU-GPU message is needed.</p>
+<ul>
+  <li><b>The budget is chosen from stale confidences.</b> The CPU sizes step N + 1 before step N's drafts exist. The confidences go to the CPU through a ring of device-to-host copies, one slot per step in flight (at least 2; <code>vllm/v1/worker/gpu/spec_decode/adaptive_verification.py:396-407</code>). The budget reads the oldest slot, so its copy has almost always landed.</li>
+  <li><b>Which drafts get the budget is chosen from live confidences</b>, on the GPU, by a kernel that never reports back to the CPU (§8). The CPU only knows the total.</li>
+  <li><b>Drafted and verified are counted apart.</b> The worker reports, per request, the drafts made and the drafts actually verified (<code>vllm/v1/worker/gpu/model_runner.py:2630-2650</code>), so the metrics can show "verified / drafted".</li>
+</ul>
+<p>Deep dive 1C explains the placeholder counters and why the CPU runs one step ahead: <a href="01c-continuous-batching-async.html#placeholders">placeholders</a>.</p>
+
+<h3 id="hybrid">Hybrid models: Mamba and GDN state</h3>
+<p>Attention KV rolls back for free: a rejected draft's slot is overwritten next step (§5). A Mamba or Gated DeltaNet (GDN) layer has no per-token slots. It keeps one running state per request and updates it in place, so a rejected draft would leave the state wrong.</p>
+<ul>
+  <li><b>One state per draft position.</b> During verification the layer writes the state after each verify row into its own block. The scheduler reserves 1 + <i>K</i> state blocks per request: <code>get_mamba_num_speculative_blocks()</code> returns <i>K</i> (<code>vllm/model_executor/layers/mamba/abstract.py:160-166</code>). After the rejection sampler, the state of the last accepted row is the next step's start. Deep dive 2A shows these blocks in the KV pool: <a href="02a-hybrid-kv-cache.html#mamba">Mamba blocks, one per speculative token</a>.</li>
+  <li><b>ReplaySSM needs none.</b> With <code>--use-replayssm</code> on Qwen3.5/3.6 GDN layers, verification replays a short per-token history against one checkpoint state in one kernel, so the function returns 0 (<a href="https://github.com/vllm-project/vllm/pull/69180">#69180</a>).</li>
+  <li><b>A prefill-only node can skip them.</b> In <span class="tip">prefill/decode disaggregation<template><h5>Disaggregated prefill</h5><p>Prefill and decode run on separate instances. The prefill instance computes the prompt's key/value (KV) cache and ships it to a decode instance. Also called P/D (prefill/decode) disaggregation.</p><p class="tip-more"><a href="05-distributed.html#disaggregated-prefill-two-kinds-of-instance">More ›</a></p></template></span>, <code>prefill_skip_draft_verification</code> schedules no drafts on the prefill node. It then reserves 0 draft state blocks but still builds the drafter KV that the decode node reads (<a href="https://github.com/vllm-project/vllm/pull/70829">#70829</a>; see <a href="06a-pd-disaggregation.html">6A</a>).</li>
+</ul>
+<doc-note tone="warn"><strong>Easy to get wrong: <i>K</i> costs memory on hybrid models.</strong> Each extra draft position holds a whole state block per request, not a few KV slots. In <a href="https://github.com/vllm-project/vllm/pull/63030">#63030</a>, Nemotron 3.5 Super VL with MTP <i>k</i> = 7 on one B300 (TP1) was capped at about 180 concurrent requests by these blocks. Adaptive verification also fits hybrids only roughly (one linear KV term; no gain on hybrids in <a href="https://github.com/vllm-project/vllm/pull/74608">#74608</a>, §8).</doc-note>
+
 <!-- ═════════════════════ 8 ═════════════════════ -->
+<h2 id="adaptive">Adaptive verification: verify only the drafts worth it <span class="eli5-tag">ELI5</span></h2>
+<p class="lead">With <code>enable_adaptive_verification</code> (off by default), each step vLLM decides how many of the scheduled drafts to verify, the <span class="tip">draft budget<template><h5>Draft budget</h5><p>How many draft tokens one step verifies, summed over the batch. Adaptive verification picks it each step; the rest of the scheduled drafts are not run through the target.</p></template></span> <i>b</i>, and which ones. It picks the <i>b</i> that gives the most expected accepted tokens per millisecond, from a cost model it measures at startup.</p>
+<details class="eli5"><summary>Like a shop deciding how many samples to hand out</summary>
+  <p>When the shop is empty, handing out free samples costs nothing: staff are idle anyway. When the shop is full, every sample takes a minute from a paying customer. A good manager hands out samples only to the people most likely to buy, and fewer of them as the queue grows.</p>
+  <p>Where the picture stops being true: the "customers" here are draft tokens, the chance to buy is the predicted acceptance, and the manager re-decides every step, in microseconds, from measured step times.</p>
+</details>
+<p><b>Why it exists.</b> At batch size 1 the GPU is limited by memory reads (§1), so verify rows are nearly free. At batch size 256 they compete with real tokens for compute, and every rejected draft is compute wasted. Per-position acceptance falls fast, so no fixed <i>K</i> is right at every load.</p>
+<p>In <a href="https://github.com/vllm-project/vllm/pull/47808">#47808</a>, which added the feature (DeepSeek-V4-Flash-DSpark, TP4 on NVIDIA B300), a fixed <i>K</i> = 7 was 33% <i>slower</i> than no speculation at 256 concurrent requests. Adaptive verification stayed within ±3% of fixed <i>K</i> up to 64 requests and kept the speculation gain at 256. There it cut the mean acceptance length from about 3.9 to 3.5, on purpose.</p>
+
+<h3 id="av-decision">The decision, step by step</h3>
+<doc-flow id="av-flow" stack="stale surv obj pick compact assign realloc verify" caption="How one step's draft budget is chosen. The CPU picks the total from old confidences; the GPU picks the winners from fresh ones. Hover a box for the values of the toy batch below." dashed="copied to the CPU later">
+<script type="text/plain">
+legend: plain = CPU, numpy; accent = GPU kernel; muted = GPU memory between steps
+conf    = live confidences / one per draft [muted]
+  note: written by the last propose: A = [0.92, 0.70, 0.20].
+stale   = stale copy / ring of D2H slots [href=#async-av]
+  note: The oldest in-flight step's copy; never waits for this step.
+surv    = survival S / cumprod per request [href=#av-math]
+  note: A: 0.92, 0.644, 0.129. Sorted over all 384 slots.
+obj     = E(b) ÷ cost(b) / for every b = 0 … 384 [href=#av-math]
+  note: E grows with every draft; cost jumps once tokens pass ~295.
+pick    = b* = argmax / 168 drafts [href=#av-toy]
+  note: 168 of 384 drafts; 128 + 168 = 296 target tokens.
+compact = compact_batch() / even split on the CPU [href=#av-math]
+  note: CPU layout: 168 / 128 = 1 each, +40 get 2. An upper bound only.
+assign  = Assign kernel / top-b slots [accent href=#av-assign]
+  note: live confidences, binary search on float bits; A gets 2.
+realloc = reallocate_drafts() / query_start_loc, cu_num_logits [accent href=#av-assign]
+  note: Real per-request lengths, only on the GPU.
+verify  = target forward / varlen decode graph [accent href=#verify-batch]
+  note: A: 3 rows (" Paris", ",", " which"), 3 logits rows.
+| conf   | stale  | surv    |
+| pick   | obj    | .       |
+| compact| assign | realloc |
+| .      | .      | verify  |
+conf --> stale : D2H copy
+stale -> surv
+surv -> obj
+obj -> pick
+pick -> compact : b*
+pick -> assign : b*
+conf -> assign : live values
+assign -> realloc : counts
+compact -> verify : graph size
+realloc -> verify
+</script>
+</doc-flow>
+
+<h3 id="av-math">The math, from the code</h3>
+<p>Each draft has a confidence <i>c<sub>r</sub>(j)</i>: the predicted chance that draft <i>j</i> of request <i>r</i> passes, given that the ones before it passed. A draft is only useful if every earlier draft also passed, so its value is the <span class="tip">survival probability<template><h5>Survival probability</h5><p>The chance that a draft and every draft before it are accepted: the running product of the per-position confidences. It can only fall along a request's drafts.</p></template></span>:</p>
+<pre><code>S_r(j)   = c_r(1) · c_r(2) · … · c_r(j)                            survival of draft j
+E(b)     = N_sampling + (sum of the b largest S over all drafts)   expected tokens out
+cost(b)  = draft_ms[n] + kv_ms · ΣKV + verify_ms[T + b]            predicted step time
+b*       = argmax over b of E(b) / cost(b)                         the budget
+r*       = E(b*) / cost(b*)                                        tokens per ms at b*</code></pre>
+<ul>
+  <li><b>N<sub>sampling</sub></b>: requests that will sample a token this step (each gives one token even with no drafts). <b>n</b>: requests in the batch. <b>T</b>: the non-draft tokens (one per decoding request, plus prefill chunks). <b>ΣKV</b>: the KV tokens the step reads.</li>
+  <li><b><code>draft_ms</code></b>, <b><code>verify_ms</code></b> and <b><code>kv_ms</code></b> are measured at startup (below). The KV term does not depend on <i>b</i>: every request's KV is read once whether it brings 0 or 7 drafts. That fixed cost is exactly what makes drafts cheap on long contexts.</li>
+</ul>
+<doc-code src="vllm/v1/worker/gpu/spec_decode/adaptive_verification.py" lines="607-637" hl="607,624-626,627-635,637" caption="AdaptiveVerificationManager.get_num_tokens(): the formulas above, on the CPU, once per step.">
+  <doc-pin line="607" tone="info" title="Survival">Running product of each request's stale confidences, in float64.</doc-pin>
+  <doc-pin line="610" title="Rank">All drafts of all requests, sorted by survival: drafts compete across requests.</doc-pin>
+  <doc-pin line="618" title="KV read">Tokens already in the cache plus this step's non-draft tokens.</doc-pin>
+  <doc-pin line="624" tone="info" title="E(b)">For every b at once: a cumulative sum of the sorted survivals.</doc-pin>
+  <doc-pin line="629" title="Fixed KV cost">Same for every b: added once to the whole cost curve.</doc-pin>
+  <doc-pin line="637" tone="ok" title="b*">The budget with the most expected tokens per ms.</doc-pin>
+</doc-code>
+<p>Then <code>compact_batch()</code> lays out the CPU batch with the budget split evenly over the verifying requests (<code>vllm/v1/worker/gpu/spec_decode/adaptive_verification.py:685-723</code>). Those lengths only bound the real ones: the batch size and CUDA graph depend on the total, which is exact.</p>
+
+<h3 id="av-assign">Which drafts win: one GPU kernel</h3>
+<p><code>reallocate_drafts()</code> runs <code>assign_draft_token_budget</code> on the confidences the drafter just wrote, so the winners use fresh values that the CPU never saw (<code>vllm/v1/worker/gpu/spec_decode/adaptive_verification.py:65-131</code>, <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/worker/gpu/spec_decode/adaptive_verification.py#L725-L793"><code>:725-793</code></a>).</p>
+<ul>
+  <li><b>Top <i>b</i> without sorting.</b> Survivals are non-negative floats, and non-negative floats sort like their bit patterns read as integers. The kernel binary-searches the largest bit pattern that at least <i>b</i> survivals reach, in one program, with no host sync.</li>
+  <li><b>Ties go in request order.</b> Slots exactly at the threshold are handed out from the first request on, until the budget is spent.</li>
+  <li><b>Winners are always a prefix.</b> Survival only falls along a request's drafts, so a request never gets draft 3 without drafts 1 and 2. The kernel only has to output a count per request.</li>
+  <li>From the counts it rebuilds <span class="tip"><code>query_start_loc</code><template><h5>query_start_loc (cu_seqlens_q)</h5><p>Cumulative row offsets per request in the ragged batch. [0, 1, 2, 8] means A is row 0, B row 1 and C rows 2–7.</p></template></span> and <code>cu_num_logits</code> on the GPU. The decode CUDA graphs were captured "<span class="tip">varlen<template><h5>Varlen</h5><p>Variable-length: one kernel call over several sequences of different lengths packed end to end, described by cumulative offsets such as <code>cu_seqlens_q</code>.</p></template></span>" to replay with these device-decided lengths (<a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/design/cuda_graphs.md">docs/design/cuda_graphs.md</a>).</li>
+</ul>
+
+<h3 id="av-toy">A worked example: 128 requests, <i>K</i> = 3</h3>
+<p>To see the numbers, here is a toy batch run through a NumPy copy of <code>get_num_tokens()</code> and of the assign kernel. The batch has 128 decoding requests on Llama-3-8B: 32 copies of each of four confidence patterns. Request A from the running example is pattern A.</p>
+<div class="example" data-label="Example · inputs: four confidence patterns, 32 requests each">
+  <table class="sd-tab">
+    <tr><th>pattern</th><th>confidences c(1), c(2), c(3)</th><th>survival S(1), S(2), S(3)</th></tr>
+    <tr><td>A (sure, then unsure)</td><td>0.92, 0.70, 0.20</td><td>0.920, 0.644, 0.129</td></tr>
+    <tr><td>B (doubtful)</td><td>0.60, 0.40, 0.40</td><td>0.600, 0.240, 0.096</td></tr>
+    <tr><td>C (easy text)</td><td>0.95, 0.80, 0.70</td><td>0.950, 0.760, 0.532</td></tr>
+    <tr><td>D (hard text)</td><td>0.40, 0.30, 0.20</td><td>0.400, 0.120, 0.024</td></tr>
+  </table>
+  <p>The cost model is built from <span class="tip">H100<template><h5>H100</h5><p>NVIDIA Hopper data-center GPU: 80 GB of high-bandwidth memory (HBM) at 3.35 TB/s and about 990 TFLOPS of dense bf16.</p></template></span> specifications, not measured: 16 GB of weights at 3.35 TB/s gives a 4.79 ms floor. 16 GFLOP per token at 989 <span class="tip">TFLOPS<template><h5>TFLOPS</h5><p>Trillion floating-point operations per second. An H100 does about 990 TFLOPS of dense bf16 matrix math.</p></template></span> gives 0.0162 ms per token, so the step becomes <span class="tip">compute-bound<template><h5>Compute-bound</h5><p>The math units are the limit, not memory. A 2,000-token prefill chunk is compute-bound on an H100.</p><p class="tip-more"><a href="01-continuous-batching.html#prefill-decode">More ›</a></p></template></span> at about 295 tokens. 128 KiB of KV per token gives 3.9 × 10<sup>−5</sup> ms per KV token, and the drafter is taken as 0.72 ms. Every request has 200 tokens of context.</p>
+</div>
+<div class="table-scroll"><table class="sd-tab av-tab">
+  <tr><th><i>b</i> (drafts verified)</th><th>target tokens</th><th>E(<i>b</i>)</th><th>cost (ms)</th><th>E / cost</th></tr>
+  <tr><td>0</td><td>128</td><td>128.0</td><td>6.521</td><td>19.6</td></tr>
+  <tr><td>64</td><td>192</td><td>187.8</td><td>6.521</td><td>28.8</td></tr>
+  <tr><td>128</td><td>256</td><td>232.8</td><td>6.521</td><td>35.7</td></tr>
+  <tr class="pick"><td>168</td><td>296</td><td>256.2</td><td>6.531</td><td>39.23</td></tr>
+  <tr><td>256</td><td>384</td><td>289.5</td><td>7.960</td><td>36.4</td></tr>
+  <tr><td>384 (all)</td><td>512</td><td>301.3</td><td>10.037</td><td>30.0</td></tr>
+</table></div>
+<p>Up to about 295 target tokens the step costs the same, so every extra draft is free and E / cost climbs. Past that, each extra token costs 0.0162 ms, and the last drafts survive too rarely to pay for it. So <i>b</i>* = 168, right at the edge of the flat region: 128 + 168 = 296 tokens.</p>
+<div class="example" data-label="Example · outputs: drafts verified per request (b* = 168)">
+  <table class="sd-tab">
+    <tr><th>pattern</th><th>A</th><th>B</th><th>C</th><th>D</th></tr>
+    <tr><td>drafts verified</td><td>2</td><td>1</td><td>2 (24 requests) or 3 (8 requests)</td><td>0</td></tr>
+  </table>
+  <p>The threshold lands exactly on C's third draft (S = 0.532): 160 drafts lie above it, so the 8 remaining slots go to the first 8 C requests in batch order. Request A verifies " Paris", "," and " which": 3 rows, not 4. Both drafts pass, so A samples its next token from row 2. A still gains 3 tokens, and the scheduler counts " a" as rejected (3 scheduled − 2 accepted).</p>
+</div>
+<p>Change only the context to 2,000 tokens per request. The KV read now costs 10.0 ms per step whatever <i>b</i> is, so the step time is dominated by a cost that drafts share. <i>b</i>* rises to 224 (A 2, B 1, C 3, D 1): longer contexts make drafts relatively cheaper.</p>
+
+<h3 id="av-kv">Why KV reads are priced apart</h3>
+<p>Before <a href="https://github.com/vllm-project/vllm/pull/74608">#74608</a> (2026-12-22) the verify cost table was indexed by token count only, and it was profiled with one token per request at an 8K context. Each extra profiled token therefore brought a whole extra request and its 8K-token KV read. A real extra draft adds one query row to a request that is already in the batch.</p>
+<ul>
+  <li><b>The size of the error.</b> Qwen3-8B stores 36 layers × 8 <span class="tip">KV heads<template><h5>KV head</h5><p>A key/value head. With grouped-query attention (GQA) there are fewer KV heads than query heads: Llama-3-8B stores 8 KV heads of 128 numbers per token per layer.</p></template></span> × 128 × 2 (K and V) × 2 bytes = 144 KiB of KV per token. 8,192 tokens of it is 1.21 GB, about 0.15 ms at a GB200's 8 TB/s. That matches the PR: the old table charged about 0.16 ms per extra draft, where the forward really grows by 0.003–0.009 ms.</li>
+  <li><b>The effect.</b> At 8 requests in flight, adaptive verification verified only 3.3–3.8 of DSpark's 7 drafts, and 3.6 of XPress's 15.</li>
+  <li><b>The fix.</b> Startup profiling now times each size on the fewest requests that carry it, at two contexts (L = <code>VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN</code>, default 8192, and L / 8). It fits <code>forward_ms ≈ dense_ms[tokens] + kv_ms · KV tokens</code> from the difference (<code>vllm/v1/worker/gpu/spec_decode/adaptive_verification.py:169-201</code>).</li>
+</ul>
+<p>In the toy batch, the old pricing folds 8,192 tokens of KV into every token's price. At 2,000 tokens of context it picks <i>b</i>* = 64 (A 1, C 1, B and D none) instead of 224.</p>
+<table class="sd-tab">
+  <tr><th><a href="https://github.com/vllm-project/vllm/pull/74608">#74608</a>, one NVIDIA GB200, output tok/s vs before</th><th>1 in flight</th><th>8</th><th>32</th><th>128</th></tr>
+  <tr><td>Qwen3-8B + DSpark (7 drafts), estimator</td><td>+7.5%</td><td>+11.7%</td><td>+14.1%</td><td>+21.0%</td></tr>
+  <tr><td>Qwen3-8B + XPress (16)</td><td>+3.7%</td><td>+2.4%</td><td>+14.2%</td><td>+18.0%</td></tr>
+  <tr><td>Gemma-4-31B + DFlash (16)</td><td>+5.2%</td><td>+7.3%</td><td>+10.6%</td><td>+7.6%</td></tr>
+  <tr><td>Qwen3.5-9B + DFlash (16), hybrid</td><td>−1.5%</td><td>−0.3%</td><td>+5.5%</td><td>+3.0%</td></tr>
+</table>
+<p>Three runs per arm on the same GPU; at 8 verified drafts per step the counts became 7.0 of 7 (DSpark) and 14.5 of 15 (XPress). Several cells have wide confidence intervals in the PR, and the hybrid rows show no clear change.</p>
+
+<h3 id="av-conf">Where the confidences come from</h3>
+<table class="sd-tab">
+  <tr><th>source</th><th>used by</th><th>how</th></tr>
+  <tr><td><span class="tip">confidence head<template><h5>Confidence head</h5><p>A small trained output of a DSpark draft checkpoint that predicts, for each draft position, the chance the target accepts it.</p></template></span></td><td>DSpark checkpoints that ship one</td><td>a trained head predicts each draft's acceptance. <code>use_confidence_head: false</code> switches to the estimator (<a href="https://github.com/vllm-project/vllm/pull/73818">#73818</a>).</td></tr>
+  <tr><td>online acceptance estimator</td><td>every other drafter with weights (<a href="https://github.com/vllm-project/vllm/pull/52228">#52228</a>)</td><td>a logistic model on the draft's own logits: <i>x</i> = log(<i>q</i><sub>max</sub> / (1 − <i>q</i><sub>max</sub>)), <i>c</i> = sigmoid(<i>w</i> · <i>x</i> + <i>b</i><sub>pos</sub>). It starts at <i>w</i> = 0.5, <i>b</i> = −0.2 and refits every 100 steps against the target's verdicts (<code>vllm/v1/worker/gpu/spec_decode/acceptance_estimator.py:16-17</code>, <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/worker/gpu/spec_decode/acceptance_estimator.py#L369"><code>:369</code></a>, <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/worker/gpu/spec_decode/acceptance_estimator.py#L376"><code>:376</code></a>).</td></tr>
+  <tr><td>suffix statistics</td><td><code>suffix</code></td><td>the observed acceptance rate of past drafts with the same source, match length and position.</td></tr>
+</table>
+
+<h3 id="av-limits">Requirements and limits</h3>
+<ul>
+  <li><b>FULL CUDA graphs</b>: step costs are profiled from captured graphs, so <span class="tip"><code>--enforce-eager</code><template><h5>--enforce-eager</h5><p>Start-up flag: no torch.compile and no CUDA graphs. Every step runs op by op: easier to debug, slower.</p></template></span> is rejected.</li>
+  <li><b>An attention backend that accepts query lengths decided on the GPU</b>, with varlen decode graphs. The check is at startup (<code>vllm/v1/worker/gpu/spec_decode/adaptive_verification.py:812-849</code>).</li>
+  <li><b>Not with LoRA</b> (<code>vllm/config/lora.py:235</code>) <b>or pipeline parallelism</b> (the cost curves and confidences exist only on the last rank). Without a confidence head, <code>use_local_argmax_reduction</code> is rejected: the estimator needs the full draft logits.</li>
+  <li><b>TP ranks agree.</b> Rank 0 broadcasts the budget, so every rank runs the same batch shape.</li>
+</ul>
+<p>vLLM's guide: <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/features/speculative_decoding/adaptive_verification.md">docs/features/speculative_decoding/adaptive_verification.md</a> (<a href="https://docs.vllm.ai/en/latest/features/speculative_decoding/adaptive_verification/">docs.vllm.ai</a>).</p>
+<doc-note tone="warn"><strong>Easy to get wrong.</strong> (1) The <code>enable_adaptive_verification</code> docstring still says "currently only supported for method="dspark"" (<code>vllm/config/speculative.py:647-649</code>). The code enables it for every drafter with weights and for suffix (§6 table); code wins. (2) It changes which drafts are verified, never how tokens are sampled: the output distribution is unchanged. (3) The metrics' acceptance rate drops, because trimmed drafts count as rejected; watch "verified / drafted" and tokens per second.</doc-note>
+
+<!-- ═════════════════════ 9 ═════════════════════ -->
+<h2 id="early-exit">Draft early exit: stop drafting on the GPU</h2>
+<p class="lead">Adaptive verification limits how many drafts are verified, but an EAGLE or MTP drafter still runs all <i>K</i> draft steps. With <code>draft_early_exit</code> (off by default; needs adaptive verification) the drafter stops once the next position is not worth its cost. The decision runs on the GPU, so nothing waits for the CPU (<a href="https://github.com/vllm-project/vllm/pull/63030">#63030</a>, 2026-12-17).</p>
+<p><b>When drafting stops.</b> Before drafting position <i>j</i> (<i>j</i> = 2 … <i>K</i>; position 1 is always drafted), one kernel sums over the batch what position <i>j</i> would add:</p>
+<pre><code>predicted_r(j) = S_r(j−1) · c_r(j−1)          c(j) is unknown until j is drafted
+edge_j         = the b*-th highest survival among positions 1 … j−1   (0 if fewer than b* drafted)
+gain_j         = Σ_r max(0, predicted_r(j) − edge_j)
+draft j  if  gain_j ≥ draft_ms[n] / K · r*,   else stop</code></pre>
+<p>A new draft only helps if it beats the weakest draft adaptive verification would admit anyway: that is the edge. The threshold is one draft step's cost (the drafter's time split evenly over <i>K</i> positions) times the step's tokens per ms, so both sides are in tokens.</p>
+<doc-code src="vllm/v1/worker/gpu/spec_decode/draft_early_exit.py" lines="296-326" hl="302-304,323-326" caption="_draft_early_exit_kernel: one program decides for the whole batch.">
+  <doc-pin line="302" title="Predict">The newest survival times the newest confidence stands in for S(j).</doc-pin>
+  <doc-pin line="311" title="Edge">Same float-bits binary search as the assign kernel, over drafted positions only.</doc-pin>
+  <doc-pin line="323" tone="info" title="Gain">Only the part above the edge counts.</doc-pin>
+  <doc-pin line="325" tone="ok" title="Continue?">A NaN keeps drafting; budget 0 or the last position stops.</doc-pin>
+</doc-code>
+<div class="example" data-label="Example · the toy batch at 200 tokens of context (b* = 168, threshold 9.42)">
+  <table class="sd-tab">
+    <tr><th>decision</th><th>drafted so far</th><th>edge</th><th>predicted A, B, C, D</th><th>gain</th><th>result</th></tr>
+    <tr><td>draft position 2?</td><td>128 &lt; 168</td><td>0</td><td>0.846, 0.360, 0.903, 0.160</td><td>72.6</td><td>draft</td></tr>
+    <tr><td>draft position 3?</td><td>256</td><td>0.40</td><td>0.451, 0.096, 0.608, 0.036</td><td>8.28</td><td class="hi">stop</td></tr>
+  </table>
+  <p>The threshold is 0.72 ms / 3 × 39.2 tokens per ms = 9.42 tokens. For position 3 only A (0.451 − 0.40) and C (0.608 − 0.40) clear the edge. 32 × 0.051 + 32 × 0.208 = 8.28 &lt; 9.42, so the drafter stops after 2 positions.</p>
+  <p>That saves a third of the drafting time and loses only C's third draft, which 8 requests would have verified. At 2,000 tokens of context the edge at position 3 is 0.24, the gain is 18.5 against a threshold of 4.11, and all 3 positions are drafted.</p>
+</div>
+<doc-seq caption="One step with adaptive verification and early exit. Only counts cross to the CPU, and only through asynchronous copies.">
+<script type="text/plain">
+participants: cpu "CPU" gpu "Target" dr "Drafter" ring "D2H"
+ring --> cpu : stale confidences
+cpu -> cpu : get_num_tokens: b*, threshold
+cpu -> gpu : batch of T + b* tokens
+gpu -> gpu : assign + reallocate (live)
+gpu -> gpu : forward, rejection sample
+gpu -> dr : propose(threshold, b*)
+dr -> dr : draft position 1
+note over dr: WHILE node: decide, draft, decide …
+dr -> dr : stop after position 2
+dr -> ring : confidences, num_drafted
+gpu --> cpu : tokens, num_rejected
+</script>
+</doc-seq>
+<ul>
+  <li><b>No host sync.</b> Draft steps 1 … <i>K</i> − 1are captured once as a CUDA graph are captured once as a CUDA graph <span class="tip">WHILE node<template><h5>CUDA graph WHILE node</h5><p>A conditional node in a CUDA graph (CUDA 12.4+) that replays its body while a flag in GPU memory is true. The body sets the flag, so the loop length is decided on the GPU.</p></template></span>. Its body runs one draft step, then the decision kernel that writes the loop's condition flag (<code>vllm/v1/worker/gpu/spec_decode/draft_early_exit.py:126-173</code>, <code>vllm/v1/worker/gpu/cudagraph_utils.py:152-166</code>). One capture serves every length.</li>
+  <li><b>Skipped positions stay valid.</b> They get confidence 0 and token id 0 (not −1), so they rank last. If the budget still admits them, they are verified as placeholders: verification stops there and samples from the target (<code>vllm/v1/worker/gpu/spec_decode/rejection_sampler.py:474-478</code>).</li>
+  <li><b>No NCCL inside the loop.</b> A conditional body may not hold NCCL's event nodes, so under TP the drafter's logits <span class="tip">all-gather<template><h5>All-gather</h5><p>Every rank contributes a slice, and every rank receives all slices joined together.</p></template></span> uses PyTorch's symmetric-memory <code>multimem_all_gather_out</code>, which needs multicast-capable GPUs (<code>vllm/v1/worker/gpu/spec_decode/draft_early_exit.py:92-120</code>).</li>
+  <li><b>Refused at startup</b> with data parallelism, prefill <span class="tip">context parallelism<template><h5>CP (context parallelism)</h5><p>One long sequence's tokens or key/value (KV) cache are split across GPUs.</p><p class="tip-more"><a href="05-distributed.html#context-parallelism-splitting-one-long-sequence">More ›</a></p></template></span>, <code>num_speculative_tokens_per_batch_size</code>, <i>K</i> &lt; 2, and without FULL draft-decode graphs (<code>vllm/config/speculative.py:1641-1669</code>, <code>vllm/v1/worker/gpu/spec_decode/draft_early_exit.py:70-90</code>). Only EAGLE and single-module MTP accept the option (<code>vllm/v1/worker/gpu/spec_decode/eagle/config.py:24-27</code>); multi-module MTP, Gemma-4 MTP and <code>draft_model</code> do not (<code>vllm/v1/worker/gpu/spec_decode/multi_module_mtp/config.py:15</code>, <code>vllm/v1/worker/gpu/spec_decode/gemma4/config.py:12-15</code>).</li>
+</ul>
+<table class="sd-tab">
+  <tr><th><a href="https://github.com/vllm-project/vllm/pull/63030">#63030</a>, NVIDIA B300, <i>K</i> = 7, vs adaptive verification alone</th><th>c = 1</th><th>16</th><th>64</th><th>256</th></tr>
+  <tr><td>DeepSeek-V4-Flash + MTP, TP4 + <span class="tip">EP<template><h5>EP (expert parallelism)</h5><p>A mixture-of-experts (MoE) layer's experts are spread over GPUs, and tokens travel to their experts' GPUs by all-to-all.</p><p class="tip-more"><a href="05-distributed.html#expert-parallelism-for-moe-models">More ›</a></p></template></span></td><td>+11.4%</td><td>+9.7%</td><td>+9.3%</td><td>+10.5%</td></tr>
+  <tr><td>gpt-oss-120b + EAGLE-3, TP1</td><td>+13.6%</td><td>+10.0%</td><td>+11.7%</td><td>+6.4%</td></tr>
+  <tr><td>"loop that never stops" (threshold 0), DeepSeek</td><td>−0.3%</td><td>+1.6%</td><td>−0.1%</td><td>−0.5%</td></tr>
+</table>
+<p>The last row runs the WHILE node and the edge search but drafts every position, so the loop itself costs about nothing. The gain comes from shorter steps: acceptance length stays within 1–4% of the non-stopping run. gpt-oss-120b also gained +29.9% at 1,024 concurrent requests.</p>
+<p><b>What to look for.</b> The periodic <code>SpecDecoding metrics</code> log line prints <code>Mean draft length</code> (<a href="https://github.com/vllm-project/vllm/pull/75330">#75330</a>). In that PR (Qwen3.5-4B + MTP, <i>K</i> = 7, one NVIDIA H100) it was 3.95, 6.56 and 5.95 at 1, 16 and 64 concurrent requests, against 7.00 with early exit off. Verified / drafted and accepted / drafted rise; the mean acceptance length drops a little (3.99 → 3.78 at 1 request).</p>
+
+<!-- ═════════════════════ 10 ═════════════════════ -->
 <h2 id="settings">Turning it on, and what to measure</h2>
 <p class="lead">One JSON option, <code>--speculative-config</code>, picks the method, the draft weights and <i>K</i>. Measure the acceptance length: if it stays near 1, the drafts cost more than they save.</p>
 <pre><code>vllm serve meta-llama/Llama-3.1-8B-Instruct \
@@ -316,20 +628,27 @@ cpu -> cpu : fix computed and placeholders
                          "num_speculative_tokens": 3}'</code></pre>
 <table class="sd-tab">
   <tr><th>field</th><th>default</th><th>meaning</th></tr>
-  <tr><td><code>method</code></td><td>detected from <code>model</code></td><td><code>ngram</code>, <code>suffix</code>, <code>draft_model</code>, <code>eagle</code>, <code>eagle3</code>, <code>mtp</code>, <code>dflash</code>, …</td></tr>
+  <tr><td><code>method</code></td><td>detected from <code>model</code></td><td>one of the 13 method keys of the §6 table (<code>vllm/v1/worker/gpu/spec_decode/speculator_config.py:392-412</code>)</td></tr>
   <tr><td><span class="tip"><code>num_speculative_tokens</code><template><h5>num_speculative_tokens (K)</h5><p>How many drafts the speculator proposes per request per step, typically 2 to 5.</p><p class="tip-more"><a href="#settings">More ›</a></p></template></span></td><td>from the draft config</td><td><i>K</i>, the drafts per request per step</td></tr>
   <tr><td><code>draft_sample_method</code></td><td><code>greedy</code></td><td>how the speculator picks: its top token, or sampled with its probabilities kept</td></tr>
   <tr><td><code>rejection_sample_method</code></td><td><code>standard</code></td><td>the exact rule of §4; <code>block</code>, <code>synthetic</code> and <code>fly</code> are the alternatives</td></tr>
   <tr><td><code>prompt_lookup_min</code> / <code>_max</code></td><td>5 / 5 for <code>ngram</code></td><td>the n-gram lengths to match</td></tr>
   <tr><td><code>num_speculative_tokens_per_batch_size</code></td><td>off</td><td>a table of batch-size ranges → <i>K</i>, to draft less under load</td></tr>
+  <tr><td><code>enable_adaptive_verification</code></td><td><code>false</code></td><td>verify only the drafts worth it, each step (§8)</td></tr>
+  <tr><td><code>use_confidence_head</code></td><td>use it if the checkpoint has one</td><td><code>false</code>: a DSpark drafter uses the online estimator instead (§8)</td></tr>
+  <tr><td><code>draft_early_exit</code></td><td>off</td><td>stop drafting on the GPU; needs adaptive verification, EAGLE or MTP (§9)</td></tr>
+  <tr><td><code>draft_temperature_scale</code></td><td>unset</td><td>draft at <i>T</i><sub>draft</sub> = scale × <i>T</i><sub>target</sub> (needs <code>probabilistic</code> drafts; 0 = greedy). Verification uses the same <i>T</i><sub>draft</sub> for q (<code>draft_temp</code> in the kernel, <a href="#sw-rej">S4</a>). <a href="https://github.com/vllm-project/vllm/pull/72219">#72219</a> reports 3.27–13.09% longer acceptance (<code>vllm/config/speculative.py:732-742</code>).</td></tr>
 </table>
 <div class="example" data-label="Example · the metrics for A's step">
-  <p><b>Mean acceptance length</b> = 1 + accepted drafts / verify steps. A's step accepted 2, so its length is 3. <b>Draft acceptance rate</b> = accepted / proposed = 2 / 3. Both are reported per request and in the Prometheus metrics (<code>docs/features/speculative_decoding/acceptance_metrics.md</code>).</p>
+  <p><b>Mean acceptance length</b> = 1 + accepted drafts / verify steps. A's step accepted 2, so its length is 3. <b>Draft acceptance rate</b> = accepted / proposed = 2 / 3. Both are reported per request and in the Prometheus metrics (<code>docs/features/speculative_decoding/acceptance_metrics.md</code>, <a href="https://docs.vllm.ai/en/latest/features/speculative_decoding/acceptance_metrics/">docs.vllm.ai</a>).</p>
+  <p>Two newer numbers matter once drafts can be shorter than <i>K</i>.</p>
+  <p><b>Mean draft length</b> = drafted tokens / drafts, printed in the <code>SpecDecoding metrics</code> log line since <a href="https://github.com/vllm-project/vllm/pull/75330">#75330</a>; it is 3 for A, and below <i>K</i> only with early exit.</p>
+  <p>The <b>per-position acceptance rate</b> divides the accepted drafts at position <i>i</i> by the drafts that reached position <i>i</i>, not by all drafts. So short drafts no longer drag later positions down (<a href="https://github.com/vllm-project/vllm/pull/67610">#67610</a>; counter <code>vllm:spec_decode_num_draft_tokens_per_pos</code>). For A: position 1 = 1/1, position 2 = 1/1, position 3 = 0/1.</p>
 </div>
 
-<!-- ═════════════════════ 9 (bugs) ═════════════════════ -->
+<!-- ═════════════════════ 11 (bugs) ═════════════════════ -->
 <h2 id="bugs">When speculation goes wrong: real bugs and their fixes</h2>
-<p class="lead">Speculation adds three things that can disagree: counts the scheduler keeps, ids the GPU keeps, and tokens the front end trims. Most bugs below are one of those three getting out of step.</p>
+<p class="lead">Speculation adds three things that can disagree: counts the scheduler keeps, ids the GPU keeps, and tokens the front end trims. Bugs 1–3 and 5 are those three getting out of step. Bugs 4 and 8 are races inside one kernel, 6 and 7 a drafter and a target that disagree about a size, and 9 a hidden sync.</p>
 <table class="sd-tab">
   <tr><th>#</th><th>bug</th><th>fix</th></tr>
   <tr><td>1</td><td>Tokens trimmed at a stop still counted as computed</td><td><a href="https://github.com/vllm-project/vllm/pull/58668">#58668</a> · <a href="https://github.com/vllm-project/vllm/commit/d486219fc2f27a981d6eda53eb2b95bfde1a1d63">d486219fc2</a></td></tr>
@@ -338,6 +657,9 @@ cpu -> cpu : fix computed and placeholders
   <tr><td>4</td><td>A race between <span class="tip">warps<template><h5>Warp</h5><p>32 GPU threads that execute the same instruction together. Kernels often hand out work per warp, for example one warp per key/value (KV) head.</p></template></span> in the resample kernel</td><td><a href="https://github.com/vllm-project/vllm/pull/66048">#66048</a> · <a href="https://github.com/vllm-project/vllm/commit/4d82b56913be009d97c59fb13e471bde14948e1f">4d82b56913</a></td></tr>
   <tr><td>5</td><td>Dummy draft steps writing KV through stale block tables</td><td><a href="https://github.com/vllm-project/vllm/pull/56734">#56734</a> · <a href="https://github.com/vllm-project/vllm/commit/d2983f2f163249acbe3053c073cb9830290984a0">d2983f2f16</a></td></tr>
   <tr><td>6</td><td>The draft head reading the cache with the wrong block size</td><td><a href="https://github.com/vllm-project/vllm/pull/64777">#64777</a> · <a href="https://github.com/vllm-project/vllm/commit/1ea7a90dbed31a3397482f2cbf076c740e2a02f8">1ea7a90dbe</a></td></tr>
+  <tr><td>7</td><td>Target-only tokens lost when the draft vocabulary is narrower</td><td><a href="https://github.com/vllm-project/vllm/pull/61152">#61152</a> · <a href="https://github.com/vllm-project/vllm/commit/13b5165c1ae9dd9e285c318d6d6ded062fed7050">13b5165c1a</a></td></tr>
+  <tr><td>8</td><td>Multi-module MTP draft inputs shifted by two (a warp race)</td><td><a href="https://github.com/vllm-project/vllm/pull/70439">#70439</a> · <a href="https://github.com/vllm-project/vllm/commit/9cd47f570248f5dcf3d61c6c0ba80e62ef72ea86">9cd47f5702</a></td></tr>
+  <tr><td>9</td><td>A hidden GPU sync when early exit records a draft count</td><td><a href="https://github.com/vllm-project/vllm/pull/75613">#75613</a> · <a href="https://github.com/vllm-project/vllm/commit/69b09202c53e1e57da4d99a5b755eb3d51c81380">69b09202c5</a></td></tr>
 </table>
 
 <h3>1 · Tokens trimmed at a stop still counted as computed</h3>
@@ -359,85 +681,106 @@ cpu -> cpu : fix computed and placeholders
 <h3>6 · The draft head reading the cache with the wrong block size</h3>
 <p><b>Symptom.</b> Garbage drafts, so acceptance near zero, on some backend mixes. <b>Cause.</b> The head's attention layer shares a KV cache group with target layers. The speculator picked its own kernel block size, but the cache was laid out with the smaller kernel blocks the target's backend needed. <b>Fix</b> (<a href="https://github.com/vllm-project/vllm/pull/64777">#64777</a>, <a href="https://github.com/vllm-project/vllm/commit/1ea7a90dbed31a3397482f2cbf076c740e2a02f8">1ea7a90dbe</a>): pass the target's <code>kernel_block_sizes</code> to the speculator.</p>
 
-<!-- ═════════════════════ 10 (code walks) ═════════════════════ -->
+<h3>7 · Target-only tokens lost when the draft vocabulary is narrower</h3>
+<p><b>Symptom.</b> With probabilistic drafts and an EAGLE head whose vocabulary is smaller than the target's, tokens outside the draft vocabulary were never emitted, so the output no longer followed the target's distribution. <b>Cause.</b> The rejection kernel masked the target's probabilities to the draft's vocabulary width, so on a rejection the leftover mass max(p − q, 0) of those tokens was dropped.</p>
+<p><b>Fix</b> (<a href="https://github.com/vllm-project/vllm/pull/61152">#61152</a>, <a href="https://github.com/vllm-project/vllm/commit/13b5165c1ae9dd9e285c318d6d6ded062fed7050">13b5165c1a</a>, fixes <a href="https://github.com/vllm-project/vllm/issues/61112">#61112</a>): treat missing draft logits as −∞ (q = 0) and keep the target's full width; the kernel now gets <code>draft_vocab_size</code> (<a href="#sw-rej">S4</a>). On an NVIDIA RTX 3050, a target-only token went from probability 0 to its expected share.</p>
+
+<h3>8 · Multi-module MTP draft inputs shifted by two</h3>
+<p><b>Symptom.</b> Lower acceptance with multi-module MTP; the emitted text stayed correct, because the target verifies every draft. <b>Cause.</b> Two Triton kernels shift each draft window left by one row in place. Rows <i>r</i> and <i>r</i> − 1 belong to different warps, so one warp could store into row <i>r</i> − 1 before its owner had loaded it, shifting the window by two. Modules 2 … <i>k</i> then drafted from the wrong ids.</p>
+<p><b>Fix</b> (<a href="https://github.com/vllm-project/vllm/pull/70439">#70439</a>, <a href="https://github.com/vllm-project/vllm/commit/9cd47f570248f5dcf3d61c6c0ba80e62ef72ea86">9cd47f5702</a>, fixes <a href="https://github.com/vllm-project/vllm/issues/70417">#70417</a>; tested on an NVIDIA H200): one <code>tl.debug_barrier()</code> between the load and the store in each loop iteration. Bug 4 was the same kind of race.</p>
+
+<h3>9 · A hidden GPU sync when early exit records a draft count</h3>
+<p><b>Symptom.</b> <code>VLLM_GPU_SYNC_CHECK=error</code> failed with <code>draft_early_exit</code> on steps that drafted nothing (a non-final prefill chunk, or <code>max_tokens=1</code>). <b>Cause.</b> <code>record_num_drafted()</code> wrote a Python integer into a CUDA tensor through advanced indexing, which copies the scalar to the GPU and synchronizes the stream.</p>
+<p><b>Fix</b> (<a href="https://github.com/vllm-project/vllm/pull/75613">#75613</a>, <a href="https://github.com/vllm-project/vllm/commit/69b09202c53e1e57da4d99a5b755eb3d51c81380">69b09202c5</a>): use <code>index_fill_</code> for counts of 0 or 1 (<code>vllm/v1/worker/gpu/spec_decode/draft_early_exit.py:206-215</code>). On an NVIDIA RTX PRO 5000, 32 zero-draft calls went from 32 <code>cudaStreamSynchronize</code> calls to 0.</p>
+
+<!-- ═════════════════════ 12 (code walks) ═════════════════════ -->
 <h2 id="appendix">Appendix: code walks, line by line</h2>
 <p class="lead">These walks follow request A's step through the real code: Llama-3-8B, EAGLE-3, <i>K</i> = 3, drafts [",", " which", " a"], 2 accepted. Start with the call stack, then follow the step in order.</p>
 <doc-calls title="One step with speculative decoding" caption="Tap a row to see its code.">
 <script type="text/plain">
-  EngineCore.step()                              @ vllm/v1/engine/core.py:710
-    Scheduler.schedule()                         @ vllm/v1/core/sched/scheduler.py:732          -- gap includes K drafts (S1)
-    GPUModelRunner.execute_model()               @ vllm/v1/worker/gpu/model_runner.py:1865
-      GPUModelRunner.prepare_inputs()            @ vllm/v1/worker/gpu/model_runner.py:1494
-        combine_sampled_and_draft_tokens()       @ vllm/v1/worker/gpu/input_batch.py:475        -- verify rows (S2)
-    GPUModelRunner.sample_tokens()               @ vllm/v1/worker/gpu/model_runner.py:2279
-      GPUModelRunner.sample()                    @ vllm/v1/worker/gpu/model_runner.py:1739
-        RejectionSampler.__call__()              @ vllm/v1/worker/gpu/spec_decode/rejection_sampler.py:432  -- S3
-          rejection_sample()                     @ vllm/v1/worker/gpu/spec_decode/rejection_sampler_utils.py:1128  -- S4
-      GPUModelRunner.postprocess_sampled()       @ vllm/v1/worker/gpu/model_runner.py:1821
+  EngineCore.step()                              @ vllm/v1/engine/core.py:700
+    Scheduler.schedule()                         @ vllm/v1/core/sched/scheduler.py:805          -- gap includes K drafts (S1)
+    GPUModelRunner.execute_model()               @ vllm/v1/worker/gpu/model_runner.py:1963
+      GPUModelRunner.gather_batch_req_state()    @ vllm/v1/worker/gpu/model_runner.py:1498
+        AdaptiveVerificationManager.get_num_tokens() @ vllm/v1/worker/gpu/spec_decode/adaptive_verification.py:586  -- opt-in: budget b* (§8)
+      GPUModelRunner.prepare_inputs()            @ vllm/v1/worker/gpu/model_runner.py:1580
+        AdaptiveVerificationManager.compact_batch() @ vllm/v1/worker/gpu/spec_decode/adaptive_verification.py:685  -- even split on the CPU
+        AdaptiveVerificationManager.reallocate_drafts() @ vllm/v1/worker/gpu/spec_decode/adaptive_verification.py:725  -- real lengths on the GPU
+          assign_draft_token_budget()            @ vllm/v1/worker/gpu/spec_decode/adaptive_verification.py:134  -- top-b drafts (§8)
+        combine_sampled_and_draft_tokens()       @ vllm/v1/worker/gpu/input_batch.py:515        -- verify rows (S2)
+    GPUModelRunner.sample_tokens()               @ vllm/v1/worker/gpu/model_runner.py:2416
+      GPUModelRunner.sample()                    @ vllm/v1/worker/gpu/model_runner.py:1829
+        RejectionSampler.__call__()              @ vllm/v1/worker/gpu/spec_decode/rejection_sampler.py:469  -- S3
+          rejection_sample()                     @ vllm/v1/worker/gpu/spec_decode/rejection_sampler_utils.py:1149  -- S4
+      GPUModelRunner.postprocess_sampled()       @ vllm/v1/worker/gpu/model_runner.py:1918
       TargetDependentARSpeculator.propose()      @ vllm/v1/worker/gpu/spec_decode/target_dependent_ar/speculator.py:103  -- S6, S7
-        AutoRegressiveSpeculator._run_multi_step_decode() @ vllm/v1/worker/gpu/spec_decode/autoregressive/speculator.py:167  -- S8
+        AutoRegressiveSpeculator._run_multi_step_decode() @ vllm/v1/worker/gpu/spec_decode/autoregressive/speculator.py:196  -- S8
+          _draft_early_exit_kernel()             @ vllm/v1/worker/gpu/spec_decode/draft_early_exit.py:258  -- opt-in: stop? (§9)
+      DraftEarlyExit.record_num_drafted()        @ vllm/v1/worker/gpu/spec_decode/draft_early_exit.py:206
+      AdaptiveVerificationManager.record_confidences() @ vllm/v1/worker/gpu/spec_decode/adaptive_verification.py:539  -- D2H ring for later budgets
       DraftTokensHandler.set_draft_tokens()      @ vllm/v1/worker/gpu/spec_decode/utils.py:74
-    Scheduler.update_from_output()               @ vllm/v1/core/sched/scheduler.py:2392         -- rollback (S5)
-    Scheduler.update_draft_token_ids()           @ vllm/v1/core/sched/scheduler.py:3135         -- sync mode only
+    Scheduler.update_from_output()               @ vllm/v1/core/sched/scheduler.py:2712         -- rollback (S5)
+    Scheduler.update_draft_token_ids()           @ vllm/v1/core/sched/scheduler.py:3518         -- sync mode only
 </script>
 </doc-calls>
 
 <h3 id="sw-sched">S1 · The scheduler gives A its drafts</h3>
 <doc-anim id="sw-sched-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): the scheduler gives A its drafts as part of the token gap (sync scheduling).">
-<doc-code src="vllm/v1/core/sched/scheduler.py" lines="1019-1043"></doc-code>
-  <div data-line="1019-1020" data-step="A was given 4 tokens: its gap is (13 tokens + 3 drafts) − 12 computed."><div class="walk-vars"><span class="tok acc">num_new_tokens 4</span><span class="tok">token_budget −4</span></div></div>
-  <div data-line="1021" data-step="The input budget also loses the draft slots some speculators need for their own rows (0 for EAGLE)."><div class="walk-vars"><span class="tok">draft_slots 0</span></div></div>
-  <div data-line="1023-1025" data-step="Remember whether any request this step can use new drafts; if none can, the worker skips drafting."><div class="walk-vars"><span class="tok">drafts_needed True</span></div></div>
-  <div data-line="1028-1034" data-step="How many of the 4 tokens are drafts: 4 + 12 − 13 − 0 placeholders = 3."><div class="walk-vars"><span class="tok acc">num_scheduled_spec_tokens 3</span></div></div>
-  <div data-line="1036-1039" data-step="Record the drafts to verify. A shorter budget would keep only the first ones."><div class="walk-vars"><span class="tok acc">[",", " which", " a"]</span></div></div>
-  <div data-line="1043" data-step="Clear the request's drafts. The worker proposes new ones during this step."><div class="walk-vars"><span class="tok">spec_token_ids []</span></div></div>
+<doc-code src="vllm/v1/core/sched/scheduler.py" lines="1112-1136"></doc-code>
+  <div data-line="1112-1113" data-step="A was given 4 tokens: its gap is (13 tokens + 3 drafts) − 12 computed."><div class="walk-vars"><span class="tok acc">num_new_tokens 4</span><span class="tok">token_budget −4</span></div></div>
+  <div data-line="1114" data-step="The input budget also loses the draft slots some speculators need for their own rows (0 for EAGLE)."><div class="walk-vars"><span class="tok">draft_slots 0</span></div></div>
+  <div data-line="1116-1118" data-step="Remember whether any request this step can use new drafts; if none can, the worker skips drafting."><div class="walk-vars"><span class="tok">drafts_needed True</span></div></div>
+  <div data-line="1121-1127" data-step="How many of the 4 tokens are drafts: 4 + 12 − 13 − 0 placeholders = 3."><div class="walk-vars"><span class="tok acc">num_scheduled_spec_tokens 3</span></div></div>
+  <div data-line="1129-1132" data-step="Record the drafts to verify. A shorter budget would keep only the first ones."><div class="walk-vars"><span class="tok acc">[",", " which", " a"]</span></div></div>
+  <div data-line="1136" data-step="Clear the request's drafts. The worker proposes new ones during this step."><div class="walk-vars"><span class="tok">spec_token_ids []</span></div></div>
 </doc-anim>
 <h3 id="sw-combine">S2 · Writing the verify rows</h3>
 <doc-anim id="sw-combine-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): combine_sampled_and_draft_tokens(): one GPU program per request writes A's 4 verify rows.">
-<doc-code src="vllm/v1/worker/gpu/input_batch.py" lines="429-472"></doc-code>
-  <div data-line="429-430" data-step="Program 0 handles A; idx_mapping finds A's persistent state row."><div class="walk-vars"><span class="tok">batch_idx 0</span></div></div>
-  <div data-line="433-436" data-step="A needs 4 logits rows: 1 for the sampled token and 3 for the drafts."><div class="walk-vars"><span class="tok acc">num_logits 4</span><span class="tok">num_draft_tokens 3</span></div></div>
-  <div data-line="439-446" data-step="Every one of A's 4 rows gets logits, unlike a plain decode with 1."><div class="walk-vars"><span class="tok acc">logits_indices [0, 1, 2, 3]</span></div></div>
-  <div data-line="448-452" data-step="A is past its prompt, so continue. A prefill chunk would stop here: its input ids are prompt tokens."><div class="walk-vars"><span class="tok">seq_len 16</span><span class="tok">prefill_len 12</span></div></div>
-  <div data-line="455-459" data-step="Write last step's sampled token &quot; Paris&quot; into the first row. It never left the GPU."><div class="walk-vars"><span class="tok acc">row 0 = " Paris"</span></div></div>
-  <div data-line="462-472" data-step="Copy the 3 drafts from the GPU state into rows 1–3."><div class="walk-vars"><span class="tok acc">rows 1–3 = ",", " which", " a"</span></div></div>
+<doc-code src="vllm/v1/worker/gpu/input_batch.py" lines="469-512"></doc-code>
+  <div data-line="469-470" data-step="Program 0 handles A; idx_mapping finds A's persistent state row."><div class="walk-vars"><span class="tok">batch_idx 0</span></div></div>
+  <div data-line="473-476" data-step="A needs 4 logits rows: 1 for the sampled token and 3 for the drafts."><div class="walk-vars"><span class="tok acc">num_logits 4</span><span class="tok">num_draft_tokens 3</span></div></div>
+  <div data-line="479-486" data-step="Every one of A's 4 rows gets logits, unlike a plain decode with 1."><div class="walk-vars"><span class="tok acc">logits_indices [0, 1, 2, 3]</span></div></div>
+  <div data-line="488-492" data-step="A is past its prompt, so continue. A prefill chunk would stop here: its input ids are prompt tokens."><div class="walk-vars"><span class="tok">seq_len 16</span><span class="tok">prefill_len 12</span></div></div>
+  <div data-line="495-499" data-step="Write last step's sampled token &quot; Paris&quot; into the first row. It never left the GPU."><div class="walk-vars"><span class="tok acc">row 0 = " Paris"</span></div></div>
+  <div data-line="502-512" data-step="Copy the 3 drafts from the GPU state into rows 1–3."><div class="walk-vars"><span class="tok acc">rows 1–3 = ",", " which", " a"</span></div></div>
 </doc-anim>
 <h3 id="sw-call">S3 · <code>RejectionSampler.__call__()</code></h3>
 <doc-anim id="sw-call-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): RejectionSampler.__call__(): from verify logits to tokens and counts.">
-<doc-code src="vllm/v1/worker/gpu/spec_decode/rejection_sampler.py" lines="438-483"></doc-code>
-  <div data-line="440" data-step="Count NaN logits before any processing, for monitoring."></div>
-  <div data-line="442-449" data-step="Collect, for every logits row, the token that followed it in the batch: the draft being checked."><div class="walk-vars"><span class="tok acc">draft_sampled [",", " which", " a", –]</span></div></div>
-  <div data-line="451-466" data-step="Apply temperature, penalties and top-k/top-p to the target logits, then run the rejection and resample kernels, in chunks of whole requests that cap the float32 logits' memory."><div class="walk-vars"><span class="tok">sampled [",", " which", " is"]</span></div></div>
-  <div data-line="468-474" data-step="Turn the per-request results into counts the scheduler understands."><div class="walk-vars"><span class="tok acc">num_sampled 3</span><span class="tok">num_rejected 1</span></div></div>
-  <div data-line="476-483" data-step="Return tokens and counts like the normal sampler does, so the rest of the step is unchanged."></div>
+<doc-code src="vllm/v1/worker/gpu/spec_decode/rejection_sampler.py" lines="469-525"></doc-code>
+  <div data-line="474-478" data-step="With early exit (§9), num_drafts says how many drafts each request really got; later slots are placeholders. For A it is None."><div class="walk-vars"><span class="tok">num_drafts None</span></div></div>
+  <div data-line="481" data-step="Count NaN logits before any processing, for monitoring."></div>
+  <div data-line="483-491" data-step="Collect, for every logits row, the token that followed it in the batch: the draft being checked."><div class="walk-vars"><span class="tok acc">draft_sampled [",", " which", " a", –]</span></div></div>
+  <div data-line="493-508" data-step="Apply temperature, penalties and top-k/top-p to the target logits, then run the rejection and resample kernels, in chunks of whole requests that cap the float32 logits' memory."><div class="walk-vars"><span class="tok">sampled [",", " which", " is"]</span></div></div>
+  <div data-line="510-516" data-step="Turn the per-request results into counts the scheduler understands."><div class="walk-vars"><span class="tok acc">num_sampled 3</span><span class="tok">num_rejected 1</span></div></div>
+  <div data-line="518-525" data-step="Return tokens and counts like the normal sampler does, so the rest of the step is unchanged."></div>
 </doc-anim>
 <h3 id="sw-rej">S4 · The rejection kernel</h3>
 <doc-anim id="sw-rej-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): _rejection_kernel(): one Triton program checks A's 3 drafts (temperature 0.8, one-hot drafts).">
-<doc-code src="vllm/v1/worker/gpu/spec_decode/rejection_sampler_utils.py" lines="582-762"></doc-code>
-  <div data-line="582-586" data-step="A owns logits rows 0–3. The last one is the bonus row, so 3 drafts to check."><div class="walk-vars"><span class="tok">start 0</span><span class="tok">end 4</span><span class="tok acc">num_draft_tokens 3</span></div></div>
-  <div data-line="587-589" data-step="A samples with temperature 0.8, so the probabilistic test runs, not the greedy one."><div class="walk-vars"><span class="tok">temp 0.8</span><span class="tok">is_greedy False</span></div></div>
-  <div data-line="591-597" data-step="Nothing accepted yet."><div class="walk-vars"><span class="tok">accepted_length 0</span></div></div>
-  <div data-line="598-604" data-step="Draft i is read from the input row after it: row i + 1 holds draft i. −1 marks a placeholder draft."><div class="walk-vars"><span class="tok acc">i 0: ","</span><span class="tok">is_valid_draft True</span></div></div>
-  <div data-line="605-609" data-step="A placeholder ends the check: everything after it is rejected."></div>
-  <div data-line="614-616" data-step="One uniform random number per position, seeded, so a replay gives the same answer."><div class="walk-vars"><span class="tok acc">u 0.31</span></div></div>
-  <div data-line="617-635" data-step="Greedy requests (temperature 0) accept only if the draft equals the target's argmax."><div class="walk-vars"><span class="tok">(skipped for A)</span></div></div>
-  <div data-line="678-706" data-step="Look up log p(&quot;,&quot;) in the target row. With greedy drafting there are no draft logits: q is one-hot, so log q = 0."><div class="walk-vars"><span class="tok acc">p 0.92</span><span class="tok">q 1</span></div></div>
-  <div data-line="714-716" data-step="The test p(x) > u · q(x), in log form. 0.92 > 0.31: accept."><div class="walk-vars"><span class="tok acc">accept ","</span></div></div>
-  <div data-line="749-755" data-step="Keep going while drafts pass, and store the draft as the output token."><div class="walk-vars"><span class="tok">accepted_length 1</span></div></div>
-  <div data-line="714-716" data-step="i = 1: p(&quot; which&quot;) = 0.70 > u = 0.52, accept. i = 2: p(&quot; a&quot;) = 0.20 < u = 0.64, reject."><div class="walk-vars"><span class="tok">accepted_length 2</span><span class="tok acc">reject " a"</span></div></div>
-  <div data-line="749-751" data-step="The rejection stops the check: verifying becomes False for the rest."><div class="walk-vars"><span class="tok">verifying False</span></div></div>
-  <div data-line="762" data-step="Store 2 accepted. The resample kernel then replaces slot 2 with a token drawn from the residual: &quot; is&quot;."><div class="walk-vars"><span class="tok acc">accepted 2 → output 3 tokens</span></div></div>
+<doc-code src="vllm/v1/worker/gpu/spec_decode/rejection_sampler_utils.py" lines="597-779"></doc-code>
+  <div data-line="597-601" data-step="A owns logits rows 0–3. The last one is the bonus row, so 3 drafts to check."><div class="walk-vars"><span class="tok">start 0</span><span class="tok">end 4</span><span class="tok acc">num_draft_tokens 3</span></div></div>
+  <div data-line="602-605" data-step="Temperature 0.8, so the probabilistic test runs. draft_temp, the drafter's temperature, differs only with draft_temperature_scale (§10)."><div class="walk-vars"><span class="tok">temp 0.8</span><span class="tok">draft_temp 0.8</span><span class="tok">is_greedy False</span></div></div>
+  <div data-line="607-613" data-step="Nothing accepted yet."><div class="walk-vars"><span class="tok">accepted_length 0</span></div></div>
+  <div data-line="614-620" data-step="Draft i is read from the input row after it: row i + 1 holds draft i. −1 marks a placeholder draft."><div class="walk-vars"><span class="tok acc">i 0: ","</span><span class="tok">is_valid_draft True</span></div></div>
+  <div data-line="621-625" data-step="A placeholder ends the check: everything after it is rejected."></div>
+  <div data-line="630-632" data-step="One uniform random number per position, seeded, so a replay gives the same answer."><div class="walk-vars"><span class="tok acc">u 0.31</span></div></div>
+  <div data-line="633-651" data-step="Greedy requests (temperature 0) accept only if the draft equals the target's argmax."><div class="walk-vars"><span class="tok">(skipped for A)</span></div></div>
+  <div data-line="694-723" data-step="Look up log p(&quot;,&quot;). Greedy drafts keep no logits: q is one-hot, log q = 0. Probabilistic q uses draft_temp; tokens past draft_vocab_size get q = 0."><div class="walk-vars"><span class="tok acc">p 0.92</span><span class="tok">q 1</span></div></div>
+  <div data-line="731-733" data-step="The test p(x) > u · q(x), in log form. 0.92 > 0.31: accept."><div class="walk-vars"><span class="tok acc">accept ","</span></div></div>
+  <div data-line="766-772" data-step="Keep going while drafts pass, and store the draft as the output token."><div class="walk-vars"><span class="tok">accepted_length 1</span></div></div>
+  <div data-line="731-733" data-step="i = 1: p(&quot; which&quot;) = 0.70 > u = 0.52, accept. i = 2: p(&quot; a&quot;) = 0.20 < u = 0.64, reject."><div class="walk-vars"><span class="tok">accepted_length 2</span><span class="tok acc">reject " a"</span></div></div>
+  <div data-line="766-768" data-step="The rejection stops the check: verifying becomes False for the rest."><div class="walk-vars"><span class="tok">verifying False</span></div></div>
+  <div data-line="779" data-step="Store 2 accepted. The resample kernel then replaces slot 2 with a token drawn from the residual: &quot; is&quot;."><div class="walk-vars"><span class="tok acc">accepted 2 → output 3 tokens</span></div></div>
 </doc-anim>
 <h3 id="sw-roll">S5 · Rolling back in <code>update_from_output()</code></h3>
 <doc-anim id="sw-roll-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): update_from_output(): the scheduler learns A kept 3 tokens and rolls back the rejected draft.">
-<doc-code src="vllm/v1/core/sched/scheduler.py" lines="2494-2534"></doc-code>
-  <div data-line="2494-2496" data-step="A's new tokens from the worker."><div class="walk-vars"><span class="tok acc">generated [",", " which", " is"]</span></div></div>
-  <div data-line="2498-2500" data-step="The drafts A was scheduled to verify."><div class="walk-vars"><span class="tok">scheduled [",", " which", " a"]</span></div></div>
-  <div data-line="2510-2515" data-step="How many drafts were proposed and verified (3 and 3 here)."><div class="walk-vars"><span class="tok">num_draft 3</span><span class="tok">num_verified 3</span></div></div>
-  <div data-line="2516-2518" data-step="Accepted = new tokens − the 1 token every step samples anyway; rejected = the rest."><div class="walk-vars"><span class="tok acc">accepted 3 − 1 = 2</span><span class="tok">rejected 3 − 2 = 1</span></div></div>
-  <div data-line="2523-2525" data-step="Undo the rejected draft's count. Its KV slot (position 15) will be overwritten by &quot; is&quot; next step."><div class="walk-vars"><span class="tok acc">num_computed_tokens 16 → 15</span></div></div>
-  <div data-line="2526-2527" data-step="Under async scheduling the placeholders counted for the drafts shrink the same way."><div class="walk-vars"><span class="tok">placeholders −1</span></div></div>
-  <div data-line="2529-2534" data-step="Add to the acceptance statistics that feed the metrics."><div class="walk-vars"><span class="tok">acceptance length 3</span></div></div>
+<doc-code src="vllm/v1/core/sched/scheduler.py" lines="2851-2891"></doc-code>
+  <div data-line="2851-2853" data-step="A's new tokens from the worker."><div class="walk-vars"><span class="tok acc">generated [",", " which", " is"]</span></div></div>
+  <div data-line="2855-2857" data-step="The drafts A was scheduled to verify."><div class="walk-vars"><span class="tok">scheduled [",", " which", " a"]</span></div></div>
+  <div data-line="2867-2872" data-step="How many drafts were proposed and verified (3 and 3 here)."><div class="walk-vars"><span class="tok">num_draft 3</span><span class="tok">num_verified 3</span></div></div>
+  <div data-line="2873-2875" data-step="Accepted = new tokens − the 1 token every step samples anyway; rejected = the rest."><div class="walk-vars"><span class="tok acc">accepted 3 − 1 = 2</span><span class="tok">rejected 3 − 2 = 1</span></div></div>
+  <div data-line="2880-2882" data-step="Undo the rejected draft's count. Its KV slot (position 15) will be overwritten by &quot; is&quot; next step."><div class="walk-vars"><span class="tok acc">num_computed_tokens 16 → 15</span></div></div>
+  <div data-line="2883-2884" data-step="Under async scheduling the placeholders counted for the drafts shrink the same way."><div class="walk-vars"><span class="tok">placeholders −1</span></div></div>
+  <div data-line="2886-2891" data-step="Add to the acceptance statistics that feed the metrics."><div class="walk-vars"><span class="tok">acceptance length 3</span></div></div>
 </doc-anim>
 <h3 id="sw-shift">S6 · The speculator's shifted inputs</h3>
 <doc-anim id="sw-shift-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): the speculator's input kernel for A after the verify step (EAGLE, K = 3).">
@@ -465,14 +808,14 @@ cpu -> cpu : fix computed and placeholders
 </doc-anim>
 <h3 id="sw-decode">S8 · The draft steps</h3>
 <doc-anim id="sw-decode-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): _multi_step_decode(): draft steps 1 and 2 (the catch-up pass made draft 0), one token per request each.">
-<doc-code src="vllm/v1/worker/gpu/spec_decode/autoregressive/speculator.py" lines="236-274"></doc-code>
-  <div data-line="236-238" data-step="One row per request now: the batch is a uniform decode of 1 token each."><div class="walk-vars"><span class="tok">rows = num_reqs</span></div></div>
-  <div data-line="242" data-step="Draft steps 1 and 2 (the catch-up pass made draft 0)."><div class="walk-vars"><span class="tok acc">draft step 1, 2</span></div></div>
-  <div data-line="243-252" data-step="Compute the slots where the head writes its own KV: past the target's rows, in the lookahead slots the scheduler reserved."><div class="walk-vars"><span class="tok">slots for positions 15, 16</span></div></div>
-  <div data-line="253-259" data-step="Attention metadata for 1 query per request."></div>
-  <div data-line="261" data-step="Tell the captured graph which draft step this is."><div class="walk-vars"><span class="tok">current_draft_step 1</span></div></div>
-  <div data-line="262-264" data-step="Replay a FULL CUDA graph: the whole head plus sampling in one launch."><div class="walk-vars"><span class="tok acc">FULL replay</span></div></div>
-  <div data-line="266-274" data-step="Otherwise run the head eagerly or piecewise. Each step writes its token into draft_tokens."><div class="walk-vars"><span class="tok">draft_tokens[A] [" also", " known", " as"]</span></div></div>
+<doc-code src="vllm/v1/worker/gpu/spec_decode/autoregressive/speculator.py" lines="267-305"></doc-code>
+  <div data-line="267-269" data-step="One row per request now: the batch is a uniform decode of 1 token each."><div class="walk-vars"><span class="tok">rows = num_reqs</span></div></div>
+  <div data-line="273" data-step="Draft steps 1 and 2 (the catch-up pass made draft 0)."><div class="walk-vars"><span class="tok acc">draft step 1, 2</span></div></div>
+  <div data-line="274-283" data-step="Compute the slots where the head writes its own KV: past the target's rows, in the lookahead slots the scheduler reserved."><div class="walk-vars"><span class="tok">slots for positions 15, 16</span></div></div>
+  <div data-line="284-290" data-step="Attention metadata for 1 query per request."></div>
+  <div data-line="292" data-step="Tell the captured graph which draft step this is."><div class="walk-vars"><span class="tok">current_draft_step 1</span></div></div>
+  <div data-line="293-295" data-step="Replay a FULL CUDA graph: the whole head plus sampling in one launch."><div class="walk-vars"><span class="tok acc">FULL replay</span></div></div>
+  <div data-line="297-305" data-step="Otherwise run the head eagerly or piecewise. Each step writes its token into draft_tokens."><div class="walk-vars"><span class="tok">draft_tokens[A] [" also", " known", " as"]</span></div></div>
 </doc-anim>
 <h3 id="sw-async">S9 · Placeholder drafts under async scheduling</h3>
 <doc-anim id="sw-async-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): AsyncScheduler._update_after_schedule(): drafts the CPU has not seen yet.">
@@ -495,8 +838,23 @@ cpu -> cpu : fix computed and placeholders
   <li>Cai et al., <a href="https://arxiv.org/abs/2401.10774">Medusa</a>: several heads that each guess one position ahead.</li>
   <li>DeepSeek-AI, <a href="https://arxiv.org/abs/2412.19437">DeepSeek-V3 Technical Report</a>: multi-token prediction layers, used by <code>method = "mtp"</code>.</li>
   <li>Oliaro et al., <a href="https://arxiv.org/abs/2411.04975">SuffixDecoding</a>; Sun et al., <a href="https://arxiv.org/abs/2403.10444">block verification</a>.</li>
-  <li>In this repo: <code>docs/features/speculative_decoding/README.md</code> (methods and when to use them), <code>eagle.md</code>, <code>n_gram.md</code>, <code>acceptance_metrics.md</code>.</li>
-  <li>The fixes in §9: <a href="https://github.com/vllm-project/vllm/pull/58668">#58668</a>, <a href="https://github.com/vllm-project/vllm/pull/47616">#47616</a>, <a href="https://github.com/vllm-project/vllm/pull/61127">#61127</a>, <a href="https://github.com/vllm-project/vllm/pull/66048">#66048</a>, <a href="https://github.com/vllm-project/vllm/pull/56734">#56734</a>, <a href="https://github.com/vllm-project/vllm/pull/64777">#64777</a>.</li>
+  <li>vLLM's guide, at this page's commit and on docs.vllm.ai: <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/features/speculative_decoding/README.md">speculative_decoding/README.md</a> (<a href="https://docs.vllm.ai/en/latest/features/speculative_decoding/">docs.vllm.ai</a>): the methods and when to use them.</li>
+  <li>Its pages used here: <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/features/speculative_decoding/adaptive_verification.md">adaptive_verification.md</a> (<a href="https://docs.vllm.ai/en/latest/features/speculative_decoding/adaptive_verification/">docs.vllm.ai</a>), with draft early exit (§8, §9). Also <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/features/speculative_decoding/eagle.md">eagle.md</a> (<a href="https://docs.vllm.ai/en/latest/features/speculative_decoding/eagle/">docs.vllm.ai</a>); <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/features/speculative_decoding/mtp.md">mtp.md</a> (<a href="https://docs.vllm.ai/en/latest/features/speculative_decoding/mtp/">docs.vllm.ai</a>); <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/features/speculative_decoding/suffix.md">suffix.md</a> (<a href="https://docs.vllm.ai/en/latest/features/speculative_decoding/suffix/">docs.vllm.ai</a>); <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/features/speculative_decoding/acceptance_metrics.md">acceptance_metrics.md</a> (<a href="https://docs.vllm.ai/en/latest/features/speculative_decoding/acceptance_metrics/">docs.vllm.ai</a>).</li>
+  <li>vLLM design docs: <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/design/model_runner_v2.md">model_runner_v2.md</a> (<a href="https://docs.vllm.ai/en/latest/design/model_runner_v2/">docs.vllm.ai</a>), sections "Better Compatibility with Speculative Decoding" (the <code>idx_mapping</code> indirection of §4) and "Fused Multi-Step Draft Decoding" (the one-graph draft loop of §6 and §9).</li>
+  <li>Also <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/design/cuda_graphs.md">cuda_graphs.md</a> (<a href="https://docs.vllm.ai/en/latest/design/cuda_graphs/">docs.vllm.ai</a>), the varlen decode graphs of §8; <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/design/metrics.md">metrics.md</a> (<a href="https://docs.vllm.ai/en/latest/design/metrics/">docs.vllm.ai</a>), § Speculative Decoding. Where a doc and the code disagree, this page follows the code.</li>
+  <li>The changes covered since the previous version:
+    <ul>
+      <li>adaptive verification: <a href="https://github.com/vllm-project/vllm/pull/47808">#47808</a> (added), <a href="https://github.com/vllm-project/vllm/pull/52228">#52228</a> (without a confidence head), <a href="https://github.com/vllm-project/vllm/pull/63421">#63421</a> (Triton budget kernel), <a href="https://github.com/vllm-project/vllm/pull/74608">#74608</a> (KV priced apart).</li>
+      <li>adaptive verification, smaller: <a href="https://github.com/vllm-project/vllm/pull/72602">#72602</a>, <a href="https://github.com/vllm-project/vllm/pull/70191">#70191</a>, <a href="https://github.com/vllm-project/vllm/pull/71287">#71287</a> (HY-V4-Flash DFly), <a href="https://github.com/vllm-project/vllm/pull/73818">#73818</a>, <a href="https://github.com/vllm-project/vllm/pull/68199">#68199</a>, <a href="https://github.com/vllm-project/vllm/pull/68980">#68980</a>.</li>
+      <li>early exit: <a href="https://github.com/vllm-project/vllm/pull/63030">#63030</a>, <a href="https://github.com/vllm-project/vllm/pull/75330">#75330</a>, <a href="https://github.com/vllm-project/vllm/pull/75613">#75613</a>.</li>
+      <li>drafters: <a href="https://github.com/vllm-project/vllm/pull/60339">#60339</a> (suffix in Model Runner V2), <a href="https://github.com/vllm-project/vllm/pull/73426">#73426</a> (single/double forward), <a href="https://github.com/vllm-project/vllm/pull/73757">#73757</a> (Cohere DSpark), <a href="https://github.com/vllm-project/vllm/pull/72364">#72364</a>, <a href="https://github.com/vllm-project/vllm/pull/72349">#72349</a>, <a href="https://github.com/vllm-project/vllm/pull/67300">#67300</a>, <a href="https://github.com/vllm-project/vllm/pull/68620">#68620</a>, <a href="https://github.com/vllm-project/vllm/pull/71874">#71874</a>, <a href="https://github.com/vllm-project/vllm/pull/56936">#56936</a>.</li>
+      <li>sampling: <a href="https://github.com/vllm-project/vllm/pull/72219">#72219</a>, <a href="https://github.com/vllm-project/vllm/pull/61152">#61152</a>.</li>
+      <li>metrics: <a href="https://github.com/vllm-project/vllm/pull/67610">#67610</a>.</li>
+      <li>hybrid state: <a href="https://github.com/vllm-project/vllm/pull/69180">#69180</a>, <a href="https://github.com/vllm-project/vllm/pull/70829">#70829</a>.</li>
+      <li>plumbing: <a href="https://github.com/vllm-project/vllm/pull/64145">#64145</a> (async depth), <a href="https://github.com/vllm-project/vllm/pull/69905">#69905</a>, <a href="https://github.com/vllm-project/vllm/pull/71416">#71416</a>, <a href="https://github.com/vllm-project/vllm/pull/70439">#70439</a>, <a href="https://github.com/vllm-project/vllm/pull/75728">#75728</a>.</li>
+    </ul>
+  </li>
+  <li>The fixes in §11: <a href="https://github.com/vllm-project/vllm/pull/58668">#58668</a>, <a href="https://github.com/vllm-project/vllm/pull/47616">#47616</a>, <a href="https://github.com/vllm-project/vllm/pull/61127">#61127</a>, <a href="https://github.com/vllm-project/vllm/pull/66048">#66048</a>, <a href="https://github.com/vllm-project/vllm/pull/56734">#56734</a>, <a href="https://github.com/vllm-project/vllm/pull/64777">#64777</a>, <a href="https://github.com/vllm-project/vllm/pull/61152">#61152</a>, <a href="https://github.com/vllm-project/vllm/pull/70439">#70439</a>, <a href="https://github.com/vllm-project/vllm/pull/75613">#75613</a>.</li>
 </ul>
 
 <!-- ═════════════════════ glossary ═════════════════════ -->
@@ -507,28 +865,39 @@ cpu -> cpu : fix computed and placeholders
   <dt>draft token</dt><dd>A guessed token waiting to be verified. <code>spec_token_ids</code> on the request, <code>draft_tokens</code> on the GPU.</dd>
   <dt><i>K</i> / <code>num_speculative_tokens</code></dt><dd>Drafts per request per step.</dd>
   <dt>verify</dt><dd>The target forward pass over a request's last token plus its <i>K</i> drafts.</dd>
-  <dt>bonus token</dt><dd>The extra token sampled from the last verify row when every draft passes.</dd>
+  <dt>bonus token</dt><dd>The extra token sampled from the last verify row when every verified draft passes. After a rejection the extra token is the replacement instead.</dd>
   <dt>rejection sampling</dt><dd>The accept-or-resample rule that keeps the output distribution equal to the target's.</dd>
   <dt>residual distribution</dt><dd>normalise(max(p − q, 0)): where a replacement token is drawn from after a rejection.</dd>
   <dt>acceptance rate / acceptance length</dt><dd>Share of drafts accepted / tokens produced per verify step, bonus included.</dd>
   <dt>lookahead slots</dt><dd>Extra KV slots per request for the KV the draft head writes past the target's rows.</dd>
   <dt>placeholder draft</dt><dd>A −1 entry booked by the async scheduler before the real draft exists.</dd>
+  <dt>adaptive verification (AV)</dt><dd>Opt-in: each step, verify only the <i>b</i>* drafts with the highest survival, where <i>b</i>* maximizes expected tokens per ms (§8).</dd>
+  <dt>draft budget <i>b</i></dt><dd>How many drafts one step verifies, over the whole batch.</dd>
+  <dt>survival probability</dt><dd>The chance that a draft and all drafts before it pass: the running product of the confidences.</dd>
+  <dt>confidence</dt><dd>The predicted chance that one draft passes, given that the earlier ones did: from a DSpark confidence head, the online estimator, or suffix statistics.</dd>
+  <dt>stale / live confidences</dt><dd>The copy on the CPU from a step that has finished (sizes the budget) / the values on the GPU from the latest propose (picks the winners).</dd>
+  <dt>draft early exit</dt><dd>Opt-in: an EAGLE or MTP drafter stops before <i>K</i> positions when the next one is not worth its cost; decided on the GPU in a CUDA graph WHILE node (§9).</dd>
+  <dt>mean draft length</dt><dd>Drafted tokens / drafts; below <i>K</i> only with early exit.</dd>
+  <dt>parallel drafter</dt><dd>A drafter that proposes all <i>K</i> drafts in one forward pass (DFlash, DSpark, DFly).</dd>
   <dt>EAGLE / MTP / n-gram</dt><dd>Drafting from a one-layer head on the target's hidden states / from the model's own extra prediction layers / by copying text that followed an earlier match.</dd>
 </dl>
 
 <!-- ═════════════════════ read the code ═════════════════════ -->
 <h2>Read the code</h2>
 <ol class="read-path">
-  <li><code>vllm/config/speculative.py:441</code> — <code>SpeculativeConfig</code>: every option on this page.</li>
-  <li><code>vllm/v1/core/sched/scheduler.py:1028</code> — drafts in the schedule; <code>:2516</code> — the rollback.</li>
+  <li><code>vllm/config/speculative.py:452</code> — <code>SpeculativeConfig</code>: every option on this page.</li>
+  <li><code>vllm/v1/core/sched/scheduler.py:1121</code> — drafts in the schedule; <code>vllm/v1/core/sched/scheduler.py:2873</code> — the rollback.</li>
   <li><code>vllm/v1/core/sched/async_scheduler.py:18</code> — placeholder drafts.</li>
-  <li><code>vllm/v1/worker/gpu/input_batch.py:415</code> — <code>_combine_sampled_and_draft_tokens_kernel</code>.</li>
-  <li><code>vllm/v1/worker/gpu/spec_decode/rejection_sampler.py:152</code> — <code>RejectionSampler</code>; kernels in <code>rejection_sampler_utils.py</code>.</li>
-  <li><code>vllm/v1/worker/gpu/model_runner.py:2426</code> — where the speculator is called.</li>
+  <li><code>vllm/v1/worker/gpu/input_batch.py:455</code> — <code>_combine_sampled_and_draft_tokens_kernel</code>.</li>
+  <li><code>vllm/v1/worker/gpu/spec_decode/rejection_sampler.py:169</code> — <code>RejectionSampler</code>; kernels in <code>rejection_sampler_utils.py</code>.</li>
+  <li><code>vllm/v1/worker/gpu/model_runner.py:2567</code> — where the speculator is called.</li>
   <li><code>vllm/v1/worker/gpu/spec_decode/target_dependent_ar/speculator.py:103</code> — EAGLE and MTP drafting.</li>
-  <li><code>vllm/v1/worker/gpu/spec_decode/speculator_config.py:359</code> — which class each <code>method</code> uses.</li>
+  <li><code>vllm/v1/worker/gpu/spec_decode/speculator_config.py:392</code> — which class each <code>method</code> uses.</li>
+  <li><code>vllm/v1/worker/gpu/spec_decode/adaptive_verification.py:586</code> — <code>get_num_tokens()</code>, the adaptive budget; the GPU kernel is at <code>vllm/v1/worker/gpu/spec_decode/adaptive_verification.py:65</code>.</li>
+  <li><code>vllm/v1/worker/gpu/spec_decode/acceptance_estimator.py:376</code> — the online acceptance estimator.</li>
+  <li><code>vllm/v1/worker/gpu/spec_decode/draft_early_exit.py:126</code> — the early-exit loop; its kernel at <code>vllm/v1/worker/gpu/spec_decode/draft_early_exit.py:258</code>.</li>
 </ol>
-<p class="page-nav">← Previous: <a href="06-distributed-vllm.html">6 · Distributed inference in vLLM</a> · Next: <a href="08-sampling.html">8 · Sampling</a> →</p>
+<p class="page-nav">← Previous: <a href="06a-pd-disaggregation.html">6A · Prefill here, decode there</a> · Next: <a href="08-sampling.html">8 · Sampling</a> →</p>
 
 </main>
 </body>

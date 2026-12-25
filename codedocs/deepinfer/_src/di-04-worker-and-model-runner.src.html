@@ -1,0 +1,394 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="code-base" content="https://github.com/deepseek-ai/DeepInfer/blob/cdd32f0ce5827ccdb817745d961d27c5353ec61e/">
+<title>The worker and the model runner</title>
+<link rel="stylesheet" href="runtime/htmlplan.css">
+<link rel="stylesheet" href="runtime/htmldesign.css">
+<script src="runtime/htmlplan.js" defer></script>
+<script src="runtime/htmldesign.js" defer></script>
+<!-- gen:dt-css:start (shared toy-widget styles; keep in sync across pages) -->
+<style>
+.dt-w { border: 1px solid var(--line); border-radius: var(--r); background: var(--card); padding: 12px 14px; margin: 14px 0 18px; font: 14px/1.45 var(--sans); }
+.dt-w code { font: 12.5px var(--mono); }
+.dt-toy { display: inline-block; font: 600 11px var(--mono); text-transform: uppercase; letter-spacing: .04em; color: var(--amber); border: 1px solid var(--amber); border-radius: 4px; padding: 0 5px; margin-right: 6px; }
+.dt-real { display: inline-block; font: 600 11px var(--mono); text-transform: uppercase; letter-spacing: .04em; color: var(--blue); border: 1px solid var(--blue); border-radius: 4px; padding: 0 5px; margin-right: 6px; }
+.dt-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; margin: 6px 0 10px; }
+.dt-bar label { display: inline-flex; align-items: center; gap: 6px; font-size: 13.5px; }
+.dt-bar select, .dt-bar input[type=number], .dt-bar input[type=text] { font: 13px var(--mono); padding: 2px 4px; border: 1px solid var(--line-2); border-radius: 6px; background: var(--paper); color: var(--ink); }
+.dt-bar input[type=number] { width: 6.5em; }
+.dt-bar input[type=range] { width: 150px; accent-color: var(--accent); }
+.dt-bar output { font: 600 13px var(--mono); min-width: 3.2em; }
+.dt-btn { font: 12.5px var(--mono); padding: 3px 10px; border: 1px solid var(--line-2); border-radius: 6px; background: var(--paper); color: var(--ink); cursor: pointer; }
+.dt-btn:hover { border-color: var(--accent); }
+.dt-btn.go { background: var(--accent-soft); border-color: var(--accent); font-weight: 600; }
+.dt-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px; margin: 8px 0; }
+.dt-box { border: 1px solid var(--line); border-radius: var(--r-sm); padding: 6px 8px; background: var(--paper); min-height: 56px; }
+.dt-box h6 { margin: 0 0 4px; font: 600 11.5px var(--mono); text-transform: uppercase; letter-spacing: .03em; color: var(--ink-3); }
+.dt-req { display: inline-flex; gap: 4px; align-items: baseline; font: 12.5px var(--mono); padding: 1px 6px; margin: 2px 3px 2px 0; border-radius: 6px; border: 1px solid var(--line-2); background: var(--card); }
+.dt-req.A { border-color: var(--blue); } .dt-req.B { border-color: var(--purple); } .dt-req.C { border-color: var(--green); }
+.dt-req small { color: var(--ink-3); font-size: 10.5px; }
+.dt-blocks { display: flex; flex-wrap: wrap; gap: 3px; margin-top: 4px; }
+.dt-blk { width: 34px; height: 22px; border-radius: 4px; border: 1px solid var(--line-2); font: 10.5px/20px var(--mono); text-align: center; background: var(--sunk); color: var(--ink-3); }
+.dt-blk.A { background: var(--blue-soft); border-color: var(--blue); color: var(--ink); }
+.dt-blk.B { background: var(--purple-soft); border-color: var(--purple); color: var(--ink); }
+.dt-blk.C { background: var(--green-soft); border-color: var(--green); color: var(--ink); }
+.dt-log { font: 12.5px/1.5 var(--mono); max-height: 220px; overflow: auto; border-top: 1px solid var(--line); margin-top: 8px; padding-top: 6px; }
+.dt-log div { padding: 1px 0; }
+.dt-log .p { color: var(--amber); } .dt-log .d { color: var(--blue); } .dt-log .x { color: var(--red); } .dt-log .f { color: var(--green); }
+.dt-out { font: 12.5px/1.55 var(--mono); white-space: pre-wrap; background: var(--sunk); border-radius: var(--r-sm); padding: 8px 10px; margin-top: 8px; }
+.dt-ok { color: var(--green); font-weight: 600; } .dt-bad { color: var(--red); font-weight: 600; } .dt-warn { color: var(--amber); font-weight: 600; }
+.dt-note { font-size: 13.5px; color: var(--ink-2); margin-top: 8px; }
+table.dt-tab td, table.dt-tab th { vertical-align: top; }
+.dt-bars { display: grid; grid-template-columns: 9em 1fr 4.5em; gap: 3px 8px; align-items: center; font: 12.5px var(--mono); }
+.dt-bars .bar { height: 14px; border-radius: 3px; background: var(--accent); min-width: 1px; }
+.dt-bars .bar.off { background: var(--line-2); }
+.dt-bars .bar.pick { background: var(--green); }
+.page-nav { margin-top: 28px; padding-top: 10px; border-top: 1px solid var(--line); }
+</style>
+<!-- gen:dt-css:end -->
+<style>
+.gb-row { display: flex; flex-wrap: wrap; gap: 3px; margin: 4px 0; }
+.gb-b { padding: 3px 6px; border: 1px solid var(--line-2); border-radius: 4px; font: 11px var(--mono); background: var(--bg); }
+.gb-b.hit { background: var(--accent); color: #fff; border-color: var(--accent); }
+.gb-bar { display: flex; height: 22px; border: 1px solid var(--line-2); border-radius: 4px; overflow: hidden; font: 10px var(--mono); margin: 4px 0; }
+.gb-bar > span { display: flex; align-items: center; justify-content: center; white-space: nowrap; overflow: hidden; }
+.gb-bar .q { background: #bfdbfe; } .gb-bar .pad { background: #e5e7eb; color: var(--muted); }
+.zt { display: grid; grid-template-columns: 54px repeat(6, 1fr); gap: 3px; font: 11px var(--mono); margin: 4px 0; }
+.zt > span { padding: 3px 4px; border-radius: 4px; text-align: center; }
+.zt .lab { text-align: right; color: var(--muted); }
+.zt .cpu { background: #fef3c7; } .zt .gpu { background: #dbeafe; } .zt .idle { background: transparent; color: var(--muted); border: 1px dashed var(--line-2); }
+</style>
+<body class="design">
+
+<header>
+  <p class="kicker">DeepInfer architecture · page 04 of 08</p>
+  <h1>The Worker and the Model Runner</h1>
+  <p class="dek">What happens on a GPU in one step: the worker launches the forward pass, finishes the previous step's outputs while the GPU runs, samples, and hands tokens back. The model runner builds the input tensors in C++ and replays a captured CUDA graph for decode steps.</p>
+  <p class="meta">Code as of <code>cdd32f0</code>; links go to that commit on <code>deepseek-ai/DeepInfer</code>. NVIDIA GPUs and CUDA only. Hub: <a href="00-deepinfer-inference.html">How DeepInfer does inference</a>. Previous: <a href="03-kv-and-state-cache.html">the KV cache and the state cache</a>. Next: <a href="05-startup.html">start-up</a></p>
+</header>
+
+<main>
+
+<div class="overview" id="in-one-screen">
+  <h4>In one screen</h4>
+  <p><code>LLMEngine.step()</code> calls <code>Worker.execute_model_step()</code> once per step on the <span class="tip">driver worker<template><h5>Driver worker</h5><p>CP rank 0's <code>Worker</code>, built inside the engine process. Other CP ranks run in spawned processes and execute whatever method the driver broadcasts.</p><p class="tip-more"><a href="01-processes-and-parallelism.html#cp-broadcast">More ›</a></p></template></span>; with <code>cp = 2</code> the second worker runs the same call (<a href="01-processes-and-parallelism.html#cp-broadcast">page 01</a>). Every step, <span class="tip">prefill<template><h5>Prefill</h5><p>Computing the keys and values for a prompt's tokens, many in one step. In DeepInfer a step is either all prefill or all decode (<code>prompt_run</code>).</p><p class="tip-more"><a href="00-deepinfer-inference.html#step-type">More ›</a></p></template></span> or <span class="tip">decode<template><h5>Decode</h5><p>Producing new tokens for running requests. A DeepInfer decode step reads 1 + (number of drafts) positions per request: 6 with the default five drafts.</p><p class="tip-more"><a href="00-deepinfer-inference.html#step-type">More ›</a></p></template></span>, real or placeholder, goes through the same four parts.</p>
+  <ol>
+    <li><b>Forward</b> this step: build <span class="tip"><code>InputMetadataV4</code><template><h5>InputMetadataV4</h5><p>The dataclass of input tensors for one forward pass of the model (V4 names the model family; V4.1-Flash uses it): positions, slot mappings per cache, block tables, <code>klen</code> and more. Built in C++ by <code>prepare_prompt_v4()</code> or <code>prepare_decode_v4()</code>.</p><p class="tip-more"><a href="#input-metadata">More ›</a></p></template></span>, then replay a <span class="tip">CUDA graph<template><h5>CUDA graph</h5><p>A recording of a fixed sequence of GPU kernel launches with fixed shapes and memory addresses. Replaying it costs one launch instead of hundreds. DeepInfer captures graphs for decode steps, target sampling and the DFlash draft layers.</p><p class="tip-more"><a href="#cuda-graphs">More ›</a></p></template></span> or run eagerly (§2, §3).</li>
+    <li><b>Post-process the previous step</b> while the GPU is busy: wait for its sampling, run the scheduler's <code>process_outputs()</code> (§1).</li>
+    <li><b>Sample</b> this step: verify <span class="tip">drafts<template><h5>Draft tokens</h5><p>Tokens guessed ahead by the DFlash draft layers and verified on the next decode step. <code>DEEPINFER_USE_NEXTN_DECODE</code> sets how many (default 5; 0 turns drafting off).</p><p class="tip-more"><a href="../deepseek-from-zero/08-head-and-dspark-drafter.html#block">More ›</a></p></template></span>, sample one token, propose new drafts (<a href="#sampling-and-post">§6</a>).</li>
+    <li><b>Keep</b> this step's results for the next call (<span class="tip">asynchronous scheduling<template><h5>Asynchronous scheduling (ZOS)</h5><p>While the GPU runs step N, the CPU post-processes step N−1 and schedules step N+1. Set by <code>DEEPINFER_ZERO_OVERHEAD_SCHEDULING</code>; <code>EngineArgs</code> turns it on by default for the NORMAL and COMPLETION engines.</p><p class="tip-more"><a href="../deepinfer-features/03-async-scheduling.html#order">More ›</a></p></template></span>, the default) or post-process them now (§1).</li>
+  </ol>
+  <doc-flow id="worker-map" stack="engine fwd prev sample keep graph meta" caption="One execute_model_step(). Hover a box for what it does; click it for its section.">
+<script type="text/plain">
+legend: accent = Python on the CPU; blue = launched on the GPU; amber = C++ helpers; muted = state carried to the next step
+engine = LLMEngine.step() / llm_engine.py [accent href=#worker-round]
+  note: Calls run_workers("execute_model_step") on the driver.
+fwd    = 1. forward / execute_main_model() [blue href=#worker-round]
+  note: Prepare input, launch the graph; no CUDA sync allowed.
+meta   = prepare_decode_v4() / C++, InputMetadataV4 [amber href=#input-metadata]
+  note: Positions, slot mappings, block tables, klen.
+graph  = CudaGraphRunner / replay(bucket) [blue href=#cuda-graphs]
+  note: Smallest captured size ≥ total_q; pads the rest.
+prev   = 2. post-process step N−1 / process_outputs() [accent href=#zos-timeline]
+  note: Waits on step N−1's sampling event, then commits its tokens.
+sample = 3. sample / execute_sample() [blue href=#sampling-and-post]
+  note: Verify drafts, sample, propose 5 new drafts.
+keep   = 4. prev_step_state / WorkerStepState [muted href=#zos-timeline]
+  note: Under ZOS, step N's outputs wait for step N+1's call.
+| engine | .     |
+| fwd    | meta  |
+| prev   | graph |
+| sample | .     |
+| keep   | .     |
+engine -> fwd
+fwd -> meta : build
+meta -> graph : copy into buffers
+fwd -> prev : GPU busy
+prev -> sample
+sample -> keep
+</script>
+  </doc-flow>
+  <p><b>Running example.</b> <span class="tip">DP<template><h5>DP (data parallelism)</h5><p>Several engine replicas, each with its own requests and scheduler. In DeepInfer the attention part runs data-parallel while the MoE experts are shared through expert parallelism; DP ranks vote on the step type every vote point.</p><p class="tip-more"><a href="01-processes-and-parallelism.html#attention-dp-moe-ep">More ›</a></p></template></span> rank 0, requests <code>"0"</code>–<code>"3"</code> decoding with five drafts each: <code>total_q = 4 × 6 = 24</code>. <code>max_num_seqs=4</code>, so the decode graphs are captured for 1, 2, 4, 8, 16 and 24 query tokens. Request <code>"1"</code>'s first decode step has positions 41–46.</p>
+</div>
+
+<!-- ═════════════════════ 1 ═════════════════════ -->
+<h2 id="worker-round">One step on the worker: forward, post-process, sample <span class="eli5-tag">ELI5</span></h2>
+<p class="lead"><code>execute_model_step()</code> launches this step's forward pass first and only then finishes the previous step. With asynchronous scheduling (ZOS, on by default for the NORMAL engine), the CPU work for step N−1 runs while the GPU computes step N.</p>
+
+<details class="eli5"><summary>Like a cook who plates the last dish while the next one is in the oven</summary>
+  <p>The cook puts dish N in the oven first (forward), then plates dish N−1, which has just come out (post-process). When dish N is done, the cook seasons it (sample) and leaves it on the counter to plate during the next round. The oven is never idle while the cook plates.</p>
+  <p>Where it stops being true: the cook must decide how big dish N is before tasting dish N−1. So the scheduler plans step N with guessed lengths, and the GPU fixes them once it knows how many drafts were accepted.</p>
+</details>
+
+<doc-code id="execute-step-code" src="deepinfer/worker/worker.py" lines="114-162" hl="117-120,123-125,146,149-154,156" collapsed caption="Worker.execute_model_step(), parts 1–3: launch the forward, post-process the previous step, then sample.">
+  <doc-pin line="118" title="total_q">Decode uses num_batched_tokens from the scheduler.</doc-pin>
+  <doc-pin line="120" tone="info" title="Correction">Under ZOS, last step's accepted counts fix this step's lengths on the GPU.</doc-pin>
+  <doc-pin line="124" title="Launch">Returns as soon as the work is queued.</doc-pin>
+  <doc-pin line="128" title="Placeholder">One dummy request on block 0 keeps collectives matched.</doc-pin>
+  <doc-pin line="146" title="Step N−1">Overlaps with the forward just launched.</doc-pin>
+  <doc-pin line="156" title="Sample">Draft verification, sampling and new drafts.</doc-pin>
+</doc-code>
+
+<doc-code id="keep-step-code" src="deepinfer/worker/worker.py" lines="164-197" hl="166-167,187-195" caption="Part 4: hand finished requests back to the engine, then either post-process now (no ZOS) or keep the step for the next call.">
+  <doc-pin line="167" title="Engine hook">pre_sampler_sync(): free finished seqs, save KV, unpin forks.</doc-pin>
+  <doc-pin line="189" title="No ZOS">Wait for the GPU, then post-process this step.</doc-pin>
+  <doc-pin line="195" tone="info" title="ZOS">Keep it; the next call post-processes it.</doc-pin>
+</doc-code>
+
+<doc-note id="vllm-worker-round" tone="info"><b>How vLLM does this.</b> vLLM's GPU model runner also prepares inputs, runs the model and samples in one <code>execute_model()</code> call. Its async scheduling overlaps step N's CPU work with step N+1 on the GPU through a batch queue (<a href="../../vllm-inference/03-model-execution.html#me-step">one model step</a>, <a href="../../vllm-inference/09-cpu-gpu-overlap.html#async">async scheduling</a>). DeepInfer folds the overlap into the worker: one call per step, holding one step in flight.</doc-note>
+
+<!-- ═════════════════════ 2 ═════════════════════ -->
+<h2 id="zos-timeline">Asynchronous scheduling: one step in flight</h2>
+<p class="lead">With ZOS the CPU never waits for the GPU in the middle of a step. The engine schedules step N+1 before step N's tokens are known, and <code>process_outputs()</code> for step N runs while step N+1 is on the GPU. The price is that step N+1's lengths are guesses, corrected on the GPU.</p>
+
+<doc-anim id="zos-timeline-anim" caption="Press play: three decode steps with and without ZOS. Yellow is CPU work, blue is GPU work.">
+  <div data-step="Without ZOS: the CPU schedules step N, launches it, then waits for the GPU to finish before processing outputs. The GPU idles while the CPU schedules and post-processes.">
+    <div class="zt"><span class="lab">CPU</span><span class="cpu">sched N</span><span class="idle">wait</span><span class="cpu">post N</span><span class="cpu">sched N+1</span><span class="idle">wait</span><span class="cpu">post N+1</span></div>
+    <div class="zt"><span class="lab">GPU</span><span class="idle">idle</span><span class="gpu">fwd+sample N</span><span class="idle">idle</span><span class="idle">idle</span><span class="gpu">fwd+sample N+1</span><span class="idle">idle</span></div>
+  </div>
+  <div data-step="With ZOS, call N: schedule N, launch its forward, then post-process step N−1 while N runs. Step N's results are kept in prev_step_state.">
+    <div class="zt"><span class="lab">CPU</span><span class="cpu">sched N</span><span class="cpu">post N−1</span><span class="cpu">launch sample N</span><span class="idle"></span><span class="idle"></span><span class="idle"></span></div>
+    <div class="zt"><span class="lab">GPU</span><span class="gpu">fwd N−1 ends</span><span class="gpu">fwd N</span><span class="gpu">sample N</span><span class="idle"></span><span class="idle"></span><span class="idle"></span></div>
+  </div>
+  <div data-step="Call N+1 starts while sample N may still run. The scheduler plans N+1 as if every draft of N were accepted; the forward launches with a correction kernel first.">
+    <div class="zt"><span class="lab">CPU</span><span class="cpu">sched N</span><span class="cpu">post N−1</span><span class="cpu">launch sample N</span><span class="cpu">sched N+1</span><span class="cpu">post N</span><span class="cpu">launch sample N+1</span></div>
+    <div class="zt"><span class="lab">GPU</span><span class="gpu">fwd N−1 ends</span><span class="gpu">fwd N</span><span class="gpu">sample N</span><span class="gpu">fix q,k · fwd N+1</span><span class="gpu">fwd N+1</span><span class="gpu">sample N+1</span></div>
+  </div>
+  <div data-step="The GPU runs back to back. A prefill step's outputs also arrive one call late, so the next schedule() moves those requests into running in its prologue (page 02).">
+    <div class="zt"><span class="lab">CPU</span><span class="cpu">sched</span><span class="cpu">post</span><span class="cpu">launch</span><span class="cpu">sched</span><span class="cpu">post</span><span class="cpu">launch</span></div>
+    <div class="zt"><span class="lab">GPU</span><span class="gpu">busy</span><span class="gpu">busy</span><span class="gpu">busy</span><span class="gpu">busy</span><span class="gpu">busy</span><span class="gpu">busy</span></div>
+  </div>
+</doc-anim>
+
+<p>The correction lives in <code>_correct_seqlens_qk()</code> (<code>deepinfer/worker/worker.py:199-264</code>). It matches this step's requests to last step's batch (<code>remap</code>) and, on the GPU, sets each request's <code>seqlen_k</code> from last step's accepted-draft count. With <code>DEEPINFER_ENABLE_MTP_VARLEN</code> it also sets <code>seqlen_q</code> per request from confidence rates. The CPU copy of those lengths is updated before sampling (<code>:149-154</code>).</p>
+
+<div class="example" data-label="Running example · request &quot;1&quot; across two decode steps" id="example-zos">
+  <p>At decode step 1, request <code>"1"</code> has <code>seqlen_k = 47</code>. Step 2 is planned before step 1's result is known, so its CPU-side lengths assume every draft is accepted. Suppose the GPU accepts 2 of the 5. The kernel does <code>seqlens_k += seqlens_q</code>, then subtracts <code>nextn − accepted</code> (<code>deepinfer/model_executor/layers/tilelang_ops/compute_seqlens_k_zos.py:19-24</code>).</p>
+  <p>Starting from 47: 47 + 6 − (5 − 2) = 50. That is 41 prompt tokens + 1 + 2 accepted drafts with KV, plus 6 new query tokens. That the CPU-side base is 47 is our reading of <code>prepare_zos_inputs()</code>; the accepted count is made up.</p>
+</div>
+
+<doc-note id="vllm-async" tone="info"><b>How vLLM does this.</b> vLLM's async scheduling schedules step N+1 with placeholder output tokens while step N runs. The model runner fills them in on the GPU (<a href="../../vllm-inference/09-cpu-gpu-overlap.html#async">async scheduling</a>, <a href="../../vllm-inference/09-cpu-gpu-overlap.html#no-sync">no sync</a>, <a href="../../vllm-inference/01-continuous-batching.html#two-steps-in-flight-async-scheduling">two steps in flight</a>). The idea is the same; DeepInfer also corrects per-request query lengths for variable draft counts.</doc-note>
+
+<!-- ═════════════════════ 3 ═════════════════════ -->
+<h2 id="input-metadata">Building the input: <code>InputMetadataV4</code></h2>
+<p class="lead">The model runner turns the scheduler's <span class="tip"><code>SequenceMetadata</code><template><h5>SequenceMetadata</h5><p>A pooled C++ object the scheduler builds for each scheduled request every step: token ids, <code>seqlen_q</code>, <code>seqlen_k</code>, block table, state slot, drafts. The worker turns the list into input tensors; it is released one step later.</p><p class="tip-more"><a href="02-engine-and-scheduler.html#schedule-output">More ›</a></p></template></span> list into one dataclass of tensors. The work is done in C++ (<code>prepare_prompt_v4()</code> or <code>prepare_decode_v4()</code>), which fills tensors in place. For a graph step it writes straight into the graph's own input buffers.</p>
+
+<doc-code id="prepare-driver-code" src="deepinfer/worker/model_runner.py" lines="183-206" hl="189-198,203-206" caption="_prepare_input_driver(): pick a graph and pad, or build fresh tensors and copy them to the GPU.">
+  <doc-pin line="189" title="Graphs for decode only">Prefill always runs eagerly.</doc-pin>
+  <doc-pin line="192" title="Bucket">Smallest captured size ≥ total_q.</doc-pin>
+  <doc-pin line="194" title="Padding">graph_size − total_q dummy requests, one token each, on block 0.</doc-pin>
+  <doc-pin line="195" title="In place">C++ writes into the graph's captured input buffers.</doc-pin>
+  <doc-pin line="206" title="Eager">One batched host-to-device copy.</doc-pin>
+</doc-code>
+
+<table class="dt-tab" id="input-metadata-table">
+  <tr><th>Field</th><th>What it holds</th><th>Request "1", first decode step</th></tr>
+  <tr><td><code>input_ids</code>, <code>positions</code></td><td>One entry per query token</td><td>last token + 5 drafts; positions 41 … 46</td></tr>
+  <tr><td><code>slot_mapping_store_ca</code></td><td>Per <span class="tip">compression ratio<template><h5>Compress ratio</h5><p>One number per layer in <code>compress_ratios</code>. 0: sliding window only (layers 0–1). 2 (C2): every two tokens are merged into one compressed key (layers 2–19). 1 (C1): one compressed key per token (layers 20–39). Layers with ratio 1 or 2 add a sparse top-512 indexer.</p><p class="tip-more"><a href="../deepseek-from-zero/01-v41-flash-at-a-glance.html#layer-map">More ›</a></p></template></span>, compressed row to write or −1 (page 03)</td><td><span class="tip">C2<template><h5>C1 / C2 compression</h5><p>The code's names for compress ratio 1 and 2. C2 merges two tokens with a per-channel softmax gate over their scores; C1 keeps one compressed key per token, so it needs no gate (<code>SoftmaxAPEGatedColumnParallelLora</code>).</p><p class="tip-more"><a href="../deepseek-from-zero/05-compressed-sparse-attention.html#compressor">More ›</a></p></template></span>: 64b+20, −1, 64b+21, −1, 64b+22, −1</td></tr>
+  <tr><td><code>slot_mapping_store_swa</code></td><td>Window ring row per query token</td><td>144s + 41 … 46</td></tr>
+  <tr><td><code>klen</code></td><td>Per sparse ratio, compressed keys each query may attend to</td><td>C2: 21, 21, 22, 22, 23, 23</td></tr>
+  <tr><td><code>block_tables</code></td><td>Block ids, padded to <code>max_num_blocks</code></td><td>[b, 0, 0, …]: 320 entries</td></tr>
+  <tr><td><code>state_block_idx</code></td><td><span class="tip">State slot<template><h5>State slot</h5><p>One fixed-size row of the state pool per running request: the 144-token window ring of each of 43 layers plus the C2 compressor state, 3,478,464 bytes after padding. There are int(max_num_seqs × 1.2) + 1 slots; slot 0 is reserved.</p><p class="tip-more"><a href="03-kv-and-state-cache.html#state-slots">More ›</a></p></template></span> per query token (decode)</td><td>s × 6</td></tr>
+</table>
+<p class="dt-note">Field list from <code>deepinfer/model_executor/input_metadata/input_metadata.py:256-404</code>; values from <code>csrc/engine/input_metadata/prepare_tensor_input_v4.cpp:716-760</code>. <code>klen</code> is <code>(position + 1) / ratio</code>. <code>max_num_blocks</code> rounds ⌈runtime_max_model_len / 128⌉ up to a multiple of 64 (<code>deepinfer/worker/model_runner.py:122</code>). Here <span class="tip"><code>runtime_max_model_len</code><template><h5>runtime_max_model_len</h5><p><code>max_model_len</code> plus positions reserved for drafts and, with asynchronous scheduling, the in-flight step: 32,768 + 5 + 6 + 5 = 32,784 with five drafts.</p><p class="tip-more"><a href="05-startup.html#config-parse">More ›</a></p></template></span> = 32,768 + (5 + 6) + 5 = 32,784 with ZOS (<code>deepinfer/config.py:11-16</code>), giving 257 → 320.</p>
+
+<doc-note id="vllm-input" tone="info"><b>How vLLM does this.</b> vLLM's model runner keeps persistent input buffers and updates them from the scheduler output each step, in Python with NumPy and Triton kernels (<a href="../../vllm-inference/03-model-execution.html#the-batch-the-model-sees">the batch the model sees</a>). DeepInfer builds the batch in C++ from the pooled <code>SequenceMetadata</code> objects.</doc-note>
+
+<!-- ═════════════════════ 4 ═════════════════════ -->
+<h2 id="cuda-graphs">CUDA graphs: three runners, one pool</h2>
+<p class="lead">At start-up the worker captures CUDA graphs for decode at a list of total query-token counts, from the largest down. Three runners capture separately: the main model, target sampling and the <span class="tip">DFlash<template><h5>DFlash</h5><p>The three draft layers of DeepSeek-V4.1-Flash (<code>num_nextn_predict_layers</code> = 3). They read the hidden states of layers 37–39 and propose up to five tokens per step for DSpark.</p><p class="tip-more"><a href="../deepseek-from-zero/08-head-and-dspark-drafter.html#block">More ›</a></p></template></span> draft layers. They share one memory pool because they replay one after another on the same stream.</p>
+
+<doc-code id="graph-sizes-code" src="deepinfer/worker/cuda_graph_runner.py" lines="42-52" caption="build_graph_batch_sizes(): powers of two up to the interval, then every interval, then the maximum.">
+  <doc-pin line="47" title="Warm-up sizes">1, 2, 4 with interval 8.</doc-pin>
+  <doc-pin line="50" title="Every 8">DEEPINFER_CUDAGRAPH_BATCH_SIZE_INTERVAL (8).</doc-pin>
+  <doc-pin line="51" title="Maximum">max_num_seqs × (1 + nextn).</doc-pin>
+</doc-code>
+
+<table class="dt-tab" id="graph-runner-table">
+  <tr><th>Runner</th><th>Maximum size</th><th>Sizes for <code>max_num_seqs=4</code></th><th>Off switch</th></tr>
+  <tr><td><code>CudaGraphRunner</code> (main model)</td><td>max_num_seqs × 6 query tokens (<code>deepinfer/worker/model_runner.py:76-81</code>)</td><td>1, 2, 4, 8, 16, 24</td><td><code>DEEPINFER_ENFORCE_EAGER</code>; never for the PROMPT engine</td></tr>
+  <tr><td><code>TargetSamplingCudaGraphRunner</code> (driver only)</td><td>max_num_seqs × 6 (<code>:83-90</code>)</td><td>1, 2, 4, 8, 16, 24</td><td><code>DEEPINFER_TARGET_SAMPLING_ENFORCE_EAGER</code></td></tr>
+  <tr><td><code>DFlashCudaGraphRunner</code> (drafter)</td><td>max_num_seqs requests (<code>:92-98</code>)</td><td>1, 2, 4</td><td><code>DEEPINFER_DFLASH_ENFORCE_EAGER</code></td></tr>
+</table>
+
+<doc-code id="graph-capture-code" src="deepinfer/worker/cuda_graph_runner.py" lines="105-142" hl="105,127-130,140-141" collapsed caption="CudaGraphRunner.capture(): largest size first; each later graph reuses the first one's memory pool.">
+  <doc-pin line="105" title="Largest first">The biggest graph sets the pool size; smaller ones fit inside it.</doc-pin>
+  <doc-pin line="127" title="Capture">The forward pass is recorded with fixed buffers.</doc-pin>
+  <doc-pin line="141" title="Shared pool">All sizes share one pool.</doc-pin>
+</doc-code>
+
+<p>With <code>max_num_seqs=256</code> the main runner captures 195 graphs: 1, 2, 4, then 8 to 1,528 in steps of 8, then 1,536 (our count from the function above). The <a href="../deepseek-from-zero/09-whole-model-in-numbers.html#memory">memory estimate on DeepSeek page 09</a> does not include their pool.</p>
+
+<doc-note id="vllm-graphs" tone="info"><b>How vLLM does this.</b> vLLM captures piecewise graphs (attention left out) and full graphs for a list of batch sizes. It pads the batch up to the next captured size (<a href="../../vllm-inference/03-model-execution.html#three-ways-to-run-the-forward-pass">three ways to run the forward pass</a>, <a href="../../vllm-inference/03-model-execution.html#me-graphs">capture and replay</a>, <a href="../../vllm-inference/03-model-execution.html#padded-full-step">a padded full step</a>). DeepInfer captures only full decode graphs, and uses separate graphs for sampling and the drafter.</doc-note>
+
+<!-- ═════════════════════ 5 ═════════════════════ -->
+<h2 id="graph-bucket-toy">Try it: which graph a step replays <span class="dt-toy">toy</span></h2>
+<p class="lead">The widget runs <code>build_graph_batch_sizes()</code> and the <code>bisect_left</code> pick of <code>select()</code> for all three runners. Change <span class="tip"><code>max_num_seqs</code><template><h5>max_num_seqs</h5><p>The most requests that may run at once. <code>EngineArgs</code> defaults it to 256; <code>offline_inference.py</code> passes 4.</p><p class="tip-more"><a href="../getting-started/02-offline-api.html#llm">More ›</a></p></template></span> and the number of running requests, and see the padding each step pays.</p>
+
+<div class="dt-w" id="graph-bucket-widget">
+  <div class="dt-bar">
+    <span class="dt-toy">toy</span>
+    <label>max_num_seqs <input id="gb-max" type="number" min="1" max="512" value="4" style="width:64px"></label>
+    <label>running requests <input id="gb-n" type="number" min="1" max="512" value="4" style="width:64px"></label>
+    <label>query tokens each <select id="gb-q"><option value="6" selected>6 (1 + 5 drafts)</option><option value="3">3 (varlen guess)</option><option value="1">1</option></select></label>
+    <label>interval <select id="gb-int"><option selected>8</option><option>4</option><option>16</option></select></label>
+  </div>
+  <div class="dt-out" id="gb-out"></div>
+  <p class="dt-note">Real: the size list, the pick, and padding with one-token dummy requests. With <code>DEEPINFER_ENABLE_MTP_VARLEN</code> each request's query count varies; the toy uses one value for all.</p>
+</div>
+
+<details class="quiz"><summary>With the running example, one request finishes. Which main graph does the next step replay, and how much is padding?</summary><p>3 × 6 = 18 query tokens. The smallest captured size ≥ 18 is 24, so 6 dummy requests of one token each are added: 25 % of the graph's tokens are padding.</p></details>
+<details class="quiz"><summary>Why does the DFlash runner have only three sizes when the main runner has six?</summary><p>The drafter graph is sized by requests, not query tokens: its maximum is <code>max_num_seqs</code> = 4, so the list is 1, 2, 4.</p></details>
+
+<!-- ═════════════════════ 6 ═════════════════════ -->
+<h2 id="sampling-and-post">Sampling and handing tokens back</h2>
+<p class="lead"><code>execute_sample()</code> launches draft verification, sampling and the next drafts without a CUDA sync. The results stay on the GPU until the post-process of that step waits on its event and runs the scheduler's <code>process_outputs()</code>.</p>
+
+<doc-calls id="post-process-calls" title="Post-processing step N (inside call N+1 under ZOS)" caption="Tap a row to see its code.">
+<script type="text/plain">
+  Worker._post_process_step()                        @ deepinfer/worker/worker.py:267
+    torch.cuda.Event.synchronize()                    -- step N's sample_end_evt
+    ModelRunner.post_process()                       @ deepinfer/worker/model_runner.py:380 -- device-to-host callbacks
+    LLMEngine.post_process()                         @ deepinfer/engine/llm_engine.py:1003
+      LLMEngine._process_model_outputs()             -- tokens → Sequence objects
+        Scheduler.process_outputs()                  @ csrc/engine/scheduler.hpp:958 -- append, stop checks
+      DeferredRelease.collect_sequence_metadata()    @ deepinfer/engine/llm_engine.py:68 -- back to the pool later
+</script>
+</doc-calls>
+
+<p>Each <code>SequenceMetadata</code> must stay alive until that post-process, so the engine releases objects through <span class="tip"><code>DeferredRelease</code><template><h5>DeferredRelease</h5><p>Collects a step's pooled objects (sequence metadata, request outputs, image buffers) and frees them at the next <code>pre_sampler_sync</code>, while the GPU computes.</p><p class="tip-more"><a href="../deepinfer-features/03-async-scheduling.html#late">More ›</a></p></template></span> one step later (<code>deepinfer/worker/zos_status.py:11-12</code>). Request outputs go back to <code>LLMEngine.step()</code> as an array of pointers (<code>deepinfer/worker/worker.py:96</code>).</p>
+<p>A <span class="tip">placeholder step<template><h5>Placeholder step</h5><p>A step a DP rank runs with no real request, one dummy token on block 0, so that its MoE all-to-all matches the other ranks.</p><p class="tip-more"><a href="02-engine-and-scheduler.html#dp-vote">More ›</a></p></template></span> still samples: the dummy request on block 0 has temperature 0 and one token (<code>deepinfer/worker/model_runner.py:397-414</code>). Its outputs are dropped because the engine passes no scheduler outputs for it (<code>deepinfer/worker/worker.py:161</code>). The drafter and the target sampling are covered on <a href="../deepseek-from-zero/08-head-and-dspark-drafter.html#why">DeepSeek page 08</a>.</p>
+
+<doc-note id="vllm-sampling" tone="info"><b>How vLLM does this.</b> vLLM samples after computing <span class="tip">logits<template><h5>Logits</h5><p>One raw score per vocabulary entry for the next token: 129,280 numbers for DeepSeek-V4.1-Flash. The sampler turns them into one chosen token id.</p></template></span> for the scheduled positions and runs rejection sampling when <span class="tip">speculative decoding<template><h5>Speculative decoding</h5><p>A cheap drafter guesses the next few tokens; the model checks them all in one step and keeps the ones it agrees with. DeepInfer's version is DSpark, with DFlash draft layers and a confidence head.</p><p class="tip-more"><a href="../deepseek-from-zero/08-head-and-dspark-drafter.html#why">More ›</a></p></template></span> is on (<a href="../../vllm-inference/03-model-execution.html#logits-and-sampling">logits and sampling</a>, <a href="../../vllm-inference/07-speculative-decoding.html#rejection-sampling">rejection sampling</a>).</doc-note>
+
+<!-- ═════════════════════ 7 ═════════════════════ -->
+<h2 id="worker-classes">The classes on a worker</h2>
+<p class="lead">One <code>Worker</code> per GPU owns a <code>ModelRunner</code> and a <span class="tip"><code>CacheEngine</code><template><h5>CacheEngine</h5><p>The worker-side owner of the GPU caches (<code>deepinfer/worker/cache_engine.py</code>): <code>gpu_blocks</code> [num_blocks, bytes per block] and <code>gpu_states</code> [num_slots, bytes per slot], both <code>uint8</code>, viewed per layer.</p><p class="tip-more"><a href="03-kv-and-state-cache.html#block-layout">More ›</a></p></template></span>. The model runner owns the model and up to three graph runners. A <span class="tip"><code>WorkerStepState</code><template><h5>WorkerStepState</h5><p>One step's sampler output, completion event and metadata. With asynchronous scheduling the worker keeps it until the next <code>execute_model_step()</code>, which post-processes it while the GPU runs the new step.</p><p class="tip-more"><a href="#zos-timeline">More ›</a></p></template></span> carries one step's results into the next call.</p>
+
+<doc-class id="worker-class-diagram" caption="The worker-side classes. The driver worker lives in the engine's process; others are separate processes (page 01).">
+<script type="text/plain">
+class WorkerBase @ deepinfer/worker/base.py:41
+  model_runner
+  cache_engine
+  run_workers(method)
+  profile_num_available_blocks()
+class Worker @ deepinfer/worker/worker.py:52 [accent]
+  !prev_step_state
+  execute_model_step()
+  flush_inflight_reqs()
+class ModelRunner @ deepinfer/worker/model_runner.py:55 [blue]
+  model
+  max_num_blocks
+  execute_main_model()
+  execute_sample()
+class CudaGraphRunner @ deepinfer/worker/cuda_graph_runner.py:70 [blue]
+  batch_sizes
+  capture() / select() / replay()
+class CacheEngine @ deepinfer/worker/cache_engine.py:797
+  gpu_blocks
+  gpu_states
+class WorkerStepState @ deepinfer/worker/zos_status.py:10 [muted]
+  sampler_output
+  sample_end_evt
+  graph_size
+Worker --|> WorkerBase
+WorkerBase *-- ModelRunner : model_runner
+WorkerBase *-- CacheEngine : cache_engine
+ModelRunner *-- CudaGraphRunner : cuda_graph_runner
+Worker o-- WorkerStepState : prev_step_state
+| WorkerBase  | Worker          |
+| ModelRunner | WorkerStepState |
+| CudaGraphRunner | CacheEngine |
+</script>
+</doc-class>
+
+<!-- ═════════════════════ 8 ═════════════════════ -->
+<h2 id="vs-vllm">DeepInfer's worker and vLLM's, side by side</h2>
+<p class="lead">Both overlap CPU scheduling with GPU work and replay CUDA graphs for decode. DeepInfer runs one call per step with one step held in flight, builds inputs in C++, and captures full graphs only.</p>
+
+<table class="dt-tab" id="vs-vllm-table">
+  <tr><th>Topic</th><th>DeepInfer</th><th>vLLM</th></tr>
+  <tr><td>Step loop</td><td>Forward, post-process N−1, sample (<a href="#worker-round">§1</a>)</td><td><code>execute_model()</code> + batch queue (<a href="../../vllm-inference/09-cpu-gpu-overlap.html#async">async</a>)</td></tr>
+  <tr><td>Async lengths</td><td>GPU correction of q and k (<a href="#zos-timeline">§2</a>)</td><td>Placeholder tokens filled on the GPU (<a href="../../vllm-inference/09-cpu-gpu-overlap.html#no-sync">no sync</a>)</td></tr>
+  <tr><td>Input build</td><td>C++ <code>prepare_decode_v4()</code> (<a href="#input-metadata">§3</a>)</td><td>Persistent buffers in Python (<a href="../../vllm-inference/03-model-execution.html#the-batch-the-model-sees">the batch</a>)</td></tr>
+  <tr><td>Graphs</td><td>Full decode graphs, 3 runners, one pool (<a href="#cuda-graphs">§4</a>)</td><td>Piecewise + full (<a href="../../vllm-inference/03-model-execution.html#me-graphs">graphs</a>)</td></tr>
+  <tr><td>Padding</td><td>Dummy one-token requests on block 0 (<a href="#graph-bucket-toy">toy</a>)</td><td>Pad to the next captured size (<a href="../../vllm-inference/03-model-execution.html#padded-full-step">padded step</a>)</td></tr>
+</table>
+
+<!-- ═════════════════════ glossary ═════════════════════ -->
+<h2>Glossary</h2>
+<dl class="glossary">
+  <dt>execute_model_step</dt><dd>The worker's one entry per step: forward, post-process the previous step, sample.</dd>
+  <dt>ZOS</dt><dd>Zero-overhead scheduling: the engine's name for asynchronous scheduling with one step in flight.</dd>
+  <dt>WorkerStepState</dt><dd>One step's sampler output, event and metadata, kept until the next call post-processes it.</dd>
+  <dt>InputMetadataV4</dt><dd>The dataclass of input tensors for one forward pass of the model (V4 names the model family; V4.1-Flash uses it).</dd>
+  <dt>graph bucket</dt><dd>The captured size a step replays: the smallest one ≥ its total query tokens.</dd>
+  <dt>padding request</dt><dd>A dummy one-token request on block 0 that fills a graph up to its size.</dd>
+  <dt>placeholder step</dt><dd>A step with no real request, run so collectives stay matched across ranks.</dd>
+</dl>
+
+<!-- ═════════════════════ read the code ═════════════════════ -->
+<h2>Read the code</h2>
+<ol class="read-path">
+  <li><code>deepinfer/worker/worker.py:90</code> — <code>execute_model_step()</code>, then <code>_correct_seqlens_qk()</code> at line 199.</li>
+  <li><code>deepinfer/worker/model_runner.py:318</code> — <code>execute_main_model()</code> and <code>_prepare_input_driver()</code> at line 178.</li>
+  <li><code>deepinfer/worker/cuda_graph_runner.py:42</code> — graph sizes, capture, select.</li>
+  <li><code>csrc/engine/input_metadata/prepare_tensor_input_v4.cpp:716</code> — <code>prepare_decode_v4()</code>.</li>
+  <li><code>deepinfer/worker/base.py:296</code> — <code>warm_up_model()</code>: when graphs are captured.</li>
+</ol>
+
+<!-- ═════════════════════ refs ═════════════════════ -->
+<h2>References</h2>
+<p class="lead">Sources for the facts on this page.</p>
+<ul>
+  <li>DeepInfer at <code>cdd32f0</code>: the files cited above. Nothing here was run on GPUs; timelines are schematic, not measured.</li>
+  <li>On this site: <a href="02-engine-and-scheduler.html#schedule-output">the scheduler's metadata</a>, <a href="03-kv-and-state-cache.html#slot-mapping">slot mappings</a>, and <a href="../../vllm-inference/03-model-execution.html#pass">vLLM's model execution</a>.</li>
+</ul>
+
+<p class="page-nav">← Previous: <a href="03-kv-and-state-cache.html">The KV cache and the state cache</a> · <a href="../README.html">README</a> · Next: <a href="05-startup.html">start-up</a> →</p>
+
+</main>
+
+<script>
+// Graph bucket toy: deepinfer/worker/cuda_graph_runner.py build_graph_batch_sizes (42-52) and select (144-149);
+// runner maxima from deepinfer/worker/model_runner.py:76-98; padding as in _prepare_input_driver (192-198).
+(() => {
+  const $ = (id) => document.getElementById(id);
+  function sizes(max, interval) {
+    interval = Math.min(interval, max); const out = []; let s = 1;
+    while (s < interval) { out.push(s); s *= 2; }
+    for (let x = interval; x < max; x += interval) out.push(x);
+    out.push(max); return out;
+  }
+  const bisectLeft = (a, x) => { let lo = 0, hi = a.length; while (lo < hi) { const m = (lo + hi) >> 1; if (a[m] < x) lo = m + 1; else hi = m; } return lo; };
+  function runner(name, max, need, interval) {
+    const list = sizes(max, interval), i = bisectLeft(list, need);
+    if (i === list.length) return `<p><b>${name}</b>: ${list.length} graphs, max ${max}. Need ${need} → <b>no captured graph</b> (ValueError).</p>`;
+    const g = list[i], pad = g - need;
+    const keep = new Set(); for (let k = 0; k < Math.min(6, list.length); k++) keep.add(k);
+    for (let k = Math.max(0, i - 2); k <= Math.min(list.length - 1, i + 2); k++) keep.add(k); keep.add(list.length - 1);
+    const idx = [...keep].sort((a, b) => a - b); let chips = '';
+    idx.forEach((k, j) => { if (j && k - idx[j - 1] > 1) chips += '<span class="gb-b">…</span>'; chips += `<span class="gb-b ${k === i ? 'hit' : ''}">${list[k]}</span>`; });
+    return `<p><b>${name}</b>: ${list.length} graphs, max ${max}. Need ${need} → replay <b>${g}</b>, padding ${pad} (${g ? Math.round((pad / g) * 100) : 0} %).</p>
+      <div class="gb-row">${chips}</div>
+      <div class="gb-bar"><span class="q" style="flex:${need}">${need} real</span>${pad ? `<span class="pad" style="flex:${pad}">${pad} pad</span>` : ''}</div>`;
+  }
+  function render() {
+    const max = Math.max(1, +$('gb-max').value || 1), n = Math.max(1, Math.min(+$('gb-n').value || 1, max)), q = +$('gb-q').value, iv = +$('gb-int').value;
+    const totalQ = n * q;
+    $('gb-out').innerHTML = `total_q = ${n} × ${q} = <b>${totalQ}</b>` +
+      runner('Main model (CudaGraphRunner)', max * 6, totalQ, iv) +
+      runner('Target sampling', max * 6, totalQ, iv) +
+      runner('DFlash drafter (by requests)', max, n, iv);
+  }
+  function init() {
+    if (!$('graph-bucket-widget')) return;
+    for (const id of ['gb-max', 'gb-n', 'gb-q', 'gb-int']) { $(id).oninput = render; $(id).onchange = render; }
+    render();
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init); else init();
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,202 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="code-base" content="https://github.com/vllm-project/vllm/blob/6d779a4ff1f8d1e5dd4c7990bb8c314f40b9cba5/">
+<title>Legacy: Moving the Grammar Bitmask on a Copy Stream</title>
+<link rel="stylesheet" href="/home/wangh/.claude/skills/html-design/runtime/htmlplan.css">
+<link rel="stylesheet" href="/home/wangh/.claude/skills/html-design/runtime/htmldesign.css">
+<script src="/home/wangh/.claude/skills/html-design/runtime/htmlplan.js" defer></script>
+<script src="/home/wangh/.claude/skills/html-design/runtime/htmldesign.js" defer></script>
+<style>
+/* page-local styles, prefix l9- */
+.l9-legacy { border: 2px solid var(--amber, #b7791f); border-radius: 8px; padding: 10px 14px; margin: 10px 0 4px; background: var(--amber-soft, #fdf6e3); }
+.l9-legacy p { margin: 4px 0; }
+.l9-legacy ul { margin: 4px 0 4px 18px; padding: 0; }
+.ov-tab td, .ov-tab th { font-size: 14px; }
+.l9-fig { margin: 18px 0 22px; overflow-x: auto; }
+.l9-svg { width: 100%; min-width: 640px; height: auto; display: block; }
+.l9-svg text { font: 430 14px var(--sans); fill: var(--ink-2); }
+.l9-svg .t-lane { font-weight: 600; fill: var(--ink-3); }
+.l9-svg .t-box { font: 12px var(--mono); fill: var(--ink); }
+.l9-svg .t-note { font-size: 13px; fill: var(--ink-3); }
+.l9-svg .cpu { fill: var(--blue-soft); stroke: var(--blue); }
+.l9-svg .gpu { fill: var(--green-soft); stroke: var(--green); }
+.l9-svg .cp { fill: var(--amber-soft, #fdf6e3); stroke: var(--amber, #b7791f); }
+.l9-svg .arr { stroke: var(--red); stroke-width: 2; fill: none; marker-end: url(#l9-ah); }
+.l9-svg .ah { fill: var(--red); }
+</style>
+<body class="design">
+
+<header>
+  <p class="kicker">vLLM inference · deep dive 9 · Legacy page</p>
+  <h1>Legacy: Moving the Grammar Bitmask on a Copy Stream</h1>
+  <p class="dek">Until December 2026 the worker copied each step's grammar bitmask to the GPU on a second CUDA stream, with two stream waits around the masking kernel. It is the classic way to overlap a host-to-device copy with compute, and it is easier to follow than the newer path. This page walks it with request J from deep dive 9.</p>
+  <div class="l9-legacy" role="note">
+    <p><b>Legacy:</b> this page describes vLLM as of commit <a href="https://github.com/vllm-project/vllm/commit/6d779a4ff1f8d1e5dd4c7990bb8c314f40b9cba5" target="_blank" rel="noopener"><code>6d779a4ff1</code></a> (2026-11-29). These pull requests changed it:</p>
+    <ul>
+      <li><a href="https://github.com/vllm-project/vllm/pull/71717" target="_blank" rel="noopener">PR #71717</a>, 2026-12-08 (commit <a href="https://github.com/vllm-project/vllm/commit/49042f1d19ba8091ec00172a8c5ef5a654b5dfba" target="_blank" rel="noopener"><code>49042f1d19</code></a>): the bitmask and its row map are read over UVA; the copy stream and both waits are gone (§1–§3).</li>
+      <li><a href="https://github.com/vllm-project/vllm/pull/69905" target="_blank" rel="noopener">PR #69905</a>, 2026-12-05 (commit <a href="https://github.com/vllm-project/vllm/commit/eebc0751f7486942ff769b51d7a6acdb30ad851c" target="_blank" rel="noopener"><code>eebc0751f7</code></a>) and <a href="https://github.com/vllm-project/vllm/pull/69701" target="_blank" rel="noopener">PR #69701</a>, 2026-11-30 (commit <a href="https://github.com/vllm-project/vllm/commit/9fe4317d5d3392f0d3a0bb214e571a28aa5a1bcd" target="_blank" rel="noopener"><code>9fe4317d5d</code></a>): <code>AsyncOutput</code> can wait for the drafter, and collects finished KV transfers when the output is read (§4).</li>
+    </ul>
+    <p><b>Current behaviour:</b> the CPU writes the bitmask into a pinned host slot, and the Triton kernel reads it there through a device pointer. There is no device copy and no stream wait.</p>
+    <p>See <a href="09-cpu-gpu-overlap.html">Keeping the GPU Busy</a>, sections <a href="09-cpu-gpu-overlap.html#uva-mask">§6</a> and <a href="09-cpu-gpu-overlap.html#async-output">§7</a>.</p>
+  </div>
+  <p class="meta">vLLM code as of <code>6d779a4ff1</code> · <code>vllm/v1/worker/gpu/structured_outputs.py</code>, <code>vllm/v1/worker/gpu/async_utils.py</code> · main page: <a href="09-cpu-gpu-overlap.html">deep dive 9</a> · NVIDIA GPUs</p>
+</header>
+
+<main>
+
+<div class="overview">
+  <h4>In one screen</h4>
+  <p><b>What this page covers:</b> how the worker got request J's <span class="tip">grammar bitmask<template><h5>Grammar bitmask</h5><p>For structured output (a JSON schema, a regex), one bit per vocabulary token: allowed or not. Disallowed logits are set to −∞ before sampling.</p><p class="tip-more"><a href="09-cpu-gpu-overlap.html#structured-output">More ›</a></p></template></span> from host memory onto the GPU, and how it got the sampled tokens back, at <code>6d779a4ff1</code>.</p>
+  <p><b>Why read it today:</b> the old path is the textbook pattern for overlapping a copy with compute: a second <span class="tip">CUDA stream<template><h5>CUDA stream</h5><p>An ordered queue of GPU work. Work on different streams may overlap; the offloading connectors copy on their own streams so the copies overlap the forward pass.</p></template></span>, an asynchronous copy, and two <code>wait_stream</code> calls. Each wait guards against one race. Once you see why both are needed, the newer UVA path on the main page reads as "remove the copy, and both races go with it". The output side (§4) uses the same pattern in reverse and is still the current design.</p>
+  <ol>
+    <li><b>Buffers on the GPU, sized for the worst case</b> (§1).</li>
+    <li><b>Two streams and two waits</b>: what each wait protects (§2).</li>
+    <li><b>The code, line by line</b> (§3).</li>
+    <li><b>Getting tokens back</b>: <code>AsyncOutput</code> before <a href="https://github.com/vllm-project/vllm/pull/69905">#69905</a> (§4).</li>
+    <li><b>What it cost, what changed</b>: the numbers behind <a href="https://github.com/vllm-project/vllm/pull/71717">#71717</a> (§5).</li>
+  </ol>
+</div>
+
+<!-- ═════════════════════ 1 ═════════════════════ -->
+<h2 id="l9-buffers">Buffers on the GPU, sized for the worst case</h2>
+<p class="lead">At start-up the worker reserved two GPU tensors big enough for every row the batch could ever mask, plus a private CUDA stream for copying into them.</p>
+<doc-code src="vllm/v1/worker/gpu/structured_outputs.py" lines="15-31"></doc-code>
+<ul>
+  <li><b>Line 18, <code>max_num_logits</code></b>: the <span class="tip">model runner<template><h5>Model runner</h5><p>The object inside each worker that turns a <code>SchedulerOutput</code> into GPU tensors, runs the model and samples. The current one is <code>GPUModelRunner</code> from Model Runner V2.</p><p class="tip-more"><a href="../arch-overview-tutorial/arch-overview-tutorial.html#the-model-runner-prepare-run-sample">More ›</a></p></template></span> passed <code>max_num_reqs × decode_query_len</code> (<code>vllm/v1/worker/gpu/model_runner.py:576-581</code>). Without <span class="tip">speculative decoding<template><h5>Speculative decoding</h5><p>A fast speculator (drafter) guesses the next few tokens; the model checks them all in one step and keeps the ones it agrees with. The output is unchanged, and a decode step can yield several tokens.</p><p class="tip-more"><a href="07-speculative-decoding.html#why-guessing-helps">More ›</a></p></template></span>, <code>decode_query_len</code> is 1.</li>
+  <li><b>Lines 23-28</b>: <span class="tip"><code>logits_indices</code><template><h5>logits_indices</h5><p>The rows that need logits: the last row of each request, [0, 1, 7] in engine step 3. Only these rows go through <code>lm_head</code>.</p></template></span> holds one int32 per mask row (which <span class="tip">logits<template><h5>Logits</h5><p>One raw score per vocabulary entry for the next token: 128,256 numbers for Llama-3. Softmax turns them into probabilities; the sampler picks from them.</p><p class="tip-more"><a href="03-model-execution.html#logits-and-sampling">More ›</a></p></template></span> row it masks); <code>grammar_bitmask</code> holds <code>⌈vocab ÷ 32⌉</code> int32 words per row.</li>
+  <li><b>Line 30</b>: a stream of its own, so the copies do not queue behind the forward pass on the main stream.</li>
+</ul>
+<div class="example" data-label="Example · the sizes for Llama-3 (vocab 128,256), max_num_seqs = 256, no drafts">
+  <table class="ov-tab">
+    <tr><th>tensor</th><th>shape</th><th>bytes</th></tr>
+    <tr><td><code>logits_indices</code></td><td>[256] int32</td><td>1,024</td></tr>
+    <tr><td><code>grammar_bitmask</code></td><td>[256, 4008] int32</td><td>256 × 4,008 × 4 = 4,104,192 (3.9 MiB)</td></tr>
+    <tr><td>J's one row, per step</td><td>[1, 4008] int32</td><td>16,032</td></tr>
+  </table>
+  <p>The 3.9 MiB was reserved on every generative worker, whether or not any request ever used <span class="tip">structured output<template><h5>Structured output</h5><p>Forcing the output to match a grammar, such as a JSON schema or a regex, by masking disallowed tokens at every step.</p><p class="tip-more"><a href="09-cpu-gpu-overlap.html#structured-output">More ›</a></p></template></span>. The main page's pool starts at one row in host memory instead.</p>
+</div>
+
+<!-- ═════════════════════ 2 ═════════════════════ -->
+<h2 id="l9-streams">Two streams, two waits <span class="eli5-tag">ELI5</span></h2>
+<p class="lead">The copy runs on the copy stream, the masking kernel on the main stream. One wait makes the kernel start only after the copy lands; the other makes the next copy start only after the kernel has read the buffer.</p>
+<details class="eli5"><summary>Like two cooks sharing one cutting board</summary>
+  <p>One cook (the copy stream) puts vegetables on the board; the other (the main stream) chops them. The chopper must wait until the vegetables are on the board (wait A). The first cook must wait until the chopping is done before putting the next batch down (wait B), or the new batch lands on half-chopped food.</p>
+  <p>Where the picture stops being true: neither cook blocks the CPU. Both waits are on the GPU, so the CPU keeps planning the next step.</p>
+</details>
+<figure class="l9-fig" data-backlinks><svg viewBox="0 0 1000 250" class="l9-svg" role="img" aria-label="Two GPU streams over one step. The copy stream copies the bitmask and the row map; the main stream runs the forward pass, waits for the copy stream, runs the mask kernel and samples. The copy stream then waits for the main stream before the next step's copy.">
+<defs><marker id="l9-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" class="ah"/></marker></defs>
+<text x="20" y="44" class="t-lane">CPU</text><text x="20" y="114" class="t-lane">copy stream</text><text x="20" y="184" class="t-lane">main stream</text>
+<rect x="130" y="26" width="160" height="28" rx="4" class="cpu" data-tip="Lines 43-66: the CPU stages the bitmask and the row map in freshly allocated pinned memory and enqueues two copies. It does not wait."/><text x="210" y="45" class="t-box" text-anchor="middle">stage + enqueue</text>
+<rect x="300" y="26" width="120" height="28" rx="4" class="cpu" data-tip="Lines 68-91: enqueue the two waits and the kernel, then return."/><text x="360" y="45" class="t-box" text-anchor="middle">enqueue rest</text>
+<rect x="300" y="96" width="120" height="28" rx="4" class="cp" data-tip="async_tensor_h2d: 16,032 bytes for J's row (lines 44-47)."/><text x="360" y="115" class="t-box" text-anchor="middle">H2D bitmask</text>
+<rect x="424" y="96" width="80" height="28" rx="4" class="cp" data-tip="The row map, 4 bytes for J (lines 60-66)."/><text x="464" y="115" class="t-box" text-anchor="middle">H2D map</text>
+<rect x="130" y="166" width="390" height="28" rx="4" class="gpu" data-tip="The forward pass of this step, queued earlier on the main stream."/><text x="325" y="185" class="t-box" text-anchor="middle">forward pass</text>
+<rect x="526" y="166" width="120" height="28" rx="4" class="gpu" data-tip="_apply_grammar_bitmask_kernel (lines 77-87): logit → −∞ wherever the bit is 0."/><text x="586" y="185" class="t-box" text-anchor="middle">mask kernel</text>
+<rect x="650" y="166" width="90" height="28" rx="4" class="gpu" data-tip="The sampler, deep dive 8."/><text x="695" y="185" class="t-box" text-anchor="middle">sample</text>
+<rect x="760" y="96" width="150" height="28" rx="4" class="cp" data-tip="Next step's copy into the same GPU buffer. Safe only because of wait B."/><text x="835" y="115" class="t-box" text-anchor="middle">next H2D</text>
+<path d="M504 124 L526 162" class="arr"/><text x="470" y="150" class="t-box">wait A</text>
+<path d="M646 162 L760 128" class="arr"/><text x="690" y="140" class="t-box">wait B</text>
+<text x="20" y="236" class="t-note">Not to scale. Wait A: main.wait_stream(copy), line 70. Wait B: copy.wait_stream(main), line 91.</text>
+</svg></figure>
+<table class="ov-tab">
+  <tr><th>wait</th><th>call</th><th>race it prevents</th></tr>
+  <tr><td>A</td><td><code>current_stream.wait_stream(self.copy_stream)</code> (line 70)</td><td>The kernel reads the bitmask before the copy has landed and masks with last step's bits.</td></tr>
+  <tr><td>B</td><td><code>self.copy_stream.wait_stream(current_stream)</code> (line 91)</td><td>The next step's copy overwrites the buffer while this step's kernel still reads it.</td></tr>
+</table>
+<div class="why"><p><b>Why neither wait stops the CPU.</b> <code>wait_stream</code> records an event on one stream and makes the other stream wait for it on the GPU. The CPU only enqueues; it returns at once and goes on to plan the next step.</p></div>
+<div class="example" data-label="Easy to get wrong · dropping wait B">
+  <p><b>Wrong:</b> "the copy finished before the kernel started, so the buffer is free once the kernel is launched".</p>
+  <p><b>Right:</b> launching is not running. Under <span class="tip">async scheduling<template><h5>Async scheduling</h5><p>The CPU plans step N+1 while the GPU still runs step N, so the GPU never waits for the scheduler. On by default.</p><p class="tip-more"><a href="01-continuous-batching.html#two-steps-in-flight-async-scheduling">More ›</a></p></template></span> the CPU is a step ahead, so step N + 1's copy can be enqueued while step N's kernel is still queued on the main stream. Without wait B the copy stream, which has nothing else to do, writes the buffer first. The masks of N would then come from N + 1's rows.</p>
+</div>
+<p>The same buffer-reuse question returns on the main page in another form: a UVA slot may only be rewritten once the kernel that read it has retired. There the answer is a pool of slots used in turn, not a stream wait.</p>
+
+<!-- ═════════════════════ 3 ═════════════════════ -->
+<h2 id="l9-walk">The code, line by line</h2>
+<p class="lead">J is batch row 3 and the only grammar request in step N + 1, so there is one bitmask row and one entry in the map.</p>
+<doc-anim id="l9-apply-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): StructuredOutputsWorker.apply_grammar_bitmask() at 6d779a4ff1: copy on a side stream, then mask on the GPU.">
+<doc-code src="vllm/v1/worker/gpu/structured_outputs.py" lines="33-91"></doc-code>
+  <div data-line="40-41" data-step="No grammar requests in this step: nothing to do."></div>
+  <div data-line="43-47" data-step="On the copy stream, copy the bitmask into the preallocated GPU buffer. async_tensor_h2d first stages the NumPy rows in newly allocated pinned memory, so the copy can be asynchronous."><div class="walk-vars"><span class="tok acc">H2D on copy_stream</span><span class="tok">[1, 4008] int32, 16,032 B</span></div></div>
+  <div data-line="52-57" data-step="Map each bitmask row to its logits row. J is batch row 3 and mask_stride is 1."><div class="walk-vars"><span class="tok">mapping [3]</span></div></div>
+  <div data-line="60-66" data-step="Copy the map too: another pinned staging tensor, another non-blocking copy on the copy stream."><div class="walk-vars"><span class="tok">[1] int32</span></div></div>
+  <div data-line="69-70" data-step="Wait A: the main stream waits for the copies. The CPU does not wait."><div class="walk-vars"><span class="tok acc">stream wait, no CPU sync</span></div></div>
+  <div data-line="72-76" data-step="One program per (row, block of 8,192 tokens): 1 × ⌈128,256 ÷ 8,192⌉ = 16 programs."><div class="walk-vars"><span class="tok">grid (1, 16)</span></div></div>
+  <div data-line="77-87" data-step="The Triton kernel sets every blocked token's logit to −∞, on the main stream, after the forward pass."><div class="walk-vars"><span class="tok acc">"}" → −∞</span></div></div>
+  <div data-line="89-91" data-step="Wait B: the copy stream waits for the kernel before its buffers can be written again."></div>
+</doc-anim>
+<p>Count the work per call: two pinned allocations (lines 45 and 61), two host-to-device copies, two cross-stream waits. The kernel then reads each bitmask word exactly once. <a href="https://github.com/vllm-project/vllm/pull/71717">#71717</a> starts from that observation: a separate device copy of data read once buys nothing.</p>
+
+<!-- ═════════════════════ 4 ═════════════════════ -->
+<h2 id="l9-output">Getting tokens back: AsyncOutput before #69905</h2>
+<p class="lead">The output side is the mirror image: after sampling, the copy stream waits for the main stream, copies the tokens to pinned host memory, and records an event. The CPU waits on that event only when the engine asks for the output.</p>
+<doc-anim id="l9-async-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): AsyncOutput at 6d779a4ff1: start the device-to-host copy, return, and wait only when the CPU needs the tokens.">
+<doc-code src="vllm/v1/worker/gpu/async_utils.py" lines="147-203"></doc-code>
+  <div data-line="147-150" data-step="On the copy stream, after the main stream's sampling, copy the token ids into pinned host memory."><div class="walk-vars"><span class="tok acc">async copy</span></div></div>
+  <div data-line="151-155" data-step="Logprobs too, if requested."></div>
+  <div data-line="159" data-step="How many tokens each request produced (more than 1 with speculative decoding)."></div>
+  <div data-line="190" data-step="Record the event right after the copies. Anything the main stream runs after this point, such as the drafter's forward pass, is not covered by it."><div class="walk-vars"><span class="tok acc">copy_event</span></div></div>
+  <div data-line="192-193" data-step="Later, when the engine asks for the output, wait for the copy event: a sleep, not a busy loop."><div class="walk-vars"><span class="tok acc">copy_event.synchronize()</span></div></div>
+  <div data-line="199-203" data-step="Turn the arrays into per-request token lists."><div class="walk-vars"><span class="tok">[[" Paris"], …]</span></div></div>
+</doc-anim>
+<div class="example" data-label="Easy to get wrong · &quot;the output is ready&quot; is not &quot;the step is done&quot;">
+  <p>At this pin the model runner built <code>AsyncOutput</code> before <code>speculator.propose()</code>. The event at line 190 therefore fired before the <span class="tip">drafter<template><h5>Speculator (drafter, proposer)</h5><p>The cheap component that guesses the next K tokens: an EAGLE head, MTP (multi-token prediction) layers, an n-gram matcher or a small model. Model Runner V2's classes are named after it: <code>EagleSpeculator</code>, <code>MTPSpeculator</code>.</p><p class="tip-more"><a href="07-speculative-decoding.html#proposing">More ›</a></p></template></span> had written its KV.</p>
+  <p>The scheduler could free blocks the drafter was still writing. A KV producer could send blocks the drafter had not written yet (<a href="https://github.com/vllm-project/vllm/pull/69905">#69905</a>, which supersedes the earlier attempt <a href="https://github.com/vllm-project/vllm/pull/62346">#62346</a>). The fix adds <code>wait_for_stream()</code>, used only when a drafter runs and the <span class="tip">KV connector<template><h5>KV connector</h5><p>A plug-in that moves key/value (KV) cache between instances or to other storage: NIXL for prefill-to-decode transfer, LMCache for offloading.</p><p class="tip-more"><a href="06-distributed-vllm.html#disaggregated-prefill-kv-connectors-and-nixl">More ›</a></p></template></span> needs it.</p>
+</div>
+
+<!-- ═════════════════════ 5 ═════════════════════ -->
+<h2 id="l9-changed">What changed, and where to read on</h2>
+<p class="lead">The copy path worked, but its host cost grew with the number of mask rows, and it reserved GPU memory nobody might use. <a href="https://github.com/vllm-project/vllm/pull/71717">#71717</a> replaced it with UVA reads, +11 / −45 lines.</p>
+<p>The PR's microbenchmark (vocab 151,936, host µs per call, one H200 on <span class="tip">PCIe<template><h5>PCIe</h5><p>The bus that joins the CPU, GPUs and network cards in a server: about 64 GB/s each way for Gen5 ×16. Much slower than NVLink.</p><p class="tip-more"><a href="05-distributed.html#the-wires-nvlink-pcie-and-infiniband">More ›</a></p></template></span> Gen5, old path → UVA path):</p>
+<table class="ov-tab">
+  <tr><th>mask rows</th><th>8</th><th>64</th><th>256</th><th>1,024</th><th>4,096</th></tr>
+  <tr><td>host µs, copy stream</td><td>126</td><td>267</td><td>553</td><td>1,793</td><td>9,431</td></tr>
+  <tr><td>host µs, UVA</td><td>46</td><td>145</td><td>400</td><td>1,493</td><td>6,408</td></tr>
+  <tr><td>GPU tail µs, copy stream</td><td>9</td><td>40</td><td>156</td><td>617</td><td>7,380</td></tr>
+  <tr><td>GPU tail µs, UVA</td><td>19</td><td>66</td><td>207</td><td>664</td><td>3,519</td></tr>
+</table>
+<p>The UVA kernel is slower on the GPU at 8–1,024 rows (it reads over PCIe), but the CPU saves more than that, and in a CPU-bound server the CPU is the bottleneck. Serving Qwen3-0.6B with 100% JSON requests on one H200 gained 2.4–5.5% throughput. The main page has the full numbers and the GB200 results.</p>
+<table class="ov-tab">
+  <tr><th>topic</th><th>then (≤ 6d779a4ff1)</th><th>now (2cff16864d)</th></tr>
+  <tr><td>bitmask storage</td><td>GPU tensor <code>[max_num_logits, ⌈V/32⌉]</code>, reserved at start-up</td><td><code>UvaBufferPool</code> in pinned host memory, starts at one row, grows by powers of two</td></tr>
+  <tr><td>moving it</td><td>pinned staging + H2D copy on <code>copy_stream</code>, twice per call</td><td>CPU-to-CPU copy into a pinned slot; the kernel reads it in place</td></tr>
+  <tr><td>ordering</td><td>wait A + wait B</td><td>none; slots are reused round-robin, two or more per pool</td></tr>
+  <tr><td>kernel block size</td><td>constant <code>GRAMMAR_BITMASK_BLOCK_SIZE = 8192</code></td><td><code>@triton.heuristics</code>, 8,192 on CUDA (<a href="https://github.com/vllm-project/vllm/pull/65708">#65708</a>)</td></tr>
+  <tr><td>output event</td><td>recorded before the drafter runs</td><td><code>wait_for_stream()</code> re-records it after the drafter when the KV connector requires it (<a href="https://github.com/vllm-project/vllm/pull/69905">#69905</a>)</td></tr>
+  <tr><td>KV transfer results</td><td>collected elsewhere, once per step</td><td>taken in <code>get_output()</code>, after the copy event (<a href="https://github.com/vllm-project/vllm/pull/69701">#69701</a>)</td></tr>
+</table>
+<ol class="read-path">
+  <li><a href="09-cpu-gpu-overlap.html#uva">Deep dive 9 · UVA</a>: what a device pointer to host memory is, and how <code>UvaBufferPool</code> reuses slots.</li>
+  <li><a href="09-cpu-gpu-overlap.html#uva-mask">Deep dive 9 · the bitmask over UVA</a>: the current code walk and the PR's serving numbers.</li>
+  <li><a href="09-cpu-gpu-overlap.html#async-output">Deep dive 9 · AsyncOutput now</a>: <code>wait_for_stream()</code> and KV transfer results.</li>
+</ol>
+
+<!-- ═════════════════════ refs ═════════════════════ -->
+<h2>References</h2>
+<p class="lead">The pull requests, and the CUDA documentation on streams.</p>
+<ul>
+  <li><a href="https://github.com/vllm-project/vllm/pull/71717">#71717</a> Read grammar bitmasks over UVA; <a href="https://github.com/vllm-project/vllm/pull/69905">#69905</a> step output waits for the drafter; <a href="https://github.com/vllm-project/vllm/pull/69701">#69701</a> poll for finished KV transfers; <a href="https://github.com/vllm-project/vllm/pull/65708">#65708</a> tunable <span class="tip">Triton<template><h5>Triton</h5><p>A Python-like language for writing GPU kernels. Many of vLLM's small kernels are written in it: input preparation, sampling, the <code>TRITON_ATTN</code> attention backend.</p></template></span> block sizes.</li>
+  <li>vLLM design doc at this pin: <a href="https://github.com/vllm-project/vllm/blob/6d779a4ff1f8d1e5dd4c7990bb8c314f40b9cba5/docs/design/model_runner_v2.md">docs/design/model_runner_v2.md</a> (<a href="https://docs.vllm.ai/en/latest/design/model_runner_v2.html">docs.vllm.ai</a>); feature doc <a href="https://github.com/vllm-project/vllm/blob/6d779a4ff1f8d1e5dd4c7990bb8c314f40b9cba5/docs/features/structured_outputs.md">docs/features/structured_outputs.md</a>.</li>
+  <li>NVIDIA, <a href="https://docs.nvidia.com/cuda/cuda-c-programming-guide/">CUDA C++ Programming Guide</a>: streams, events and page-locked host memory.</li>
+</ul>
+
+<h2>Glossary</h2>
+<dl class="glossary">
+  <dt>copy stream</dt><dd>A CUDA stream used only for copies, so they can overlap with compute on the main stream.</dd>
+  <dt>wait_stream</dt><dd><code>a.wait_stream(b)</code>: work queued on stream <code>a</code> after this call starts only after everything queued on <code>b</code> so far. A GPU-side wait; the CPU continues.</dd>
+  <dt>pinned (page-locked) memory</dt><dd>Host memory the OS will not move, so the GPU's copy engine can read it directly. Allocating it is slow.</dd>
+  <dt>H2D / D2H</dt><dd>Host-to-device and device-to-host copies.</dd>
+  <dt>CUDA event</dt><dd>A marker recorded on a stream; the CPU or another stream can wait until the GPU passes it.</dd>
+</dl>
+
+<h2>Read the code</h2>
+<ol class="read-path">
+  <li><code>vllm/v1/worker/gpu/structured_outputs.py:15</code> — <code>StructuredOutputsWorker</code>; <code>:33</code> — <code>apply_grammar_bitmask</code>.</li>
+  <li><code>vllm/utils/torch_utils.py:723</code> — <code>async_tensor_h2d</code>, the pinned staging copy.</li>
+  <li><code>vllm/v1/worker/gpu/async_utils.py:117</code> — <code>AsyncOutput</code>.</li>
+</ol>
+<p class="page-nav">Back to the main page: <a href="09-cpu-gpu-overlap.html">9 · Keeping the GPU Busy</a></p>
+
+</main>
+</body>
+</html>

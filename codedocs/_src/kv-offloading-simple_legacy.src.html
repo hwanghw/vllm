@@ -1,0 +1,542 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="code-base" content="https://github.com/vllm-project/vllm/blob/6d779a4ff1f8d1e5dd4c7990bb8c314f40b9cba5/">
+<title>Legacy: The Simple CPU Offload Connector before December 2026</title>
+<link rel="stylesheet" href="/home/wangh/.claude/skills/html-design/runtime/htmlplan.css">
+<link rel="stylesheet" href="/home/wangh/.claude/skills/html-design/runtime/htmldesign.css">
+<script src="/home/wangh/.claude/skills/html-design/runtime/htmlplan.js" defer></script>
+<script src="/home/wangh/.claude/skills/html-design/runtime/htmldesign.js" defer></script>
+<style>
+.ko-tab td, .ko-tab th { font-size: 14px; }
+.ko-tab td.hi { background: var(--accent-soft); font-weight: 600; }
+.ko-tab td.num { font-family: var(--mono); text-align: right; white-space: nowrap; }
+.ko-tab code { font-size: 13px; }
+.ko-parts { display: flex; flex-wrap: wrap; gap: 4px 6px; margin: 4px 0; align-items: center; }
+.ko-mem { font: 13px var(--mono); margin: 6px 0; }
+.ko-mem .row { display: flex; flex-wrap: wrap; gap: 3px; align-items: center; margin: 3px 0; }
+.ko-mem .lab { min-width: 9.5em; color: var(--ink-3); }
+.ko-mem .c { border: 1px solid var(--line); border-radius: 4px; padding: 2px 6px; min-width: 3.4em; text-align: center; }
+.ko-mem .c.a { background: var(--accent-soft); border-color: var(--accent); font-weight: 600; }
+.ko-mem .c.n { color: var(--ink-3); border-style: dashed; }
+.ko-mem .c.g { background: color-mix(in srgb, var(--accent-soft) 40%, transparent); }
+.kal-legacy { border: 2px solid var(--amber); border-radius: 8px; padding: 10px 14px; margin: 10px 0 4px; background: var(--amber-soft); }
+.kal-legacy p { margin: 4px 0; }
+.kal-legacy ul { margin: 4px 0 4px 18px; padding: 0; }
+</style>
+<body class="design">
+
+<header>
+  <p class="kicker">vLLM inference · deep dive 11A · legacy page</p>
+  <h1>Legacy: The Simple CPU Offload Connector before December 2026</h1>
+  <p class="dek">Until mid-December 2026 three parts of the simple connector were simpler. Lazy mode put every copied GPU block at the very front of the free queue with one flag. Every finished copy reached the scheduler with the output of the step that noticed it. The worker found the GPU KV regions itself, from tensor storage. This page walks those three older, simpler designs with the running example of deep dive 11A.</p>
+  <div class="kal-legacy" role="note">
+    <p><b>Legacy:</b> this page describes vLLM as of commit <a href="https://github.com/vllm-project/vllm/commit/6d779a4ff1f8d1e5dd4c7990bb8c314f40b9cba5" target="_blank" rel="noopener"><code>6d779a4f</code></a> (2026-11-29). Its topics stayed true until these pull requests were merged:</p>
+    <ul>
+      <li><a href="https://github.com/vllm-project/vllm/pull/74537" target="_blank" rel="noopener">PR #74537</a>, 2026-12-16 (commit <a href="https://github.com/vllm-project/vllm/commit/7918d71537db240db5d006b74778d4b58eaf9725" target="_blank" rel="noopener"><code>7918d715</code></a>): <code>evict_first</code> removed; lazy mode calls <code>deprioritize_blocks()</code> (§1, §2).</li>
+      <li><a href="https://github.com/vllm-project/vllm/pull/71032" target="_blank" rel="noopener">PR #71032</a>, 2026-12-02 (commit <a href="https://github.com/vllm-project/vllm/commit/22573dc98ab455dfcaa774c5c6e39582e62b79c6" target="_blank" rel="noopener"><code>22573dc9</code></a>): lazy mode allows fine-grained CPU hits (§1, the comparison table).</li>
+      <li><a href="https://github.com/vllm-project/vllm/pull/69701" target="_blank" rel="noopener">PR #69701</a>, 2026-11-30 (commit <a href="https://github.com/vllm-project/vllm/commit/9fe4317d5d3392f0d3a0bb214e571a28aa5a1bcd" target="_blank" rel="noopener"><code>9fe4317d</code></a>): finished transfers are polled between steps and held for the next output (§3).</li>
+      <li><a href="https://github.com/vllm-project/vllm/pull/73203" target="_blank" rel="noopener">PR #73203</a>, 2026-12-16 (commit <a href="https://github.com/vllm-project/vllm/commit/0f223f5ba7ce7661a916652853ea85a13c9a14dc" target="_blank" rel="noopener"><code>0f223f5b</code></a>): core passes the KV cache's placement to connectors (§4).</li>
+    </ul>
+    <p><b>Current behaviour:</b> a block that lazy mode copied goes to the <i>middle</i> zone of the GPU free queue, after the empty blocks and before the normal cached ones, oldest batch first. A finished copy rides on the first output read after a poll sees it, often one engine step earlier. The worker copies whole <code>KVCacheMemory.segments</code> that core computed.</p>
+    <p>See <a href="11a-kv-offloading-simple.html">deep dive 11A</a>, sections <a href="11a-kv-offloading-simple.html#lazy">§8 lazy mode</a>, <a href="11a-kv-offloading-simple.html#load-flow">§6 D's load</a>, <a href="11a-kv-offloading-simple.html#host-buffer">§7 the host buffer</a> and <a href="11a-kv-offloading-simple.html#whats-new">what changed</a>.</p>
+  </div>
+  <p class="meta">vLLM code as of <code>6d779a4f</code> · <code>vllm/v1/simple_kv_offload/</code>, <code>vllm/v1/core/block_pool.py</code>, <code>vllm/v1/worker/gpu/kv_connector.py</code> · main page: <a href="11a-kv-offloading-simple.html">deep dive 11A</a> · running example: request A of <a href="00-vllm-inference.html#example-steps">the hub's table</a>, toy <code>block_size = 4</code></p>
+</header>
+
+<main>
+
+<div class="overview">
+  <h4>In one screen</h4>
+  <p><b>What this page covers:</b> three parts of <code>SimpleCPUOffloadConnector</code>, the small <span class="tip">KV connector<template><h5>KV connector</h5><p>A plug-in that moves key/value (KV) cache between instances or to other storage: NIXL for prefill-to-decode transfer, LMCache or the offloading connectors for CPU memory.</p><p class="tip-more"><a href="06-distributed-vllm.html#disaggregated-prefill-kv-connectors-and-nixl">More ›</a></p></template></span> that keeps a second <span class="tip">prefix cache<template><h5>Prefix caching</h5><p>Reusing the key/value (KV) blocks of an identical earlier prefix instead of recomputing them. Blocks are found by a hash that covers every token up to the end of the block.</p><p class="tip-more"><a href="02-kv-cache-manager.html#prefix-caching-finding-blocks-by-hash">More ›</a></p></template></span> in pinned CPU memory, as they were at <code>6d779a4f</code>. The rest of the connector is unchanged; the <a href="11a-kv-offloading-simple.html">main page</a> covers it.</p>
+  <p><b>Why read it today:</b> each old design is one short rule. Lazy mode copied the blocks about to be evicted and then pushed them to the front of the queue with a flag. A copy was reported with the output of the step that noticed it, so every timeline was "one step later, always". The worker found each layer's GPU region by reading the tensors' storage, which shows plainly what "block <i>b</i> of layer <i>l</i>" means in bytes.</p>
+  <p>With these in mind, the current code reads as three fixes to named problems. The flag evicted cached blocks while empty ones were free. The reports waited a whole step. Every connector re-derived the same layout. Read this page first if the main page's three-zone queue or its held transfer results feel like too much at once.</p>
+  <ol>
+    <li><b>One flag</b>: <code>free_blocks(…, evict_first=True)</code> put copied GPU blocks at the very front of the free queue (§1).</li>
+    <li><b>Why the flag existed</b>: PR #59383 and its follow-up PR #65237, with their block-level simulation (§2).</li>
+    <li><b>Reports bound to a step</b>: <code>get_finished()</code> polled loads <i>and</i> stores, and <code>post_forward()</code> returned them in its own step's output (§3).</li>
+    <li><b>Regions found by the worker</b>: <code>register_kv_caches()</code> walked <code>kv_cache_tensors</code> and viewed raw storage (§4).</li>
+    <li><b>What changed</b>: the pull requests, their reasons and their numbers (§5).</li>
+  </ol>
+  <doc-flow id="kal-overview" stack="walk pool wk out reg" caption="The legacy paths at 6d779a4f. Hover a box; click it for its section.">
+<script type="text/plain">
+legend: accent = the connector's scheduler half; db = the GPU block pool; blue = the connector's worker half; muted = the model runner's output
+walk = Lazy walk / head of the GPU free queue [accent href=#kal-lazy]
+  note: covers _target_free = 4 blocks; copies the hashed ones
+pool = BlockPool.free_blocks / evict_first=True [db href=#kal-lazy]
+  note: copied blocks go to the very front, ahead of empty blocks
+wk   = get_finished() / loads and stores [blue href=#kal-report]
+  note: polled once per step, in post_forward()
+out  = This step's output / KVConnectorOutput [muted href=#kal-report]
+  note: D's load reported with step k + 1's output: D runs in step k + 3
+reg  = register_kv_caches() / from tensor storage [blue href=#kal-regions]
+  note: 32 regions of [num_blocks, 16 KiB], keyed by layer name
+| walk | pool |
+| wk   | out  |
+| reg  | .    |
+walk -> pool : after the copy
+wk -> out : same step
+</script>
+  </doc-flow>
+</div>
+
+<!-- ═════════════════════ 1 ═════════════════════ -->
+<h2 id="kal-lazy">Lazy mode and <code>evict_first</code> <span class="eli5-tag">ELI5</span></h2>
+<p class="lead">Eager mode copies every block once it is computed, which costs PCIe bandwidth for blocks that may never be evicted. <span class="tip">Lazy mode<template><h5>Lazy mode (simple connector)</h5><p>Copy a GPU block to CPU only when it reaches the front of the GPU free queue, just before eviction, then put it back at the front with evict_first. It saves PCIe bandwidth; the default is eager.</p><p class="tip-more"><a href="#kal-lazy">More ›</a></p></template></span> copies a GPU block only when it drifts near the front of the GPU free queue, just before eviction. After the copy it puts the block back at the front with <span class="tip"><code>evict_first</code><template><h5>evict_first</h5><p>A flag of BlockPool.free_blocks(): freed cached blocks go to the front of the free queue instead of the back, so they are evicted first. Used for blocks whose contents another tier already holds. Removed by PR #74537.</p><p class="tip-more"><a href="#kal-lazy">More ›</a></p></template></span>.</p>
+<details class="eli5"><summary>Like photocopying a book only when it reaches the shredder queue</summary>
+  <p>The eager librarian copies every new book into the back room. The lazy librarian watches the queue of books waiting to be shredded and copies only the few at its head. After copying, the book goes back to the head of the queue, since the back room now has it.</p>
+  <p>Where it stops being true: the "queue" is the GPU free queue, and a book is only shredded (evicted) when a new allocation needs its block.</p>
+</details>
+<p>Each step, <code>build_connector_meta()</code> walks the GPU free queue from its head and covers <code>_target_free</code> blocks. Any block there that has a hash and is not yet on the CPU is copied. The target is twice the blocks one step can allocate: <code>2 × ⌈max_num_batched_tokens / block_size⌉</code> for a full-attention group (<code>vllm/v1/simple_kv_offload/manager.py:328-350</code>).</p>
+<div class="example" data-label="Example · the lazy target">
+  <p>Toy: budget 8, block_size 4: 2 × ⌈8 / 4⌉ = <b>4 blocks</b>. Real: budget 8,192, block_size 64: 2 × 128 = 256 blocks, 2 GiB of Llama-3-8B KV.</p><p>After A finishes the GPU free queue is <code>#10 #11 #12 #13 … #2 #4 #3 #1</code> (<a href="02-kv-cache-manager.html#lc-example">deep dive 2, §9</a>). The walk covers #10–#13, which have no hash, so nothing is copied. As E pops blocks from the front, A's blocks move up; once they are among the first 4 they are copied, then put back at the front.</p>
+</div>
+<doc-anim id="kal-lazy-anim" caption="Press play: lazy mode with a 4-block target. Front of the GPU free queue on the left.">
+  <div data-step="E has taken #10 to #13 and more. A's blocks are now at the front. The lazy walk covers the first 4: all hashed, none on the CPU.">
+    <div class="ko-mem"><div class="row"><span class="lab">GPU free queue</span><span class="c a">#2 h4</span><span class="c a">#4 h3</span><span class="c a">#3 h2</span><span class="c a">#1 h1</span><span class="c">#20</span><span class="c">…</span></div></div>
+  </div>
+  <div data-step="They are touched (out of the free queue, so nothing evicts them mid-copy) and copied to CPU 1 to 4 in one store event.">
+    <div class="ko-mem"><div class="row"><span class="lab">GPU free queue</span><span class="c">#20</span><span class="c">…</span></div>
+    <div class="row"><span class="lab">in flight</span><span class="c a">#2 → 1</span><span class="c a">#4 → 2</span><span class="c a">#3 → 3</span><span class="c a">#1 → 4</span></div></div>
+  </div>
+  <div data-step="The store completes. free_blocks(..., evict_first=True) prepends them: the GPU will evict these first, because the CPU holds them.">
+    <div class="ko-mem"><div class="row"><span class="lab">GPU free queue</span><span class="c g">#2</span><span class="c g">#4</span><span class="c g">#3</span><span class="c g">#1</span><span class="c">#20</span><span class="c">…</span></div></div>
+    <p class="frame-note">without evict_first they would go to the back, as if just used: the bug fixed in #59383</p>
+  </div>
+</doc-anim>
+<doc-trace id="kal-lazy-trace" caption="Lazy mode with a 4-block target: the walk copies the 4 hashed blocks at the head of the GPU free queue, and the completion puts them back at the front.">
+<script type="text/plain">
+state: Queues and blocks
+example: A run with `lazy_offload: true` and the toy budget of 8 tokens a step, so the target is 2 × ⌈8 / 4⌉ = 4 blocks. A ("0-9f1c2a7b") has finished and its GPU blocks #1, #3, #4, #2 (h1–h4) were freed tail first; E ("4-b71c93d2") has taken the blocks ahead of them. Nothing has been stored yet: 16,383 CPU blocks are free.
+
+== EngineCore · a step in lazy mode -- the walk copies the 4 hashed blocks at the head of the GPU free queue
+> Scheduler.schedule() @ vllm/v1/core/sched/scheduler.py:732-1857 by="`EngineCore.step()`, once per engine step"
+  : In lazy mode the store choice ignores the scheduled requests. It looks at the head of the GPU free queue, where the next allocations will evict from. The rest of `schedule()` is unchanged.
+  init: Scheduler(vllm_config=vllm_config, kv_cache_config=kv_cache_config, structured_output_manager=…, include_finished_set=…, collect_stats=…, block_size=4, hash_block_size=4) @ vllm/v1/engine/core.py:205
+  self: connector: SimpleCPUOffloadConnector = SimpleCPUOffloadConnector(role=SCHEDULER, scheduler_manager=SimpleCPUOffloadScheduler(…, _lazy_mode=True), worker_handler=None) @ vllm/v1/core/sched/scheduler.py:197
+  in: throttle_prefills: bool = False
+  out: return: SchedulerOutput = SchedulerOutput(…, kv_connector_metadata=SimpleCPUOffloadMetadata(store_event=0, store_gpu_blocks=[2, 4, 3, 1], store_cpu_blocks=[1, 2, 3, 4], …))
+  - E has taken #10 to #13 and more, so A's freed blocks are at the front of the GPU free queue. | out: $_gpu_block_pool.free_block_queue=FreeKVCacheBlockQueue(…) · #2 h4, #4 h3, #3 h2, #1 h1, #20, …; $cpu_block_pool.free_block_queue=FreeKVCacheBlockQueue(num_free_blocks=16383)
+  1823-1825 End of `schedule()`: ask the connector for this step's metadata. | in: scheduler_output=SchedulerOutput(…) | out: scheduler_output.kv_connector_metadata=SimpleCPUOffloadMetadata(store_event=0, …)
+    > SimpleCPUOffloadScheduler.build_connector_meta(scheduler_output) @ vllm/v1/simple_kv_offload/manager.py:547-610 tag=A3 title="One step's events"
+      : The same method as in eager mode. Only the store selection differs: it returns no request ids, so the event is not tied to any request. The event is still numbered and kept until every worker reports it.
+      init: SimpleCPUOffloadScheduler(vllm_config, kv_cache_config, cpu_capacity_per_rank, scheduler_block_size=4, hash_block_size=4, lazy_offload=True, disk_capacity_bytes=0, use_page_cache=False, num_cpu_blocks=None) @ vllm/distributed/kv_transfer/kv_connector/v1/simple_cpu_offload_connector.py:195 -- `lazy_offload` from `kv_connector_extra_config`
+      self: _lazy_mode: bool = True @ vllm/v1/simple_kv_offload/manager.py:247
+      self: _store_event_counter: int = 0 @ vllm/v1/simple_kv_offload/manager.py:267 -- nothing stored yet
+      self: _store_event_to_blocks: dict[int, TransferMeta] = {} @ vllm/v1/simple_kv_offload/manager.py:256
+      in: scheduler_output: SchedulerOutput = SchedulerOutput(num_scheduled_tokens={…}, preempted_req_ids=set(), …)
+      out: return: SimpleCPUOffloadMetadata = SimpleCPUOffloadMetadata(load_event=-1, store_event=0, store_gpu_blocks=[2, 4, 3, 1], store_cpu_blocks=[1, 2, 3, 4], need_flush=False, …)
+      out: self._store_event_to_blocks: dict[int, TransferMeta] = {0: TransferMeta(gpu_block_ids=[2, 4, 3, 1], cpu_block_ids=[1, 2, 3, 4], block_meta=None)}
+      out: self._store_event_counter: int = 0 → 1
+      553-555 Choose the stores. | in: scheduler_output=SchedulerOutput(…) | out: store_gpu=[2, 4, 3, 1]; store_cpu=[1, 2, 3, 4]; store_req_ids=[]; store_meta=None
+        > SimpleCPUOffloadScheduler.prepare_store_specs(scheduler_output) @ vllm/v1/simple_kv_offload/manager.py:612-624
+          : Picks the eager or the lazy selection. Both return the same four things: GPU ids, CPU ids, request ids and optional KV-event metadata.
+          in: scheduler_output: SchedulerOutput = SchedulerOutput(…) -- unused in lazy mode
+          out: return: tuple[list[int], list[int], list[str], None] = ([2, 4, 3, 1], [1, 2, 3, 4], [], None)
+          621-622 `lazy_offload` is true. | in: _lazy_mode=True
+            > SimpleCPUOffloadScheduler._prepare_lazy_store_specs() @ vllm/v1/simple_kv_offload/manager.py:626-672 tag=A11 title="The lazy walk" see="[§1, lazy mode](#kal-lazy) · [current: main page §8](11a-kv-offloading-simple.html#lazy)"
+              : Walks the GPU free queue from its head and copies the hashed blocks there that the CPU does not have yet. It counts every block it passes, copied or not, and stops after `_target_free` of them: those are the blocks the next allocations will take. It also stops when the CPU has no free block left.
+              self: _target_free: int = 4 @ vllm/v1/simple_kv_offload/manager.py:249 -- `_estimate_lazy_target_blocks(kv_cache_config, 8, 1)`: ⌈8 / 4⌉ × (1 + 1.0)
+              self: _gpu_block_pool: BlockPool = the scheduler's GPU pool @ vllm/v1/simple_kv_offload/manager.py:355
+              self: cpu_block_pool: BlockPool = BlockPool(num_gpu_blocks=16384, enable_caching=True, hash_block_size=4) @ vllm/v1/simple_kv_offload/manager.py:224
+              out: return: tuple[list[int], list[int], list[str], None] = ([2, 4, 3, 1], [1, 2, 3, 4], [], None) -- no request ids
+              640-642 Nothing to do without the GPU pool or a target. The target is 2 × ⌈8 / 4⌉ = 4. | in: _gpu_block_pool=BlockPool(…); _target_free=4 | out: gpu_pool=BlockPool(…)
+              644-646 The GPU free queue, and how many CPU blocks are free. | in: cpu_pool.get_num_free_blocks()=16383 | out: free_queue=FreeKVCacheBlockQueue(…); num_cpu_free=16383
+              650-652 Walk from the head; stop after 4 blocks or when the CPU is full. | in: free_queue.iter_blocks_after(None)=#2, #4, #3, #1, #20, … | out: covered=0, 1, 2, 3
+              654-661 #2, #4, #3 and #1 have hashes and are not on the CPU. A block already on the CPU would still count as covered. | in: node.block_hash=h4, h3, h2, h1; cpu_pool.cached_block_hash_to_block.get_one_block(…)=None | out: gpu_ids=[2, 4, 3, 1]
+              663-666 Allocate 4 CPU blocks. | in: len(gpu_ids)=4 | out: cpu_blocks=[KVCacheBlock(block_id=1, ref_cnt=1), KVCacheBlock(block_id=2, ref_cnt=1), KVCacheBlock(block_id=3, ref_cnt=1), KVCacheBlock(block_id=4, ref_cnt=1)]; cpu_ids=[1, 2, 3, 4]; $cpu_block_pool.free_block_queue=FreeKVCacheBlockQueue(num_free_blocks=16379)
+              667-668 Touch the GPU blocks: ref_cnt 0 → 1 takes them out of the free queue, so nothing evicts them mid-copy. | in: gpu_ids=[2, 4, 3, 1] | out: $_gpu_block_pool.free_block_queue=FreeKVCacheBlockQueue(…) · #20, …; $_gpu_block_pool.blocks[2]=KVCacheBlock(block_id=2, ref_cnt=1, block_hash=h4) · in flight → CPU 1; $_gpu_block_pool.blocks[4]=KVCacheBlock(block_id=4, ref_cnt=1, block_hash=h3) · in flight → CPU 2; $_gpu_block_pool.blocks[3]=KVCacheBlock(block_id=3, ref_cnt=1, block_hash=h2) · in flight → CPU 3; $_gpu_block_pool.blocks[1]=KVCacheBlock(block_id=1, ref_cnt=1, block_hash=h1) · in flight → CPU 4
+              672 No request ids: a lazy store belongs to no request. | out: store_req_ids=[]; store_meta=None
+              < ([2, 4, 3, 1], [1, 2, 3, 4], [], None)
+          < ([2, 4, 3, 1], [1, 2, 3, 4], [], None) | store_gpu=[2, 4, 3, 1]; store_cpu=[1, 2, 3, 4]
+      565-570 One store event for the four blocks. | in: _store_event_counter=0; store_req_ids=[] | out: store_event=0; _store_event_counter=1; _store_event_to_blocks={0: TransferMeta(gpu_block_ids=[2, 4, 3, 1], cpu_block_ids=[1, 2, 3, 4], block_meta=None)}
+      < SimpleCPUOffloadMetadata(store_event=0, store_gpu_blocks=[2, 4, 3, 1], store_cpu_blocks=[1, 2, 3, 4], …) | scheduler_output.kv_connector_metadata=SimpleCPUOffloadMetadata(store_event=0, store_gpu_blocks=[2, 4, 3, 1], store_cpu_blocks=[1, 2, 3, 4], …)
+  - The worker copies them as in eager mode: 4 blocks × 32 layers = 128 pieces of 16 KiB. | in: store_gpu_blocks=[2, 4, 3, 1]; store_cpu_blocks=[1, 2, 3, 4] | out: $_store_events=[(0, torch.Event)]
+  < SchedulerOutput(…) | scheduler_output=SchedulerOutput(kv_connector_metadata=SimpleCPUOffloadMetadata(store_event=0, …), …)
+
+== EngineCore · when the store is reported -- the hashes go to the CPU and the GPU blocks go back to the front of the queue
+> SimpleCPUOffloadScheduler._process_store_completion(gpu_block_ids=[2, 4, 3, 1], cpu_block_ids=[1, 2, 3, 4], block_meta=None) @ vllm/v1/simple_kv_offload/manager.py:1122-1228 by="`_process_store_event()`, once every rank reported the event, as in the store flow"
+  : Registers the four hashes on the CPU and frees the refs. In lazy mode the GPU blocks go back to the front of the GPU free queue, so the allocator takes them first. Their bytes are safe on the CPU now.
+  self: _lazy_mode: bool = True @ vllm/v1/simple_kv_offload/manager.py:247
+  in: gpu_block_ids: list[int] = [2, 4, 3, 1]
+  in: cpu_block_ids: list[int] = [1, 2, 3, 4]
+  in: block_meta: list[dict] | None = None -- KV cache events are off
+  out: return: None = None
+  out: $cpu_block_pool.cached_block_hash_to_block = h4 → blocks[1], h3 → blocks[2], h2 → blocks[3], h1 → blocks[4]
+  1135-1143 Insert the hashes: h4 → CPU 1, h3 → CPU 2, h2 → CPU 3, h1 → CPU 4. | in: _gpu_block_pool.blocks[2].block_hash=h4; _gpu_block_pool.blocks[1].block_hash=h1 | out: $cpu_block_pool.blocks[1]=KVCacheBlock(block_id=1, ref_cnt=1, block_hash=h4); $cpu_block_pool.blocks[4]=KVCacheBlock(block_id=4, ref_cnt=1, block_hash=h1)
+  1222-1224 Free CPU 1 to 4: cached on the CPU. | in: cpu_blocks=[cpu 1, cpu 2, cpu 3, cpu 4] | out: $cpu_block_pool.blocks[1..4]=KVCacheBlock(ref_cnt=0, block_hash=h4, h3, h2, h1) · cached
+  1225-1228 Free the GPU blocks with evict_first, because this is lazy mode. | in: _lazy_mode=True | out: evict_first=True
+    > BlockPool.free_blocks(ordered_blocks=[#2, #4, #3, #1], evict_first=True) @ vllm/v1/core/block_pool.py:812-853
+      : Drops each block's ref. A freed block goes to the back of the free queue, or to the front when `evict_first` is set. A block that belongs to another pool is handed to that pool.
+      init: BlockPool(num_gpu_blocks=kv_cache_config.num_blocks, enable_caching=True, hash_block_size=4, enable_kv_cache_events=False, metrics_collector=None, num_hash_lookahead_tokens=0) @ vllm/v1/core/kv_cache_coordinator.py:110 -- the GPU pool, built with the scheduler's `KVCacheManager`
+      self: enable_caching: bool = True @ vllm/v1/core/block_pool.py:142
+      self: free_block_queue: FreeKVCacheBlockQueue = FreeKVCacheBlockQueue(…) · #20, … @ vllm/v1/core/block_pool.py:153
+      in: ordered_blocks: Iterable[KVCacheBlock] = (KVCacheBlock(block_id=2, ref_cnt=1, block_hash=h4), KVCacheBlock(block_id=4, ref_cnt=1, block_hash=h3), KVCacheBlock(block_id=3, ref_cnt=1, block_hash=h2), KVCacheBlock(block_id=1, ref_cnt=1, block_hash=h1)) -- a generator
+      in: evict_first: bool = True
+      out: return: None = None
+      out: $_gpu_block_pool.free_block_queue = FreeKVCacheBlockQueue(…) · #2, #4, #3, #1, #20, …
+      830-838 Each block's ref_cnt drops 1 → 0. | in: block.ref_cnt=1 | out: block.ref_cnt=0
+      839-846 They are cached, but evict_first is True: evict them first. Without it they would go to the back, as if just used (#59383). | in: block.block_hash=h4, h3, h2, h1; evict_first=True | out: blocks_to_evict_first=[#2, #4, #3, #1]; blocks_to_evict_last=[]
+      848-849 `prepend_n()`: they go back to the front of the GPU free queue. | in: blocks_to_evict_first=[#2, #4, #3, #1] | out: $_gpu_block_pool.free_block_queue=FreeKVCacheBlockQueue(…) · #2, #4, #3, #1, #20, …
+      < None
+  < None
+</script>
+</doc-trace>
+<table class="ko-tab">
+  <tr><th></th><th>eager (default)</th><th>lazy (<code>lazy_offload: true</code>)</th></tr>
+  <tr><td>what is copied</td><td>every newly confirmed full block of each running request</td><td>hashed blocks among the first <code>_target_free</code> of the GPU free queue</td></tr>
+  <tr><td>PCIe traffic</td><td>all prefill KV, once</td><td>only blocks about to be evicted</td></tr>
+  <tr><td>per-request state</td><td><code>StoreRequestState</code> with cursors</td><td>none</td></tr>
+  <tr><td>after the copy, GPU block goes to</td><td>its normal place (it is still in use)</td><td>the front of the free queue (<code>evict_first</code>)</td></tr>
+  <tr><td>partial (sub-block) hits</td><td>allowed</td><td>off only with several <span class="tip">KV cache groups<template><h5>KV cache group</h5><p>Layers with the same cache spec share one block table. A model that mixes full and sliding-window layers has one group per kind.</p></template></span>. The flag <code>allow_partial_hash_hits=not lazy_offload</code> reaches only <code>HybridKVCacheCoordinator</code> (<code>vllm/v1/core/kv_cache_coordinator.py:881</code>). Single-group models such as Llama-3-8B use <code>UnitaryKVCacheCoordinator</code>, which ignores it (<code>vllm/v1/core/kv_cache_coordinator.py:858</code>). PR #71032 (2026-12-02) removed the argument, so lazy mode now serves fine-grained hits like eager mode (<a href="11a-kv-offloading-simple.html#lazy-hits">main page</a>).</td></tr>
+  <tr><td>risk</td><td>bandwidth on prompts nobody reuses</td><td>a burst can evict faster than the walk copies; such blocks are lost</td></tr>
+</table>
+<p>Lazy mode is the GPU cache's <b>victim cache</b>: the CPU only receives what the GPU is about to drop. That is why <a href="02-kv-cache-manager.html#lifecycle">deep dive 2, §9</a> mentions lazy mode next to GPU eviction.</p>
+<h3 id="kal-flaw">Where the flag went wrong: empty blocks behind cached ones</h3>
+<p><code>evict_first</code> sent copied blocks ahead of <i>every</i> block in the queue, including empty ones that hold nothing worth keeping. The animation above never shows this, because its queue had no empty block at the front. Add two, as deep dive 2 does in its <a href="02-kv-cache-manager.html#kvm-zones">three-zone example</a>:</p>
+<div class="example" data-label="Example · the same lazy store with two empty blocks at the front (target 4)">
+  <table class="ko-tab">
+    <tr><th>moment</th><th>GPU free queue (front on the left)</th><th>what the next 2-block allocation does</th></tr>
+    <tr><td>before the walk</td><td><code>#5 #6 | #2 h4 #4 h3 #3 h2 #1 h1</code></td><td>takes the empty #5, #6: no eviction</td></tr>
+    <tr><td>the walk covers #5, #6, #2, #4 and copies the two hashed ones</td><td><code>#5 #6 | #3 #1</code> · #2, #4 in flight</td><td>–</td></tr>
+    <tr><td>after the copy, with <code>evict_first=True</code></td><td><code><b>#2 #4</b> #5 #6 | #3 #1</code></td><td class="hi">takes #2 and #4: evicts h4 and h3 although #5 and #6 are empty</td></tr>
+    <tr><td>after the copy, today (<code>deprioritize_blocks()</code>)</td><td><code>#5 #6 | <b>#2 #4</b> | #3 #1</code></td><td>takes the empty #5, #6: h4 and h3 stay on the GPU</td></tr>
+  </table>
+  <p>The evicted blocks are on the CPU, so nothing is lost for good. But a GPU hit is free and a CPU hit costs a copy and at least one extra engine step (<a href="11a-kv-offloading-simple.html#seq-load">deep dive 11A, §3</a>). Throwing away a GPU hit while empty blocks are free is pure loss.</p>
+</div>
+<p>A second, quieter effect: <code>prepend_n()</code> put the <i>newest</i> copied batch first. Across lazy batches, eviction was LIFO: the batch copied last was dropped first, although it had just been near the eviction end too. Today the middle zone is FIFO (PR #74537, "Across repeated lazy offload batches, offloaded blocks are now evicted in FIFO (LRU) order instead of LIFO").</p>
+<doc-note tone="info"><strong>Current code.</strong> Since PR #74537 (2026-12-16) <code>_process_store_completion()</code> calls <code>free_blocks(gpu_blocks)</code> and then, in lazy mode, <code>deprioritize_blocks()</code> on the copied blocks that have a hash (<code>simple_kv_offload/manager.py:1209-1215</code> at <code>2cff1686</code>). See <a href="11a-kv-offloading-simple.html#lazy">deep dive 11A, §8</a> and the three zones in <a href="02-kv-cache-manager.html#kvm-zones">deep dive 2, §3</a>. The same flag on the block pool is walked in <a href="02-kv-cache-manager_legacy.html#kvl-evict">deep dive 2's legacy page, §1</a>.</doc-note>
+<details class="quiz"><summary>With <code>evict_first</code>, a lazy batch copies #3 and #1 one step after #2 and #4. Which of the four does the GPU evict first?</summary><p><code>#3</code>. The newer batch is prepended ahead of the older one, so the queue starts <code>#3 #1 #2 #4</code>: LIFO across batches. Today it is <code>#2 #4 #3 #1</code>.</p></details>
+
+<!-- ═════════════════════ 2 ═════════════════════ -->
+<h2 id="kal-history">Why the flag existed: bug 2 and the walk from the head</h2>
+<p class="lead">Before November 2026, lazy mode freed its copied blocks like any other cached block: to the back of the queue, as if just used. Two pull requests, both merged before <code>6d779a4f</code>, fixed that with <code>evict_first</code> and by restarting the walk at the head of the queue every step.</p>
+<p><b>The bug (PR <a href="https://github.com/vllm-project/vllm/pull/59383" target="_blank" rel="noopener">#59383</a>, 2026-11-04, commit <a href="https://github.com/vllm-project/vllm/commit/a92efadb30f5759e31ca683be159586d84efb1b6" target="_blank" rel="noopener"><code>a92efadb</code></a>).</b> In the PR's words: lazy mode "offloads the cached blocks at the eviction end of the GPU free queue, then releases them with free_blocks, which appends cached blocks as most recently used. The blocks the CPU now holds outlive fresher blocks it doesn't hold, so the allocator evicts those instead." The walk then copies those fresher blocks too, and "the CPU cache turns over faster than it can serve hits". The PR adds <code>evict_first</code> (off by default) and uses it only for lazy store completion.</p>
+<p>It mattered only in one regime, which the PR states: the lazy CPU tier is smaller than the GPU KV cache, and the free queue is much longer than one walk (<code>2 × max_num_batched_tokens</code> tokens). With a small GPU cache every walk covers the whole queue, so order does not matter: on one L4 with 1,024 GPU blocks, before and after served the same CPU hits.</p>
+<p><b>The follow-up (PR <a href="https://github.com/vllm-project/vllm/pull/65237" target="_blank" rel="noopener">#65237</a>, 2026-11-05, commit <a href="https://github.com/vllm-project/vllm/commit/0b3a608dd7d68f7754eb8db260a7bb1d24001218" target="_blank" rel="noopener"><code>0b3a608d</code></a>).</b> The walk used to resume from a saved cursor. Uncached sliding-window (SWA) blocks are freed to the front and reused there. The block under the cursor was then often neither stored nor reallocated, and the walk skipped the blocks #59383 had just returned to the front. #65237 starts every walk at the head. Its simulation replays multi-turn sessions through the real <code>SimpleCPUOffloadScheduler</code> and <code>BlockPool</code>; each cell is the share of prompt blocks recomputed (lower is better):</p>
+<table class="ko-tab">
+  <tr><th>uncached SWA blocks per cached block</th><th>before both</th><th>#59383 only</th><th>walk from head only</th><th>both (#65237)</th></tr>
+  <tr><td>0</td><td class="num">74.8%</td><td class="num">55.8%</td><td class="num">74.5%</td><td class="num hi">55.7%</td></tr>
+  <tr><td>8</td><td class="num">64.7%</td><td class="num">66.5%</td><td class="num">60.0%</td><td class="num hi">57.6%</td></tr>
+  <tr><td>32</td><td class="num">67.5%</td><td class="num">70.5%</td><td class="num">62.6%</td><td class="num hi">59.7%</td></tr>
+</table>
+<p>These are block-level hit rates from a simulation (CPU tier 2× the GPU pool, working set about 2.7× the CPU tier). They are not a serving benchmark, and no GPU type applies; the PR says so. They show why the GPU must evict copied blocks <i>before</i> uncopied cached ones. They say nothing about empty blocks, which is the gap PR #74537 later closed (§1, "Where the flag went wrong").</p>
+<div class="why"><ul>
+  <li><b>Why a flag and not a zone?</b> In early November the free queue had only two ends. The middle zone (<code>insert_before_cached()</code>, PR #68820) arrived later for HiSparse, whose authors rejected the front because "every copy dies at the next allocation" (<a href="02-kv-cache-manager.html#kvm-zones">deep dive 2, §3</a>). PR #74537 then moved lazy offload into that zone and deleted the flag.</li>
+</ul></div>
+
+<!-- ═════════════════════ 3 ═════════════════════ -->
+<h2 id="kal-report">How a finished copy reached the scheduler</h2>
+<p class="lead">The worker polled its CUDA events once per engine step, in <code>post_forward()</code>, and put what it found straight into that step's <code>KVConnectorOutput</code>. Under <span class="tip">async scheduling<template><h5>Async scheduling</h5><p>The CPU plans step N+1 while the GPU still runs step N, so the GPU never waits for the scheduler. On by default.</p><p class="tip-more"><a href="01-continuous-batching.html#two-steps-in-flight-async-scheduling">More ›</a></p></template></span> the EngineCore reads an output one step late. A copy that finished early in step k + 1 still waited for step k + 1's output, so a CPU hit always cost two extra steps.</p>
+<p>Three details of the old code, all changed by PR #69701:</p>
+<ul>
+  <li><b><code>get_finished()</code> polled both directions</b> (<code>vllm/v1/simple_kv_offload/worker.py:367-399</code>): loads, reported by request id in <code>finished_recving</code>, and stores, counted into <code>_completed_store_events</code> for <code>build_connector_worker_meta()</code>.</li>
+  <li><b>Request ids came from this step's metadata</b>: <code>metadata.load_event_to_reqs</code> of the step being run (<code>vllm/v1/simple_kv_offload/worker.py:380-391</code>). The scheduler kept every unfinished load event in that map, so a load reported a step later still found its request.</li>
+  <li><b>No poll between steps</b>: <code>ActiveKVConnector.post_forward()</code> returned the output it built (<code>vllm/v1/worker/gpu/kv_connector.py:147-174</code>). Between two RPCs the worker did not look at its events at all.</li>
+</ul>
+<div class="example" data-label="Example · when D runs after a CPU hit found in engine step k (async scheduling)">
+  <table class="ko-tab">
+    <tr><th>engine step</th><th>scheduler</th><th>worker</th></tr>
+    <tr><td>k</td><td>D: CPU hit h1, h2; GPU #5, #6; <code>WAITING_FOR_REMOTE_KVS</code></td><td>after the forward launch: load event 0 queued (1,024 KiB, about 21 µs at 50 GB/s)</td></tr>
+    <tr><td>k + 1</td><td>D still waits</td><td>post_forward(): event 0 done → <code>finished_recving={D}</code> in step k + 1's output</td></tr>
+    <tr><td>k + 2</td><td>planned before step k + 1's output is applied: D skipped once more</td><td>–</td></tr>
+    <tr><td>k + 3</td><td class="hi">D promoted, runs tokens 8–9</td><td>–</td></tr>
+  </table>
+  <p>The copy itself takes microseconds; the two-step wait is all bookkeeping. Without async scheduling D ran in step k + 2.</p>
+</div>
+<doc-trace id="kal-report-trace" caption="Before PR #69701: each finished copy was reported with the output of the step whose post_forward() found it. Store event 0 rides on step 3's output; D's load on step k + 1's output.">
+<script type="text/plain">
+state: Blocks, queues and events
+example: Requests "0-9f1c2a7b" ‹A› and "3-5e8a1f04" ‹D› of deep dive 11A: A's blocks #1 and #3 were queued as store event 0 in engine step 2; D's load of CPU 1, 2 into GPU #5, #6 was queued as load event 0 in step k. Step 4 had already planned store event 1 (A's #4 → CPU 3, C's #5 → CPU 4) when step 3's output arrived: async scheduling plans one step ahead. Llama-3-8B in bf16, toy block_size 4, eager mode, async scheduling, one GPU.
+
+== GPU worker · end of step 3 -- the poll finds event 0 done and reports it
+> ActiveKVConnector.post_forward(finished_req_ids) @ vllm/v1/worker/gpu/kv_connector.py:147-174 by="`GPUModelRunner.sample_tokens()` at model_runner.py:2391"
+  : Step 3's post_forward() polls again. By now store event 0 is done. Its count goes back to the scheduler in the worker metadata of step 3's output.
+  in: finished_req_ids: set[str] = set()
+  out: return: KVConnectorOutput = KVConnectorOutput(finished_sending=None, finished_recving=None, kv_connector_worker_meta=SimpleCPUOffloadWorkerMetadata(completed_store_events={0: 1}), …)
+  159 Poll for finished transfers. | in: finished_req_ids=set()
+    > SimpleCPUOffloadWorker.get_finished(finished_req_ids) @ vllm/v1/simple_kv_offload/worker.py:367-399 tag=A6 title="Starting copies and reporting them"
+      : Polls the event lists in order without blocking, and reports what is done. This time `event.query()` is true for event 0, so the high-water mark moves to 0.
+      in: finished_req_ids: set[str] = set()
+      out: return: tuple[set[str] | None, set[str] | None] = (None, None)
+      out: self._completed_store_events: dict[int, int] = {0: 1}
+      out: self._store_hwm: int = 0
+      393-394 Poll the store events (`_poll_stream_events()`): event 0 is done, so the high-water mark is 0. | in: _pending_store_event_indices={0}; $_store_events=[(0, torch.Event)] | out: store_wm=0; $_store_events=[]
+      395-397 Event 0 ≤ 0: count it as done on this worker. | in: store_wm=0 | out: _completed_store_events={0: 1}; _pending_store_event_indices=set()
+      399 Stores never use finished_sending: no request waits for them. | out: finished_recving=set()
+      < (None, None)
+  166-168 Report completed stores with step 3's output. | in: _completed_store_events={0: 1}
+    > SimpleCPUOffloadWorker.build_connector_worker_meta() @ vllm/v1/simple_kv_offload/worker.py:401-409 tag=A6 title="Starting copies and reporting them"
+      : Returns the store events completed since the last call, then forgets them. The dict counts reports per event; with several workers `aggregate()` adds the counts (metadata.py:52-59).
+      self: _completed_store_events: dict[int, int] = {} @ vllm/v1/simple_kv_offload/worker.py:91
+      in: self._completed_store_events: dict[int, int] = {0: 1}
+      out: return: SimpleCPUOffloadWorkerMetadata | None = SimpleCPUOffloadWorkerMetadata(completed_store_events={0: 1})
+      out: self._completed_store_events: dict[int, int] = {}
+      403-404 Something completed. | in: _completed_store_events={0: 1}
+      405-408 Wrap it and start a new count. With several ranks, `aggregate()` later sums these counts. | out: meta=SimpleCPUOffloadWorkerMetadata(completed_store_events={0: 1}); _completed_store_events={}
+      < SimpleCPUOffloadWorkerMetadata(completed_store_events={0: 1}) | output.kv_connector_worker_meta=SimpleCPUOffloadWorkerMetadata(completed_store_events={0: 1})
+  < KVConnectorOutput(kv_connector_worker_meta=SimpleCPUOffloadWorkerMetadata(completed_store_events={0: 1}), …)
+
+== EngineCore · step 3's output -- update_from_output() turns event 0 into CPU cache entries h1, h2
+> Scheduler.update_from_output(scheduler_output, model_runner_output) @ vllm/v1/core/sched/scheduler.py:2392-2865 via=build_connector_worker_meta vialabel="ModelRunnerOutput.kv_connector_output" by="`EngineCore`, when step 3's `ModelRunnerOutput` arrives"
+  : Applies step 3's output. Its kv_connector_output carries the worker's report {0: 1}. Token handling for A, B and C is in [deep dive 1](01-continuous-batching.html#cw-after); here only the connector part matters.
+  in: scheduler_output: SchedulerOutput = step 3's SchedulerOutput(total_num_scheduled_tokens=8, …)
+  in: model_runner_output: ModelRunnerOutput = ModelRunnerOutput(req_ids=["0-9f1c2a7b", "1-4d2e8b30", "2-c07a51e6"], sampled_token_ids=[[A's 2nd token], [B's 2nd token], []], kv_connector_output=KVConnectorOutput(kv_connector_worker_meta=SimpleCPUOffloadWorkerMetadata(completed_store_events={0: 1}), …), …)
+  out: return: dict[int, EngineCoreOutputs] = {0: EngineCoreOutputs(outputs=[…A, B…])}
+  2757-2759 Hand the connector part of the output on. | in: model_runner_output.kv_connector_output=KVConnectorOutput(kv_connector_worker_meta=SimpleCPUOffloadWorkerMetadata(completed_store_events={0: 1}), …)
+    > Scheduler._update_from_kv_xfer_finished(kv_connector_output) @ vllm/v1/core/sched/scheduler.py:3888-3912
+      : Lets the connector process the worker's report, then marks finished loads (none here). Requests named in finished_recving would become ready to schedule; finished_sending would free blocks, but this connector never sends it.
+      in: kv_connector_output: KVConnectorOutput = KVConnectorOutput(finished_sending=None, finished_recving=None, kv_connector_worker_meta=SimpleCPUOffloadWorkerMetadata(completed_store_events={0: 1}), …)
+      out: return: None = None
+      3897-3898 The connector first. | in: connector=SimpleCPUOffloadConnector(role=SCHEDULER)
+        > SimpleCPUOffloadScheduler.update_connector_output(connector_output) @ vllm/v1/simple_kv_offload/manager.py:1057-1082 tag=A5 title="Completions: from copied bytes to cache entries"
+          : Releases finished loads, and counts store reports: a store event is done once every rank reported it. Reports add up across steps in `_store_event_pending_counts`, so ranks may report the same event in different steps.
+          self: _expected_worker_count: int = 1 @ vllm/v1/simple_kv_offload/manager.py:275 -- parallel_config.world_size
+          self: _store_event_pending_counts: dict[int, int] = {} @ vllm/v1/simple_kv_offload/manager.py:276
+          in: connector_output: KVConnectorOutput = KVConnectorOutput(finished_recving=None, kv_connector_worker_meta=SimpleCPUOffloadWorkerMetadata(completed_store_events={0: 1}), …)
+          out: return: None = None
+          out: self._store_event_to_blocks: dict[int, TransferMeta] = {1: TransferMeta(gpu_block_ids=[4, 5], cpu_block_ids=[3, 4], block_meta=None)} -- event 0 popped
+          1066-1069 No load finished in step 3. | in: connector_output.finished_recving=None
+          1072-1074 Stores report by event id, in the worker metadata. | in: connector_output.kv_connector_worker_meta=SimpleCPUOffloadWorkerMetadata(completed_store_events={0: 1}) | out: meta.completed_store_events={0: 1}
+          1075-1077 Add up reports across steps. One GPU: 0 + 1 = 1 of 1 expected. | in: _store_event_pending_counts={}; count=1 | out: total=1
+          1078-1079 Event 0 is complete. | in: total=1; _expected_worker_count=1
+            > SimpleCPUOffloadScheduler._process_store_event(event_idx=0) @ vllm/v1/simple_kv_offload/manager.py:1083-1121
+              : Turns a completed store into CPU cache entries and updates the requests that waited on it. An event id it no longer knows comes from before `reset_cache()`; it only releases refs then.
+              in: event_idx: int = 0
+              out: return: None = None
+              out: self._reqs_to_store["0-9f1c2a7b"].store_events: set[int] = {0, 1} → {1}
+              1085 The event's blocks. Events from before `reset_cache()` would only release refs (1086-1091). | in: _store_event_to_blocks={0: TransferMeta(…), 1: TransferMeta(…)} | out: transfer=TransferMeta(gpu_block_ids=[1, 3], cpu_block_ids=[1, 2], block_meta=None)
+              1093-1094 #1 and #3 are no longer in flight; #4 and #5 still are. | in: _in_flight_store_gpu_blocks={1, 3, 4, 5} | out: _in_flight_store_gpu_blocks={4, 5}
+              1096-1100 Register the copies and free their refs. | in: transfer.gpu_block_ids=[1, 3]; transfer.cpu_block_ids=[1, 2]
+                > SimpleCPUOffloadScheduler._process_store_completion(gpu_block_ids=[1, 3], cpu_block_ids=[1, 2], block_meta=None) @ vllm/v1/simple_kv_offload/manager.py:1122-1228
+                  : Inserts the GPU blocks' hashes into the CPU block pool, then frees every ref of the copy, as the GPU cache does. A CPU block freed with a hash becomes a cached, evictable block at the back of the CPU free queue.
+                  in: gpu_block_ids: list[int] = [1, 3]
+                  in: cpu_block_ids: list[int] = [1, 2]
+                  in: block_meta: list[dict] | None = None
+                  out: return: None = None
+                  out: $cpu_block_pool.cached_block_hash_to_block = h1 → blocks[1], h2 → blocks[2]
+                  1132 The CPU blocks of the copy. | in: cpu_block_ids=[1, 2] | out: cpu_blocks=[KVCacheBlock(block_id=1, ref_cnt=1), KVCacheBlock(block_id=2, ref_cnt=1)]
+                  1135-1143 Insert each GPU block's hash for its CPU block: h1 → CPU 1, h2 → CPU 2. | in: _gpu_block_pool.blocks[1].block_hash=h1; _gpu_block_pool.blocks[3].block_hash=h2 | out: $cpu_block_pool.blocks[1]=KVCacheBlock(block_id=1, ref_cnt=1, block_hash=h1, block_hash_num_tokens=4); $cpu_block_pool.blocks[2]=KVCacheBlock(block_id=2, ref_cnt=1, block_hash=h2, block_hash_num_tokens=4)
+                  1151 KV cache events are off: no event to emit. | in: enable_kv_cache_events=False
+                  1222-1224 Free CPU 1 and 2: ref_cnt 1 → 0 with a hash, so they wait, cached, at the back of the CPU free queue. | out: $cpu_block_pool.blocks[1]=KVCacheBlock(block_id=1, ref_cnt=0, block_hash=h1) · cached; $cpu_block_pool.blocks[2]=KVCacheBlock(block_id=2, ref_cnt=0, block_hash=h2) · cached
+                  1225-1228 Free GPU #1 and #3: ref_cnt 2 → 1. Eager mode, so evict_first is False. | in: _lazy_mode=False | out: $_gpu_block_pool.blocks[1]=KVCacheBlock(block_id=1, ref_cnt=1, block_hash=h1) ‹A›; $_gpu_block_pool.blocks[3]=KVCacheBlock(block_id=3, ref_cnt=1, block_hash=h2) ‹A›
+                  < None
+              1108-1113 A still runs: drop event 0 from its store events; event 1 remains. | in: _store_event_to_reqs.pop(0)=["0-9f1c2a7b"] | out: A.store_events={1}
+              1114-1120 A has not finished, so its prefix is not requeued yet. | in: state.finished=False
+              < None
+          < None
+      3900-3907 No request finished loading. | in: kv_connector_output.finished_recving=None
+      < None
+  < {0: EngineCoreOutputs(…)}
+
+== GPU worker · end of step k + 1 -- the poll finds load event 0 done and reports D
+> ActiveKVConnector.post_forward(finished_req_ids) @ vllm/v1/worker/gpu/kv_connector.py:147-174 by="`GPUModelRunner.sample_tokens()` at model_runner.py:2391"
+  : The next step's `post_forward()` asks the connector which transfers finished. D's id goes back to the EngineCore in `finished_recving`, inside `ModelRunnerOutput.kv_connector_output`.
+  in: finished_req_ids: set[str] = set()
+  in: defer_finalize: bool = False
+  out: return: KVConnectorOutput = KVConnectorOutput(finished_sending=None, finished_recving={"3-5e8a1f04"}, …)
+  159 Poll for finished transfers. | in: finished_req_ids=set()
+    > SimpleCPUOffloadWorker.get_finished(finished_req_ids) @ vllm/v1/simple_kv_offload/worker.py:367-399 tag=A6 title="Starting copies and reporting them"
+      : Polls the load events in order without blocking, and maps finished event ids back to request ids. The map comes from the metadata of the current step: the scheduler keeps every unfinished load event in `load_event_to_reqs`, so a load reported a step later still finds its requests.
+      self: _pending_load_event_indices: set[int] = {0} @ vllm/v1/simple_kv_offload/worker.py:88 -- since step k
+      in: finished_req_ids: set[str] = set()
+      out: return: tuple[set[str] | None, set[str] | None] = (None, {"3-5e8a1f04"})
+      out: self._load_hwm: int = -1 → 0
+      380-381 The metadata bound this step still carries `load_event_to_reqs`. | in: _connector_metadata=SimpleCPUOffloadMetadata(load_event=-1, load_event_to_reqs={0: ["3-5e8a1f04"]}, …) | out: metadata.load_event_to_reqs={0: ["3-5e8a1f04"]}
+      383-384 A load is pending: poll the load events. Event 0 is done, so the high-water mark is 0. | in: _pending_load_event_indices={0}; $_load_events=[(0, torch.Event)] | out: load_wm=0; $_load_events=[]
+      385-391 Event 0 ≤ 0: report its requests. | in: load_wm=0 | out: finished_recving={"3-5e8a1f04"}; _pending_load_event_indices=set()
+      399 Stores never use finished_sending: no request waits for them. | out: finished_sending=None
+      < (None, {"3-5e8a1f04"}) | output.finished_recving={"3-5e8a1f04"}
+  < KVConnectorOutput(finished_recving={"3-5e8a1f04"}, …)
+
+== EngineCore · step k + 2 -- schedule() skips D once more: the report has not arrived
+> Scheduler.schedule() @ vllm/v1/core/sched/scheduler.py:732-1857 by="`EngineCore.step()`; async scheduling plans step k + 2 before it applies step k + 1's output"
+  : D's KV has arrived on the GPU, but the scheduler has not heard yet. D is skipped once more. Without async scheduling, step k + 1's output would be applied first and D would run now.
+  in: throttle_prefills: bool = False
+  out: return: SchedulerOutput = SchedulerOutput(…) -- without D
+  1130-1133 `_handle_blocked_waiting_request(D)` returns False: D is not in `finished_recving_kv_req_ids` yet (lines 3852-3857). | in: request=Request(request_id="3-5e8a1f04" ‹D›, status=WAITING_FOR_REMOTE_KVS, …); finished_recving_kv_req_ids=set() | out: ready_to_schedule=False
+  < SchedulerOutput(…)
+
+== EngineCore · step k + 1's output -- the report releases the load's refs and marks D's KV as arrived
+> Scheduler._update_from_kv_xfer_finished(kv_connector_output) @ vllm/v1/core/sched/scheduler.py:3888-3912 via=get_finished vialabel="ModelRunnerOutput.kv_connector_output" by="`update_from_output()` at scheduler.py:2759, when step k + 1's output arrives"
+  : Passes the worker's report to the connector, then marks D's KV as arrived. A request still in WAITING_FOR_REMOTE_KVS goes into `finished_recving_kv_req_ids`; a request that finished meanwhile would have its blocks freed instead.
+  in: kv_connector_output: KVConnectorOutput = KVConnectorOutput(finished_sending=None, finished_recving={"3-5e8a1f04"}, kv_connector_worker_meta=…, …)
+  out: return: None = None
+  out: self.finished_recving_kv_req_ids: set[str] = {"3-5e8a1f04"}
+  3897-3898 Let the connector release what the load held. | in: connector=SimpleCPUOffloadConnector(role=SCHEDULER)
+    > SimpleCPUOffloadScheduler.update_connector_output(connector_output) @ vllm/v1/simple_kv_offload/manager.py:1057-1082 tag=A5 title="Completions: from copied bytes to cache entries"
+      : For each finished load, releases its pins. Store events finish here too, once every rank reports them ([the store flow](11a-kv-offloading-simple.html#koa-done)). A load is reported by request id, since the worker got the ids from `load_event_to_reqs`.
+      self: _interval_load_blocks_completed: int = 0 @ vllm/v1/simple_kv_offload/manager.py:271 -- drained by `get_stats()`
+      in: connector_output: KVConnectorOutput = KVConnectorOutput(finished_recving={"3-5e8a1f04"}, kv_connector_worker_meta=None, …)
+      out: return: None = None
+      out: self._interval_load_blocks_completed: int = 0 → 2
+      1066-1067 D's load is done: clean it up. | in: connector_output.finished_recving={"3-5e8a1f04"} | out: req_id="3-5e8a1f04"
+        > SimpleCPUOffloadScheduler._cleanup_load_request(req_id="3-5e8a1f04") @ vllm/v1/simple_kv_offload/manager.py:1408-1448
+          : Releases everything a load held: its event mapping, its CPU refs and its extra GPU refs. The CPU blocks drop back to ref 0 and wait, cached, at the back of the CPU free queue. It returns the number of loaded blocks for the metrics, or 0 for a load never sent.
+          self: _abandoned_reqs_to_load: dict[str, LoadRequestState] = {} @ vllm/v1/simple_kv_offload/manager.py:263 -- loads left behind by `reset_cache()`
+          in: req_id: str = "3-5e8a1f04" ‹D›
+          out: return: int = 2
+          out: self._reqs_to_load: dict[str, LoadRequestState] = {} -- D's entry popped
+          out: self._load_event_to_reqs: dict[int, list[str]] = {}
+          1419 D's load state. | in: _reqs_to_load={"3-5e8a1f04": LoadRequestState(…)} | out: state=LoadRequestState(request=Request(…) ‹D›, transfer_meta=TransferMeta(gpu_block_ids=[5, 6], cpu_block_ids=[1, 2], block_meta=None), load_event=0, finished=False)
+          1425-1431 D was the only request of load event 0: drop the event. | in: _load_event_to_reqs={0: ["3-5e8a1f04"]} | out: reqs=[]; _load_event_to_reqs={}
+          1433-1438 Free the CPU refs tail first: CPU 2, then CPU 1. Cached again, at the back of the CPU free queue. | in: transfer_meta.cpu_block_ids=[1, 2] | out: $cpu_block_pool.blocks[2]=KVCacheBlock(block_id=2, ref_cnt=0, block_hash=h2) · cached; $cpu_block_pool.blocks[1]=KVCacheBlock(block_id=1, ref_cnt=0, block_hash=h1) · cached
+          1439-1444 Drop the extra GPU refs from the load. | in: transfer_meta.gpu_block_ids=[5, 6] | out: $_gpu_block_pool.blocks[5]=KVCacheBlock(block_id=5, ref_cnt=1, block_hash=None) · h1's KV ‹D›; $_gpu_block_pool.blocks[6]=KVCacheBlock(block_id=6, ref_cnt=1, block_hash=None) · h2's KV ‹D›
+          1446-1448 The load was sent, so it counts: 2 blocks. | in: state.load_event=0 | out: completed=2
+          < 2 | completed_blocks=2
+      1068-1069 Count the loaded blocks for the metrics. | in: completed_blocks=2 | out: _interval_load_blocks_completed=2
+      1072-1074 No store report in this output. | in: connector_output.kv_connector_worker_meta=None
+      < None
+  3901-3907 D still waits for remote KV, so the scheduler records that its KV is here. | in: req.status=WAITING_FOR_REMOTE_KVS | out: finished_recving_kv_req_ids={"3-5e8a1f04"}
+  < None
+</script>
+</doc-trace>
+<p>The poll walks each event list from its head and keeps a <b>high-water mark</b>: the highest event id known to be done. A copy queue runs in order, so every lower id is done too. That part is unchanged today.</p>
+<doc-note tone="info"><strong>Current code.</strong> Since PR #69701 (2026-11-30) the simple connector sets <code>supports_transfer_polling</code>. <code>post_forward()</code> <i>holds</i> what it finds, and the output of the earlier step, read right after, takes it; a poll also runs when an output is read and, with a multiprocess executor, between RPCs. In the example D runs in step k + 2, or k + 1 if an early poll sees the copy. Store polling moved into <code>build_connector_worker_meta()</code>, and the worker keeps <code>_load_event_to_reqs</code> after the metadata is cleared. See <a href="11a-kv-offloading-simple.html#load-flow">deep dive 11A, §6</a>.</doc-note>
+
+<!-- ═════════════════════ 4 ═════════════════════ -->
+<h2 id="kal-regions">How the worker found the GPU regions</h2>
+<p class="lead">To copy block <i>b</i> of layer <i>l</i>, the worker needs one pointer per layer and the bytes of one block. At <code>6d779a4f</code> it worked them out itself: for each <code>KVCacheTensor</code> of the config it took the tensor's raw storage and viewed it as <code>[regions, num_blocks, block_bytes]</code>. Today core hands it the same answer ready-made.</p>
+<div class="example" data-label="Example · Llama-3-8B, bf16, block_size 4, one KVCacheTensor holding all 32 layers">
+  <table class="ko-tab">
+    <tr><th>quantity</th><th>value</th><th>from</th></tr>
+    <tr><td><code>block_stride</code> (one block of one layer)</td><td class="num">16,384 B</td><td>4 tokens × 8 KV heads × 2 (K, V) × 128 × 2 bytes</td></tr>
+    <tr><td><code>layer_stride</code></td><td class="num">num_blocks × 16,384 B</td><td>layer-outermost layout: each layer owns a contiguous run of blocks</td></tr>
+    <tr><td>test <code>layer_stride ≥ num_blocks × block_bytes</code></td><td>true</td><td>so one region per layer: 32 regions</td></tr>
+    <tr><td>block <i>b</i> of layer <i>l</i></td><td><code>base + l × layer_stride + b × 16,384</code></td><td>a row of region <i>l</i></td></tr>
+    <tr><td><code>total_bytes_per_block</code></td><td class="num">524,288 B</td><td>32 × 16,384: one CPU block is 512 KiB</td></tr>
+  </table>
+</div>
+<doc-trace id="kal-startup" caption="Start-up on one GPU worker for Llama-3-8B with an 8 GiB budget: the regions and the block count (A9), then the host buffer (A10).">
+<script type="text/plain">
+state: Sizes and buffers
+example: One GPU worker, Llama-3-8B in bf16: 32 layers, 8 KV heads of 128, toy block_size 4, so one block of one layer is 16 KiB. The default `cpu_bytes_to_use` of 8 GiB, cpu mode, no huge pages. `num_blocks` is the GPU block count from the KV cache config.
+
+== GPU worker · start-up -- the worker views the GPU cache as 32 regions, sizes the CPU pool and maps one 8 GiB host buffer
+> GPUModelRunner.initialize_kv_cache(kv_cache_config) @ vllm/v1/worker/gpu/model_runner.py:691-901 by="start-up, after the KV cache is sized ([deep dive 13](13-startup.html))"
+  : Allocates the GPU KV cache, then builds the worker side of the KV connector. The connector gets the per-layer cache views, so it can address any block of any layer by pointer arithmetic.
+  init: GPUModelRunner(self.vllm_config, self.device) @ vllm/v1/worker/gpu_worker.py:645 -- `Worker._make_model_runner()` on a CUDA device
+  in: kv_cache_config: KVCacheConfig = KVCacheConfig(num_blocks=num_blocks, kv_cache_tensors=[KVCacheTensor(size=num_blocks × 524288, layers=["model.layers.0.self_attn.attn", …, "model.layers.31.self_attn.attn"], layer_stride=num_blocks × 16384, block_stride=16384, offset=0)], kv_cache_groups=[KVCacheGroupSpec(…, block_size=4)], …)
+  in: is_profiling: bool = False -- the real run, after profiling
+  out: return: None = None
+  out: self.kv_connector: KVConnector = ActiveKVConnector(…)
+  890-892 `get_kv_connector()` builds `ActiveKVConnector` around the per-layer GPU tensors. | in: is_profiling=False; kv_caches_dict={"model.layers.0.self_attn.attn": Tensor[bfloat16, (num_blocks, 8, 4, 256)], …} | out: kv_caches_by_layer=kv_caches_dict
+    > ActiveKVConnector.__init__(vllm_config, kv_caches_dict) @ vllm/v1/worker/gpu/kv_connector.py:66-84
+      : Wraps the KV transfer group and hands it the GPU KV cache tensors. The transfer group is the worker's `SimpleCPUOffloadConnector`, made earlier by `ensure_kv_transfer_initialized()`; its `register_kv_caches()` passes the tensors on to `SimpleCPUOffloadWorker`.
+      init: ActiveKVConnector(vllm_config, kv_caches_dict) @ vllm/v1/worker/gpu/kv_connector.py:212 -- `get_kv_connector()` builds it only when a transfer group exists
+      in: vllm_config: VllmConfig = VllmConfig(kv_transfer_config=KVTransferConfig(kv_connector="SimpleCPUOffloadConnector", kv_role="kv_both", …), …)
+      in: kv_caches_dict: dict[str, Tensor] = {"model.layers.0.self_attn.attn": Tensor[bfloat16, (num_blocks, 8, 4, 256)], …, "model.layers.31.self_attn.attn": Tensor[bfloat16, (num_blocks, 8, 4, 256)]} -- K and V side by side in the last dimension
+      out: return: None = None
+      out: self.kv_connector: SimpleCPUOffloadConnector = SimpleCPUOffloadConnector(role=WORKER, worker_handler=SimpleCPUOffloadWorker(…), scheduler_manager=None)
+      out: self._pending_load_kwargs: dict[str, Any] | None = None
+      70-72 Register the GPU KV cache, through the connector shell (simple_cpu_offload_connector.py:226-228). | in: get_kv_transfer_group()=SimpleCPUOffloadConnector(role=WORKER) | out: kv_connector=SimpleCPUOffloadConnector(role=WORKER, …)
+        > SimpleCPUOffloadWorker.register_kv_caches(kv_caches) @ vllm/v1/simple_kv_offload/worker.py:93-189 tag=A9 title="Finding the GPU regions and the block count"
+          : Views each GPU layer as `[num_blocks, block_bytes]`, sizes the CPU pool, creates two streams and builds the copy backend. It works on the raw storage, not the tensors' shapes: a block of a layer is `base + block_id × block_bytes`, whatever the attention backend's layout. The block count must match the scheduler's, which sizes its CPU pool the same way.
+          init: SimpleCPUOffloadWorker(vllm_config, kv_cache_config, cpu_capacity_per_rank, kv_offload_backend="cpu", disk_path=None, disk_capacity_bytes=107374182400, disk_buffer_slots=2, use_page_cache=False, num_cpu_blocks=None, cpu_hugepage_size=None) @ vllm/distributed/kv_transfer/kv_connector/v1/simple_cpu_offload_connector.py:207 -- in `SimpleCPUOffloadConnector.__init__()` with role WORKER; cpu_capacity_per_rank = 8589934592 (8 GiB / world_size 1)
+          self: kv_cache_config: KVCacheConfig = KVCacheConfig(num_blocks=num_blocks, kv_cache_tensors=[KVCacheTensor(…)], …) @ vllm/v1/simple_kv_offload/worker.py:50
+          self: cpu_capacity_bytes: int = 8589934592 @ vllm/v1/simple_kv_offload/worker.py:51 -- 8 GiB
+          self: disk_mode: bool = False @ vllm/v1/simple_kv_offload/worker.py:57 -- kv_offload_backend is "cpu"
+          self: _num_cpu_blocks_override: int | None = None @ vllm/v1/simple_kv_offload/worker.py:52 -- no explicit `num_cpu_blocks`
+          in: kv_caches: dict[str, Tensor] = {"model.layers.0.self_attn.attn": Tensor[bfloat16, (num_blocks, 8, 4, 256)], …} -- 32 layers
+          out: return: None = None
+          out: self.gpu_kv_caches: dict[str, Tensor] = {"model.layers.0.self_attn.attn": Tensor[int8, (num_blocks, 16384)], …} -- 32 regions
+          out: self.num_cpu_blocks: int = 0 → 16384
+          out: self.load_stream: torch.cuda.Stream = torch.cuda.Stream(priority=lowest)
+          out: self.store_stream: torch.cuda.Stream = torch.cuda.Stream(priority=lowest)
+          111-115 The GPU, and the number of GPU blocks from the KV cache config. | in: kv_caches["model.layers.0.self_attn.attn"].device=cuda:0 | out: device=cuda:0; num_blocks=num_blocks
+          122-127 For each placement of layers: the bytes of one block of one layer. | in: kv_cache_tensor=KVCacheTensor(layers=[32 names], layer_stride=num_blocks × 16384, block_stride=16384, offset=0) | out: name="model.layers.0.self_attn.attn"; num_layers=32; block_bytes=16384; blocks_span=num_blocks × 16384
+          128-139 Layer-outermost layout: every layer owns a contiguous run of blocks, so each layer is one region. | in: layer_stride=num_blocks × 16384; blocks_span=num_blocks × 16384 | out: layer_outermost=True; start=0; span=32 × num_blocks × 16384; layer_names=[32 names]
+          140-148 View the raw storage as `[regions, num_blocks, block_bytes]`: base + block_id × stride is a block. | in: cache.untyped_storage()=the backing allocation | out: raw=Tensor[int8, (32 × num_blocks × 16384,)]; regions=Tensor[int8, (32, num_blocks, 16384)]
+          154-165 One named region per layer; regions that share storage are skipped. | in: groups_per_layer=1 | out: unique_gpu_caches={"model.layers.0.self_attn.attn": Tensor[int8, (num_blocks, 16384)], …}; len(unique_gpu_caches)=32
+          167-172 Bytes per block over all regions. | in: per_tensor_bpb=[16384] × 32 | out: total_bytes_per_block=524288
+          174-177 CPU blocks that fit this rank's budget (the disk budget in disk mode). | in: cpu_capacity_bytes=8589934592; total_bytes_per_block=524288 | out: num_cpu_blocks=16384
+          179-182 Two streams at the lowest priority, so copies yield to compute kernels. | in: torch.cuda.Stream.priority_range()=(lowest, highest) | out: load_stream=torch.cuda.Stream(priority=lowest); store_stream=torch.cuda.Stream(priority=lowest)
+          186-189 cpu mode: the host buffer and the DMA backend. | in: disk_mode=False
+            > SimpleCPUOffloadWorker._init_cpu_mode(unique_gpu_caches, total_bytes_per_block, device) @ vllm/v1/simple_kv_offload/worker.py:234-262
+              : Allocates the host buffer, then starts `DmaCopyBackend` and its copy thread. Without pinned memory it still works, but the driver must stage every copy, so it warns.
+              in: unique_gpu_caches: dict[str, Tensor] = {"model.layers.0.self_attn.attn": Tensor[int8, (num_blocks, 16384)], …} -- 32 regions
+              in: total_bytes_per_block: int = 524288
+              in: device: torch.device = cuda:0
+              out: return: None = None
+              out: self.cpu_kv_caches: dict[str, Tensor] = {"model.layers.0.self_attn.attn": Tensor[int8, (16384, 16384)], …} -- 32 views of one mapping
+              out: self._backend: DmaCopyBackend = DmaCopyBackend(_store_params=BatchMemcpyParams(srcAccessOrder STREAM, …), _load_params=BatchMemcpyParams(srcAccessOrder ANY, …), _queue=queue.SimpleQueue(), _thread=Thread(daemon=True))
+              240-245 Log the size: 32 tensors, 16,384 CPU blocks, 8.00 GB. | in: num_cpu_blocks=16384; total_bytes_per_block=524288 | out: log="SimpleCPUOffloadWorker [CPU]: 32 tensors, 16384 CPU blocks (8.00 GB)"
+              247-251 Pinned memory is available on CUDA. | in: PIN_MEMORY=True | out: pin_memory=True
+              253 The host buffer. | in: unique_gpu_caches=32 regions; pin_memory=True
+                > SimpleCPUOffloadWorker._alloc_cpu_caches(unique_gpu_caches, pin_memory=True) @ vllm/v1/simple_kv_offload/worker.py:264-297 tag=A10 title="One mapping, 32 views, pinned in ranges"
+                  : Carves 32 per-layer views out of one mapping and pins it in bounded ranges. Each view has the GPU region's shape with 16,384 rows, so CPU block `i` of layer `l` sits at `H0 + l × 256 MiB + i × 16 KiB`. If pinning fails halfway, the ranges already pinned are unpinned before the error goes up.
+                  self: num_cpu_blocks: int = 16384 @ vllm/v1/simple_kv_offload/worker.py:174
+                  self: cpu_hugepage_size: int | None = None @ vllm/v1/simple_kv_offload/worker.py:58 -- `cpu_hugepage_block_size` not set
+                  in: unique_gpu_caches: dict[str, Tensor] = {"model.layers.0.self_attn.attn": Tensor[int8, (num_blocks, 16384)], …}
+                  in: pin_memory: bool = True
+                  out: return: dict[str, Tensor] = {"model.layers.0.self_attn.attn": Tensor[int8, (16384, 16384)], …, "model.layers.31.self_attn.attn": Tensor[int8, (16384, 16384)]}
+                  out: self._pinned_host_ranges: list[Tensor] = [Tensor[int8, (range bytes,)], …] -- registered with `cudaHostRegister`
+                  268-270 Bytes per layer: 16,384 blocks × 16 KiB. | in: num_cpu_blocks=16384; t[0].nbytes=16384 | out: layer_bytes=[268435456] × 32
+                  271 One anonymous mapping for all of it. | in: sum(layer_bytes)=8589934592; cpu_hugepage_size=None
+                    > alloc_host_buffer(nbytes=8 GiB, hugepage_size=None) @ vllm/v1/simple_kv_offload/host_buffer.py:39-75
+                      : One mmap for the whole buffer, on HugeTLB pages if asked, populated now so a shortfall fails at start-up. The memory is not zero-filled: a CPU block is read only after a store wrote it.
+                      in: nbytes: int = 8589934592 -- 32 × 256 MiB
+                      in: hugepage_size: int | None = None
+                      out: return: Tensor = Tensor[int8, (8589934592,)] -- over the mapping
+                      44-46 Ordinary 4 KiB pages; 8 GiB is already a multiple. | in: mmap.PAGESIZE=4096 | out: page_size=4096; nbytes=8589934592; kind="ordinary"
+                      47-49 A private anonymous mapping. With `cpu_hugepage_block_size`, 2 MiB or 1 GiB pages, with no fallback. | in: hugepage_size=None | out: flags=MAP_PRIVATE + MAP_ANONYMOUS
+                      50-56 Map it. A failure names the size and the page kind. | in: nbytes=8589934592 | out: buf=mmap.mmap(-1, 8589934592, flags=flags)
+                      57-59 Keep the pinned pages out of fork() children and out of core dumps. | in: buf=the mapping | out: buf=MADV_DONTFORK, excluded from core dumps
+                      65-74 Write-populate every page now: a memory or cgroup shortfall fails here, not as a crash while serving. | in: hugepage_size=None | out: populate=_get_populate_write_fn(buf)
+                      75 One int8 tensor over the mapping. No zero-fill: a CPU block is read only after a store wrote it. | out: return=Tensor[int8, (8589934592,)]
+                      < Tensor[int8, (8589934592,)] | buf=Tensor[int8, (8589934592,)]
+                  273-279 One view per layer with the GPU region's shape, at offset l × 256 MiB. | in: gpu_tensor.shape[1:]=(16384,) | out: cpu_shape=(16384, 16384); cpu_kv_caches={"model.layers.0.self_attn.attn": Tensor[int8, (16384, 16384)], …}
+                  280-291 Pin the buffer in bounded ranges (`cudaHostRegister`), so the copy engines reach it directly. | in: host_registration_ranges(layer_bytes, 16384, 8589934592, page_size=4096) | out: registered=[Tensor[int8, (range bytes,)], …]
+                  292-295 On failure, unpin what was pinned. The ranges are kept for `shutdown()`. | out: _pinned_host_ranges=registered
+                  < {32 views of Tensor[int8, (16384, 16384)]} | cpu_kv_caches={"model.layers.0.self_attn.attn": Tensor[int8, (16384, 16384)], …}
+              255-262 Start `DmaCopyBackend`: store and load parameters, the job queue and the copy thread (copy_backend.py:37-69). | in: unique_gpu_caches=32 regions; cpu_kv_caches=32 views; load_stream=…; store_stream=… | out: _backend=DmaCopyBackend(…)
+              < None
+          < None
+      73 Give the connector the host-transfer copy op. The simple connector does not use it. | in: copy_kv_blocks=kv_connector.utils.copy_kv_blocks
+      < None
+  < None
+</script>
+</doc-trace>
+<div class="why"><ul>
+  <li><b>Why this was fragile (PR #73203):</b> "Core determines where KV cache blocks live, but <code>register_kv_caches</code> only passes per-layer tensor views. Connectors independently reconstruct block addresses and registration ranges from tensor storage, shapes and strides." The PR's example is <code>OffloadingConnector</code>, which read a larger <code>block_stride</code> as "several layers share a slot" when alignment alone had padded it, and then offloaded only the first layer.</li>
+  <li><b>What replaced it:</b> core computes <code>KVCacheMemory</code> (base tensors, registration tensors, <code>segments</code>, <code>layer_spans</code>) at allocation time and passes it as <code>kv_caches.memory</code>. The simple worker now takes the pool-0 <code>segments</code> and views each with <code>span_view()</code>. For this toy the answer is the same 32 views of <code>[num_blocks, 16,384]</code>, keyed <code>"0"</code> … <code>"31"</code> instead of by layer name (<a href="11a-kv-offloading-simple.html#host-buffer">deep dive 11A, §7</a>).</li>
+</ul></div>
+
+<!-- ═════════════════════ 5 ═════════════════════ -->
+<h2 id="kal-changed">What changed, and where to read on</h2>
+<p class="lead">Each change below removed a special case or a wait. The reasons and numbers come from the pull requests; none of them measured end-to-end serving speed for the simple connector.</p>
+<table class="ko-tab">
+  <tr><th>topic</th><th>then (≤ <code>6d779a4f</code>)</th><th>now (<code>2cff1686</code>)</th><th>why, from the PR</th><th>read on</th></tr>
+  <tr><td>where a lazily copied GPU block goes</td><td><code>free_blocks(…, evict_first=True)</code>: the very front, LIFO across batches</td><td><code>free_blocks()</code> then <code>deprioritize_blocks()</code>: after empty blocks, before cached ones, FIFO</td><td>#74537: the flag let lazy mode evict cached blocks ahead of empty ones, and forced UMBP into an O(U + K) workaround; the middle zone is O(K) and removes a branch from the hot <code>free_blocks()</code> loop</td><td><a href="11a-kv-offloading-simple.html#lazy">11A §8</a>, <a href="02-kv-cache-manager.html#kvm-zones">2 §3</a></td></tr>
+  <tr><td>fine-grained hits in lazy mode</td><td><code>allow_partial_hash_hits=not lazy_offload</code></td><td>argument removed</td><td>#71032: lazy stores already copy what such a hit needs; a hybrid test went from 576 to 640 CPU-hit tokens</td><td><a href="11a-kv-offloading-simple.html#lazy-hits">11A §8</a></td></tr>
+  <tr><td>when a finished copy is reported</td><td>with the output of the step whose <code>post_forward()</code> found it</td><td>held, taken by the next output read; polled at read time and between RPCs</td><td>#69701: decode queue time −15.4 ms (−42%) for Qwen3-32B NIXL P/D on GB200; for this connector, one engine step less per CPU hit</td><td><a href="11a-kv-offloading-simple.html#load-flow">11A §6</a></td></tr>
+  <tr><td>store completions</td><td>polled in <code>get_finished()</code></td><td>polled in <code>build_connector_worker_meta()</code></td><td>#69701: a poll between steps reports stores together with loads</td><td><a href="11a-kv-offloading-simple.html#store-flow">11A §5</a></td></tr>
+  <tr><td>GPU regions</td><td>derived from <code>kv_cache_tensors</code> and raw storage</td><td><code>kv_caches.memory.segments</code> from core</td><td>#73203: one memory description shared by NIXL, offloading and the simple connector</td><td><a href="11a-kv-offloading-simple.html#host-buffer">11A §7</a></td></tr>
+</table>
+<p class="page-nav">← Back to the main page: <a href="11a-kv-offloading-simple.html">11A · KV cache offloading, Part A: SimpleCPUOffloadConnector</a></p>
+
+<!-- ═════════════════════ glossary ═════════════════════ -->
+<h2>Glossary</h2>
+<dl class="glossary">
+  <dt>lazy mode</dt><dd>Copy a GPU block to CPU only when it is near the front of the GPU free queue, just before eviction (<code>lazy_offload: true</code>).</dd>
+  <dt><code>evict_first</code></dt><dd>A former flag of <code>BlockPool.free_blocks()</code>: freed cached blocks went to the front of the free queue. Removed by PR #74537.</dd>
+  <dt><code>_target_free</code></dt><dd>How many blocks the lazy walk covers from the head of the GPU free queue: <code>2 × ⌈max_num_batched_tokens / block_size⌉</code>, 4 in the toy.</dd>
+  <dt>store event / load event</dt><dd>A numbered batch of copies in one direction for one step: two flat lists of block ids.</dd>
+  <dt>high-water mark</dt><dd>The highest event id known to be done on a stream; all lower ones are done too.</dd>
+  <dt>region</dt><dd>At <code>6d779a4f</code>: one <code>[num_blocks, block_bytes]</code> view of a layer's GPU KV cache, found by the worker. Today the same view is a core <code>segment</code>.</dd>
+</dl>
+
+<!-- ═════════════════════ read the code ═════════════════════ -->
+<h2>Read the code</h2>
+<ol class="read-path">
+  <li><code>vllm/v1/core/block_pool.py:812</code> — <code>free_blocks()</code> with <code>evict_first</code> (§1).</li>
+  <li><code>vllm/v1/simple_kv_offload/manager.py:626</code> — the lazy walk; its completion at line 1122 (§1).</li>
+  <li><code>vllm/v1/simple_kv_offload/worker.py:367</code> — <code>get_finished()</code>, loads and stores (§3).</li>
+  <li><code>vllm/v1/worker/gpu/kv_connector.py:147</code> — <code>post_forward()</code> returning its own output (§3).</li>
+  <li><code>vllm/v1/simple_kv_offload/worker.py:93</code> — <code>register_kv_caches()</code> and its regions (§4).</li>
+</ol>
+
+</main>
+
+</body>
+</html>

@@ -1,0 +1,526 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="code-base" content="https://github.com/deepseek-ai/DeepInfer/blob/cdd32f0ce5827ccdb817745d961d27c5353ec61e/">
+<title>The KV cache and the state cache</title>
+<link rel="stylesheet" href="runtime/htmlplan.css">
+<link rel="stylesheet" href="runtime/htmldesign.css">
+<script src="runtime/htmlplan.js" defer></script>
+<script src="runtime/htmldesign.js" defer></script>
+<!-- gen:dt-css:start (shared toy-widget styles; keep in sync across pages) -->
+<style>
+.dt-w { border: 1px solid var(--line); border-radius: var(--r); background: var(--card); padding: 12px 14px; margin: 14px 0 18px; font: 14px/1.45 var(--sans); }
+.dt-w code { font: 12.5px var(--mono); }
+.dt-toy { display: inline-block; font: 600 11px var(--mono); text-transform: uppercase; letter-spacing: .04em; color: var(--amber); border: 1px solid var(--amber); border-radius: 4px; padding: 0 5px; margin-right: 6px; }
+.dt-real { display: inline-block; font: 600 11px var(--mono); text-transform: uppercase; letter-spacing: .04em; color: var(--blue); border: 1px solid var(--blue); border-radius: 4px; padding: 0 5px; margin-right: 6px; }
+.dt-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; margin: 6px 0 10px; }
+.dt-bar label { display: inline-flex; align-items: center; gap: 6px; font-size: 13.5px; }
+.dt-bar select, .dt-bar input[type=number], .dt-bar input[type=text] { font: 13px var(--mono); padding: 2px 4px; border: 1px solid var(--line-2); border-radius: 6px; background: var(--paper); color: var(--ink); }
+.dt-bar input[type=number] { width: 6.5em; }
+.dt-bar input[type=range] { width: 150px; accent-color: var(--accent); }
+.dt-bar output { font: 600 13px var(--mono); min-width: 3.2em; }
+.dt-btn { font: 12.5px var(--mono); padding: 3px 10px; border: 1px solid var(--line-2); border-radius: 6px; background: var(--paper); color: var(--ink); cursor: pointer; }
+.dt-btn:hover { border-color: var(--accent); }
+.dt-btn.go { background: var(--accent-soft); border-color: var(--accent); font-weight: 600; }
+.dt-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px; margin: 8px 0; }
+.dt-box { border: 1px solid var(--line); border-radius: var(--r-sm); padding: 6px 8px; background: var(--paper); min-height: 56px; }
+.dt-box h6 { margin: 0 0 4px; font: 600 11.5px var(--mono); text-transform: uppercase; letter-spacing: .03em; color: var(--ink-3); }
+.dt-req { display: inline-flex; gap: 4px; align-items: baseline; font: 12.5px var(--mono); padding: 1px 6px; margin: 2px 3px 2px 0; border-radius: 6px; border: 1px solid var(--line-2); background: var(--card); }
+.dt-req.A { border-color: var(--blue); } .dt-req.B { border-color: var(--purple); } .dt-req.C { border-color: var(--green); }
+.dt-req small { color: var(--ink-3); font-size: 10.5px; }
+.dt-blocks { display: flex; flex-wrap: wrap; gap: 3px; margin-top: 4px; }
+.dt-blk { width: 34px; height: 22px; border-radius: 4px; border: 1px solid var(--line-2); font: 10.5px/20px var(--mono); text-align: center; background: var(--sunk); color: var(--ink-3); }
+.dt-blk.A { background: var(--blue-soft); border-color: var(--blue); color: var(--ink); }
+.dt-blk.B { background: var(--purple-soft); border-color: var(--purple); color: var(--ink); }
+.dt-blk.C { background: var(--green-soft); border-color: var(--green); color: var(--ink); }
+.dt-log { font: 12.5px/1.5 var(--mono); max-height: 220px; overflow: auto; border-top: 1px solid var(--line); margin-top: 8px; padding-top: 6px; }
+.dt-log div { padding: 1px 0; }
+.dt-log .p { color: var(--amber); } .dt-log .d { color: var(--blue); } .dt-log .x { color: var(--red); } .dt-log .f { color: var(--green); }
+.dt-out { font: 12.5px/1.55 var(--mono); white-space: pre-wrap; background: var(--sunk); border-radius: var(--r-sm); padding: 8px 10px; margin-top: 8px; }
+.dt-ok { color: var(--green); font-weight: 600; } .dt-bad { color: var(--red); font-weight: 600; } .dt-warn { color: var(--amber); font-weight: 600; }
+.dt-note { font-size: 13.5px; color: var(--ink-2); margin-top: 8px; }
+table.dt-tab td, table.dt-tab th { vertical-align: top; }
+.dt-bars { display: grid; grid-template-columns: 9em 1fr 4.5em; gap: 3px 8px; align-items: center; font: 12.5px var(--mono); }
+.dt-bars .bar { height: 14px; border-radius: 3px; background: var(--accent); min-width: 1px; }
+.dt-bars .bar.off { background: var(--line-2); }
+.dt-bars .bar.pick { background: var(--green); }
+.page-nav { margin-top: 28px; padding-top: 10px; border-top: 1px solid var(--line); }
+</style>
+<!-- gen:dt-css:end -->
+<style>
+.ka-row { display: flex; flex-wrap: wrap; gap: 3px; margin: 4px 0; }
+.ka-b { min-width: 34px; padding: 3px 4px; border: 1px solid var(--line-2); border-radius: 4px; font: 11px var(--mono); text-align: center; background: var(--bg); }
+.ka-b.free { color: var(--muted); }
+.ka-b.rsv { background: var(--line); color: var(--muted); }
+.ka-b.shared { outline: 2px solid var(--amber); }
+.ka-b.R1 { background: #dbeafe; } .ka-b.R2 { background: #dcfce7; } .ka-b.R3 { background: #fef3c7; } .ka-b.R4 { background: #fce7f3; } .ka-b.R5 { background: #ede9fe; } .ka-b.R6 { background: #e0f2fe; }
+.lay-bar { display: flex; height: 30px; border: 1px solid var(--line-2); border-radius: 4px; overflow: hidden; font: 10px var(--mono); }
+.lay-bar > span { display: flex; align-items: center; justify-content: center; border-right: 1px solid var(--bg); color: var(--ink); overflow: hidden; white-space: nowrap; }
+</style>
+<body class="design">
+
+<header>
+  <p class="kicker">DeepInfer architecture · page 03 of 08</p>
+  <h1>The KV Cache and the State Cache</h1>
+  <p class="dek">DeepInfer keeps two GPU pools per rank: paged KV blocks for the compressed keys that grow with the context, and one fixed-size state slot per request for the sliding windows and compressor state. This page shows what is inside each, how blocks are handed out, how a token finds its slot, and how many blocks a GPU gets.</p>
+  <p class="meta">Code as of <code>cdd32f0</code>; links go to that commit on <code>deepseek-ai/DeepInfer</code>. NVIDIA GPUs and CUDA only. Hub: <a href="00-deepinfer-inference.html">How DeepInfer does inference</a>. Previous: <a href="02-engine-and-scheduler.html">the engine and the scheduler</a>. Next: <a href="04-worker-and-model-runner.html">the worker and the model runner</a></p>
+</header>
+
+<main>
+
+<div class="overview" id="in-one-screen">
+  <h4>In one screen</h4>
+  <p>The model side of this story is in the DeepSeek series. It explains what the compressed keys are (<a href="../deepseek-from-zero/05-compressed-sparse-attention.html#compressor">the compressor</a>), why only four layers store them (<a href="../deepseek-from-zero/06-cross-layer-sharing-and-yoco.html#maps">sharing maps</a>) and what one token costs (<a href="../deepseek-from-zero/09-whole-model-in-numbers.html#kv">890 bytes</a>). This page is the engine side.</p>
+  <ol>
+    <li><b>A KV block</b> holds 128 tokens' compressed keys for all owning layers: 114,048 bytes (§1).</li>
+    <li><b>A state slot</b> holds one request's 144-token window rings and compressor state: 3,478,464 bytes (§2).</li>
+    <li><b>Two <code>BlockManager</code>s</b> count them in C++; a freelist or a <span class="tip">buddy allocator<template><h5>Freelist / buddy allocator</h5><p>The two ways a <code>BlockManager</code> picks block ids (<code>DEEPINFER_KV_BLOCK_ALLOCATOR</code>). freelist, the default, is a FIFO linked list. buddy keeps free runs of 2<sup>k</sup> aligned blocks, so a request's blocks tend to be contiguous. Block 0 is never handed out.</p><p class="tip-more"><a href="#block-allocators">More ›</a></p></template></span> picks the ids (§3, toy in §4).</li>
+    <li><b>Admission</b> needs every block for the prompt plus one state slot (§5).</li>
+    <li><b>Slot mapping</b> turns (block id, position) into the row each kernel writes (§6).</li>
+    <li><b>Forks</b> share full blocks by reference count and copy the last block and the state (§7).</li>
+    <li><b>The block count</b> is measured once at start-up, averaged over all ranks (§8).</li>
+  </ol>
+  <doc-flow id="cache-map" stack="sched bm sm meta kern blocks states" caption="Who owns what. The C++ side counts ids; the GPU side owns bytes. Hover a box for its role; click it for its section.">
+<script type="text/plain">
+legend: amber = C++ in the engine process; blue = metadata sent to the worker; accent = GPU memory on each worker; muted = kernels
+sched  = Scheduler / scheduler.hpp [amber href=#block-budget]
+  note: Asks for blocks and a slot before it admits a request.
+bm     = block_manager / BlockManager(num_gpu_blocks) [amber href=#block-allocators]
+  note: Ref counts + freelist or buddy ids; block 0 reserved.
+sm     = state_manager / BlockManager(num_state_seqs) [amber href=#state-slots]
+  note: One id per request; always a freelist.
+meta   = block_table, state_id / per request [blue href=#slot-mapping]
+  note: Become slot_mapping_* tensors in prepare_input.
+kern   = store / load kernels / tilelang_ops [muted href=#slot-mapping]
+  note: Write and read rows given by the slot mappings.
+blocks = gpu_blocks / [num_blocks, 114,048] uint8 [accent href=#block-layout]
+  note: Compressed KV + index keys of the 4 owning layers.
+states = gpu_states / [num_slots, 3,478,464] uint8 [accent href=#state-slots]
+  note: Window rings of 43 layers + C2 compressor state.
+| sched  | .      |
+| bm     | sm     |
+| meta   | .      |
+| kern   | .      |
+| blocks | states |
+sched -> bm : blocks
+sched -> sm : slot
+bm -> meta : block ids
+sm -> meta : state_id
+meta -> kern : slot mappings
+kern -> blocks : compressed rows
+kern -> states : window rows
+</script>
+  </doc-flow>
+  <p><b>Running example.</b> <span class="tip">DP<template><h5>DP (data parallelism)</h5><p>Several engine replicas, each with its own requests and scheduler. In DeepInfer the attention part runs data-parallel while the MoE experts are shared through expert parallelism; DP ranks vote on the step type every vote point.</p><p class="tip-more"><a href="01-processes-and-parallelism.html#attention-dp-moe-ep">More ›</a></p></template></span> rank 0 of <code>examples/offline_inference.py</code>, <code>max_num_seqs=4</code>. Request <code>"1"</code> has 41 prompt tokens and needs 1 KV block and 1 state slot. Byte counts reuse the numbers of <a href="../deepseek-from-zero/09-whole-model-in-numbers.html#kv">DeepSeek page 09</a>; the two padded totals (114,048 and 3,478,464) are our arithmetic from the alignment rules cited below.</p>
+</div>
+
+<!-- ═════════════════════ 1 ═════════════════════ -->
+<h2 id="block-layout">One KV block: 128 tokens, every owning layer <span class="eli5-tag">ELI5</span></h2>
+<p class="lead">A KV block is one row of a single <code>uint8</code> tensor. It holds the compressed keys and the index keys that 128 context tokens leave behind, for every layer that owns a cache. With cross-layer sharing only four layers own one, so a block is 113,920 bytes of data, padded to 114,048.</p>
+
+<details class="eli5"><summary>Like a page in a shared notebook</summary>
+  <p>Each request writes into numbered pages (blocks). One page has room for 128 tokens, and it is ruled into sections, one per layer that keeps notes. Layers that share notes with an earlier layer get no section. A request's list of page numbers is its block table.</p>
+  <p>Where it stops being true: the <span class="tip">C2<template><h5>C1 / C2 compression</h5><p>The code's names for compress ratio 1 and 2. C2 merges two tokens with a per-channel softmax gate over their scores; C1 keeps one compressed key per token, so it needs no gate (<code>SoftmaxAPEGatedColumnParallelLora</code>).</p><p class="tip-more"><a href="../deepseek-from-zero/05-compressed-sparse-attention.html#compressor">More ›</a></p></template></span> layers squeeze two tokens into one note, so their sections hold 64 notes for 128 tokens. And the "recent tokens" notes (the window) are not in this notebook at all; they live in the state slot (§2).</p>
+</details>
+
+<doc-code id="kv-process-code" src="deepinfer/worker/cache_engine.py" lines="373-410" hl="374-384,393-406" collapsed caption="KVCacheManager.process(): per layer, an index-key region then a main region inside the block, each 32-byte aligned. Shared layers point at another layer's region.">
+  <doc-pin line="374" title="Shared index">A layer that borrows another layer's index keys adds nothing to the block.</doc-pin>
+  <doc-pin line="378" title="Index region">block_size / ratio tokens × 68 bytes.</doc-pin>
+  <doc-pin line="398" title="Main region">block_size / ratio tokens × 288 bytes (FP4 + scales).</doc-pin>
+  <doc-pin line="405" title="Offset grows">Regions follow each other in layer order.</doc-pin>
+</doc-code>
+
+<table class="dt-tab" id="block-layout-table">
+  <tr><th>Region (runtime layer order)</th><th>Tokens per block</th><th>Bytes per token</th><th>Bytes</th></tr>
+  <tr><td>Layer 2 index keys, then compressed KV (C2)</td><td>64</td><td>68 + 288</td><td>4,352 + 18,432</td></tr>
+  <tr><td>Layer 8, same (C2)</td><td>64</td><td>68 + 288</td><td>4,352 + 18,432</td></tr>
+  <tr><td>Layer 14, same (C2)</td><td>64</td><td>68 + 288</td><td>4,352 + 18,432</td></tr>
+  <tr><td>Layer 20 index keys, then compressed KV (C1)</td><td>128</td><td>68 + 288</td><td>8,704 + 36,864</td></tr>
+  <tr><td colspan="3">Data: 890 B/token × 128 (<a href="../deepseek-from-zero/09-whole-model-in-numbers.html#kv">page 09</a>)</td><td>113,920</td></tr>
+  <tr><td colspan="3">Padded to a multiple of lcm(128, 288) = 1,152 (<code>deepinfer/worker/cache_engine.py:424-430</code>)</td><td><b>114,048</b></td></tr>
+</table>
+<div class="lay-bar" id="block-layout-bar" aria-label="Proportions of one KV block">
+  <span style="flex:4352;background:#e0f2fe">i2</span><span style="flex:18432;background:#bfdbfe">L2</span><span style="flex:4352;background:#e0f2fe">i8</span><span style="flex:18432;background:#bfdbfe">L8</span><span style="flex:4352;background:#e0f2fe">i14</span><span style="flex:18432;background:#bfdbfe">L14</span><span style="flex:8704;background:#dcfce7">i20</span><span style="flex:36864;background:#bbf7d0">L20</span><span style="flex:128;background:#e5e7eb"></span>
+</div>
+<p class="dt-note">One block, to scale: blue for the three C2 layers, green for the C1 layer, grey for the 128 padding bytes. The four layers and per-token sizes are from page 09; the 1,152 alignment is <span class="tip">DeepGEMM<template><h5>DeepGEMM</h5><p>DeepSeek's tensor-core kernel library: FP8, FP4 and BF16 GEMMs, fused MoE with overlapped communication (Mega MoE), MQA scoring for the indexer. Its kernels are JIT-compiled at run time through DeepJIT.</p><p class="tip-more"><a href="../kernels-tutorial/03-deepgemm-fp8-fp4-mega-moe.html#call-sites">More ›</a></p></template></span>'s 128-byte rule combined with the 288-byte token (comment at <code>deepinfer/worker/cache_engine.py:426-427</code>).</p>
+
+<doc-note id="vllm-block-layout" tone="info"><b>How vLLM does this.</b> vLLM gives each attention layer (or each group of layers with the same spec) its own KV tensor, viewed as blocks of K and V per head (<a href="../../vllm-inference/03-model-execution.html#bp-layout">the block layout</a>). DeepInfer packs all owning layers of one block into one contiguous row, so one block id addresses every layer at once and a block copy is one memcpy.</doc-note>
+
+<!-- ═════════════════════ 2 ═════════════════════ -->
+<h2 id="state-slots">One state slot per request: windows and compressor state</h2>
+<p class="lead">Everything that does not grow with the context goes in a state slot: each window layer's ring of the last 144 tokens, and the FP32 partial pairs of the C2 compressors. A request gets one slot on admission and keeps it until it finishes.</p>
+
+<doc-code id="state-block-code" src="deepinfer/worker/cache_engine.py" lines="223-246" hl="231,241-246" caption="StateBlock: compressor state sized ratio + backtracking − 1 tokens; the whole slot aligned to lcm(32, 528).">
+  <doc-pin line="231" title="Compressor ring">ratio + 16 − 1 tokens for C2: 17.</doc-pin>
+  <doc-pin line="243" title="Alignment">The window tensor's stride is the whole slot, so the slot must be a multiple of 528.</doc-pin>
+  <doc-pin line="244" title="Size">Window rings + compressor state, padded.</doc-pin>
+</doc-code>
+
+<table class="dt-tab" id="state-slot-table">
+  <tr><th>Part</th><th>Size</th><th>Source</th></tr>
+  <tr><td>Window ring: 128 + (3 × 5 + 1) = 144 tokens × 528 B × 43 layers</td><td>3,269,376</td><td><code>deepinfer/worker/cache_engine.py:90-93</code>, <code>deepinfer/environ.py:232-235</code></td></tr>
+  <tr><td>C2 compressor state: 3 layers × 17 tokens × 2 × 512 × 4 B (main only)</td><td>208,896</td><td><a href="../deepseek-from-zero/09-whole-model-in-numbers.html#kv">page 09</a></td></tr>
+  <tr><td>Data</td><td>3,478,272</td><td></td></tr>
+  <tr><td>Padded to a multiple of lcm(32, 528) = 1,056</td><td><b>3,478,464</b></td><td>our arithmetic</td></tr>
+</table>
+
+<p>The number of slots is <code>int(max_num_seqs × 1.2) + 1</code> (<code>deepinfer/worker/cache_engine.py:140-141</code>, ratio from <code>DEEPINFER_NUM_STATE_SLOTS_RATIO</code>). The state <code>BlockManager</code> reserves id 0 like the block manager, so the usable count is <code>int(max_num_seqs × 1.2)</code>. The extra 20 % leaves room for forked requests, which hold a second slot while their state is copied.</p>
+
+<div class="example" data-label="Running example · state slots">
+  <p><code>max_num_seqs=4</code>: int(4 × 1.2) + 1 = 5 slots, ids 1–4 usable. <code>gpu_states</code> is <code>[5, 3,478,464]</code> bytes, about 16.6 MiB. Requests <code>"0"</code>–<code>"3"</code> take slots 1–4 in freelist order. Request <code>"4"</code> could not get a slot even if a running place opened, until one of them finishes.</p>
+</div>
+
+<p>Two env vars change the slot. <code>DEEPINFER_PREFILL_STORE_EXTRA_STATE</code> (off by default) adds <code>DEEPINFER_PREFILL_STORE_EXTRA_SIZE</code> (128) tokens to each window ring, so a saved prefix can resume at a 128-token boundary (<code>deepinfer/worker/cache_engine.py:101-110</code>). <span class="tip">YoCo<template><h5>YoCo</h5><p>You-only-cache-once layer sharing. In DeepSeek-V4.1-Flash the layers from <code>n_prefill_layer</code> = 20 on are the YoCo consumer (decoder) half: all their compressed KV comes from layer 20, made from the encoder's final hidden state. So a prefill may run layers 21–39 on the last tokens only (prefill truncation, off by default).</p><p class="tip-more"><a href="../deepseek-from-zero/06-cross-layer-sharing-and-yoco.html#yoco">More ›</a></p></template></span> truncation moves the decoder-half windows into a "dropped" region that is not saved (<a href="../deepseek-from-zero/06-cross-layer-sharing-and-yoco.html#yoco">YoCo</a>).</p>
+
+<doc-note id="vllm-state" tone="info"><b>How vLLM does this.</b> vLLM handles <span class="tip">sliding-window<template><h5>Sliding window (SWA)</h5><p>Attention over only the last W tokens. DeepSeek-V4.1-Flash uses W = 128 (<code>sliding_window</code>) in every layer; layers 0–1 have only the window, the others add compressed sparse attention.</p><p class="tip-more"><a href="../deepseek-from-zero/04-attention-core.html#kv-path">More ›</a></p></template></span> and Mamba-style layers with separate <span class="tip">KV cache<template><h5>KV cache</h5><p>Saved attention keys and values of earlier tokens, so each step computes only new ones. DeepInfer hands it out in blocks of 128 tokens; DeepSeek-V4.1-Flash stores compressed KV in FP4 and window KV in MXFP8.</p><p class="tip-more"><a href="#block-layout">More ›</a></p></template></span> groups inside the same block pool. A window layer frees blocks that fall out of its window (<a href="../../vllm-inference/02-kv-cache-manager.html#attention-types">attention types</a>, <a href="../../vllm-inference/02-kv-cache-manager.html#managers">the managers</a>). DeepInfer gives windows a fixed ring in a separate per-request slot, so they never consume blocks.</doc-note>
+
+<!-- ═════════════════════ 3 ═════════════════════ -->
+<h2 id="block-allocators">Two BlockManagers and two allocators</h2>
+<p class="lead">A C++ <code>BlockManager</code> keeps a reference count per id and a free count. It asks a pluggable allocator which ids to hand out: a FIFO freelist (the default) or a buddy allocator that tries to keep a request's blocks contiguous. Id 0 is never handed out; dummy and padded requests point at it.</p>
+
+<doc-class id="allocator-classes" caption="The C++ allocation classes. The engine creates two BlockManagers (deepinfer/engine/llm_engine.py:266-267).">
+<script type="text/plain">
+class BlockManager @ csrc/engine/block_manager.hpp:29 [amber]  # One for KV blocks, one for state slots
+  num_blocks
+  !ref_counts_
+  num_free_blocks_ = n - 1
+  can_allocate_nolock(n)
+  free_blocks_nolock(ids)
+  pin_blocks_nolock(ids)
+class FreeBlockAllocator @ csrc/engine/block_allocator.hpp:8 [muted]
+  allocate_batch(result, count)
+  allocate_next(last)
+  free_batch(ids, count)
+class FifoBlockAllocator @ csrc/engine/block_allocator.cpp:16 [accent]  # DEEPINFER_KV_BLOCK_ALLOCATOR=freelist
+  _next: linked list
+  _head = 1, _tail = n - 1
+class BuddyBlockAllocator @ csrc/engine/block_allocator.cpp:60 [blue]  # =buddy
+  free lists by order 2^k
+  _largest_free_block()
+class BlockManagerMutexAcquire @ csrc/engine/block_manager.hpp:175
+  allocate_seq(seq)
+  try_allocate_seq(seq)
+BlockManager *-- FreeBlockAllocator : allocator_
+FifoBlockAllocator --|> FreeBlockAllocator
+BuddyBlockAllocator --|> FreeBlockAllocator
+BlockManagerMutexAcquire ..> BlockManager : locks both
+| BlockManager       | BlockManagerMutexAcquire |
+| FreeBlockAllocator | .                        |
+| FifoBlockAllocator | BuddyBlockAllocator      |
+</script>
+</doc-class>
+
+<table class="dt-tab" id="allocator-table">
+  <tr><th></th><th>Freelist (default)</th><th>Buddy</th></tr>
+  <tr><td>Start</td><td>Linked list 1 → 2 → … → n−1</td><td>Free runs of 2<sup>k</sup> aligned blocks covering 1 … n−1</td></tr>
+  <tr><td><code>allocate_batch(k)</code></td><td>Pop k from the head</td><td>Take a prefix of the largest free run; continue in the next run (<code>csrc/engine/block_allocator.cpp:72-88</code>)</td></tr>
+  <tr><td><code>allocate_next(last)</code></td><td>Pop the head; <code>last</code> is ignored</td><td>Take <code>last + 1</code> if it is free, else the largest run (<code>:90-95</code>)</td></tr>
+  <tr><td><code>free_batch</code></td><td>Append to the tail, last block first (<code>:43-53</code>)</td><td>Merge each run with its buddy <code>id ^ 2<sup>k</sup></code>, never with block 0 (<code>:115-126</code>)</td></tr>
+</table>
+
+<doc-code id="free-blocks-code" src="csrc/engine/block_manager.hpp" lines="66-83" caption="free_blocks_nolock(): walk the table backwards; free runs whose count reaches 0; stop at a shared block.">
+  <doc-pin line="72" title="Decrement">Every block in the table loses one reference.</doc-pin>
+  <doc-pin line="73" tone="info" title="Still shared">A block another request also holds stays allocated and ends the run.</doc-pin>
+  <doc-pin line="78" title="Free a run">The allocator gets the run in table order.</doc-pin>
+  <doc-pin line="81" title="Skip">The shared block was already decremented.</doc-pin>
+</doc-code>
+
+<doc-note id="vllm-block-pool" tone="info"><b>How vLLM does this.</b> vLLM's <code>BlockPool</code> also counts references, but freed blocks keep their hashes and go to the back of a free queue. A later request with the same prefix can reuse them until they are evicted (<a href="../../vllm-inference/02-kv-cache-manager.html#the-block-pool-a-free-queue-and-reference-counts">the block pool</a>, <a href="../../vllm-inference/02-kv-cache-manager.html#queue">the free queue</a>). DeepInfer's freed blocks carry nothing; reuse of a prefix happens only through an explicit fork (§7).</doc-note>
+
+<!-- ═════════════════════ 4 ═════════════════════ -->
+<h2 id="block-allocator-toy">Try it: allocate, grow, fork and free <span class="dt-toy">toy</span></h2>
+<p class="lead">The widget is a JavaScript port of <code>BlockManager</code> with both allocators, at 16 blocks. Add requests, grow them one block at a time, fork one, free them, and watch which ids come back and in what order.</p>
+
+<div class="dt-w" id="block-allocator-widget">
+  <div class="dt-bar">
+    <span class="dt-toy">toy</span>
+    <label>allocator <select id="ka-alloc"><option value="freelist" selected>freelist</option><option value="buddy">buddy</option></select></label>
+    <label>new request <select id="ka-k"><option>1</option><option>2</option><option selected>3</option><option>5</option></select> blocks</label>
+    <button class="dt-btn go" id="ka-new">Add</button>
+    <label>request <select id="ka-who"></select></label>
+    <button class="dt-btn" id="ka-grow">Grow +1</button>
+    <button class="dt-btn" id="ka-fork">Fork</button>
+    <button class="dt-btn" id="ka-free">Free</button>
+    <button class="dt-btn" id="ka-reset">Reset</button>
+  </div>
+  <div class="dt-out" id="ka-pool"></div>
+  <div class="dt-out" id="ka-free-view"></div>
+  <div class="dt-out" id="ka-tables"></div>
+  <div class="dt-log" id="ka-log"></div>
+  <p class="dt-note">Real: the allocator rules, reference counts, block 0 reserved, the backwards free walk. Toy: 16 blocks (a real GPU has tens of thousands), and a fork here only pins the parent's blocks; the copy of the last block happens later (§7). An amber outline marks a block with reference count &gt; 1.</p>
+</div>
+
+<details class="quiz"><summary>Freelist: add R1 (3 blocks) and R2 (3), free R1, then add R3 (3). Which ids does R3 get?</summary><p>7, 8, 9. R1 had 1, 2, 3 and R2 had 4, 5, 6, so the head is 7. R1's ids went to the tail in reverse order (3, 2, 1) and come out only after 15. The freelist is strictly first in, first out.</p></details>
+<details class="quiz"><summary>Buddy: add R1 (3 blocks). Why is it 8, 9, 10 and not 1, 2, 3?</summary><p>At the start the free runs are [1], [2–3], [4–7] and [8–15]. <code>allocate_batch()</code> starts from the largest free run, so R1 gets a contiguous prefix of [8–15], and [11] and [12–15] go back on the lists.</p></details>
+<details class="quiz"><summary>Fork R1, then free R1. Which blocks return to the pool?</summary><p>None: every block has reference count 2, so each decrement leaves 1 and the walk frees nothing. They return when the fork is freed too.</p></details>
+
+<!-- ═════════════════════ 5 ═════════════════════ -->
+<h2 id="block-budget">Admission: the whole prompt plus a slot</h2>
+<p class="lead">A request is admitted only if all the blocks its prompt needs, plus <span class="tip">drafts<template><h5>Draft tokens</h5><p>Tokens guessed ahead by the DFlash draft layers and verified on the next decode step. <code>DEEPINFER_USE_NEXTN_DECODE</code> sets how many (default 5; 0 turns drafting off).</p><p class="tip-more"><a href="../deepseek-from-zero/08-head-and-dspark-drafter.html#block">More ›</a></p></template></span>, and one state slot are free. After that, a <span class="tip">decode<template><h5>Decode</h5><p>Producing new tokens for running requests. A DeepInfer decode step reads 1 + (number of drafts) positions per request: 6 with the default five drafts.</p><p class="tip-more"><a href="00-deepinfer-inference.html#step-type">More ›</a></p></template></span> step adds at most one block per request and may also give back blocks it reserved for drafts.</p>
+
+<doc-code id="get-num-blocks-code" src="csrc/engine/sequence.hpp" lines="292-297" caption="Sequence::get_num_blocks(): enough blocks for every position the next step can write, drafts included.">
+  <doc-pin line="295" title="Base">Prefill: the prompt length. Decode: computed tokens + 1 + tokens still in flight.</doc-pin>
+  <doc-pin line="296" title="Drafts">+ the draft tokens this step will verify (5).</doc-pin>
+</doc-code>
+
+<doc-code id="can-allocate-code" src="csrc/engine/scheduler.hpp" lines="240-246" caption="_can_allocate_with_state(): OK only if the blocks and a state slot are free.">
+  <doc-pin line="241" title="Blocks">NEVER if the request needs at least as many blocks as exist.</doc-pin>
+  <doc-pin line="242" tone="warn" title="Slot">A missing slot turns OK into LATER.</doc-pin>
+</doc-code>
+
+<div class="example" data-label="Running example · request &quot;1&quot;'s blocks over its life" id="example-blocks">
+  <table class="dt-tab">
+    <tr><th>Moment</th><th>Base</th><th>+ drafts</th><th>Blocks</th></tr>
+    <tr><td><span class="tip">Prefill<template><h5>Prefill</h5><p>Computing the keys and values for a prompt's tokens, many in one step. In DeepInfer a step is either all prefill or all decode (<code>prompt_run</code>).</p><p class="tip-more"><a href="00-deepinfer-inference.html#step-type">More ›</a></p></template></span></td><td>41 (prompt)</td><td>+ 0</td><td>⌈41 / 128⌉ = 1</td></tr>
+    <tr><td>First decode</td><td>41 + 1 = 42</td><td>+ 5</td><td>⌈47 / 128⌉ = 1</td></tr>
+    <tr><td>Output token 83</td><td>41 + 83 = 124</td><td>+ 5</td><td>⌈129 / 128⌉ = 2: <code>_append_slot()</code> adds one</td></tr>
+    <tr><td>Finish (128 tokens)</td><td>169</td><td>+ 5</td><td>⌈174 / 128⌉ = 2</td></tr>
+  </table>
+  <p>The base row ignores in-flight tokens, which add a few more with <span class="tip">asynchronous scheduling<template><h5>Asynchronous scheduling (ZOS)</h5><p>While the GPU runs step N, the CPU post-processes step N−1 and schedules step N+1. Set by <code>DEEPINFER_ZERO_OVERHEAD_SCHEDULING</code>; <code>EngineArgs</code> turns it on by default for the NORMAL and COMPLETION engines.</p><p class="tip-more"><a href="../deepinfer-features/03-async-scheduling.html#order">More ›</a></p></template></span>. At no point does request <code>"1"</code> need more than 2 blocks and 1 slot: about 222 KB of KV plus 3.3 MB of state.</p>
+</div>
+
+<doc-note id="vllm-admit" tone="info"><b>How vLLM does this.</b> vLLM's <code>allocate_slots()</code> allocates blocks only for the tokens scheduled in this step, plus lookahead slots for drafts (<a href="../../vllm-inference/02-kv-cache-manager.html#allocate-slots">admission</a>, <a href="../../vllm-inference/02-kv-cache-manager.html#kvm-admit">the admission trace</a>). DeepInfer reserves the whole prompt up front, so a chunked prompt never runs out of blocks halfway.</doc-note>
+
+<!-- ═════════════════════ 6 ═════════════════════ -->
+<h2 id="slot-mapping">Slot mapping: where each token is written</h2>
+<p class="lead">Kernels do not see block tables directly when they write. <code>prepare_input</code> turns each query token into a row number per cache. A token that completes a compressed key gets a row in the block pool. A token among the last 144 of the step gets a window row in its state slot.</p>
+
+<doc-code id="slot-mapping-code" src="csrc/engine/input_metadata/prepare_tensor_input_v4.cpp" lines="84-118" hl="89-93,113-117" caption="update_common_v4(), decode branch and window branch: compressed rows and window rows; −1 means no write.">
+  <doc-pin line="89" title="Completes a key?">Every n-th position closes a compressed key (n = 2 for C2, 1 for C1).</doc-pin>
+  <doc-pin line="92" title="Compressed row">block_table[idx / (128/n)] × (128/n) + idx mod (128/n).</doc-pin>
+  <doc-pin line="97" title="No write">−1 makes the store kernel skip this token.</doc-pin>
+  <doc-pin line="115" title="Window row">state_id × 144 + position mod 144: a ring inside the request's slot.</doc-pin>
+</doc-code>
+
+<doc-anim id="slot-mapping-anim" caption="Press play: request &quot;1&quot;'s first decode step, 6 query tokens at positions 41–46. Assume block table [b] and state slot s (the ids depend on the allocator).">
+  <div data-step="The step has seqlen_q = 6 and seqlen_k = 47, so the query tokens sit at positions 41 to 46: the last sampled token plus 5 drafts.">
+    <div class="tok-row"><span class="tok-label">positions</span><span class="tok">41</span><span class="tok">42</span><span class="tok">43</span><span class="tok">44</span><span class="tok">45</span><span class="tok">46</span></div>
+  </div>
+  <div data-step="C2 layers (n = 2): positions 41, 43, 45 close a pair. They write compressed keys 20, 21, 22 at rows b × 64 + 20, 21, 22. The others get −1.">
+    <div class="tok-row"><span class="tok-label">C2 row</span><span class="tok acc">64b+20</span><span class="tok gone">−1</span><span class="tok acc">64b+21</span><span class="tok gone">−1</span><span class="tok acc">64b+22</span><span class="tok gone">−1</span></div>
+  </div>
+  <div data-step="Layer 20 (n = 1): every position is its own key. Rows b × 128 + 41 … 46.">
+    <div class="tok-row"><span class="tok-label">C1 row</span><span class="tok acc">128b+41</span><span class="tok acc">+42</span><span class="tok acc">+43</span><span class="tok acc">+44</span><span class="tok acc">+45</span><span class="tok acc">+46</span></div>
+  </div>
+  <div data-step="Window layers: all 6 are within the last 144, so each writes row s × 144 + (position mod 144) of the ring. Position 185 would wrap to the same row as 41.">
+    <div class="tok-row"><span class="tok-label">window row</span><span class="tok new">144s+41</span><span class="tok new">+42</span><span class="tok new">+43</span><span class="tok new">+44</span><span class="tok new">+45</span><span class="tok new">+46</span></div>
+  </div>
+  <div data-step="Rejected drafts leave keys behind. The next step rewrites those positions, and the ring keeps 16 extra rows so the rollback never overwrites a token the window still needs.">
+    <div class="tok-row"><span class="tok-label">accepted 2</span><span class="tok acc">41</span><span class="tok acc">42</span><span class="tok acc">43</span><span class="tok gone">44</span><span class="tok gone">45</span><span class="tok gone">46</span></div>
+  </div>
+</doc-anim>
+
+<p>The store kernel reads these rows: <code>store_kv_cache()</code> skips a token whose slot is −1 (<code>deepinfer/model_executor/layers/tilelang_ops/store_kv_cache.py:33-58</code>). Reads go the other way: the sparse <span class="tip">indexer<template><h5>Indexer</h5><p>A small attention-like scorer that picks which compressed keys a query reads: 32 heads of 128 numbers in FP4, score = Σ<sub>h</sub> w<sub>h</sub> · relu(q<sub>h</sub> · k). The top 512 keys go to the real attention (<code>MQA</code> in <code>index_attn.py</code>).</p><p class="tip-more"><a href="../deepseek-from-zero/05-compressed-sparse-attention.html#indexer">More ›</a></p></template></span> picks compressed keys, and <code>load_paged_kv_cache()</code> copies segments <code>[src_block, begin, end, dst]</code> (<code>deepinfer/model_executor/layers/tilelang_ops/load_paged_kv_cache.py:28-59</code>). The format of a row (<span class="tip">FP4<template><h5>FP4 / MXFP4</h5><p>4-bit floating point, half a byte per number. The routed experts of DeepSeek-V4.1-Flash are FP4 (<code>"expert_dtype": "fp4"</code>) with an E8M0 scale per 32 (MXFP4). The compressed KV cache is FP4 by default (<code>use_fp4_sparse_kv</code>), with an E4M3 scale per 16.</p><p class="tip-more"><a href="../deepinfer-features/09-low-precision.html#mxfp4">More ›</a></p></template></span> or <span class="tip">FP8<template><h5>FP8</h5><p>8-bit floating point, 1 byte per number. DeepSeek-V4.1-Flash stores its non-expert weights in FP8 with one scale per 32 × 32 block; the scales use the ue8m0 format (a power of two).</p><p class="tip-more"><a href="../deepinfer-features/09-low-precision.html#fp8-gemm">More ›</a></p></template></span> values with scales) is on <a href="../deepseek-from-zero/04-attention-core.html#kv-path">DeepSeek page 04</a>.</p>
+
+<doc-note id="vllm-slot-mapping" tone="info"><b>How vLLM does this.</b> vLLM also computes a <code>slot_mapping</code> per token from the block table, once per KV cache group (<a href="../../vllm-inference/02-kv-cache-manager.html#bp-worker">from block ids to the worker</a>, <a href="../../vllm-inference/03-model-execution.html#bp-tables">block tables in the batch</a>). DeepInfer computes it in C++ with one mapping per <span class="tip">compression ratio<template><h5>Compress ratio</h5><p>One number per layer in <code>compress_ratios</code>. 0: sliding window only (layers 0–1). 2 (C2): every two tokens are merged into one compressed key (layers 2–19). 1 (C1): one compressed key per token (layers 20–39). Layers with ratio 1 or 2 add a sparse top-512 indexer.</p><p class="tip-more"><a href="../deepseek-from-zero/01-v41-flash-at-a-glance.html#layer-map">More ›</a></p></template></span> and one for the window rings.</doc-note>
+
+<!-- ═════════════════════ 7 ═════════════════════ -->
+<h2 id="fork-clone">Forks: share full blocks, copy the last one</h2>
+<p class="lead"><code>fork_seq()</code> makes a new request that starts from another request's computed prefix. It pins the parent's blocks and state slot. When the fork is admitted, it gets a private copy of the last, partly filled block and of the state slot; the full blocks stay shared.</p>
+
+<doc-code id="fork-admit-code" src="csrc/engine/scheduler.hpp" lines="646-662" caption="_schedule_decode(), admitting a forked request: a new state slot and a new last block, recorded as copy pairs.">
+  <doc-pin line="647" title="Room?">One free slot and one free block, or wait.</doc-pin>
+  <doc-pin line="650" title="State copy">(old slot, new slot) goes into clone_states.</doc-pin>
+  <doc-pin line="654" title="Last block copy">(old block, new block): the fork will write into its own copy.</doc-pin>
+  <doc-pin line="658" title="Unused">Pinned blocks past the prefix get (block, 0): unpin, no copy.</doc-pin>
+</doc-code>
+
+<p>The engine runs the copies before the step: <code>clone_and_zero_states_and_blocks()</code> batches one memcpy per pair (<code>csrc/engine/scheduler.hpp:1361-1415</code>). Each copy moves one whole row, which works because all layers of a block (§1) and all parts of a slot (§2) are contiguous. The source ids are unpinned in the same step's <code>pre_sampler_sync()</code> (<code>deepinfer/engine/llm_engine.py:929</code>).</p>
+
+<doc-note id="zero-states-note" tone="info">The same call can zero state slots (<code>zero_states</code>), but nothing in this release fills that list. The scheduler declares it, clears it and passes it on (<code>csrc/engine/scheduler.hpp:328</code>); no code path appends to it.</doc-note>
+
+<doc-note id="vllm-prefix" tone="info"><b>How vLLM does this.</b> vLLM shares prefixes automatically: it hashes every full block and a new request reuses any blocks whose hash chain matches (<a href="../../vllm-inference/02-kv-cache-manager.html#prefix-caching-finding-blocks-by-hash">prefix caching</a>, <a href="../../vllm-inference/02-kv-cache-manager.html#kvm-hit">a prefix hit</a>). DeepInfer has no hash table in this release; sharing is explicit, through <code>fork_seq()</code> (used by <code>examples/benchmark.py:337</code>).</doc-note>
+
+<!-- ═════════════════════ 8 ═════════════════════ -->
+<h2 id="how-many-blocks">How many blocks a GPU gets</h2>
+<p class="lead">At start-up every worker runs a dummy forward pass and measures its peak memory. What is left under <span class="tip"><code>gpu_memory_utilization</code><template><h5>gpu_memory_utilization</h5><p>The share of GPU memory the engine may use for weights, activations and KV cache. Default 0.9 in <code>LLM</code>; the example passes 0.85. The rest of the budget after profiling becomes KV blocks.</p><p class="tip-more"><a href="../getting-started/02-offline-api.html#llm">More ›</a></p></template></span>, minus twice the state pool, is its KV budget. The budgets are summed over all ranks and divided by the world size, so every rank gets the same block count.</p>
+
+<doc-code id="profile-blocks-code" src="deepinfer/worker/base.py" lines="234-265" hl="234,240-243,263-265" collapsed caption="WorkerBase.profile_num_available_blocks(): budget, minus 2 × state, averaged over the world.">
+  <doc-pin line="234" title="Budget">total × utilization − peak during the dummy run.</doc-pin>
+  <doc-pin line="242" title="× 2">"state store &amp; copy buffer".</doc-pin>
+  <doc-pin line="264" tone="warn" title="SUM / world">An average, not a minimum.</doc-pin>
+</doc-code>
+
+<p>On CUDA the result is <code>planned_bytes // 114,048</code>, rounded down to an even number (<code>deepinfer/worker/base.py:288</code>). The engine then checks that 128 × blocks × 0.8 covers <span class="tip"><code>runtime_max_model_len</code><template><h5>runtime_max_model_len</h5><p><code>max_model_len</code> plus positions reserved for drafts and, with asynchronous scheduling, the in-flight step: 32,768 + 5 + 6 + 5 = 32,784 with five drafts.</p><p class="tip-more"><a href="05-startup.html#config-parse">More ›</a></p></template></span> (<code>deepinfer/engine/llm_engine.py:468-473</code>).</p>
+
+<doc-note id="kv-sizing-mismatch" tone="warn"><b>The docstring and the code disagree.</b> <code>LLMEngine._init_cache()</code> says it takes "the minimum number of blocks across all workers" (<code>deepinfer/engine/llm_engine.py:449-451</code>). The code averages the budgets with a SUM all-reduce. A rank whose own budget is below the average gets more blocks than it measured. Our reading: ranks are near-identical in practice, so the gap is small, but it is not guaranteed by the code.</doc-note>
+
+<div class="dt-w" id="kv-calculator">
+  <div class="dt-bar">
+    <span class="dt-toy">calc</span>
+    <label>KV budget per rank (GiB, after peak) <input id="kc-gib" type="number" min="1" max="120" step="0.5" value="10" style="width:70px"></label>
+    <label>max_num_seqs <input id="kc-seqs" type="number" min="1" max="1024" value="4" style="width:70px"></label>
+    <label>context tokens <input id="kc-ctx" type="number" min="1" max="1048576" value="32768" style="width:90px"></label>
+  </div>
+  <div class="dt-out" id="kc-out"></div>
+  <p class="dt-note">Real: 114,048 B per block, 3,478,464 B per slot, the ×2 state reservation, the even rounding and the 0.8 check. The budget is your input: it depends on the GPU, the <span class="tip">EP<template><h5>EP (expert parallelism)</h5><p>A mixture-of-experts layer's experts are spread over GPUs, and tokens travel to their experts' GPUs by all-to-all (DeepEP). The default example uses <code>--ep 8</code>.</p><p class="tip-more"><a href="01-processes-and-parallelism.html#attention-dp-moe-ep">More ›</a></p></template></span> size and the measured peak (<a href="../deepseek-from-zero/09-whole-model-in-numbers.html#memory">page 09</a> estimates the weights).</p>
+</div>
+
+<doc-note id="vllm-sizing" tone="info"><b>How vLLM does this.</b> vLLM also profiles a <span class="tip">dummy run<template><h5>Profile run</h5><p>A forward pass with dummy prompts at the largest batch the scheduler can form, run once at start-up to measure peak memory. DeepInfer runs it with a temporary KV cache and a simulated MoE imbalance of 1.8.</p><p class="tip-more"><a href="05-startup.html#memory-profile">More ›</a></p></template></span>, but it takes the smallest block count over all workers so every rank's pool fits (<a href="../../vllm-inference/13-startup.html#extensible">KV sizing at start-up</a>, <a href="../../vllm-inference/13-startup.html#memory">the memory budget</a>).</doc-note>
+
+<!-- ═════════════════════ 9 ═════════════════════ -->
+<h2 id="vs-vllm">DeepInfer's caches and vLLM's, side by side</h2>
+<p class="lead">Both page the KV cache into fixed-size blocks with reference counts. They differ in what a block contains, where windows live, and how prefixes are shared.</p>
+
+<table class="dt-tab" id="vs-vllm-table">
+  <tr><th>Topic</th><th>DeepInfer</th><th>vLLM</th></tr>
+  <tr><td>Block contents</td><td>All owning layers in one row (<a href="#block-layout">§1</a>)</td><td>One tensor per layer group (<a href="../../vllm-inference/03-model-execution.html#bp-layout">layout</a>)</td></tr>
+  <tr><td>Windows / state</td><td>Fixed per-request slot (<a href="#state-slots">§2</a>)</td><td>KV cache groups in the same pool (<a href="../../vllm-inference/02-kv-cache-manager.html#attention-types">attention types</a>)</td></tr>
+  <tr><td>Free policy</td><td>FIFO freelist or buddy; freed blocks forget their content (<a href="#block-allocators">§3</a>)</td><td>Free queue with lazy eviction of cached blocks (<a href="../../vllm-inference/02-kv-cache-manager.html#queue">free queue</a>)</td></tr>
+  <tr><td>Admission</td><td>Whole prompt up front (<a href="#block-budget">§5</a>)</td><td>This step's tokens (<a href="../../vllm-inference/02-kv-cache-manager.html#allocate-slots">allocate_slots</a>)</td></tr>
+  <tr><td>Prefix sharing</td><td>Explicit fork, copy last block (<a href="#fork-clone">§7</a>)</td><td>Hash-based prefix caching (<a href="../../vllm-inference/02-kv-cache-manager.html#prefix-caching-finding-blocks-by-hash">prefix caching</a>)</td></tr>
+  <tr><td>Block count</td><td>Average over ranks (<a href="#how-many-blocks">§8</a>)</td><td>Minimum over ranks (<a href="../../vllm-inference/13-startup.html#extensible">start-up</a>)</td></tr>
+</table>
+
+<!-- ═════════════════════ glossary ═════════════════════ -->
+<h2>Glossary</h2>
+<dl class="glossary">
+  <dt>KV block</dt><dd>One row of <code>gpu_blocks</code>: 128 tokens of compressed keys and index keys for every owning layer.</dd>
+  <dt>state slot</dt><dd>One row of <code>gpu_states</code>: a request's window rings and compressor state, fixed size.</dd>
+  <dt>block table</dt><dd>A request's list of block ids, in position order.</dd>
+  <dt>reference count</dt><dd>How many requests hold a block; it returns to the allocator at 0.</dd>
+  <dt>pin</dt><dd>Add one reference to a block or slot so it outlives its first owner.</dd>
+  <dt>freelist allocator</dt><dd>FIFO linked list of free ids; the default.</dd>
+  <dt>buddy allocator</dt><dd>Free runs of 2<sup>k</sup> aligned ids that split and merge; keeps a request's blocks contiguous.</dd>
+  <dt>slot mapping</dt><dd>Per query token, the row a store kernel writes, or −1 for none.</dd>
+  <dt>fork</dt><dd>A new request starting from another's computed prefix, sharing its full blocks.</dd>
+</dl>
+
+<!-- ═════════════════════ read the code ═════════════════════ -->
+<h2>Read the code</h2>
+<ol class="read-path">
+  <li><code>deepinfer/worker/cache_engine.py:249</code> — <code>KVCacheManager</code>: what goes in a block.</li>
+  <li><code>deepinfer/worker/cache_engine.py:160</code> — <code>StateBlock</code>: what goes in a slot.</li>
+  <li><code>csrc/engine/block_manager.hpp:29</code> — <code>BlockManager</code>; then <code>csrc/engine/block_allocator.cpp:16</code>.</li>
+  <li><code>csrc/engine/sequence.hpp:292</code> — <code>get_num_blocks()</code>.</li>
+  <li><code>csrc/engine/input_metadata/prepare_tensor_input_v4.cpp:27</code> — slot mappings.</li>
+  <li><code>deepinfer/worker/base.py:208</code> — <code>profile_num_available_blocks()</code>.</li>
+</ol>
+
+<!-- ═════════════════════ refs ═════════════════════ -->
+<h2>References</h2>
+<p class="lead">Sources for the facts on this page.</p>
+<ul>
+  <li>DeepInfer at <code>cdd32f0</code>: the files cited above. Nothing here was run on GPUs. The padded sizes 114,048 and 3,478,464 are computed from the alignment code, not read from a log.</li>
+  <li>On this site: <a href="../deepseek-from-zero/09-whole-model-in-numbers.html#kv">what one token costs</a>, <a href="../deepseek-from-zero/05-compressed-sparse-attention.html#indexer">the indexer</a>, <a href="../deepseek-from-zero/05-compressed-sparse-attention.html#sharing">sharing</a>, <a href="../deepseek-from-zero/04-attention-core.html#mla">MLA</a>, and <a href="../../vllm-inference/02-kv-cache-manager.html#big-picture">vLLM's KV cache manager</a>.</li>
+</ul>
+
+<p class="page-nav">← Previous: <a href="02-engine-and-scheduler.html">The engine and the C++ scheduler</a> · <a href="../README.html">README</a> · Next: <a href="04-worker-and-model-runner.html">The worker and the model runner</a> →</p>
+
+</main>
+
+<script>
+// Allocator toy: csrc/engine/block_manager.hpp (ref counts, free walk 66-83, pin 91-107) and
+// csrc/engine/block_allocator.cpp (FifoBlockAllocator 16-58, BuddyBlockAllocator 60-187).
+(() => {
+  const N = 16;
+  const $ = (id) => document.getElementById(id);
+  const ctz = (x) => { let c = 0; while (!(x & 1)) { x >>= 1; c++; } return c; };
+  const ilog2 = (x) => 31 - Math.clz32(x);
+  function Fifo(n) {
+    const next = new Array(n).fill(0); let head = 1, tail = n - 1;
+    for (let i = 1; i < n - 1; i++) next[i] = i + 1;
+    return {
+      allocateBatch(k) { const r = []; for (let i = 0; i < k; i++) { const b = head; head = next[b]; if (head === 0) tail = 0; next[b] = 0; r.push(b); } return r; },
+      allocateNext() { return this.allocateBatch(1)[0]; },
+      freeBatch(ids) { for (let c = ids.length; c > 0;) { const b = ids[--c]; if (tail) next[tail] = b; else head = b; tail = b; } },
+      view() { const o = []; for (let b = head; b; b = next[b]) o.push(b); return 'free list, head → tail: [' + o.join(', ') + ']'; },
+    };
+  }
+  function Buddy(n) {
+    const orders = 32 - Math.clz32(n - 1);
+    const B = Array.from({ length: n + orders }, () => ({ next: 0, prev: 0, order: -1 }));
+    for (let o = 0; o < orders; o++) { const h = n + o; B[h].next = B[h].prev = h; }
+    const add = (i, o) => { const h = n + o; B[i].order = o; B[i].prev = B[h].prev; B[i].next = h; B[B[i].prev].next = i; B[h].prev = i; };
+    const del = (i) => { B[B[i].next].prev = B[i].prev; B[B[i].prev].next = B[i].next; B[i].prev = B[i].next = 0; B[i].order = -1; };
+    const insertRange = (s, e) => { while (s < e) { const o = Math.min(ctz(s), ilog2(e - s)); add(s, o); s += 1 << o; } };
+    const largest = () => { for (let o = orders - 1; o >= 0; o--) { const h = n + o; if (B[h].next !== h) return B[h].next; } throw new Error('no free blocks'); };
+    const take = (s, k) => { const o = B[s].order, e = s + (1 << o); del(s); insertRange(s + k, e); };
+    const free1 = (id, o) => { while (o < orders) { const bd = id ^ (1 << o); if (bd === 0 || bd >= n || B[bd].order !== o) break; del(bd); id = Math.min(id, bd); o++; } add(id, o); };
+    insertRange(1, n);
+    return {
+      allocateBatch(k) { const r = []; let s = 0; while (k > 0) { if (s >= n || B[s].order < 0) s = largest(); const t = Math.min(k, 1 << B[s].order); take(s, t); for (let i = 0; i < t; i++) r.push(s + i); s += t; k -= t; } return r; },
+      allocateNext(last) { const s = last > 0 && last < n - 1 && B[last + 1].order >= 0 ? last + 1 : largest(); take(s, 1); return s; },
+      freeBatch(ids) { for (let i = 0; i < ids.length; i++) { let s = ids[i]; while (i + 1 < ids.length && ids[i + 1] === ids[i] + 1) i++; const e = ids[i] + 1; while (s < e) { const o = Math.min(ctz(s), ilog2(e - s)); free1(s, o); s += 1 << o; } } },
+      view() { const parts = []; for (let o = orders - 1; o >= 0; o--) { const h = n + o, runs = []; for (let i = B[h].next; i !== h; i = B[i].next) runs.push((1 << o) > 1 ? `${i}–${i + (1 << o) - 1}` : `${i}`); parts.push(`2^${o}: [${runs.join(', ')}]`); } return 'free runs by order — ' + parts.join(' · '); },
+    };
+  }
+  let S;
+  function reset() {
+    const kind = $('ka-alloc').value;
+    S = { kind, alloc: kind === 'buddy' ? Buddy(N) : Fifo(N), ref: new Array(N).fill(0), nfree: N - 1, reqs: [], nextId: 1, log: [] };
+    render();
+  }
+  const log = (t) => S.log.unshift(t);
+  const claim = (ids) => { ids.forEach((b) => { S.ref[b] = 1; }); S.nfree -= ids.length; };
+  function freeBlocks(ids) { // BlockManager::free_blocks_nolock
+    const freed = [];
+    for (let end = ids.length; end > 0;) {
+      let start = end;
+      while (start > 0) { const b = ids[start - 1]; if (--S.ref[b] !== 0) break; --start; }
+      if (start < end) { const run = ids.slice(start, end); S.alloc.freeBatch(run); S.nfree += run.length; freed.push(run); }
+      end = start - 1;
+    }
+    return freed;
+  }
+  function add() {
+    const k = +$('ka-k').value;
+    if (k >= N) return log(`can_allocate(${k}) = NEVER`);
+    if (S.nfree < k) return log(`can_allocate(${k}) = LATER: only ${S.nfree} free`);
+    const ids = S.alloc.allocateBatch(k); claim(ids);
+    const r = { name: 'R' + S.nextId++, blocks: ids }; S.reqs.push(r);
+    log(`${r.name}: allocate_batch(${k}) → [${ids.join(', ')}]`); render();
+  }
+  const cur = () => S.reqs.find((r) => r.name === $('ka-who').value);
+  function grow() {
+    const r = cur(); if (!r) return;
+    if (S.nfree < 1) { log('no free block: the scheduler would preempt someone'); return render(); }
+    const last = r.blocks[r.blocks.length - 1] || 0, b = S.alloc.allocateNext(last); claim([b]); r.blocks.push(b);
+    log(`${r.name}: allocate_next(last = ${last}) → ${b}${S.kind === 'buddy' && b === last + 1 ? ' (contiguous)' : ''}`); render();
+  }
+  function fork() {
+    const r = cur(); if (!r) return;
+    r.blocks.forEach((b) => S.ref[b]++);
+    const f = { name: 'R' + S.nextId++, blocks: r.blocks.slice(), parent: r.name }; S.reqs.push(f);
+    log(`${f.name} = fork(${r.name}): pin [${r.blocks.join(', ')}], each ref count +1`); render();
+  }
+  function free() {
+    const r = cur(); if (!r) return;
+    const runs = freeBlocks(r.blocks); S.reqs.splice(S.reqs.indexOf(r), 1);
+    log(`${r.name}: free [${r.blocks.join(', ')}] → ${runs.length ? 'returned runs ' + runs.map((x) => '[' + x.join(',') + ']').join(' ') : 'nothing returned (all still shared)'}`); render();
+  }
+  function render() {
+    const owner = {}; S.reqs.forEach((r) => r.blocks.forEach((b) => { (owner[b] = owner[b] || []).push(r.name); }));
+    let h = '<div class="ka-row"><span class="ka-b rsv" title="reserved">0</span>';
+    for (let b = 1; b < N; b++) { const o = owner[b]; h += `<span class="ka-b ${o ? o[0] : 'free'} ${S.ref[b] > 1 ? 'shared' : ''}" title="ref ${S.ref[b]}">${b}${o ? '<br>' + o.join('+') : ''}</span>`; }
+    $('ka-pool').innerHTML = h + `</div>num_free_blocks_ = ${S.nfree} of ${N - 1}`;
+    $('ka-free-view').textContent = S.alloc.view();
+    $('ka-tables').innerHTML = S.reqs.map((r) => `${r.name}${r.parent ? ' (fork of ' + r.parent + ')' : ''}: block_table [${r.blocks.join(', ')}]`).join('<br>') || 'no requests';
+    const sel = $('ka-who'), keep = sel.value; sel.innerHTML = S.reqs.map((r) => `<option>${r.name}</option>`).join(''); if (S.reqs.some((r) => r.name === keep)) sel.value = keep;
+    $('ka-log').innerHTML = S.log.map((t) => `<div>${t}</div>`).join('') || '<div>Add a request.</div>';
+  }
+  // Byte calculator: deepinfer/worker/base.py:234-288, cache_engine.py:140-141, llm_engine.py:467-473.
+  function calc() {
+    const BLOCK = 114048, SLOT = 3478464, gib = +$('kc-gib').value || 0, seqs = Math.max(1, +$('kc-seqs').value || 1), ctx = Math.max(1, +$('kc-ctx').value || 1);
+    const slots = Math.floor(seqs * 1.2 + 1e-9) + 1, stateBytes = slots * SLOT * 2;
+    const avail = Math.max(Math.floor(gib * 2 ** 30) - stateBytes, 0);
+    const blocks = Math.floor(Math.floor(avail / BLOCK) / 2) * 2, usable = Math.max(blocks - 1, 0);
+    const perReq = Math.ceil((ctx + 5) / 128), byBlocks = Math.floor(usable / perReq), fit = Math.min(byBlocks, slots - 1, seqs);
+    const maxSeq = Math.floor(128 * blocks * 0.8), f = (x) => x.toLocaleString('en-US');
+    $('kc-out').innerHTML = `state slots = int(${seqs} × 1.2) + 1 = <b>${f(slots)}</b>; reserved 2 × ${f(slots)} × 3,478,464 B = ${(stateBytes / 2 ** 20).toFixed(1)} MiB<br>` +
+      `num_gpu_blocks = ${f(avail)} B // 114,048, even = <b>${f(blocks)}</b> (${f(usable * 128)} tokens of global KV)<br>` +
+      `a ${f(ctx)}-token request needs ⌈(${f(ctx)} + 5) / 128⌉ = ${f(perReq)} blocks → blocks allow ${f(byBlocks)} such requests; slots allow ${f(slots - 1)}; max_num_seqs ${f(seqs)} → <b>${f(fit)}</b> at once<br>` +
+      `start-up check: 128 × ${f(blocks)} × 0.8 = ${f(maxSeq)} ${maxSeq >= ctx ? '≥' : '<'} max_model_len ${f(ctx)} → ${maxSeq >= ctx ? 'OK' : 'ValueError at start-up'}`;
+  }
+  function init() {
+    if ($('block-allocator-widget')) {
+      $('ka-new').onclick = add; $('ka-grow').onclick = grow; $('ka-fork').onclick = fork; $('ka-free').onclick = free;
+      $('ka-reset').onclick = reset; $('ka-alloc').onchange = reset; reset();
+    }
+    if ($('kv-calculator')) { for (const id of ['kc-gib', 'kc-seqs', 'kc-ctx']) $(id).oninput = calc; calc(); }
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init); else init();
+})();
+</script>
+</body>
+</html>

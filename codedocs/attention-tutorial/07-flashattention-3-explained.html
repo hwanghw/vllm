@@ -1,7 +1,7 @@
 <!doctype html>
 <html data-htmlplan-packed lang="en">
 <meta charset="utf-8">
-<meta name="code-base" content="https://github.com/vllm-project/vllm/blob/6d779a4ff1f8d1e5dd4c7990bb8c314f40b9cba5/">
+<meta name="code-base" content="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/">
 <title>FlashAttention-3 Explained</title>
 <style data-htmlplan>
 /* htmlplan — one stylesheet for every coding artifact.
@@ -3964,8 +3964,8 @@ table.fa3-hwt td:first-child { font-weight: 600; white-space: nowrap; }
   <p class="kicker">Paper tutorials · FlashAttention-3 (2024)</p>
   <h1>FlashAttention-3 Explained: Keeping Every Unit of a Hopper GPU Busy</h1>
   <p class="dek">FlashAttention-2 runs at about 35% of an H100's peak, because its steps run one after another while most of the chip waits. FlashAttention-3 keeps the same math but lets loads, matrix multiplies and exponentials run at the same time, and adds an accurate FP8 mode.</p>
-  <p class="meta">Paper: Jay Shah, Ganesh Bikshandi, Ying Zhang, Vijay Thakkar, Pradeep Ramani, Tri Dao, <a href="https://arxiv.org/abs/2407.08608">arXiv 2407.08608</a> (2024) · <a href="FlashAttention-3.pdf">local PDF</a> · vLLM code as of <code>b2c69fecae</code> · read first: <a href="06-flashattention-2-explained.html">FlashAttention-2 Explained</a> · <b>dotted text</b> = hover or tap for a worked example</p>
-  <nav class="pt-series" aria-label="Paper tutorials">Paper tutorials: <a href="05-flashattention-1-explained.html">FlashAttention-1</a> · <a href="06-flashattention-2-explained.html">FlashAttention-2</a> · <b>FlashAttention-3</b> · <a href="08-flashattention-4-explained.html">FlashAttention-4</a> · <a href="09-pagedattention-explained.html">PagedAttention</a> · <a href="10-vllm-blog-2023-explained.html">vLLM launch blog</a> · Slides: <a href="02-native-attention-slides.html">Native attention, slide by slide</a> · <a href="04-flash-attention-slides.html">FlashAttention, slide by slide</a></nav>
+  <p class="meta">Paper: Jay Shah, Ganesh Bikshandi, Ying Zhang, Vijay Thakkar, Pradeep Ramani, Tri Dao, <a href="https://arxiv.org/abs/2407.08608">arXiv 2407.08608</a> (2024) · <a href="FlashAttention-3.pdf">local PDF</a> · vLLM code as of <code>2cff16864d</code> (main, 2026-12-22; <a href="07-flashattention-3-explained_legacy.html">legacy FP8 page</a> at <code>6d779a4f</code>) · read first: <a href="06-flashattention-2-explained.html">FlashAttention-2 Explained</a> · <b>dotted text</b> = hover or tap for a worked example</p>
+  <nav class="pt-series" aria-label="Paper tutorials">Paper tutorials: <a href="05-flashattention-1-explained.html">FlashAttention-1</a> · <a href="06-flashattention-2-explained.html">FlashAttention-2</a> · <b>FlashAttention-3</b> · <a href="08-flashattention-4-explained.html">FlashAttention-4</a> · <a href="09-pagedattention-explained.html">PagedAttention</a> · <a href="10-vllm-blog-2023-explained.html">vLLM launch blog</a> · <a href="11-radixattention-explained.html">RadixAttention</a> · Slides: <a href="02-native-attention-slides.html">Native attention, slide by slide</a> · <a href="04-flash-attention-slides.html">FlashAttention, slide by slide</a></nav>
 </header>
 
 <main>
@@ -3979,7 +3979,7 @@ table.fa3-hwt td:first-child { font-weight: 600; white-space: nowrap; }
     <li><b>Producer and consumers</b> — a load-only warp feeds a ring of shared-memory slots; the running example walks through it (§3).</li>
     <li><b>Ping-pong</b> — two warpgroups take turns on the tensor cores (§4).</li>
     <li><b>Pipelining inside one warpgroup</b> — start the next <span class="tip" data-fa3-s="Q">Q<template></template></span>·<span class="tip" data-fa3-s="K">K<template></template></span>ᵀ before this softmax is done (§5). Then <a href="#fa3-e2e">all three ideas run end to end</a> on the 4 × 6 example of the earlier pages.</li>
-    <li><b>FP8</b> — layout fixes and a Hadamard rotation that tames outliers (§6). <b>Results, limits and vLLM</b> follow (§7–§9).</li>
+    <li><b>FP8</b> — layout fixes and a Hadamard rotation that tames outliers (§6). <b>Results, limits and vLLM</b> follow (§7–§9); §9 also covers the FP8 KV cache, which now runs on FA4 in vLLM (<a href="07-flashattention-3-explained_legacy.html">older FA3-only version</a>).</li>
   </ol>
   <doc-flow id="fa3-overview" caption="The algorithm and its output stay exactly those of FlashAttention-2. The three ideas only change when each unit of the GPU works and in which number format.">
 <script type="text/plain">
@@ -4226,7 +4226,7 @@ copy(void const* desc_ptr, uint64_t* mbar_ptr, uint64_t cache_hint,
 " [%0], [%1, {%3, %4, %5, %6}], [%2], %7;"
 </script>
 </doc-code>
-<doc-note tone="warn"><b>In vLLM, <span class="tip" data-fa3-s="K">K<template></template></span> and <span class="tip" data-fa3-s="V">V<template></template></span> usually do not use TMA.</b> A TMA box needs kBlockN keys in one contiguous page. The fork turns TMA on for a paged cache only when <code>page_size % kBlockN == 0</code> (<code>flash_api.cpp:464–474</code>). vLLM's default block is 64 tokens (<code>vllm/config/cache.py:185</code>), and kBlockN is 128 or 160 at <span class="tip" data-fa3-s="d">d<template></template></span> = 128. So K and V go by Ampere's cp.async (below).</doc-note>
+<doc-note tone="warn"><b>In vLLM, <span class="tip" data-fa3-s="K">K<template></template></span> and <span class="tip" data-fa3-s="V">V<template></template></span> usually do not use TMA.</b> A TMA box needs kBlockN keys in one contiguous page. The fork turns TMA on for a paged cache only when <code>page_size % kBlockN == 0</code> (<code>flash_api.cpp:464–474</code>). vLLM's default block is 64 tokens (<code>vllm/config/cache.py:201</code>), and kBlockN is 128 or 160 at <span class="tip" data-fa3-s="d">d<template></template></span> = 128. So K and V go by Ampere's cp.async (below).</doc-note>
 <p>In that case the whole 128-thread producer warpgroup copies K and V with <code>SM80_CP_ASYNC_CACHEGLOBAL_ZFILL</code> (<code>paged_kv.h:43</code>). The tile is then 128 × 128, so a K tile is 32 KiB: 16 cp.async per thread. These are still separate producer warps, so the consumers keep the benefit of warp specialization. Only the copy costs more instructions.</p>
 <div class="example" id="fa3-paged-path" data-label="Examples · TMA or cp.async for vLLM's paged K/V (Llama-3-8B: d = 128, BF16, 32 query and 8 KV heads)">
   <p><code>get_pagedkv_tma()</code> needs both <code>page_size % kBlockN == 0</code> and <code>max_seqlen_q × 4 &gt; kBlockM</code> (4 query heads per KV head). Small batches take the one-consumer-warpgroup variant (<code>use_one_mma_wg</code>, <code>max_seqlen_q × 4 ≤ 64</code>), with <code>kBlockM = 64</code> and producer/consumer registers 56 / 256 (<code>flash_fwd_kernel_sm90.h:86-87</code>).</p>
@@ -5205,11 +5205,13 @@ time, our 1-unit model:  overlapped 10 units, tensor cores busy 8/10
 
 <!-- ═════════════════════ 9 ═════════════════════ -->
 <h2 id="fa3-vllm">Where this lives in vLLM</h2>
-<p class="lead">On a Hopper GPU, vLLM's FlashAttention backend picks FA3 by default. It precomputes FA3's tile schedule once per step, passes FP8 <span class="tip" data-fa3-s="descale">descale<template></template></span> factors when the KV cache is FP8, and calls <code>torch.ops._vllm_fa3_C.fwd</code>. The CUDA kernel itself comes from the <code>vllm-project/flash-attention</code> fork.</p>
+<p class="lead">On a Hopper GPU, vLLM's FlashAttention backend picks FA3 by default for a BF16 or FP16 KV cache. It precomputes FA3's tile schedule once per step and calls <code>torch.ops._vllm_fa3_C.fwd</code>. This page is about FA3.</p>
+<p>On Hopper with an FP8 KV cache, vLLM now picks FA4 instead. Since <a href="https://github.com/vllm-project/vllm/pull/63139">PR #63139</a> (December 2026), head sizes 64–256 run on FA4's native FP8 kernel (<a href="#fa3-vllm-fp8">below</a>; how vLLM drives FA4: <a href="08d-fa4-in-vllm.html">8D</a>). Which backend and version each GPU gets: <a href="03b-attention-backends.html#ab-select">Attention Backends Compared</a>.</p>
+<doc-note tone="info" title="A simpler, older version of this section"><b>Read the legacy page first if the FP8 rules below feel like a lot.</b> Up to vLLM <code>6d779a4f</code> (2026-11-29), Hopper meant FA3 for every KV cache, FP8 included. That one rule shows FA3's FP8 path on its own: the quantized query, the three <span class="tip" data-fa3-s="descale">descale<template></template></span> tensors and the ahead-of-time schedule, walked with the same Llama-3-8B batch. <a href="07-flashattention-3-explained_legacy.html">Legacy: how vLLM ran an FP8 KV cache on FlashAttention-3 ›</a></doc-note>
 
 <h3>Which version runs</h3>
-<p><code>get_flash_attn_version()</code> (<code>vllm/v1/attention/backends/fa_utils.py:70</code>) chooses by compute capability. <code>is_fa_version_supported(3)</code> needs the compiled <code>_vllm_fa3_C</code> module and an SM 9.x device (<code>vllm/vllm_flash_attn/flash_attn_interface.py:62</code>).</p>
-<doc-code src="vllm/v1/attention/backends/fa_utils.py" lines="91-124" caption="The default and the first fallbacks. Later rules (lines 132–160) upgrade some SM90 cases from FA3 to FA4: head size above 256, sinks with different K and V head sizes, and diffusion models." file="vllm/v1/attention/backends/fa_utils.py" start="91" sha="6d779a4ff1"><script type="text/plain">        # 1. default version depending on platform
+<p><code>get_flash_attn_version()</code> (<code>vllm/v1/attention/backends/fa_utils.py:75</code>) starts from a default per GPU, applies the user's <code>flash_attn_version</code>, then falls back or upgrades for special cases. <code>is_fa_version_supported(3)</code> needs the compiled <code>_vllm_fa3_C</code> module and an SM 9.x device (<code>vllm/vllm_flash_attn/flash_attn_interface.py:62</code>).</p>
+<doc-code src="vllm/v1/attention/backends/fa_utils.py" lines="98-131" caption="The default and the first fallbacks. Later rules (lines 139–179) upgrade some SM90 cases from FA3 to FA4: head size above 256, sinks with different K and V head sizes, diffusion models and, since PR #63139, an FP8 KV cache." file="vllm/v1/attention/backends/fa_utils.py" start="98" sha="2cff16864d"><script type="text/plain">        # 1. default version depending on platform
         if device_capability.major == 9 and is_fa_version_supported(3):
             # Hopper (SM90): prefer FA3
             fa_version = 3
@@ -5243,26 +5245,26 @@ time, our 1-unit model:  overlapped 10 units, tensor cores busy 8/10
                 "Cannot use FA version 3 with ALiBi, defaulting to FA version 2."
             )
             fa_version = 2</script>
-  <doc-pin line="92" tone="ok" title="Hopper → FA3">Compute capability 9.x, if the FA3 extension is built.</doc-pin>
-  <doc-pin line="110" tone="info" title="Config override">The flash_attn_version field of the attention config.</doc-pin>
-  <doc-pin line="113" tone="warn" title="No FA3 on Blackwell">Its instructions are SM90-only.</doc-pin>
-  <doc-pin line="120" tone="warn" title="ALiBi → FA2">FA3 has no ALiBi bias.</doc-pin>
+  <doc-pin line="99" tone="ok" title="Hopper → FA3">Compute capability 9.x, if the FA3 extension is built.</doc-pin>
+  <doc-pin line="117" tone="info" title="Config override">The flash_attn_version field of the attention config. Setting it also blocks the FP8 upgrade below.</doc-pin>
+  <doc-pin line="120" tone="warn" title="No FA3 on Blackwell">Its instructions are SM90-only.</doc-pin>
+  <doc-pin line="127" tone="warn" title="ALiBi → FA2">FA3 has no ALiBi bias.</doc-pin>
 </doc-code>
 
 <h3>The call path</h3>
-<doc-calls title="From the metadata builder and the attention layer to the FA3 kernel" caption="Tap a row to see its code. The builder runs once per step; forward() runs in every attention layer.">
+<doc-calls title="From the metadata builder and the attention layer to the FA3 kernel (BF16 KV cache)" caption="Tap a row to see its code. The builder runs once per step; forward() runs in every attention layer.">
 <script type="text/plain">
-  FlashAttentionMetadataBuilder.build()          @ vllm/v1/attention/backends/flash_attn.py:909  -- once per step
-    FlashAttentionMetadataBuilder._get_scheduler_metadata() @ vllm/v1/attention/backends/flash_attn.py:730
+  FlashAttentionMetadataBuilder.build()          @ vllm/v1/attention/backends/flash_attn.py:999  -- once per step
+    FlashAttentionMetadataBuilder._get_scheduler_metadata() @ vllm/v1/attention/backends/flash_attn.py:803
       get_scheduler_metadata()                   @ vllm/vllm_flash_attn/flash_attn_interface.py:122  -- FA3 only
-  FlashAttentionImpl.forward()                   @ vllm/v1/attention/backends/flash_attn.py:1284  -- every layer
-    FA4DenseAttentionKernel.__call__()           @ vllm/v1/attention/backends/flash_attn.py:385
-      FA4DenseAttentionKernel.kernel()           @ vllm/v1/attention/backends/flash_attn.py:122  -- any fa_version
+  FlashAttentionImpl.forward()                   @ vllm/v1/attention/backends/flash_attn.py:1383  -- every layer
+    FA4DenseAttentionKernel.__call__()           @ vllm/v1/attention/backends/flash_attn.py:454
+      FA4DenseAttentionKernel.kernel()           @ vllm/v1/attention/backends/flash_attn.py:130  -- any fa_version
         flash_attn_varlen_func()                 @ vllm/vllm_flash_attn/flash_attn_interface.py:176
-          torch.ops._vllm_fa3_C.fwd              @ vllm/vllm_flash_attn/flash_attn_interface.py:409  -- the FA3 CUDA kernel
+          torch.ops._vllm_fa3_C.fwd              @ vllm/vllm_flash_attn/flash_attn_interface.py:412  -- the FA3 CUDA kernel
 </script>
 
-<script type="text/plain" data-excerpt="vllm/v1/attention/backends/flash_attn.py:909" data-start="903" data-sha="6d779a4ff1">
+<script type="text/plain" data-excerpt="vllm/v1/attention/backends/flash_attn.py:999" data-start="993" data-sha="2cff16864d">
             )
             self.mm_prefix_query_ranges_np = self.mm_prefix_query_ranges_cpu.numpy()
             self.mm_prefix_query_ranges_gpu = torch.empty(
@@ -5277,7 +5279,7 @@ time, our 1-unit model:  overlapped 10 units, tensor cores busy 8/10
     ) -> FlashAttentionMetadata:
         """fast_build disables AOT scheduling, used when there will be few
 </script>
-<script type="text/plain" data-excerpt="vllm/v1/attention/backends/flash_attn.py:730" data-start="724" data-sha="6d779a4ff1">
+<script type="text/plain" data-excerpt="vllm/v1/attention/backends/flash_attn.py:803" data-start="797" data-sha="2cff16864d">
         cls,
         vllm_config: "VllmConfig",
         kv_cache_spec: "KVCacheSpec",
@@ -5292,7 +5294,7 @@ time, our 1-unit model:  overlapped 10 units, tensor cores busy 8/10
         cu_query_lens: torch.Tensor,
         max_query_len: int,
 </script>
-<script type="text/plain" data-excerpt="vllm/vllm_flash_attn/flash_attn_interface.py:122" data-start="116" data-sha="6d779a4ff1">
+<script type="text/plain" data-excerpt="vllm/vllm_flash_attn/flash_attn_interface.py:122" data-start="116" data-sha="2cff16864d">
 
 def maybe_contiguous(x):
     return x.contiguous() if x is not None and x.stride(-1) != 1 else x
@@ -5307,7 +5309,7 @@ def get_scheduler_metadata(
     num_heads_kv,
     headdim,
 </script>
-<script type="text/plain" data-excerpt="vllm/v1/attention/backends/flash_attn.py:1284" data-start="1278" data-sha="6d779a4ff1">
+<script type="text/plain" data-excerpt="vllm/v1/attention/backends/flash_attn.py:1383" data-start="1377" data-sha="2cff16864d">
             return None
         # A (1, 1) expanded view (one sequence, one KV head per rank) counts
         # as contiguous, so FA4 skips its copy and its CuTe layout check then
@@ -5322,12 +5324,12 @@ def get_scheduler_metadata(
         value: torch.Tensor,
         kv_cache: torch.Tensor,
 </script>
-<script type="text/plain" data-excerpt="vllm/v1/attention/backends/flash_attn.py:385" data-start="379" data-sha="6d779a4ff1">
-                    torch.empty(
-                        (2, num_heads, 512), dtype=compile_key.dtype, device="cuda"
-                    ),
-                    cu_seqlens=torch.empty((3,), dtype=torch.int32, device="cuda"),
-                )
+<script type="text/plain" data-excerpt="vllm/v1/attention/backends/flash_attn.py:454" data-start="448" data-sha="2cff16864d">
+                            device="cuda",
+                        ),
+                        cu_seqlens=torch.empty((2,), dtype=torch.int32, device="cuda"),
+                        hd512_combine=True,
+                    )
 
     def __call__(
         self,
@@ -5337,11 +5339,11 @@ def get_scheduler_metadata(
         v: torch.Tensor,
         **kwargs: Any,
 </script>
-<script type="text/plain" data-excerpt="vllm/v1/attention/backends/flash_attn.py:122" data-start="116" data-sha="6d779a4ff1">
-        is_static_persistent: bool
-        use_batch_lookup: bool
+<script type="text/plain" data-excerpt="vllm/v1/attention/backends/flash_attn.py:130" data-start="124" data-sha="2cff16864d">
         variant: str
         seqlen_k_capacity: int
+        # "causal", or "noncausal" or "dynamic" for document-range segments.
+        mask: str = "causal"
 
     @staticmethod
     def kernel(*args: Any, **kwargs: Any) -> Any:
@@ -5352,7 +5354,7 @@ def get_scheduler_metadata(
         self,
         *,
 </script>
-<script type="text/plain" data-excerpt="vllm/vllm_flash_attn/flash_attn_interface.py:176" data-start="170" data-sha="6d779a4ff1">
+<script type="text/plain" data-excerpt="vllm/vllm_flash_attn/flash_attn_interface.py:176" data-start="170" data-sha="2cff16864d">
         sm_margin,
     )
 
@@ -5367,7 +5369,7 @@ def flash_attn_varlen_func(
     cu_seqlens_q,
     max_seqlen_k,
 </script>
-<script type="text/plain" data-excerpt="vllm/vllm_flash_attn/flash_attn_interface.py:409" data-start="403" data-sha="6d779a4ff1">
+<script type="text/plain" data-excerpt="vllm/vllm_flash_attn/flash_attn_interface.py:412" data-start="406" data-sha="2cff16864d">
     elif fa_version == 3:
         assert alibi_slopes is None, "Alibi is not supported in FA3"
         if mask_mod is not None:
@@ -5384,8 +5386,9 @@ def flash_attn_varlen_func(
 </script></doc-calls>
 
 <h3>Ahead-of-time scheduling</h3>
-<p>FA3 in vLLM's fork assigns work tiles with its own tile scheduler. Its metadata holds a tile-count semaphore and four entries per request, per the comment at <code>flash_attn.py:848</code>. The paper notes that its FP16 kernel is persistent with load balancing (footnote 10). vLLM computes this metadata ahead of time, once per step, so every attention layer of the step (32 in Llama-3-8B) reuses it. Only FA3 gets it (<code>flash_attn.py:809</code>).</p>
-<doc-code src="vllm/v1/attention/backends/flash_attn.py" lines="930-965" caption="AOT scheduling is skipped for speculative-decoding proposers and batch invariance. num_splits = 0 lets FA3 choose how many pieces to split long KV sequences into; full CUDA graphs need a fixed upper bound instead." file="vllm/v1/attention/backends/flash_attn.py" start="930" sha="6d779a4ff1"><script type="text/plain">        # Disable AOT schedule for spec-decode proposer (not worth the overhead)
+<p>FA3 in vLLM's fork assigns work tiles with its own tile scheduler. Its metadata holds a tile-count semaphore and four entries per request, per the comment at <code>vllm/v1/attention/backends/flash_attn.py:938</code>. The paper notes that its FP16 kernel is persistent with load balancing (footnote 10). vLLM computes this metadata ahead of time, once per step, so every attention layer of the step (32 in Llama-3-8B) reuses it.</p>
+<p>The builder collects the version of every layer and turns the schedule on when any layer runs FA3: <code>self.aot_schedule = 3 in fa_versions</code> (<code>vllm/v1/attention/backends/flash_attn.py:897</code>). So an FP8 Llama-3-8B, whose layers all run FA4 now, gets no AOT schedule.</p>
+<doc-code src="vllm/v1/attention/backends/flash_attn.py" lines="1024-1059" caption="AOT scheduling is skipped for speculative-decoding proposers and batch invariance. num_splits = 0 lets FA3 choose how many pieces to split long KV sequences into; full CUDA graphs need a fixed upper bound instead." file="vllm/v1/attention/backends/flash_attn.py" start="1024" sha="2cff16864d"><script type="text/plain">        # Disable AOT schedule for spec-decode proposer (not worth the overhead)
         # and for batch invariance (schedule varies with max_seqlen_q/k).
         aot_schedule = (
             self.aot_schedule and not fast_build and not envs.VLLM_BATCH_INVARIANT
@@ -5421,11 +5424,11 @@ def flash_attn_varlen_func(
 
         if envs.VLLM_BATCH_INVARIANT:
             max_num_splits = 1</script>
-  <doc-pin line="932" tone="info" title="When to precompute">Only FA3, not for spec-decode drafts, not with batch invariance.</doc-pin>
-  <doc-pin line="952" tone="ok" title="0 = heuristic">FA3 picks the split count itself.</doc-pin>
-  <doc-pin line="962" tone="warn" title="CUDA graphs">The bound comes from flash_attn_max_num_splits_for_cuda_graph (default 32).</doc-pin>
+  <doc-pin line="1026" tone="info" title="When to precompute">Only with an FA3 layer, not for spec-decode drafts, not with batch invariance.</doc-pin>
+  <doc-pin line="1046" tone="ok" title="0 = heuristic">FA3 picks the split count itself.</doc-pin>
+  <doc-pin line="1056" tone="warn" title="CUDA graphs">The bound comes from flash_attn_max_num_splits_for_cuda_graph (default 32).</doc-pin>
 </doc-code>
-<div class="example" id="fa3-num-splits" data-label="Examples · the num_splits vLLM passes to FA3 (flash_attn.py:952-965)">
+<div class="example" id="fa3-num-splits" data-label="Examples · the num_splits vLLM passes to FA3 (flash_attn.py:1046-1059)">
   <table>
     <tr><th>configuration</th><th>this step</th><th>num_splits</th><th>who decides the split</th></tr>
     <tr><td>full CUDA graphs on</td><td>40 tokens, within the largest captured size</td><td>32</td><td>FA3, up to 32 pieces; buffers sized at capture</td></tr>
@@ -5433,22 +5436,15 @@ def flash_attn_varlen_func(
     <tr><td>piecewise graphs or eager</td><td>any</td><td>0</td><td>FA3's own heuristic</td></tr>
     <tr><td>VLLM_BATCH_INVARIANT</td><td>any</td><td>1</td><td>no split, so results do not depend on the batch</td></tr>
   </table>
-  <p>The 32 comes from <code>flash_attn_max_num_splits_for_cuda_graph</code> (<code>vllm/config/attention.py:67</code>). The builder sets it only for FA3 with full CUDA graphs (<code>flash_attn.py:865</code>); otherwise its bound stays 0.</p>
+  <p>The 32 comes from <code>flash_attn_max_num_splits_for_cuda_graph</code> (<code>vllm/config/attention.py:72</code>). The builder sets it only with an FA3 layer and full CUDA graphs (<code>vllm/v1/attention/backends/flash_attn.py:955</code>); otherwise its bound stays 0.</p>
 </div>
-<p>With full <span class="tip">CUDA graphs<template><h5>CUDA graph</h5><p>A recording of a fixed sequence of GPU kernel launches with fixed shapes and memory addresses. Replaying it costs one launch instead of hundreds, which matters for small decode steps.</p><p class="tip-more"><a href="../vllm-inference/03-model-execution.html#capture-once-replay-every-step">More ›</a></p></template></span>, the builder preallocates the schedule buffer once: <code>1 + round_up(max_batch, 4) × 4</code> int32 values (<code>flash_attn.py:857</code>). For a batch bound of 256 that is 1,025 entries: one semaphore plus four per request. The default split bound of 32 is <code>flash_attn_max_num_splits_for_cuda_graph</code> at <code>vllm/config/attention.py:67</code>.</p>
-
-<h3>FP8: what vLLM uses from §6</h3>
-<ul>
-  <li><b>An FP8 KV cache runs on FA3</b> on SM90 (<code>fa_utils.py:232</code>). Only <span class="tip" data-fa3-s="e4m3">e4m3<template></template></span> is accepted; <code>fp8_e5m2</code> is refused at line 221.</li>
-  <li><b>The query is quantized too.</b> With an FP8 KV cache the attention layer quantizes <span class="tip" data-fa3-s="Q">Q<template></template></span> to FP8 with a static per-tensor or per-head scale (<code>vllm/model_executor/layers/attention/attention.py:530</code>). So FA3 runs its FP8 path, with the in-kernel <span class="tip" data-fa3-s="V">V<template></template></span> transpose of §6.</li>
-  <li><b>Scales, not blocks.</b> <code>forward()</code> passes <code>q_descale</code>, <code>k_descale</code>, <code>v_descale</code> as views of shape <code>(num_seqs, num_kv_heads)</code> (<code>flash_attn.py:1390</code>). That is per-tensor or per-head scaling, not the paper's per-block scales. We found no Hadamard rotation of Q and <span class="tip" data-fa3-s="K">K<template></template></span> in this path.</li>
-  <li><b>TMA shows up in the Python code.</b> TMA needs strides aligned to 16 bytes, so <code>forward()</code> fixes degenerate strides of size-1 dimensions before the call (<code>flash_attn.py:1360</code>).</li>
-</ul>
+<p>With full <span class="tip">CUDA graphs<template><h5>CUDA graph</h5><p>A recording of a fixed sequence of GPU kernel launches with fixed shapes and memory addresses. Replaying it costs one launch instead of hundreds, which matters for small decode steps.</p><p class="tip-more"><a href="../vllm-inference/03-model-execution.html#capture-once-replay-every-step">More ›</a></p></template></span>, the builder preallocates the schedule buffer once: <code>1 + round_up(max_batch, 4) × 4</code> int32 values (<code>vllm/v1/attention/backends/flash_attn.py:947</code>). For a batch bound of 256 that is 1,025 entries: one semaphore plus four per request. The default split bound of 32 is <code>flash_attn_max_num_splits_for_cuda_graph</code> at <code>vllm/config/attention.py:72</code>.</p>
 
 <h3>Walk: the FA3 branch of <code>flash_attn_varlen_func</code></h3>
-<p>The branch starts at <code>flash_attn_interface.py:403</code>: it asserts there is no ALiBi (version selection already sent ALiBi models to FA2) and rejects FA4-only options. Our example batch: Llama-3-8B shapes on one H100 (32 query heads, 8 <span class="tip">KV heads<template><h5>KV head</h5><p>A key/value head. With grouped-query attention (GQA) there are fewer KV heads than query heads: Llama-3-8B stores 8 KV heads of 128 numbers per token per layer.</p></template></span>, head size 128, block size 16) with an FP8 KV cache. Request A decodes 1 token with 40 cached; request B prefills 8 tokens. No full CUDA graph.</p>
-<doc-anim id="fa3-call-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): the FA3 branch of flash_attn_varlen_func on a 2-request batch (A: 1 decode token, 41 keys; B: 8 prefill tokens).">
-<doc-code src="vllm/vllm_flash_attn/flash_attn_interface.py" lines="409-446" file="vllm/vllm_flash_attn/flash_attn_interface.py" start="409" sha="6d779a4ff1"><script type="text/plain">        out, softmax_lse, _, _ = torch.ops._vllm_fa3_C.fwd(
+<p>The branch starts at <code>vllm/vllm_flash_attn/flash_attn_interface.py:406</code>: it asserts there is no ALiBi (version selection already sent ALiBi models to FA2) and rejects FA4-only options. Our example batch: Llama-3-8B shapes on one H100 (32 query heads, 8 <span class="tip">KV heads<template><h5>KV head</h5><p>A key/value head. With grouped-query attention (GQA) there are fewer KV heads than query heads: Llama-3-8B stores 8 KV heads of 128 numbers per token per layer.</p></template></span>, head size 128, block size 16) with the default <span class="tip">BF16<template><h5>BF16 (bfloat16)</h5><p>A 16-bit float with float32's 8 exponent bits and 7 mantissa bits. The default KV cache dtype (<code>--kv-cache-dtype auto</code>) follows the model's dtype, BF16 for Llama-3-8B.</p></template></span> KV cache.</p>
+<p>Request A decodes 1 token with 40 cached; request B prefills 8 tokens. No full CUDA graph.</p>
+<doc-anim id="fa3-call-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): the FA3 branch of flash_attn_varlen_func on a 2-request batch (A: 1 decode token, 41 keys; B: 8 prefill tokens), BF16 KV cache.">
+<doc-code src="vllm/vllm_flash_attn/flash_attn_interface.py" lines="412-449" file="vllm/vllm_flash_attn/flash_attn_interface.py" start="412" sha="2cff16864d"><script type="text/plain">        out, softmax_lse, _, _ = torch.ops._vllm_fa3_C.fwd(
             q,
             k,
             v,
@@ -5486,19 +5482,136 @@ def flash_attn_varlen_func(
             cp_world_size,
             cp_rank,
             cp_tot_seqused_k,</script></doc-code>
-  <div data-line="409" data-step="fa_version is 3, so after rejecting ALiBi and FA4-only options (lines 403–408) the branch makes one call into the FA3 CUDA extension. It returns the output and the logsumexp."><div class="walk-vars"><span class="tok acc"><span class="tip" data-fa3-s="fav">fa_version<template></template></span> 3</span><span class="tok acc">_vllm_fa3_C.fwd</span></div></div>
-  <div data-line="410-412" data-step="q holds the 9 new tokens, already FP8. k and v are the paged caches, viewed as FP8 e4m3; TMA loads tiles of them."><div class="walk-vars"><span class="tok acc"><span class="tip" data-fa3-s="qv">q<template></template></span> (9, 32, 128) fp8</span><span class="tok">k, v (blocks, 16, 8, 128) fp8</span></div></div>
-  <div data-line="413-416" data-step="No new K/V to append: do_kv_cache_update() already wrote this step's keys and values into the cache. out is the preallocated output."><div class="walk-vars"><span class="tok">k_new None</span><span class="tok">q_v None</span><span class="tok">out (9, 32, 128)</span></div></div>
-  <div data-line="417-421" data-step="Where each request's queries start, and how many keys each sees. A sees 41 keys, B sees its 8."><div class="walk-vars"><span class="tok acc"><span class="tip" data-fa3-s="cuq">cu_seqlens_q<template></template></span> [0, 1, 9]</span><span class="tok acc"><span class="tip" data-fa3-s="sk">seqused_k<template></template></span> [41, 8]</span></div></div>
-  <div data-line="422-424" data-step="Longest query and key lengths, and the block table that maps each request's key positions to cache blocks."><div class="walk-vars"><span class="tok"><span class="tip" data-fa3-s="msl">max_seqlen_q<template></template></span> 8</span><span class="tok">max_seqlen_k 41</span><span class="tok"><span class="tip" data-fa3-s="bt">block_table<template></template></span> [[5, 9, 12], [7]]</span></div></div>
-  <div data-line="425-429" data-step="No batch reindexing, no left padding, no fused rotary: vLLM applies RoPE before attention."><div class="walk-vars"><span class="tok">rotary None</span></div></div>
-  <div data-line="430-432" data-step="The FP8 descales, one per (request, KV head): views of one per-tensor scale here. The kernel multiplies them back into the scores and the output."><div class="walk-vars"><span class="tok acc"><span class="tip" data-fa3-s="descale">q/k/v_descale<template></template></span> (2, 8)</span></div></div>
-  <div data-line="433-437" data-step="Softmax scale 1/√128, causal mask aligned to the bottom right, no sliding window, no soft-capping."><div class="walk-vars"><span class="tok"><span class="tip" data-fa3-s="sscale">scale<template></template></span> 0.0884</span><span class="tok">causal True</span><span class="tok">window (−1, −1)</span></div></div>
-  <div data-line="438-439" data-step="The ahead-of-time tile schedule from the metadata builder, computed once for this step and shared by every layer."><div class="walk-vars"><span class="tok acc"><span class="tip" data-fa3-s="smeta">scheduler_metadata<template></template></span> int32[…]</span></div></div>
-  <div data-line="440-442" data-step="num_splits 0: FA3 decides whether to split A's and B's keys across thread blocks. pack_gqa is left to the kernel; sm_margin 0 uses all 132 SMs."><div class="walk-vars"><span class="tok acc"><span class="tip" data-fa3-s="nsplit">num_splits<template></template></span> 0</span><span class="tok"><span class="tip" data-fa3-s="smm">sm_margin<template></template></span> 0</span></div></div>
-  <div data-line="443-446" data-step="Attention sinks (for example gpt-oss) and decode context parallelism would go here; both are off in this batch."><div class="walk-vars"><span class="tok">s_aux None</span><span class="tok">cp_world_size 1</span></div></div>
+  <div data-line="412" data-step="fa_version is 3, so after rejecting ALiBi and FA4-only options (lines 406–411) the branch makes one call into the FA3 CUDA extension. It returns the output and the logsumexp."><div class="walk-vars"><span class="tok acc"><span class="tip" data-fa3-s="fav">fa_version<template></template></span> 3</span><span class="tok acc">_vllm_fa3_C.fwd</span></div></div>
+  <div data-line="413-415" data-step="q holds the 9 new tokens in BF16. k and v are the paged caches, also BF16; the loader copies tiles of them into shared memory."><div class="walk-vars"><span class="tok acc"><span class="tip" data-fa3-s="qv">q<template></template></span> (9, 32, 128) bf16</span><span class="tok">k, v (blocks, 16, 8, 128) bf16</span></div></div>
+  <div data-line="416-419" data-step="No new K/V to append: do_kv_cache_update() already wrote this step's keys and values into the cache. out is the preallocated output."><div class="walk-vars"><span class="tok">k_new None</span><span class="tok">q_v None</span><span class="tok">out (9, 32, 128)</span></div></div>
+  <div data-line="420-424" data-step="Where each request's queries start, and how many keys each sees. A sees 41 keys, B sees its 8."><div class="walk-vars"><span class="tok acc"><span class="tip" data-fa3-s="cuq">cu_seqlens_q<template></template></span> [0, 1, 9]</span><span class="tok acc"><span class="tip" data-fa3-s="sk">seqused_k<template></template></span> [41, 8]</span></div></div>
+  <div data-line="425-427" data-step="Longest query and key lengths, and the block table that maps each request's key positions to cache blocks."><div class="walk-vars"><span class="tok"><span class="tip" data-fa3-s="msl">max_seqlen_q<template></template></span> 8</span><span class="tok">max_seqlen_k 41</span><span class="tok"><span class="tip" data-fa3-s="bt">block_table<template></template></span> [[5, 9, 12], [7]]</span></div></div>
+  <div data-line="428-432" data-step="No batch reindexing, no left padding, no fused rotary: vLLM applies RoPE before attention."><div class="walk-vars"><span class="tok">rotary None</span></div></div>
+  <div data-line="433-435" data-step="forward() builds the three descale views for any cache: (2, 8) views of 1.0 (vllm/v1/attention/backends/flash_attn.py:1489). With BF16 inputs the kernel ignores them; it reads descales only when compiled for FP8."><div class="walk-vars"><span class="tok acc"><span class="tip" data-fa3-s="descale">q/k/v_descale<template></template></span> (2, 8), unused</span></div></div>
+  <div data-line="436-440" data-step="Softmax scale 1/√128, causal mask aligned to the bottom right, no sliding window, no soft-capping."><div class="walk-vars"><span class="tok"><span class="tip" data-fa3-s="sscale">scale<template></template></span> 0.0884</span><span class="tok">causal True</span><span class="tok">window (−1, −1)</span></div></div>
+  <div data-line="441-442" data-step="The ahead-of-time tile schedule from the metadata builder, computed once for this step and shared by every layer."><div class="walk-vars"><span class="tok acc"><span class="tip" data-fa3-s="smeta">scheduler_metadata<template></template></span> int32[…]</span></div></div>
+  <div data-line="443-445" data-step="num_splits 0: FA3 decides whether to split A's and B's keys across thread blocks. pack_gqa is left to the kernel; sm_margin 0 uses all 132 SMs."><div class="walk-vars"><span class="tok acc"><span class="tip" data-fa3-s="nsplit">num_splits<template></template></span> 0</span><span class="tok"><span class="tip" data-fa3-s="smm">sm_margin<template></template></span> 0</span></div></div>
+  <div data-line="446-449" data-step="Attention sinks (for example gpt-oss) and decode context parallelism would go here; both are off in this batch."><div class="walk-vars"><span class="tok">s_aux None</span><span class="tok">cp_world_size 1</span></div></div>
 </doc-anim>
-<doc-note tone="info">The kernel's warp roles and register split are in <code>hopper/flash_fwd_kernel_sm90.h</code> of the fork, pinned at commit <code>1b32c5c</code> (<code>cmake/external_projects/vllm_flash_attn.cmake:42</code>). <a href="03-flash-attention-in-vllm.html#s8">FlashAttention in vLLM, §8</a> shows that excerpt.</doc-note>
+<doc-note tone="info">The kernel's warp roles and register split are in <code>hopper/flash_fwd_kernel_sm90.h</code> of the fork; <a href="03-flash-attention-in-vllm.html#s8">FlashAttention in vLLM, §8</a> shows that excerpt. The descale guard is at <a href="https://github.com/vllm-project/flash-attention/blob/b995998b455d2490e7864671af5bec495d6f9739/hopper/flash_fwd_kernel_sm90.h#L426-L431" target="_blank" rel="noopener"><code>flash_fwd_kernel_sm90.h:426–431</code></a> (<code>if constexpr (Is_FP8 &amp;&amp; !Has_softcap)</code>).</doc-note>
+<doc-note tone="info" title="Which fork commit">vLLM now pins fork commit <code>b995998</code> (<code>cmake/external_projects/vllm_flash_attn.cmake:42</code>). The fork excerpts on this page were taken at <code>1b32c5c</code>, the pin before PR #63139. The FA3 files they quote are the same at both commits. Two exceptions: a sliding-window fix late in <code>mainloop_fwd_sm90_tma_gmma_ws.hpp</code> (after line 1345), and a line shift in the fork's <code>CMakeLists.txt</code> (323 → 331).</doc-note>
+<doc-note tone="warn" title="Easy to get wrong">With <code>--kv-cache-dtype fp8</code> this same batch no longer reaches the FA3 branch on an H100. Wrong: "FP8 on Hopper means FA3's FP8 mode of §6." Right: since PR #63139 it runs on FA4 for head sizes 64–256; FA3's FP8 mode runs only in the cases listed next.</doc-note>
+
+<h3 id="fa3-vllm-fp8">In vLLM, an FP8 KV cache on Hopper now runs on FA4, not FA3 (PR #63139)</h3>
+<p>Since <a href="https://github.com/vllm-project/vllm/pull/63139" target="_blank" rel="noopener">PR #63139</a> (merged 2026-12-04, commit <a href="https://github.com/vllm-project/vllm/commit/020d3b0e423668e10d3e5db82eb05bb7bf86412e" target="_blank" rel="noopener"><code>020d3b0e</code></a>), <code>get_flash_attn_version()</code> knows whether the layer's KV cache is FP8. On SM90 it upgrades FA3 to FA4 when FA4's new native FP8 forward can run the layer.</p>
+<p>That kernel comes from the fork's <a href="https://github.com/vllm-project/flash-attention/pull/206" target="_blank" rel="noopener">flash-attention#206</a> and keeps Q, K and V in <span class="tip" data-fa3-s="e4m3">e4m3<template></template></span> on FP8 <span class="tip">WGMMA<template><h5>WGMMA</h5><p>Hopper's asynchronous warpgroup matrix multiply-accumulate. Its FP8 form runs at twice the BF16 rate.</p><p class="tip-more"><a href="#fa3-hw-wgmma">More ›</a></p></template></span>, as FA3's FP8 mode does.</p>
+<doc-note tone="info" title="Before PR #63139">In vLLM ≤ <code>6d779a4f</code> this case ran on FA3 (<a href="https://github.com/vllm-project/vllm/blob/6d779a4ff1f8d1e5dd4c7990bb8c314f40b9cba5/vllm/v1/attention/backends/fa_utils.py#L132-L160" target="_blank" rel="noopener">the old upgrade list</a> had no FP8 branch). The <a href="07-flashattention-3-explained_legacy.html">legacy page</a> walks that FA3 FP8 path step by step; its version rule is the simpler one to learn first.</doc-note>
+<doc-code src="vllm/v1/attention/backends/fa_utils.py" lines="140-179" caption="The SM90 upgrade list. The fourth branch (lines 161–172) is new: it moves an FP8 KV cache to FA4 when all six conditions hold." file="vllm/v1/attention/backends/fa_utils.py" start="140" sha="2cff16864d"><script type="text/plain">        if (
+            fa_version == 3
+            and device_capability.major == 9
+            and is_fa_version_supported(4)
+        ):
+            upgrade_reason = None
+            if head_size is not None and head_size > 256:
+                upgrade_reason = f"FA3 does not support head_size={head_size} on SM90"
+            elif (
+                has_sinks
+                and head_size is not None
+                and head_size_v is not None
+                and head_size != head_size_v
+            ):
+                upgrade_reason = "Diff-KV with sinks"
+            elif (
+                vllm_config is not None
+                and vllm_config.model_config is not None
+                and vllm_config.model_config.is_diffusion
+            ):
+                upgrade_reason = "Per-sequence causal (dynamic_causal) requires FA4"
+            elif (
+                fp8_kv_cache
+                and (
+                    vllm_config is None
+                    or vllm_config.attention_config.flash_attn_version is None
+                )
+                and head_size in FA4_SM90_FP8_HEAD_SIZES
+                and head_size_v in (None, head_size)
+                and not requires_softcap
+                and not envs.VLLM_BATCH_INVARIANT
+            ):
+                upgrade_reason = "FA4 runs FP8 KV cache natively on SM90"
+            if upgrade_reason:
+                logger.info_once(
+                    "%s: upgrading FlashAttention 3 -> 4",
+                    upgrade_reason,
+                    scope="local",
+                )
+                fa_version = 4</script>
+  <doc-pin line="140" tone="info" title="Only from FA3">The list runs only when the choice so far is FA3 on SM90 and the FA4 module is built.</doc-pin>
+  <doc-pin line="162" tone="ok" title="FP8 KV cache">fp8_kv_cache: the cache dtype maps to KVQuantMode.FP8_PER_TENSOR (fp8, fp8_e4m3).</doc-pin>
+  <doc-pin line="165" tone="warn" title="Explicit version kept">If you set flash_attn_version (even to 3), there is no upgrade.</doc-pin>
+  <doc-pin line="167" tone="info" title="Head sizes">FA4_SM90_FP8_HEAD_SIZES = (64, 96, 128, 192, 256), line 15. Llama-3-8B's 128 is in it.</doc-pin>
+  <doc-pin line="168" tone="info" title="Same V width">head_size_v None or equal.</doc-pin>
+  <doc-pin line="169" tone="warn" title="No soft-capping">A layer with a logit soft-cap stays on FA3.</doc-pin>
+  <doc-pin line="170" tone="warn" title="No batch invariance">VLLM_BATCH_INVARIANT=1 stays on FA3.</doc-pin>
+  <doc-pin line="172" tone="ok" title="The log line">"FA4 runs FP8 KV cache natively on SM90: upgrading FlashAttention 3 -> 4".</doc-pin>
+</doc-code>
+<p>Two other checks complete the rule. <code>flash_attn_supports_kv_cache_dtype()</code> now accepts FA4 on SM90 for those head sizes and for 512 (<code>vllm/v1/attention/backends/fa_utils.py:252</code>). And <code>FlashAttentionImpl.__init__()</code> passes <code>requires_softcap</code> and <code>fp8_kv_cache</code> into the version choice (<code>vllm/v1/attention/backends/flash_attn.py:1290</code>).</p>
+<div class="example" id="fa3-fp8-cases" data-label="Examples · which version an H100 layer with an FP8 KV cache gets now (fa_utils.py:98–206)">
+  <table>
+    <tr><th>layer, FP8 e4m3 KV cache</th><th>version</th><th>why</th></tr>
+    <tr><td>Llama-3-8B, head size 128</td><td><b>FA4</b>, native FP8</td><td>all six conditions hold (lines 161–172)</td></tr>
+    <tr><td>same, with <code>flash_attn_version=3</code></td><td>FA3, FP8 mode</td><td>explicit version kept (line 165)</td></tr>
+    <tr><td>same, with <code>VLLM_BATCH_INVARIANT=1</code></td><td>FA3, FP8 mode</td><td>line 170</td></tr>
+    <tr><td>Gemma 2: head size 256, logit soft-cap 50</td><td>FA3, FP8 mode</td><td>soft-capping (line 169)</td></tr>
+    <tr><td>a head size of 80</td><td>FA3, FP8 mode</td><td>80 is not in <code>FA4_SM90_FP8_HEAD_SIZES</code></td></tr>
+    <tr><td>gpt-oss: head size 64, attention sinks</td><td>FA4, native FP8</td><td>sinks do not block the upgrade; the kernel supports learnable sinks (flash-attention#206)</td></tr>
+    <tr><td>Gemma 4 global layer, head size 512</td><td>FA4, FP8 KV with a BF16 query</td><td>head size above 256 (line 146); the older dequantizing path</td></tr>
+    <tr><td>Llama-3-8B, BF16 cache (for contrast)</td><td>FA3</td><td>no FP8, no upgrade</td></tr>
+  </table>
+</div>
+
+<h4>The same Llama-3-8B batch, FP8 cache, step by step</h4>
+<p>The batch of the walk above, now with <code>--kv-cache-dtype fp8</code> and no calibrated scales (<code>k_scale = v_scale = q_scale = 1.0</code>). Each row says what the step needs, what goes in and what comes out.</p>
+<div class="example" id="fa3-fp8-walk" data-label="Example · A (1 decode token, 41 keys) and B (8 prefill tokens), Llama-3-8B, H100, FP8 KV cache">
+<table>
+  <tr><th>#</th><th>step and code</th><th>in → out</th><th>why it matters</th></tr>
+  <tr><td>1</td><td><code>FlashAttentionImpl.__init__()</code> calls <code>get_flash_attn_version()</code> (<code>vllm/v1/attention/backends/flash_attn.py:1290</code>)</td><td>head_size 128, requires_softcap False, fp8_kv_cache True → default 3 (line 101), upgraded to <b>4</b> (line 179)</td><td>Decided once per layer at startup; all 32 layers get 4. The log shows "Using FlashAttention version 4".</td></tr>
+  <tr><td>2</td><td><code>supports_quant_query_input</code> (<code>vllm/v1/attention/backends/flash_attn.py:1330–1338</code>)</td><td>head size 128 ≠ 512 → True</td><td>The native FP8 kernel needs an FP8 query too, so the attention layer keeps quantizing Q (<code>vllm/model_executor/layers/attention/attention.py:545</code>): q (9, 32, 128) bf16 → e4m3.</td></tr>
+  <tr><td>3</td><td>The metadata builder (<code>vllm/v1/attention/backends/flash_attn.py:897</code> and <code>vllm/v1/attention/backends/flash_attn.py:903</code>)</td><td>fa_versions {4} → <code>aot_schedule</code> False; FA4 warm-up registered</td><td>No FA3 tile schedule: <code>scheduler_metadata</code> is None. The warm-up key list is empty for a quantized cache (<code>vllm/v1/attention/backends/flash_attn.py:191</code>), so these FP8 kernels are JIT-compiled on first use.</td></tr>
+  <tr><td>4</td><td><code>forward()</code> (<code>vllm/v1/attention/backends/flash_attn.py:1477–1496</code>)</td><td>cache viewed as e4m3; scales 1.0 → q/k/v_descale <b>None</b></td><td><code>_descale()</code> (<code>vllm/v1/attention/backends/flash_attn.py:1362</code>) drops a per-tensor 1.0 for FA4, which reads a missing descale as 1.0. FA3 got (2, 8) views here.</td></tr>
+  <tr><td>5</td><td><code>flash_attn_varlen_func()</code> (<code>vllm/vllm_flash_attn/flash_attn_interface.py:324–332</code>)</td><td>q e4m3 → <code>fa4_fp8_kv_dequant</code> False</td><td>The head-size-512 dequantizing path is only for a BF16/FP16 query. An FP8 query goes to the native kernel.</td></tr>
+  <tr><td>6</td><td>FA4 branch (<code>vllm/vllm_flash_attn/flash_attn_interface.py:451–520</code>)</td><td>no descale copies (<code>vllm/vllm_flash_attn/flash_attn_interface.py:472</code>); <code>_flash_attn_fwd(q, k, v, page_table=[[5, 9, 12], [7]], num_splits=0, …)</code></td><td>Same varlen arguments as FA3: cu_seqlens_q [0, 1, 9], seqused_k [41, 8]. The FA4 branch of the walk is on <a href="08-flashattention-4-explained.html#fa4-call-w">FlashAttention-4 Explained, §9</a>.</td></tr>
+  <tr><td>7</td><td>The fork's <code>_flash_attn_fwd</code> (<a href="https://github.com/vllm-project/flash-attention/blob/b995998b455d2490e7864671af5bec495d6f9739/flash_attn/cute/interface.py#L846-L868" target="_blank" rel="noopener"><code>cute/interface.py:846–868</code></a>)</td><td>arch 9, FP8 V → <code>native_fp8</code> True; (128, 128) allowed → out (9, 32, 128) bf16</td><td>Runs the SM90 CuTe kernel <code>FlashAttentionForwardSm90</code> with both GEMMs on FP8 WGMMA.</td></tr>
+</table>
+</div>
+
+<h4>What FA4's FP8 kernel takes from §6, and what it drops</h4>
+<p>The flash-attention#206 description says it is "the FA4 counterpart of FA3's Hopper FP8 forward". It reuses FA3's answers to the problems of <a href="#fa3-fp8">§6</a>:</p>
+<ul>
+  <li><b>The V layout.</b> FP8 WGMMA needs k-major operands and TMA cannot transpose. So producer warps transpose V in shared memory, "as in FA3's <code>Transpose_V</code>", overlapped with the previous block's MMAs.</li>
+  <li><b>Two-level PV accumulation.</b> FP8 WGMMA sums below FP32 precision. So each P̃·V tile starts from zero and is then folded into the FP32 output. Without it, the PR measured output that shrinks with KV length: 10% at 8k keys, 71% at 128k.</li>
+  <li><b>No intra-warpgroup overlap.</b> The second accumulator leaves no registers for the next tile's scores, so the native FP8 kernel runs without the <a href="#fa3-intra">§5</a> overlap (<a href="https://github.com/vllm-project/flash-attention/blob/b995998b455d2490e7864671af5bec495d6f9739/flash_attn/cute/flash_fwd_sm90.py#L98-L100" target="_blank" rel="noopener"><code>flash_fwd_sm90.py:98–100</code></a>).</li>
+</ul>
+
+<h4>Why it changed, and what it gains</h4>
+<p>The reasons below come from the PR descriptions. The commit message of <code>020d3b0e</code> has only the title, "Run SM90 FP8-KV attention on FA4 native FP8".</p>
+<ul>
+  <li><b>Faster attention kernels.</b> flash-attention#206 timed vLLM decode launches on an H200 under CUDA graphs. Across ten shapes, the native FP8 kernel is 1.66× faster than FA3 FP8 (geometric mean). Its Llama-3.1-8B rows have this page's attention shape (32 query heads, 8 KV heads, head size 128):</li>
+</ul>
+<table>
+  <tr><th>Llama-3.1-8B, <span class="tip">TP<template><h5>TP (tensor parallelism)</h5><p>Every layer's weights are split across GPUs; each GPU computes a slice, and an all-reduce adds the partial results. It needs fast links such as NVLink.</p><p class="tip-more"><a href="../vllm-inference/05-distributed.html#tensor-parallelism-slicing-every-layer">More ›</a></p></template></span> 1: requests × query tokens, context</th><th>FA3 FP8 (µs)</th><th>FA4 native FP8 (µs)</th><th>speed-up</th></tr>
+  <tr><td>1 × 1, 4k</td><td>16.8</td><td>11.6</td><td>1.45×</td></tr>
+  <tr><td>32 × 1, 2k</td><td>62.6</td><td>36.5</td><td>1.71×</td></tr>
+  <tr><td>128 × 1, 1k</td><td>123.2</td><td>73.9</td><td>1.67×</td></tr>
+  <tr><td>16 × 1, 16k</td><td>189.3</td><td>132.3</td><td>1.43×</td></tr>
+  <tr><td>32 × 4, 4k</td><td>106.2</td><td>66.0</td><td>1.61×</td></tr>
+</table>
+<p class="fa3-hwnote">Source: <a href="https://github.com/vllm-project/flash-attention/pull/206" target="_blank" rel="noopener">flash-attention#206</a>, "Performance" table: attention time per layer including the split-KV combine, 64 MB L2 flush between layers, clocks unlocked. These are kernel times, not end-to-end serving numbers; neither PR reports Llama end-to-end numbers.</p>
+<ul>
+  <li><b>Faster serving, measured end to end on Gemma 4.</b> PR #63139 serves gemma-4-31B-it-FP8 on one H200 (8k in, 1k out, median of 3 runs). Output throughput goes 819.2 → 979.3 output tokens/s (1.20×), mean TPOT 136.8 → 115.7 ms, median ITL 74.3 → 54.0 ms.</li>
+  <li><b>Part of the Gemma gain is Gemma-specific.</b> Its sliding-window layers (head size 256) moved from FA3 to FA4, so all layers now run one FA version. The Gemma 4 config's docstring calls this avoiding "the mixed FA3+FA4 penalty" (<code>vllm/model_executor/models/config.py</code>).</li>
+  <li><b>Same accuracy.</b> PR #63139 reports gemma-4-31B-it-FP8 scores that "match main and BF16 within noise": GPQA Diamond 85.54 → 86.05, AIME 2025 86.93 → 87.45, MMLU-Pro 86.54 → 86.19, GSM8k 94.01 → 94.31. In the fork PR, the long-KV error equals FA3 FP8's at every length: 0.17% at 1k keys down to 0.12% at 128k.</li>
+  <li><b>One kernel family for FP8.</b> flash-attention#206: "FP8 callers no longer need FA3 on Hopper". FA4 already ran FP8 on Blackwell and head size 512 on Hopper.</li>
+</ul>
+<p><b>Costs and limits, also from the sources.</b> Two-level accumulation costs 1–3% on head-size-128 decode and 5–7% on head-size-256 decode (flash-attention#206). Soft-capping, batch invariance and head sizes outside the list keep FA3; the PRs do not say why soft-capping is excluded, and #206's list of supported features does not include it. The kernels are not warmed up at startup for a quantized cache (step 3 above).</p>
+<doc-note tone="warn" title="Easy to get wrong">Wrong: "FA4 reads the FP8 cache, so the query stays BF16." Right: for head sizes 64–256 the query is still quantized to e4m3. Only head size 512 keeps a BF16 query (<code>vllm/vllm_flash_attn/flash_attn_interface.py:324–332</code>). Wrong: "FA3 is gone on Hopper." Right: a BF16 or FP16 cache still runs FA3, and so does FP8 in the cases of the table. To check a server, look for "upgrading FlashAttention 3 -> 4" in its log.</doc-note>
+
 
 <!-- ═════════════════════ glossary ═════════════════════ -->
 <h2>Glossary</h2>
@@ -5594,7 +5707,7 @@ def flash_attn_varlen_func(
 <tr><th colspan="3">FP8</th></tr>
 <tr><td>e4m3</td><td><b>FP8 format.</b> 8-bit float: 1 sign, 4 exponent and 3 mantissa bits, largest value 448. Between 4 and 8 the steps are 0.5. fp8(x) means x rounded to it.</td><td>Hadamard example: 5.8 → 6, 4.8 → 5, −0.3 → −0.3125. §6 tile: P̃ = 0.135 → 0.140625, 0.368 → 0.375.</td></tr>
 <tr><td>scale</td><td><b>FP8 scale factor.</b> A tensor is stored as fp8(x / scale) so its values fit in e4m3. Per-tensor: one scale per tensor; block quantization: one per B_r × d or B_c × d block.</td><td>The Hadamard example and the §6 tile use scale 1, since every value fits. In the quiz, a score tile is multiplied by q_scale × k_scale.</td></tr>
-<tr><td>descale</td><td><b>factor that undoes the scale.</b> vLLM's name for the factors FA3 multiplies back in: scores by q_descale × k_descale, the output by v_descale.</td><td>The vLLM walk: q/k/v_descale are (2, 8) views, one per (request, KV head), of one per-tensor scale.</td></tr>
+<tr><td>descale</td><td><b>factor that undoes the scale.</b> vLLM's name for the factors FA3 multiplies back in: scores by q_descale × k_descale, the output by v_descale.</td><td>The vLLM walk (BF16 cache): (2, 8) views of 1.0 that the kernel ignores. With an FP8 cache on FA4 they are None (§9).</td></tr>
 <tr><td>outlier</td><td><b>outlier channel.</b> A coordinate much larger than the rest, often in the same channel of Q and K. Its product carries the score, so its rounding error becomes the score's error.</td><td>Channel 4: 5.8 × 4.8 = 27.84, more than the whole score of 27.52. Rounded to 6 and 5, the score is off by 7.8%.</td></tr>
 <tr><td>H</td><td><b>Hadamard matrix.</b> A d × d matrix of ±1/√d whose rows are orthogonal, so q·H·(k·H)ᵀ = q·kᵀ. It spreads one large coordinate over all d.</td><td>d = 4: entries ±½. q·H: (1×4)·(4×4) → 1×4 turns [−0.3, −0.7, 0.4, 5.8] into [2.6, −2.5, −3.6, 2.9].</td></tr>
 <tr><td>M</td><td><b>random orthogonal matrix.</b> A random ±1 diagonal times a Hadamard matrix. Since M·Mᵀ = I, (QM)(KM)ᵀ = QKᵀ: the scores are unchanged before rounding.</td><td>The d = 4 example: the score is 27.52 before and after the rotation.</td></tr>
@@ -5602,7 +5715,7 @@ def flash_attn_varlen_func(
 <tr><td>k-major / mn-major</td><td><b>operand layouts.</b> k-major: stored contiguous along the GEMM's inner dimension k. FP8 WGMMA needs k-major operands in shared memory.</td><td>§6 tile: V₂ stored 3,0,0 | 0,1,1 | 2,0,1 runs along d_v, so it is mn-major for P̃·V₂; V₂ᵀ = 3,0,2 | 0,1,0 | 0,1,1 is k-major.</td></tr>
 <tr><td>k</td><td><b>inner dimension of a GEMM.</b> The dimension summed over in A × B: d for S = Q·Kᵀ, the keys for P̃·V.</td><td>4 × 6 example: k = d = 2 in Q₁·K₂ᵀ and k = B_c = 3 in P̃·V₂.</td></tr>
 <tr><th colspan="3">vLLM's FA3 call</th></tr>
-<tr><td>q, k, v (vLLM)</td><td><b>tensors passed to FA3.</b> q: new tokens × query heads × head size. k, v: the paged KV cache, (blocks, block size, KV heads, head size), viewed as FP8 here.</td><td>Walk: q (9, 32, 128) holds A's 1 decode token and B's 8 <span class="tip">prefill<template><h5>Prefill</h5><p>Computing the keys and values (K/V) for the prompt's tokens, many in one step. Decode then adds one token per step. vLLM runs both in one batch.</p><p class="tip-more"><a href="../vllm-inference/01-continuous-batching.html#prefill-decode">More ›</a></p></template></span> tokens; k, v are (blocks, 16, 8, 128).</td></tr>
+<tr><td>q, k, v (vLLM)</td><td><b>tensors passed to FA3.</b> q: new tokens × query heads × head size. k, v: the paged KV cache, (blocks, block size, KV heads, head size), BF16 in the walk.</td><td>Walk: q (9, 32, 128) holds A's 1 decode token and B's 8 <span class="tip">prefill<template><h5>Prefill</h5><p>Computing the keys and values (K/V) for the prompt's tokens, many in one step. Decode then adds one token per step. vLLM runs both in one batch.</p><p class="tip-more"><a href="../vllm-inference/01-continuous-batching.html#prefill-decode">More ›</a></p></template></span> tokens; k, v are (blocks, 16, 8, 128).</td></tr>
 <tr><td>cu_seqlens_q</td><td><b>query start offsets.</b> Cumulative query counts: request r's queries are rows cu[r] … cu[r+1] − 1 of q.</td><td>Walk: [0, 1, 9]: A owns row 0, B rows 1–8.</td></tr>
 <tr><td>seqused_k</td><td><b>keys per request.</b> How many cached keys each request attends to, including this step's.</td><td>Walk: [41, 8]: A has 40 cached + 1 new, B its 8 prompt tokens.</td></tr>
 <tr><td>max_seqlen_q / _k</td><td><b>longest query / key run.</b> The largest per-request query count and key count in the batch.</td><td>Walk: max_seqlen_q 8 (B), max_seqlen_k 41 (A).</td></tr>
@@ -5611,7 +5724,7 @@ def flash_attn_varlen_func(
 <tr><td>scheduler_metadata</td><td><b>ahead-of-time tile schedule.</b> FA3's work-tile assignment, computed once per step by vLLM and shared by every layer.</td><td>CUDA-graph buffer: 1 + round_up(256, 4) × 4 = 1,025 int32 values for a batch bound of 256.</td></tr>
 <tr><td>sm_margin</td><td><b>SMs left free.</b> How many SMs the kernel leaves unused.</td><td>Walk: 0, so all 132 SMs of the H100.</td></tr>
 <tr><td>softmax scale</td><td><b>1/√d.</b> The factor applied to every score before softmax.</td><td>Walk: 1/√128 = 0.0884. The examples on this page leave it out (scale 1).</td></tr>
-<tr><td>fa_version</td><td><b>which FlashAttention kernel.</b> Chosen by get_flash_attn_version() from the compute capability: 3 on Hopper when the FA3 extension is built.</td><td>Walk: fa_version 3, so the call goes to torch.ops._vllm_fa3_C.fwd.</td></tr>
+<tr><td>fa_version</td><td><b>which FlashAttention kernel.</b> Chosen by get_flash_attn_version() from the compute capability: 3 on Hopper when the FA3 extension is built; 4 for an FP8 KV cache with head size 64–256 (§9).</td><td>Walk: fa_version 3, so the call goes to torch.ops._vllm_fa3_C.fwd.</td></tr>
 </table>
 <!-- /fa3-sym:table -->
 
@@ -5632,13 +5745,13 @@ def flash_attn_varlen_func(
 <h2>Read the code</h2>
 <p class="lead">Start with version selection, then follow one step: the builder's ahead-of-time schedule, the layer's forward, and the FA3 branch of the interface.</p>
 <ol class="read-path">
-  <li><code>vllm/v1/attention/backends/fa_utils.py:70</code> — <code>get_flash_attn_version()</code>: FA3 on SM90 and its fallbacks.</li>
+  <li><code>vllm/v1/attention/backends/fa_utils.py:75</code> — <code>get_flash_attn_version()</code>: FA3 on SM90, its fallbacks, and the SM90 upgrades to FA4 (FP8 at line 161).</li>
   <li><code>vllm/vllm_flash_attn/flash_attn_interface.py:62</code> — <code>_is_fa3_supported()</code>: the extension and the device check.</li>
-  <li><code>vllm/v1/attention/backends/flash_attn.py:809</code> — <code>aot_schedule</code> only for FA3; the CUDA-graph buffer just below.</li>
-  <li><code>vllm/v1/attention/backends/flash_attn.py:932</code> — <code>build()</code>: when to precompute the schedule and how <code>max_num_splits</code> is set.</li>
+  <li><code>vllm/v1/attention/backends/flash_attn.py:897</code> — <code>aot_schedule</code> when any layer runs FA3; the CUDA-graph buffer just below.</li>
+  <li><code>vllm/v1/attention/backends/flash_attn.py:1026</code> — <code>build()</code>: when to precompute the schedule and how <code>max_num_splits</code> is set.</li>
   <li><code>vllm/vllm_flash_attn/flash_attn_interface.py:122</code> — <code>get_scheduler_metadata()</code>, the FA3-only scheduling call.</li>
-  <li><code>vllm/v1/attention/backends/flash_attn.py:1378</code> — FP8 KV cache views and the descale tensors.</li>
-  <li><code>vllm/vllm_flash_attn/flash_attn_interface.py:403</code> — the FA3 branch and its call into <code>_vllm_fa3_C.fwd</code>.</li>
+  <li><code>vllm/v1/attention/backends/flash_attn.py:1477</code> — FP8 KV cache views and the descale tensors (<code>_descale()</code> at line 1362).</li>
+  <li><code>vllm/vllm_flash_attn/flash_attn_interface.py:406</code> — the FA3 branch and its call into <code>_vllm_fa3_C.fwd</code>.</li>
 </ol>
 
 <h3>References and related pages</h3>
@@ -5648,6 +5761,8 @@ def flash_attn_varlen_func(
   <li><a href="05-flashattention-1-explained.html">FlashAttention-1 Explained</a> — IO-awareness and the online softmax.</li>
   <li><a href="01-attention-tutorial.html">Attention, From Zero</a> — Q, K, V, softmax and the KV cache.</li>
   <li><a href="03-flash-attention-in-vllm.html">FlashAttention in vLLM</a> — the paged Triton kernel and the FA2/3/4 CUDA kernels.</li>
+  <li><a href="07-flashattention-3-explained_legacy.html">Legacy: how vLLM ran an FP8 KV cache on FlashAttention-3</a> — the FA3-only rule and walk of vLLM ≤ 6d779a4f; a simpler first look at FA3's FP8 path.</li>
+  <li><a href="https://github.com/vllm-project/vllm/pull/63139">vLLM PR #63139</a> and <a href="https://github.com/vllm-project/flash-attention/pull/206">flash-attention#206</a> — the move of SM90 FP8 KV attention to FA4, with benchmarks.</li>
   <li><a href="../vllm-inference/00-vllm-inference.html">How vLLM Does Inference</a> and its deep dives: <a href="../vllm-inference/02-kv-cache-manager.html">the KV cache manager</a>, <a href="../vllm-inference/03-model-execution.html">model execution</a>.</li>
 </ul>
 
@@ -5709,14 +5824,14 @@ def flash_attn_varlen_func(
 <template data-fa3-def="txb"><h5><span class="fa3-sym">tx-count</span> — expected transaction bytes</h5><p>The byte count an mbarrier waits for, besides its arrivals. The producer thread adds it with expect_tx; each TMA copy subtracts the bytes it delivers. The phase flips when both reach zero.</p><p><b>Example:</b> d = 128: 40,960 bytes per K or V tile (0xa000 in the SASS), 32,768 for Q. 4 × 6 example: K₁ is 3×2 BF16 = 12 bytes, V₁ is 3×3 = 18 bytes.</p></template>
 <template data-fa3-def="e4m3"><h5><span class="fa3-sym">e4m3</span> — FP8 format</h5><p>8-bit float: 1 sign, 4 exponent and 3 mantissa bits, largest value 448. Between 4 and 8 the steps are 0.5. fp8(x) means x rounded to it.</p><p><b>Example:</b> Hadamard example: 5.8 → 6, 4.8 → 5, −0.3 → −0.3125. §6 tile: P̃ = 0.135 → 0.140625, 0.368 → 0.375.</p></template>
 <template data-fa3-def="scale"><h5><span class="fa3-sym">scale</span> — FP8 scale factor</h5><p>A tensor is stored as fp8(x / scale) so its values fit in e4m3. Per-tensor: one scale per tensor; block quantization: one per B_r × d or B_c × d block.</p><p><b>Example:</b> The Hadamard example and the §6 tile use scale 1, since every value fits. In the quiz, a score tile is multiplied by q_scale × k_scale.</p></template>
-<template data-fa3-def="descale"><h5><span class="fa3-sym">descale</span> — factor that undoes the scale</h5><p>vLLM's name for the factors FA3 multiplies back in: scores by q_descale × k_descale, the output by v_descale.</p><p><b>Example:</b> The vLLM walk: q/k/v_descale are (2, 8) views, one per (request, KV head), of one per-tensor scale.</p></template>
+<template data-fa3-def="descale"><h5><span class="fa3-sym">descale</span> — factor that undoes the scale</h5><p>vLLM's name for the factors FA3 multiplies back in: scores by q_descale × k_descale, the output by v_descale.</p><p><b>Example:</b> The vLLM walk (BF16 cache): (2, 8) views of 1.0, one per (request, KV head), that the kernel ignores. With an FP8 cache on FA3 the kernel multiplies them in; on FA4 a scale of 1.0 is passed as None (§9).</p></template>
 <template data-fa3-def="outlier"><h5><span class="fa3-sym">outlier</span> — outlier channel</h5><p>A coordinate much larger than the rest, often in the same channel of Q and K. Its product carries the score, so its rounding error becomes the score's error.</p><p><b>Example:</b> Channel 4: 5.8 × 4.8 = 27.84, more than the whole score of 27.52. Rounded to 6 and 5, the score is off by 7.8%.</p></template>
 <template data-fa3-def="H"><h5><span class="fa3-sym">H</span> — Hadamard matrix</h5><p>A d × d matrix of ±1/√d whose rows are orthogonal, so q·H·(k·H)ᵀ = q·kᵀ. It spreads one large coordinate over all d.</p><p><b>Example:</b> d = 4: entries ±½. q·H: (1×4)·(4×4) → 1×4 turns [−0.3, −0.7, 0.4, 5.8] into [2.6, −2.5, −3.6, 2.9].</p></template>
 <template data-fa3-def="M"><h5><span class="fa3-sym">M</span> — random orthogonal matrix</h5><p>A random ±1 diagonal times a Hadamard matrix. Since M·Mᵀ = I, (QM)(KM)ᵀ = QKᵀ: the scores are unchanged before rounding.</p><p><b>Example:</b> The d = 4 example: the score is 27.52 before and after the rotation.</p></template>
 <template data-fa3-def="qp"><h5><span class="fa3-sym">q′, k′</span> — rotated query and key</h5><p>q·H and k·H: the same dot product, with the outlier spread over all coordinates.</p><p><b>Example:</b> q′ = [2.6, −2.5, −3.6, 2.9], k′ = [2.9, −2.3, −2.1, 2.3] (1×4); q′·k′ = 27.52.</p></template>
 <template data-fa3-def="kmaj"><h5><span class="fa3-sym">k-major / mn-major</span> — operand layouts</h5><p>k-major: stored contiguous along the GEMM's inner dimension k. FP8 WGMMA needs k-major operands in shared memory.</p><p><b>Example:</b> §6 tile: V₂ stored 3,0,0 | 0,1,1 | 2,0,1 runs along d_v, so it is mn-major for P̃·V₂; V₂ᵀ = 3,0,2 | 0,1,0 | 0,1,1 is k-major.</p></template>
 <template data-fa3-def="kdim"><h5><span class="fa3-sym">k</span> — inner dimension of a GEMM</h5><p>The dimension summed over in A × B: d for S = Q·Kᵀ, the keys for P̃·V.</p><p><b>Example:</b> 4 × 6 example: k = d = 2 in Q₁·K₂ᵀ and k = B_c = 3 in P̃·V₂.</p></template>
-<template data-fa3-def="qv"><h5><span class="fa3-sym">q, k, v (vLLM)</span> — tensors passed to FA3</h5><p>q: new tokens × query heads × head size. k, v: the paged KV cache, (blocks, block size, KV heads, head size), viewed as FP8 here.</p><p><b>Example:</b> Walk: q (9, 32, 128) holds A's 1 decode token and B's 8 prefill tokens; k, v are (blocks, 16, 8, 128).</p></template>
+<template data-fa3-def="qv"><h5><span class="fa3-sym">q, k, v (vLLM)</span> — tensors passed to FA3</h5><p>q: new tokens × query heads × head size. k, v: the paged KV cache, (blocks, block size, KV heads, head size), BF16 in the walk.</p><p><b>Example:</b> Walk: q (9, 32, 128) holds A's 1 decode token and B's 8 prefill tokens; k, v are (blocks, 16, 8, 128).</p></template>
 <template data-fa3-def="cuq"><h5><span class="fa3-sym">cu_seqlens_q</span> — query start offsets</h5><p>Cumulative query counts: request r's queries are rows cu[r] … cu[r+1] − 1 of q.</p><p><b>Example:</b> Walk: [0, 1, 9]: A owns row 0, B rows 1–8.</p></template>
 <template data-fa3-def="sk"><h5><span class="fa3-sym">seqused_k</span> — keys per request</h5><p>How many cached keys each request attends to, including this step's.</p><p><b>Example:</b> Walk: [41, 8]: A has 40 cached + 1 new, B its 8 prompt tokens.</p></template>
 <template data-fa3-def="msl"><h5><span class="fa3-sym">max_seqlen_q / _k</span> — longest query / key run</h5><p>The largest per-request query count and key count in the batch.</p><p><b>Example:</b> Walk: max_seqlen_q 8 (B), max_seqlen_k 41 (A).</p></template>
@@ -5725,7 +5840,7 @@ def flash_attn_varlen_func(
 <template data-fa3-def="smeta"><h5><span class="fa3-sym">scheduler_metadata</span> — ahead-of-time tile schedule</h5><p>FA3's work-tile assignment, computed once per step by vLLM and shared by every layer.</p><p><b>Example:</b> CUDA-graph buffer: 1 + round_up(256, 4) × 4 = 1,025 int32 values for a batch bound of 256.</p></template>
 <template data-fa3-def="smm"><h5><span class="fa3-sym">sm_margin</span> — SMs left free</h5><p>How many SMs the kernel leaves unused.</p><p><b>Example:</b> Walk: 0, so all 132 SMs of the H100.</p></template>
 <template data-fa3-def="sscale"><h5><span class="fa3-sym">softmax scale</span> — 1/√d</h5><p>The factor applied to every score before softmax.</p><p><b>Example:</b> Walk: 1/√128 = 0.0884. The examples on this page leave it out (scale 1).</p></template>
-<template data-fa3-def="fav"><h5><span class="fa3-sym">fa_version</span> — which FlashAttention kernel</h5><p>Chosen by get_flash_attn_version() from the compute capability: 3 on Hopper when the FA3 extension is built.</p><p><b>Example:</b> Walk: fa_version 3, so the call goes to torch.ops._vllm_fa3_C.fwd.</p></template>
+<template data-fa3-def="fav"><h5><span class="fa3-sym">fa_version</span> — which FlashAttention kernel</h5><p>Chosen by get_flash_attn_version() from the compute capability: 3 on Hopper when the FA3 extension is built; 4 for an FP8 KV cache with head size 64–256 (§9).</p><p><b>Example:</b> Walk: fa_version 3, so the call goes to torch.ops._vllm_fa3_C.fwd.</p></template>
 </div>
 <script>
 (function () {

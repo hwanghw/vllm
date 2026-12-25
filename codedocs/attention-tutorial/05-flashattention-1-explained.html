@@ -3943,7 +3943,7 @@ table.fa1-fztab td:first-child { white-space: nowrap; }
   <h1>FlashAttention-1 Explained: Exact Attention That Counts Bytes</h1>
   <p class="dek">Why ordinary attention spends its time moving an N × N matrix in and out of GPU memory, and how tiling, an online softmax and recomputation give the same answer while moving many times fewer bytes.</p>
   <p class="meta">Paper: Dao, Fu, Ermon, Rudra and Ré, <a href="https://arxiv.org/abs/2205.14135">arXiv 2205.14135</a> (2022) · <a href="FlashAttention-1.pdf">local PDF</a> · vLLM code as of <code>b2c69fecae</code> · background: <a href="01-attention-tutorial.html">Attention, From Zero</a> and <a href="03-flash-attention-in-vllm.html">FlashAttention in vLLM</a> · <b>dotted text</b> = hover or tap for a worked example</p>
-  <nav class="pt-series" aria-label="Paper tutorials">Paper tutorials: <b>FlashAttention-1</b> · <a href="06-flashattention-2-explained.html">FlashAttention-2</a> · <a href="07-flashattention-3-explained.html">FlashAttention-3</a> · <a href="08-flashattention-4-explained.html">FlashAttention-4</a> · <a href="09-pagedattention-explained.html">PagedAttention</a> · <a href="10-vllm-blog-2023-explained.html">vLLM launch blog</a> · Slides: <a href="02-native-attention-slides.html">Native attention, slide by slide</a> · <a href="04-flash-attention-slides.html">FlashAttention, slide by slide</a></nav>
+  <nav class="pt-series" aria-label="Paper tutorials">Paper tutorials: <b>FlashAttention-1</b> · <a href="06-flashattention-2-explained.html">FlashAttention-2</a> · <a href="07-flashattention-3-explained.html">FlashAttention-3</a> · <a href="08-flashattention-4-explained.html">FlashAttention-4</a> · <a href="09-pagedattention-explained.html">PagedAttention</a> · <a href="10-vllm-blog-2023-explained.html">vLLM launch blog</a> · <a href="11-radixattention-explained.html">RadixAttention</a> · Slides: <a href="02-native-attention-slides.html">Native attention, slide by slide</a> · <a href="04-flash-attention-slides.html">FlashAttention, slide by slide</a></nav>
 </header>
 
 <main>
@@ -4597,7 +4597,7 @@ standard: Q,K,V 38 + <span class="tip" data-fa1-s="S">S<template></template></sp
 
 <h4>The unfused version: three kernels</h4>
 <p>Each kernel is short and does one thing. The comments mark where S and P go to and come back from HBM. The two host functions below them are the whole difference in launches: three against one.</p>
-<doc-code src="codedocs/attention-tutorial/fa1_fused_demo.cu" lines="28-72" collapsed title="unfused kernels · fa1_fused_demo.cu" file="codedocs/attention-tutorial/fa1_fused_demo.cu" start="28" sha="62e5f0244d+w"><script type="text/plain">// Kernel 1 (Algorithm 0, line 1): S = scale * Q K^T. One thread per score.
+<doc-code src="codedocs/attention-tutorial/fa1_fused_demo.cu" lines="28-72" collapsed title="unfused kernels · fa1_fused_demo.cu" file="codedocs/attention-tutorial/fa1_fused_demo.cu" start="28" sha="6a8fa26aa4+w"><script type="text/plain">// Kernel 1 (Algorithm 0, line 1): S = scale * Q K^T. One thread per score.
 __global__ void qk_kernel(const float* Q, const float* K, float* S,
                           int Nq, int Nk, int d, float scale) {
   int r = blockIdx.y * blockDim.y + threadIdx.y, c = blockIdx.x * blockDim.x + threadIdx.x;
@@ -4646,7 +4646,7 @@ __global__ void pv_kernel(const float* P, const float* V, float* O,
   <doc-pin line="59" tone="warn" title="P goes to HBM">Read S once, write P once: this kernel only moves bytes.</doc-pin>
   <doc-pin line="70" tone="warn" title="P comes back">Every weight is read again to multiply by V.</doc-pin>
 </doc-code>
-<doc-code src="codedocs/attention-tutorial/fa1_fused_demo.cu" lines="151-163" title="the launches · fa1_fused_demo.cu" file="codedocs/attention-tutorial/fa1_fused_demo.cu" start="151" sha="62e5f0244d+w"><script type="text/plain">// The launches. which: bit 0 = qk, 1 = softmax, 2 = pv (to time them one by one).
+<doc-code src="codedocs/attention-tutorial/fa1_fused_demo.cu" lines="151-163" title="the launches · fa1_fused_demo.cu" file="codedocs/attention-tutorial/fa1_fused_demo.cu" start="151" sha="6a8fa26aa4+w"><script type="text/plain">// The launches. which: bit 0 = qk, 1 = softmax, 2 = pv (to time them one by one).
 static void unfused(const Dev& g, int H, int Nq, int Nk, int d, int dv, float scale,
                     int which = 7) {
   dim3 grid_qk((Nk + 15) / 16, (Nq + 15) / 16, H);
@@ -4688,7 +4688,7 @@ gpu -> hbm : write O 4×3 (50 values in all)
 <h4>The fused kernel, line by line</h4>
 <p>The walk follows thread block 1 (query rows 1–2) on the 4 × 6 example, with <code>B_r = 2</code>, <code>B_c = 3</code> and no 1/√d scale, as above. Block 2 runs the same steps on rows 3–4 at the same time. Each step names the unfused kernel it replaces and where its result lives.</p>
 <doc-anim id="fa1-fusion-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): flash_fwd_kernel&lt;2, 3, 2, 3&gt;, thread block 1 (rows 1–2) of the 4 × 6 example.">
-<doc-code src="codedocs/attention-tutorial/fa1_fused_demo.cu" lines="81-131" title="fused kernel · fa1_fused_demo.cu" file="codedocs/attention-tutorial/fa1_fused_demo.cu" start="81" sha="62e5f0244d+w"><script type="text/plain">template <int BR, int BC, int d, int dv>
+<doc-code src="codedocs/attention-tutorial/fa1_fused_demo.cu" lines="81-131" title="fused kernel · fa1_fused_demo.cu" file="codedocs/attention-tutorial/fa1_fused_demo.cu" start="81" sha="6a8fa26aa4+w"><script type="text/plain">template <int BR, int BC, int d, int dv>
 __global__ void flash_fwd_kernel(const float* Q, const float* K, const float* V,
                                  float* O, int Nq, int Nk, float scale) {
   __shared__ float Qi[BR][d + 1];    // +1: rows start in different banks

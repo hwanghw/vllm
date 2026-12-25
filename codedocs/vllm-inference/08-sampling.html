@@ -1,7 +1,7 @@
 <!doctype html>
 <html data-htmlplan-packed lang="en">
 <meta charset="utf-8">
-<meta name="code-base" content="https://github.com/vllm-project/vllm/blob/6d779a4ff1f8d1e5dd4c7990bb8c314f40b9cba5/">
+<meta name="code-base" content="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/">
 <title>Sampling in vLLM</title>
 <style data-htmlplan>
 /* htmlplan — one stylesheet for every coding artifact.
@@ -3840,6 +3840,17 @@ window.addEventListener('hashchange', () => { const hid = decodeURIComponent(loc
 .sp-tab td, .sp-tab th { font-size: 14px; }
 .sp-tab td.hi { background: var(--accent-soft); font-weight: 600; }
 .sp-tab td.cut { color: var(--ink-3); text-decoration: line-through; }
+.sp-fig { margin: 18px 0 22px; overflow-x: auto; }
+.sp-svg { width: 100%; min-width: 600px; height: auto; display: block; }
+.sp-svg text { font: 430 14px var(--sans); fill: var(--ink-2); }
+.sp-svg .t-title { font-weight: 600; font-size: 15px; fill: var(--ink); }
+.sp-svg .t-box { font: 12px var(--mono); fill: var(--ink); }
+.sp-svg .t-note { font-size: 13px; fill: var(--ink-3); }
+.sp-svg .rd { fill: var(--blue-soft); stroke: var(--blue); }
+.sp-svg .sm { fill: var(--amber-soft); stroke: var(--amber); }
+.sp-svg .wr { fill: var(--green-soft); stroke: var(--green); }
+.sp-svg .bar { stroke: var(--ink-3); stroke-dasharray: 2 4; }
+.sp-svg .barrier { stroke: var(--red, var(--ink)); stroke-width: 2; }
 </style>
 <body class="design">
 
@@ -3847,7 +3858,7 @@ window.addEventListener('hashchange', () => { const hid = decodeURIComponent(loc
   <p class="kicker">vLLM inference · deep dive 8 of 15</p>
   <h1>Sampling in vLLM</h1>
   <p class="dek">The model ends each step with one score per vocabulary token for every request that needs a token. The sampler turns those scores into tokens, following each request's own settings: penalties, temperature, top-k, top-p, min-p, seeds and logprobs. In vLLM all of it runs on the GPU, for the whole batch at once.</p>
-  <p class="meta">Code as of <code>b2c69fecae</code> · Model Runner V2 (<code>vllm/v1/worker/gpu/sample/</code>) · part of <a href="00-vllm-inference.html">How vLLM Does Inference</a></p>
+  <p class="meta">Code as of <code>2cff16864d</code> · Model Runner V2 (<code>vllm/v1/worker/gpu/sample/</code>) · part of <a href="00-vllm-inference.html">How vLLM Does Inference</a> · older top-k / top-p kernel: <a href="08-sampling_legacy.html">legacy page</a></p>
 </header>
 
 <main>
@@ -3858,16 +3869,17 @@ window.addEventListener('hashchange', () => { const hid = decodeURIComponent(loc
   <ol>
     <li><b>Logits</b> — <span class="tip"><code>lm_head</code><template><h5>lm_head</h5><p>The last linear layer: hidden state [4096] → logits [128,256] for Llama-3-8B. vLLM runs it only on the rows that need a token.</p><p class="tip-more"><a href="03-model-execution.html#logits-and-sampling">More ›</a></p></template></span> runs only on the rows that need a token: one per request (§1).</li>
     <li><b>Processors</b> — logit bias, then penalties from token counts kept on the GPU, then bad words and custom processors (§3).</li>
-    <li><b>Shape the distribution</b> — <span class="tip">temperature<template><h5>Temperature</h5><p>Every logit is divided by T before the softmax. Below 1 the top tokens gain; above 1 the tail gains; 0 means greedy.</p><p class="tip-more"><a href="#shaping">More ›</a></p></template></span>, <span class="tip">min-p<template><h5>min-p</h5><p>Keep only tokens whose probability is at least min_p times the top token's. 0.05 keeps tokens within a factor of 20 of the best.</p><p class="tip-more"><a href="#shaping">More ›</a></p></template></span>, then top-k and <span class="tip">top-p<template><h5>top-k / top-p</h5><p>top-k keeps the k most likely tokens; top-p keeps the smallest set whose probabilities add up to p. The sampler then picks among them.</p><p class="tip-more"><a href="#shaping">More ›</a></p></template></span> (§4).</li>
-    <li><b>Draw</b> — Gumbel-max: add hashed random noise and take the argmax. Temperature 0 skips the noise: <span class="tip">greedy<template><h5>Greedy decoding</h5><p>Always take the highest-scoring token (temperature 0). vLLM skips all processing and the noise for such rows.</p><p class="tip-more"><a href="#gumbel">More ›</a></p></template></span> (§5).</li>
-    <li><b>Report</b> — <span class="tip">logprobs<template><h5>Logprobs</h5><p>Log-probabilities of the sampled token, and optionally of the top alternatives, returned to the client on request.</p><p class="tip-more"><a href="#logprobs">More ›</a></p></template></span> from the raw logits, and the new token goes into the request's GPU state for the next step (§6).</li>
+    <li><b>Shape the distribution</b> — <span class="tip">temperature<template><h5>Temperature</h5><p>Every logit is divided by T before the softmax. Below 1 the top tokens gain; above 1 the tail gains; 0 means greedy.</p><p class="tip-more"><a href="#shaping">More ›</a></p></template></span>, <span class="tip">min-p<template><h5>min-p</h5><p>Keep only tokens whose probability is at least min_p times the top token's. 0.05 keeps tokens within a factor of 20 of the best.</p><p class="tip-more"><a href="#shaping">More ›</a></p></template></span>, then top-k and <span class="tip">top-p<template><h5>top-k / top-p</h5><p>top-k keeps the k most likely tokens; top-p keeps the smallest set whose probabilities add up to p. The sampler then picks among them.</p><p class="tip-more"><a href="#shaping">More ›</a></p></template></span> (§4). Top-k and top-p need a cut value; an exact, radix-style selection finds it without sorting the row (§5).</li>
+    <li><b>Draw</b> — Gumbel-max: add hashed random noise and take the argmax. Temperature 0 skips the noise: <span class="tip">greedy<template><h5>Greedy decoding</h5><p>Always take the highest-scoring token (temperature 0). vLLM skips all processing and the noise for such rows.</p><p class="tip-more"><a href="#gumbel">More ›</a></p></template></span> (§6).</li>
+    <li><b>Report</b> — <span class="tip">logprobs<template><h5>Logprobs</h5><p>Log-probabilities of the sampled token, and optionally of the top alternatives, returned to the client on request.</p><p class="tip-more"><a href="#logprobs">More ›</a></p></template></span> from the raw logits, and the new token goes into the request's GPU state for the next step (§7).</li>
   </ol>
+  <p><b>New to the top-k / top-p kernel?</b> Read <a href="08-sampling_legacy.html">Legacy: Top-k and Top-p by Pivot Search</a> first. It walks the simpler kernel that vLLM used up to <code>6d779a4ff1</code> on the same 16-logit toy row that §5 uses for the current one.</p>
   <doc-flow id="sp-pipe" caption="One row's path. Each stage is skipped when no row in the batch uses it." dashed="side output">
 <script type="text/plain">
 logits = Logits / 1 row per request
 proc   = Processors / bias · penalties · bad words
 temp   = Temperature / and min-p
-topkp  = Top-k, top-p / pivot search
+topkp  = Top-k, top-p / exact selection [href=#topk-topp]
 draw   = Gumbel-max / or argmax [accent]
 lp     = Logprobs / from raw logits
 | logits | proc  | temp |
@@ -3910,6 +3922,7 @@ mr -> mr : start async copy to CPU
 mr -> mr : post_update on the GPU: last token, counts
 </script>
 </doc-seq>
+<p>What happens before the sampler (picking the rows, <code>lm_head</code>, masking, the choice between <code>Sampler</code> and <span class="tip"><code>RejectionSampler</code><template><h5>RejectionSampler</h5><p>Checks draft tokens against the target model's probabilities and keeps the longest accepted prefix, plus one token of its own. The output distribution does not change.</p></template></span>) is listed step by step in <a href="03-model-execution.html#sample-path">deep dive 3, the sample path</a>.</p>
 <p><b>Code walk:</b> <a href="#pw-state">Appendix W6</a> stores A's settings; <a href="#pw-call">W1</a> follows <code>Sampler.__call__()</code>.</p>
 
 <!-- ═════════════════════ 2 ═════════════════════ -->
@@ -3950,7 +3963,7 @@ mr -> mr : post_update on the GPU: last token, counts
   <tr><td><code>allowed_token_ids</code>, <code>bad_words</code></td><td>block every token not allowed / the last token of a banned word sequence</td><td>–</td></tr>
   <tr><td><code>min_tokens</code></td><td>block stop tokens until the output is long enough</td><td>output length</td></tr>
 </table>
-<p>The counts are two GPU tensors per request slot. A <b>prompt bitmask</b> holds one bit per vocabulary token: 128,256 bits, about 16 KB. <b>Output counts</b> hold one integer per vocabulary token. The prompt mask is built once by a kernel when the request arrives. After every step, <code>_post_update_kernel</code> adds 1 for each sampled token (<code>vllm/v1/worker/gpu/input_batch.py:613</code>).</p>
+<p>The counts are two GPU tensors per request slot. A <b>prompt bitmask</b> holds one bit per vocabulary token: 128,256 bits, about 16 KB. <b>Output counts</b> hold one integer per vocabulary token. The prompt mask is built once by a kernel when the request arrives. After every step, <code>_post_update_kernel</code> adds 1 for each sampled token (<code>vllm/v1/worker/gpu/input_batch.py:657</code>).</p>
 <div class="why"><p><b>Why counts on the GPU?</b> Under async scheduling the CPU plans step N + 1 before step N's token reaches it, so a CPU-side token list is always one step behind. The first V1 runner kept output ids on the CPU, and penalties used placeholder ids until a fix copied the real ones in (<a href="https://github.com/vllm-project/vllm/pull/26467">#26467</a>). <span class="tip">Model Runner<template><h5>Model runner</h5><p>The object inside each worker that turns a <code>SchedulerOutput</code> into GPU tensors, runs the model and samples. The current one is <code>GPUModelRunner</code> from Model Runner V2.</p><p class="tip-more"><a href="../arch-overview-tutorial/arch-overview-tutorial.html#the-model-runner-prepare-run-sample">More ›</a></p></template></span> V2 avoids the problem: the GPU counts its own tokens.</p></div>
 <div class="example" data-label="Example · the counts at work">
   <ul>
@@ -3970,11 +3983,522 @@ mr -> mr : post_update on the GPU: last token, counts
   <tr><td><code>top_k</code></td><td>the k highest logits</td><td>off (0 = whole vocabulary)</td></tr>
   <tr><td><code>top_p</code></td><td>the smallest top set with total probability ≥ p</td><td class="hi">0.9: keeps 2 tokens</td></tr>
 </table>
-<p>Top-p needs the probabilities in sorted order. A full sort of 128,256 values per row is slow. vLLM's <span class="tip">Triton<template><h5>Triton</h5><p>A Python-like language for writing GPU kernels. Many of vLLM's small kernels are written in it: input preparation, sampling, the <code>TRITON_ATTN</code> attention backend.</p></template></span> kernel instead searches for a pivot value that separates the kept tokens from the rest (the Qrita method, <code>vllm/v1/sample/ops/topk_topp_triton.py</code>). Values tied at the cut need care: a kernel bug once kept too many tied tokens (bug 2, §7).</p>
-<p>A fused path exists too. It needs some row to use top-k or top-p, and every row to sample, with no explicit seed and no processed logprobs. Then one fused <span class="tip">FlashInfer<template><h5>FlashInfer</h5><p>A library of attention and sampling kernels, and one of vLLM's attention backends (<code>--attention-backend FLASHINFER</code>).</p></template></span> kernel does top-k, top-p and the draw (<code>sampler.py:304</code>). In engine step 3, B is greedy, so the batch takes the Triton path.</p>
+<p>Top-k and top-p both need a cut: the k-th largest logit, or the point where the probability mass from the top reaches p. A full sort of 128,256 values per row is slow. vLLM's <span class="tip">Triton<template><h5>Triton</h5><p>A Python-like language for writing GPU kernels. Many of vLLM's small kernels are written in it: input preparation, sampling, the <code>TRITON_ATTN</code> attention backend.</p></template></span> kernel finds the cut by bucketing and counting instead. It keeps exactly the right tokens. §5 explains how, from zero.</p>
+<p>A fused path exists too. It needs some row to use top-k or top-p, and every row to sample, with no explicit seed and no processed logprobs. Then one fused <span class="tip">FlashInfer<template><h5>FlashInfer</h5><p>A library of attention and sampling kernels, and one of vLLM's attention backends (<code>--attention-backend FLASHINFER</code>).</p></template></span> kernel does top-k, top-p and the draw (<code>vllm/v1/worker/gpu/sample/sampler.py:310-318</code>). In engine step 3, B is greedy, so the batch takes the Triton path.</p>
 <p><b>Code walks:</b> <a href="#pw-params">Appendix W2</a> runs the stages in order, <a href="#pw-minp">W9</a> shows min-p, and <a href="#pw-sample">W3</a> chooses the path.</p>
 
 <!-- ═════════════════════ 5 ═════════════════════ -->
+<h2 id="topk-topp">Finding the cut: exact top-k and top-p <span class="eli5-tag">ELI5</span></h2>
+<p class="lead">Top-k keeps the logits at or above the k-th largest; top-p keeps the top tokens until their probability mass reaches p. Both need one cut per row. vLLM finds it without sorting: it buckets the values, counts each bucket, keeps only the bucket that holds the cut, and repeats inside it. Since PR <a href="https://github.com/vllm-project/vllm/pull/66792">#66792</a> (2026-12-03) the kept set is exact: exactly k logits, ties to the lowest token id.</p>
+<doc-note tone="info" title="Start simpler: the legacy page"><p>Before PR <a href="https://github.com/vllm-project/vllm/pull/66792">#66792</a> (vLLM ≤ <code>6d779a4ff1</code>) one Triton program per row guessed a cut value and narrowed it by ternary search, the Qrita pivot method. That kernel is the easier first read, and it is walked on the same toy row in <a href="08-sampling_legacy.html">Legacy: Top-k and Top-p by Pivot Search</a>. This section covers only the current kernel, <code>vllm/v1/worker/gpu/sample/topk_topp_triton.py</code> (moved from <code>vllm/v1/sample/ops/</code> by <a href="https://github.com/vllm-project/vllm/pull/75728">#75728</a>).</p></doc-note>
+
+<h3 id="topk-why">Why the cut is hard on a GPU</h3>
+<p>One FP32 logits row is 128,256 × 4 B = 501 KiB for Llama-3, and 970 KiB for Qwen3.6 (248,320 tokens). Sorting it reads and writes every value several times and carries the token ids along. A GPU is fastest when a kernel reads each value once, keeps every <span class="tip">SM<template><h5>SM (streaming multiprocessor)</h5><p>One of the GPU's compute units: an H100 has 132. Each SM runs several thread blocks at once and has its own shared memory (on-chip static RAM, SRAM).</p><p class="tip-more"><a href="../attention-tutorial/03-flash-attention-in-vllm.html#the-gpu-words-you-need">More ›</a></p></template></span> busy, and never waits for the CPU.</p>
+<ul>
+  <li><b>Many rows, every step.</b> <span class="tip">Speculative decoding<template><h5>Speculative decoding</h5><p>A fast speculator (drafter) guesses the next few tokens; the model checks them all in one step and keeps the ones it agrees with. The output is unchanged, and a decode step can yield several tokens.</p><p class="tip-more"><a href="07-speculative-decoding.html#why-guessing-helps">More ›</a></p></template></span> verifies K + 1 rows per request. At 256 requests with K = 7 that is 2,048 rows per step. PR <a href="https://github.com/vllm-project/vllm/pull/66792">#66792</a> notes that speculative decoding calls the kernel "on every verification step whenever any request in the batch uses top-k or top-p".</li>
+  <li><b>Different k and p per row.</b> One batch mixes rows with top-k 20, top-p 0.95, both, or neither, and only the GPU knows the values.</li>
+  <li><b>No CPU wait, no size change.</b> The result must stay in place (−∞ over the dropped logits) so the step needs no host read and fits a <span class="tip">CUDA graph<template><h5>CUDA graph</h5><p>A recording of a fixed sequence of GPU kernel launches with fixed shapes and memory addresses. Replaying it costs one launch instead of hundreds, which matters for small decode steps.</p><p class="tip-more"><a href="03-model-execution.html#capture-once-replay-every-step">More ›</a></p></template></span>.</li>
+</ul>
+<p>The cut itself is cheap to describe: the k-th largest value, or the smallest top set with mass ≥ p. The trick is to find it while touching as few values as possible after one pass over the row.</p>
+
+<h3 id="radix">Radix select, from zero <span class="eli5-tag">ELI5</span></h3>
+<details class="eli5"><summary>Like a post office sorting by postcode, one digit at a time</summary>
+  <p>You must find the 4 letters with the highest postcodes among 16. You do not sort them all. You put them in 16 trays by the first digit and count each tray. Walking from the highest tray down, the counts reach 4 inside tray "A". Every letter in a higher tray is kept, every letter in a lower tray is out. Only tray A needs a second look, by its second digit.</p>
+  <p>Where the picture stops being true: two letters can have the same postcode. Then the digits run out, and a rule must pick between them. vLLM appends the token id as extra digits, so the lower id wins.</p>
+</details>
+<p><b>Radix select</b> finds the k-th largest key by its digits, most significant first. Each pass does four things:</p>
+<ol>
+  <li><b>Bucket</b> every candidate by its next digit (4 bits: 16 buckets).</li>
+  <li><b>Count</b> each bucket: a histogram.</li>
+  <li><b>Walk from the top</b>, adding counts, until the sum reaches k. That bucket holds the k-th key. Higher buckets are kept for sure; lower ones are dropped for sure.</li>
+  <li><b>Recurse</b> into that bucket with k reduced by the count above it. Stop when the bucket holds one key.</li>
+</ol>
+<p>Every pass reads the candidates once and needs only 16 counters, no sort and no copy. A 64-bit key needs at most 16 passes.</p>
+
+<h3 id="radix-example">Worked example: 16 logits as 8-bit keys</h3>
+<p>The toy row has 16 logits, token ids t0 to t15, with <b>k = 4</b>. Each logit is a multiple of 1/16, so it fits an 8-bit key: key = 128 + 16 × logit. The legacy page runs the old kernel on the same row.</p>
+<div class="example" data-label="Example · toy row T: logits, 8-bit keys, and keys with the id digit (15 − id) appended">
+  <table class="sp-tab">
+    <tr><th>token</th><th>t0</th><th>t1</th><th>t2</th><th>t3</th><th>t4</th><th>t5</th><th>t6</th><th>t7</th></tr>
+    <tr><td>logit</td><td>2.25</td><td>−0.8125</td><td>4.0625</td><td>1.875</td><td>2.5625</td><td>−2.25</td><td>2.25</td><td>0.5</td></tr>
+    <tr><td>key</td><td class="hi">A4</td><td>73</td><td class="hi">C1</td><td>9E</td><td class="hi">A9</td><td>5C</td><td>A4</td><td>88</td></tr>
+    <tr><td>+ id digit</td><td class="hi">A4F</td><td>73E</td><td class="hi">C1D</td><td>9EC</td><td class="hi">A9B</td><td>5CA</td><td>A49</td><td>888</td></tr>
+    <tr><th>token</th><th>t8</th><th>t9</th><th>t10</th><th>t11</th><th>t12</th><th>t13</th><th>t14</th><th>t15</th></tr>
+    <tr><td>logit</td><td>3.125</td><td>−1.9375</td><td>2.0</td><td>1.4375</td><td>−0.0625</td><td>0.25</td><td>1.6875</td><td>−4.0</td></tr>
+    <tr><td>key</td><td class="hi">B2</td><td>61</td><td>A0</td><td>97</td><td>7F</td><td>84</td><td>9B</td><td>40</td></tr>
+    <tr><td>+ id digit</td><td class="hi">B27</td><td>616</td><td>A05</td><td>974</td><td>7F3</td><td>842</td><td>9B1</td><td>400</td></tr>
+  </table>
+  <p>Keys are hexadecimal: one hex digit is one 4-bit radix digit. t0 and t6 tie at 2.25 (A4). The extra digit 15 − id makes the lower id the larger key, so A4F (t0) beats A49 (t6).</p>
+</div>
+<doc-anim id="radix-anim" caption="Press play: radix select of the top 4 of toy row T, one hex digit per pass.">
+  <div data-step="Pass 1 buckets all 16 keys by their first hex digit and counts each bucket.">
+    <table class="sp-tab"><tr><th>bucket</th><th>C</th><th>B</th><th>A</th><th>9</th><th>8</th><th>7</th><th>6</th><th>5</th><th>4</th></tr>
+    <tr><td>keys</td><td>C1D</td><td>B27</td><td>A4F A9B A49 A05</td><td>9EC 974 9B1</td><td>888 842</td><td>73E 7F3</td><td>616</td><td>5CA</td><td>400</td></tr>
+    <tr><td>count</td><td>1</td><td>1</td><td>4</td><td>3</td><td>2</td><td>2</td><td>1</td><td>1</td><td>1</td></tr></table>
+  </div>
+  <div data-step="Walk from the top: C gives 1, B gives 2, A gives 6 ≥ 4. Bucket A holds the 4th key. C and B are kept; buckets 9 to 4 are out.">
+    <table class="sp-tab"><tr><th>bucket</th><th>C</th><th>B</th><th>A</th><th>9 … 4</th></tr>
+    <tr><td>running sum</td><td>1</td><td>2</td><td class="hi">6 ≥ 4</td><td>—</td></tr>
+    <tr><td>result</td><td>keep t2</td><td>keep t8</td><td class="hi">look inside</td><td class="cut">drop 10 keys</td></tr></table>
+    <div class="walk-vars"><span class="tok acc">remaining = 4 − 2 = 2</span><span class="tok">in bucket 4</span></div>
+  </div>
+  <div data-step="Pass 2 looks only at bucket A, by the second digit: 9 holds 1, 4 holds 2, 0 holds 1. From the top: 1, then 3 ≥ 2. Bucket 4 holds the cut.">
+    <table class="sp-tab"><tr><th>bucket</th><th>9</th><th>4</th><th>0</th></tr>
+    <tr><td>keys</td><td>A9B</td><td>A4F A49</td><td>A05</td></tr>
+    <tr><td>running sum</td><td>1</td><td class="hi">3 ≥ 2</td><td>—</td></tr>
+    <tr><td>result</td><td>keep t4</td><td class="hi">look inside</td><td class="cut">drop t10</td></tr></table>
+    <div class="walk-vars"><span class="tok acc">remaining = 2 − 1 = 1</span><span class="tok">in bucket 2 (a tie)</span></div>
+  </div>
+  <div data-step="The value digits are used up, but two keys remain for one place. Pass 3 uses the id digit: F (t0) is the higher bucket and reaches 1.">
+    <table class="sp-tab"><tr><th>bucket</th><th>F</th><th>9</th></tr>
+    <tr><td>keys</td><td>A4F (t0)</td><td>A49 (t6)</td></tr>
+    <tr><td>running sum</td><td class="hi">1 ≥ 1</td><td>—</td></tr></table>
+    <div class="walk-vars"><span class="tok acc">bucket holds 1 key: stop</span><span class="tok">cut = A4F</span></div>
+  </div>
+  <div data-step="Keep every key ≥ A4F: t2, t8, t4 and t0. Everything else becomes −∞. Exactly 4 kept; the tie went to the lower id.">
+    <div class="tok-row"><span class="tok-label">kept</span><span class="tok new">t2 4.0625</span><span class="tok new">t8 3.125</span><span class="tok new">t4 2.5625</span><span class="tok new">t0 2.25</span><span class="tok gone">t6 −∞</span><span class="tok gone">11 others −∞</span></div>
+  </div>
+</doc-anim>
+<p>A Python mirror of vLLM's <code>_radix_select</code> on these keys gives the passes above. vLLM's own <code>_radix_row</code> and the full kernel also keep {t0, t2, t4, t8} on this row. That run used an RTX 5070 Ti Laptop GPU and 0.06 MiB of its memory.</p>
+<doc-note tone="warn" title="Easy to get wrong: append the inverted id, not the id"><p>Wrong: key + id gives t0 → A40 and t6 → A46. Then t6 is the larger key and wins the tie. Right: key + (15 − id), as the kernel does with <code>0xFFFFFFFF - idx</code> (<code>vllm/v1/worker/gpu/sample/topk_topp_triton.py:1567</code>), gives A4F and A49, and t0 wins. Also wrong: stopping after the value digits with "keep everything ≥ A4": that keeps 5 tokens for k = 4.</p></doc-note>
+<p>The real kernel uses 64-bit keys: 32 bits of logit and 32 bits of inverted index. On toy row T the real keys need all 16 passes, because the tie between t0 and t6 is only broken in the last hex digit of the index. Ties are what make radix select slow, and the reason the kernel uses it only as a last resort (see <a href="#kernel-shape">How vLLM's kernel uses the idea</a>).</p>
+
+<h3 id="keys">From float logits to sortable keys</h3>
+<p>Radix select compares unsigned integers, but logits are IEEE-754 floats. For positive floats the bit patterns already sort like integers. Negative floats have the sign bit set. So they sort above the positives, and in reverse order. <code>_ordered()</code> fixes both with one rule: <b>flip all bits of a negative float; set the sign bit of a positive one</b>.</p>
+<table class="sp-tab">
+  <tr><th>logit</th><th>float32 bits</th><th>rule</th><th><code>_ordered()</code></th></tr>
+  <tr><td>−∞</td><td><code>FF800000</code></td><td>negative: flip all</td><td><code>007FFFFF</code></td></tr>
+  <tr><td>−2.25</td><td><code>C0100000</code></td><td>negative: flip all</td><td><code>3FEFFFFF</code></td></tr>
+  <tr><td>−1.0</td><td><code>BF800000</code></td><td>negative: flip all</td><td><code>407FFFFF</code></td></tr>
+  <tr><td>0.0 and −0.0</td><td><code>00000000</code> / <code>80000000</code></td><td>−0.0 first becomes 0.0</td><td><code>80000000</code></td></tr>
+  <tr><td>1.0</td><td><code>3F800000</code></td><td>positive: set sign bit</td><td><code>BF800000</code></td></tr>
+  <tr><td>2.25</td><td><code>40100000</code></td><td>positive: set sign bit</td><td><code>C0100000</code></td></tr>
+  <tr><td>+∞</td><td><code>7F800000</code></td><td>positive: set sign bit</td><td><code>FF800000</code></td></tr>
+</table>
+<p>The right column increases from top to bottom, like the logits. The kernel builds two keys from it: one for sorting small sets with <code>tl.sort</code> (ascending = logit descending, then index ascending), and the (ordered logit, inverted index) pair for radix select.</p>
+<doc-anim id="keys-w" bubble caption="Click the code or the bubble to step: _key(), _ordered() and _key_value() on t0 (2.25, id 0) and t6 (2.25, id 6).">
+<doc-code src="vllm/v1/worker/gpu/sample/topk_topp_triton.py" lines="1677-1694" file="vllm/v1/worker/gpu/sample/topk_topp_triton.py" start="1677" sha="2cff16864d"><script type="text/plain">@triton.jit
+def _key(x, idx):
+    """Ascending order is logit descending, then index ascending."""
+    return ((0x7FFFFFFF - _ordered(x)) << 32) | idx.to(tl.int64)
+
+
+@triton.jit
+def _ordered(x):
+    """Order-preserving uint32 of the logit, in an int64."""
+    bits = tl.where(x == 0, 0.0, x).to(tl.int32, bitcast=True).to(tl.int64) & 0xFFFFFFFF
+    return tl.where(bits >= 0x80000000, 0xFFFFFFFF - bits, bits + 0x80000000)
+
+
+@triton.jit
+def _key_value(key):
+    ordered = 0x7FFFFFFF - (key >> 32)
+    bits = tl.where(ordered >= 0x80000000, ordered - 0x80000000, 0xFFFFFFFF - ordered)
+    return bits.to(tl.uint32).to(tl.float32, bitcast=True)</script></doc-code>
+  <div data-line="1686" data-step="Reinterpret the float's 32 bits as an integer (no conversion). −0.0 is replaced by 0.0 first, so the two zeros get one key."><div class="walk-vars"><span class="tok acc">2.25 → 0x40100000</span></div></div>
+  <div data-line="1687" data-step="Sign bit clear (positive): add 0x80000000. A negative float would be flipped: 0xFFFFFFFF − bits."><div class="walk-vars"><span class="tok acc">ordered 0xC0100000</span></div></div>
+  <div data-line="1678-1680" data-step="Sort key: high half 0x7FFFFFFF − ordered, smaller for a bigger logit; low half the index. Ascending order: logit down, then id up."><div class="walk-vars"><span class="tok">t0 bits 0xBFEFFFFF_00000000</span><span class="tok">t6 bits 0xBFEFFFFF_00000006</span></div></div>
+  <div data-line="1690-1694" data-step="And back: _key_value() undoes both steps to recover the float, so the kernel can write the kept logit from its key alone."><div class="walk-vars"><span class="tok acc">2.25</span></div></div>
+</doc-anim>
+
+<h3 id="topp-radix">Top-p reuses the same walk, with mass instead of counts</h3>
+<p>For top-p, each bucket holds a <b>mass</b> instead of a count: the sum of exp(logit − max) over its keys. The target is p times the total mass. The walk is the same: add masses from the top until the target is reached, keep the buckets above, recurse into the one that crosses it (<code>MASS</code> in <code>_radix_select</code>).</p>
+<div class="example" data-label="Example · top-p 0.8 on toy row T (no top-k), masses exp(x − 4.0625)">
+  <table class="sp-tab">
+    <tr><th>pass</th><th>buckets from the top (mass)</th><th>chosen</th><th>remaining target</th></tr>
+    <tr><td>1</td><td>C 1.000 · B 0.392 · A 0.677 · 9 0.278 · …</td><td>A (sum 2.068 ≥ 1.940)</td><td>1.940 − 1.392 = 0.548</td></tr>
+    <tr><td>2</td><td>A9 0.223 · A4 0.327 · A0 0.127</td><td>A4 (sum 0.550 ≥ 0.548)</td><td>0.548 − 0.223 = 0.325</td></tr>
+    <tr><td>3</td><td>A4F 0.163 · A49 0.163</td><td>A49 (sum 0.326 ≥ 0.325)</td><td>bucket holds 1: stop</td></tr>
+  </table>
+  <p>Total mass 2.425; target 0.8 × 2.425 = 1.940. Kept: keys ≥ A49 = t2, t8, t4, t0, t6, with 0.8005 of the probability. Here both 2.25s stay, because the first four tokens hold only 0.733. With top-k 4 first, the target is p times the mass of the 4 kept: top-p 0.9 then keeps t2, t8, t4 (0.908 of their mass).</p>
+</div>
+
+<h3 id="kernel-shape">How vLLM's kernel uses the idea</h3>
+<p>Radix select on bits is exact but slow when values crowd together: each pass reads the whole row. So the kernel first builds two small summaries of the row. Then it runs the same bucket–count–recurse step on <b>value ranges</b>: bins of distance below the row max, in fractions of a nat. True radix select on bits is the last resort. Two launches per call (<code>vllm/v1/worker/gpu/sample/topk_topp_triton.py:135-138</code>):</p>
+<doc-flow id="tk-flow" stack="lv sel hist rad fill" dashed="only for rows that need it" caption="One call of apply_top_k_top_p_triton(). Hover a box; click it for its walk.">
+<script type="text/plain">
+legend: accent = launch 1, the streaming pass; green = launch 2, one persistent kernel; amber = only for rows that need it
+lv   = _levels_kernel / rows × splits programs [accent href=#k-levels]
+  note: Reads the row once; writes the max of every 16 and every 256 logits.
+sel  = select, per row / tiers of 32, 64, 128, 256 [green href=#k-tier]
+  note: Histogram picks on the maxima, then one sort of at most 256 logits.
+hist = histogram rounds / 8,192 bins, all programs [amber href=#k-rounds]
+  note: k above 256, large nuclei, crowded ties: up to 4 rounds.
+rad  = radix select / one program, 4 bits per pass [amber href=#k-radix]
+  note: Last resort: more than 4,096 logits tied at the cut.
+fill = fill / −∞, then the kept logits [green href=#k-filter]
+  note: Rows × 8 or more splits write the masked row in place.
+| lv   | sel  |
+| hist | rad  |
+| .    | fill |
+lv -> sel : maxima
+sel -> fill : resolved
+sel --> hist : missed tier
+hist --> rad
+hist -> fill
+rad -> fill
+</script>
+</doc-flow>
+<ol>
+  <li><b>Levels</b> (launch 1). Each row is split into up to 32 chunks of a multiple of 4,096 logits, for about 4 programs per SM. Every program streams its chunk once. It writes the maximum of every 16 logits (<b>groups</b>, level 1) and of every 256 (<b>supergroups</b>, level 2), plus the row maximum. Llama-3: 8,016 + 501 floats, 6.6% of the row.</li>
+  <li><b>Select</b> (launch 2, per row). The best n supergroup maxima point to the best n groups, and the best n group maxima to the best n logits. At each level a 512-bin histogram picks the best bins that hold at least n items. A crowded last bin is re-binned over its own range: the recursion step. If the picked logits fit a <b>tier</b> of 32, 64, 128 or 256 slots, one <code>tl.sort</code> decides the cut.</li>
+  <li><b>Histogram rounds</b>, only for rows that missed their tier. All programs build an 8,192-bin histogram of each such row (bins of 1/512 nat over the 16 nats below the max). A plan per row finds the bins that hold the k and p cuts; if they hold at most 4,096 logits, those are gathered, sorted and cut. Otherwise the row narrows to those bins for the next round, up to 4.</li>
+  <li><b>Radix select</b> by one program: a row still crowded after the last round, typically more than 4,096 logits tied at the cut.</li>
+  <li><b>Fill</b>. Rows cut by a tier get −∞ everywhere, then their kept logits back from the stored keys. Rows cut by the other paths were masked in place already.</li>
+</ol>
+<div class="example" data-label="Example · the select step on toy row T at toy sizes (groups of 2, supergroups of 8; real: 16 and 256), k = 4">
+  <table class="sp-tab">
+    <tr><th>level</th><th>items</th><th>bins (1/32 nat below max 4.0625)</th><th>picked</th></tr>
+    <tr><td>2: supergroup maxima</td><td>4.0625 (t0–t7), 3.125 (t8–t15)</td><td>only 2 items, fewer than k</td><td>both</td></tr>
+    <tr><td>1: group maxima</td><td>G1 4.0625, G4 3.125, G2 2.5625, G0 2.25, G3 2.25, G5 2.0, G7 1.6875, G6 0.25</td><td>0, 30, 48, 58, 58, 66, 76, 122: the running count reaches 4 in bin 58, which holds 2</td><td class="hi">5 groups: G1 G4 G2 G0 G3</td></tr>
+    <tr><td>0: logits</td><td>the 10 logits of those groups</td><td>t2 0, t8 30, t4 48, t0 58, t6 58, t3 70, …</td><td class="hi">5 logits</td></tr>
+    <tr><td>sort</td><td>keys of t2, t8, t4, t0, t6</td><td>logit descending, then id</td><td class="hi">first 4: t2 t8 t4 t0</td></tr>
+  </table>
+  <p>Only 5 of 16 logits are sorted, and the 6 logits of G5, G6, G7 are never read again after launch 1. Take a Llama-3 row with top-k 20 (tier 32). The select reads 501 supergroup maxima, at most 512 group maxima and 512 logits, and sorts at most 32 keys.</p>
+</div>
+<div class="why"><p><b>Why maxima first?</b> A group can hold one of the best n logits only if its maximum is among the best n group maxima. So the maxima rule out most of the row with no data-dependent copy. Launch 1 runs "near read bandwidth" (PR <a href="https://github.com/vllm-project/vllm/pull/66792">#66792</a>). Bins of distance below the row max spread the crowded top of the distribution over many bins. So one histogram usually isolates the cut.</p><p>The PR also tried a sampled threshold with candidates gathered for an exact radix select: 52% / 56% slower than the hierarchical maxima (B300 / <span class="tip">H100<template><h5>H100</h5><p>NVIDIA Hopper data-center GPU: 80 GB of high-bandwidth memory (HBM) at 3.35 TB/s and about 990 TFLOPS of dense bf16.</p></template></span>).</p></div>
+
+<h3 id="kernel-walk">The kernel, line by line</h3>
+<p>A few Triton terms first. A <span class="tip">Triton program<template><h5>Triton program</h5><p>One instance of a <code>@triton.jit</code> kernel, run by one thread block on one SM. It computes on whole blocks of values at once (<code>tl.arange(0, 4096)</code> is a vector of 4,096 lanes), not on single elements.</p></template></span> is one instance of the kernel. The launch grid sets how many run, and <code>tl.program_id(axis)</code> tells each its coordinates. <code>tl.load(ptr + offs, mask=m, other=v)</code> reads a block and puts <code>v</code> where the mask is false. So a block that runs past the row reads −∞, not memory it does not own. <span class="tip"><code>tl.histogram</code><template><h5>tl.histogram(x, n, mask=)</h5><p>Counts how many lanes of the block hold each integer 0 … n−1, inside one program. <code>tl.histogram([0, 30, 48, 58, 58], 512)</code> gives 1 at bins 0, 30, 48 and 2 at bin 58. Counts across programs need atomics.</p></template></span> counts values per bin inside one program. Across programs the kernel adds histograms with <code>tl.atomic_add</code>.</p>
+<p><b>Dispatch.</b> The sampler calls <code>apply_top_k_top_p()</code>. CPUs take their own module (a C++ kernel on some architectures). CUDA SM80+ and ROCm gfx942/gfx950 take this Triton kernel when the vocabulary is below 2<sup>20</sup>. Everything else (for example XPU) sorts with PyTorch (<code>vllm/v1/worker/gpu/sample/topk_topp_sampler.py:211-230</code>, <code>topk_topp_triton.py:85-89</code>, <code>158-169</code>).</p>
+<h4 id="k-entry">K1 · <code>apply_top_k_top_p_triton()</code>: two launches</h4>
+<doc-anim id="k-entry-w" bubble caption="Click the code or the bubble to step: the entry point, for toy row T (1 row, V = 16, k = 4).">
+<doc-code src="vllm/v1/worker/gpu/sample/topk_topp_triton.py" lines="109-139" file="vllm/v1/worker/gpu/sample/topk_topp_triton.py" start="109" sha="2cff16864d"><script type="text/plain">    assert logits.is_cuda
+    assert logits.dtype == torch.float32
+    assert logits.ndim == 2
+    if (k is None and p is None) or logits.shape[0] == 0:
+        return logits
+    if logits.stride(1) != 1:
+        logits = logits.contiguous()
+    rows, vocab = logits.shape
+    if rows > MAX_ROWS:
+        for start in range(0, rows, MAX_ROWS):
+            part = slice(start, start + MAX_ROWS)
+            k_part = None if k is None else k[part]
+            p_part = None if p is None else p[part]
+            apply_top_k_top_p_triton(logits[part], k_part, p_part)
+        return logits
+    has_k, has_p = k is not None, p is not None
+    # An absent k or p: an empty tensor (a null pointer the kernels never read), so the
+    # pointer dtypes, and thus the compiled variant, do not change.
+    empty = functools.partial(torch.empty, 0, device=logits.device)
+    k = empty(dtype=torch.int32) if k is None else k.to(torch.int32).contiguous()
+    p = empty(dtype=torch.float32) if p is None else p.to(torch.float32).contiguous()
+    device = logits.device
+    b = buffers(device, rows, vocab)
+    levels_args, filter_args = kernel_args(
+        logits, k, p, has_k, has_p, b, num_sms(device)
+    )
+    _levels_kernel[(rows, levels_args["splits"])](**levels_args, **LEVELS_OPTS)
+    capacity_key = (device, filter_args["SUPERGROUPS_P2"])
+    programs = min(capacity(capacity_key, filter_args), rows * levels_args["splits"])
+    _filter_kernel[(programs,)](**filter_args, **FILTER_OPTS)
+    return logits</script></doc-code>
+  <div data-line="109-116" data-step="FP32, 2-D, on the GPU; nothing to do without k and p. Rows must be contiguous; the sampler's FP32 copy already is (#73249)."><div class="walk-vars"><span class="tok">logits [1, 16] fp32</span></div></div>
+  <div data-line="117-123" data-step="More than 4,096 rows run 4,096 at a time, so the workspace never grows past what start-up reserved."></div>
+  <div data-line="124-129" data-step="An absent k or p becomes an empty tensor, a null pointer the kernels never read. So the compiled variant is the same for every k/p mix."><div class="walk-vars"><span class="tok acc">k int32 [4]</span><span class="tok">p empty</span></div></div>
+  <div data-line="131-134" data-step="Fetch the per-row workspace (allocated once) and build both kernels' arguments."></div>
+  <div data-line="135" data-step="Launch 1: one program per (row, split). Splits make about 4 programs per SM: 3 Llama-3 rows on an H100 (132 SMs) get 32 splits of 4,096 logits each."><div class="walk-vars"><span class="tok acc">grid (rows, splits)</span></div></div>
+  <div data-line="136-138" data-step="Launch 2: a persistent kernel with no more programs than fit on the GPU at once, so its grid barriers cannot deadlock."><div class="walk-vars"><span class="tok">grid (programs,)</span></div></div>
+</doc-anim>
+<h4 id="k-levels">K2 · <code>_levels_kernel</code>: one streaming pass</h4>
+<doc-anim id="k-levels-w" bubble caption="Click the code or the bubble to step: _levels_kernel on a Llama-3 row (V = 128,256), split 0 of 32.">
+<doc-code src="vllm/v1/worker/gpu/sample/topk_topp_triton.py" lines="356-386" file="vllm/v1/worker/gpu/sample/topk_topp_triton.py" start="356" sha="2cff16864d"><script type="text/plain">    row = tl.program_id(0)
+    split = tl.program_id(1)
+    k, p = _row_params(k_ptr, p_ptr, row, vocab, has_k, has_p)
+    if (k >= vocab) & (p >= 1.0):
+        return
+    row_ptr = logits_ptr + row.to(tl.int64) * stride
+    level1_row = level1_ptr + row.to(tl.int64) * groups
+    level2_row = level2_ptr + row.to(tl.int64) * supergroups
+    with_sum = (p < 1.0) & (k >= vocab)
+    offs = tl.arange(0, BLOCK)
+    lo = split * chunk
+    hi = tl.minimum(lo + chunk, vocab)
+    row_max = -3.0e38
+    row_sum = (lo * 0).to(tl.float64)
+    for start in range(lo, hi, BLOCK):
+        idx = start + offs
+        x = tl.load(row_ptr + idx, mask=idx < vocab, other=-float("inf"))
+        group_max = tl.max(tl.reshape(x, [BLOCK // 16, 16]), 1)
+        group = start // 16 + tl.arange(0, BLOCK // 16)
+        tl.store(level1_row + group, group_max, mask=group < groups)
+        supergroup = start // 256 + tl.arange(0, BLOCK // 256)
+        supergroup_max = tl.max(tl.reshape(group_max, [BLOCK // 256, 16]), 1)
+        tl.store(level2_row + supergroup, supergroup_max, mask=supergroup < supergroups)
+        new_max = tl.maximum(row_max, tl.max(supergroup_max))
+        if with_sum:
+            rescale = tl.exp(row_max - new_max).to(tl.float64)
+            row_sum = row_sum * rescale + tl.sum(tl.exp(x - new_max)).to(tl.float64)
+        row_max = new_max
+    program = row * MAX_SPLITS + split
+    tl.store(stats_ptr + 2 * program, tl.cast(row_max, tl.float64))
+    tl.store(stats_ptr + 2 * program + 1, row_sum)</script></doc-code>
+  <div data-line="356-357" data-step="Which row and which split this program owns: the grid's two axes."><div class="walk-vars"><span class="tok acc">row 0</span><span class="tok">split 0</span></div></div>
+  <div data-line="358-360" data-step="A row with k ≥ V and p ≥ 1 needs nothing: its program returns at once."></div>
+  <div data-line="364" data-step="Only top-p-only rows need the sum of exp: their target is p × the whole row's mass. With top-k, p applies to the k kept."></div>
+  <div data-line="365-367" data-step="This split's chunk: logits 0 to 4,095. With fewer splits the chunk is longer and the loop below runs several times."><div class="walk-vars"><span class="tok">lo 0</span><span class="tok">hi 4096</span></div></div>
+  <div data-line="370-372" data-step="Load 4,096 logits at once. Lanes past the row's end read −∞ (mask and other)."><div class="walk-vars"><span class="tok acc">x [4096] fp32</span></div></div>
+  <div data-line="373-375" data-step="View the block as 256 rows of 16 and take each row's max: 256 group maxima (level 1)."><div class="walk-vars"><span class="tok acc">group_max [256]</span></div></div>
+  <div data-line="376-378" data-step="The same trick on the group maxima: 16 supergroup maxima of 256 logits each (level 2)."><div class="walk-vars"><span class="tok acc">supergroup_max [16]</span></div></div>
+  <div data-line="379-383" data-step="Running row max, and for top-p-only rows an online sum of exp(x − max), rescaled when the max grows."></div>
+  <div data-line="384-386" data-step="Store this split's (max, sum) partial; the filter kernel combines the 32 partials per row."><div class="walk-vars"><span class="tok">stats [rows × 32 × 2] fp64</span></div></div>
+</doc-anim>
+<h4 id="k-filter">K3 · <code>_filter_kernel</code>: phases and grid barriers</h4>
+<p>The second launch runs one persistent program per SM (16 <span class="tip">warps<template><h5>Warp</h5><p>32 GPU threads that execute the same instruction together. Kernels often hand out work per warp, for example one warp per key/value (KV) head.</p></template></span> each, no more programs than rows × splits). Each program loops over rows with stride <code>programs</code>: <code>for row in range(pid, rows, programs)</code>. Phases are separated by <code>_grid_sync</code>, a barrier across all programs built from one counter (<code>vllm/v1/worker/gpu/sample/topk_topp_triton.py:431-466</code> select, <code>476-588</code> histogram rounds, <code>589-600</code> fill).</p>
+<doc-code src="vllm/v1/worker/gpu/sample/topk_topp_triton.py" lines="1628-1648" caption="_grid_sync() and _grid_exit(): a grid-wide barrier from one atomic counter." file="vllm/v1/worker/gpu/sample/topk_topp_triton.py" start="1628" sha="2cff16864d"><script type="text/plain">@triton.jit
+def _grid_sync(sync_ptr, target):
+    """Wait until target arrivals (every program, once per barrier so far)."""
+    tl.debug_barrier()
+    tl.atomic_add(sync_ptr, 1, sem="release", scope="gpu")
+    if RELAXED_POLL:
+        while tl.atomic_add(sync_ptr, 0, sem="relaxed", scope="gpu") < target:
+            pass
+        tl.atomic_add(sync_ptr, 0, sem="acquire", scope="gpu")
+    else:
+        while tl.atomic_add(sync_ptr, 0, sem="acquire", scope="gpu") < target:
+            pass
+    tl.debug_barrier()
+
+
+@triton.jit
+def _grid_exit(sync_ptr, programs):
+    """The last program to leave resets the barrier, the exit and the row counts."""
+    tl.debug_barrier()
+    if tl.atomic_add(sync_ptr + 1, 1, sem="acq_rel", scope="gpu") == programs - 1:
+        tl.store(sync_ptr + tl.arange(0, 16), tl.zeros([16], tl.int32))</script>
+  <doc-pin line="1632">Each program adds 1 with <code>release</code> order: its writes so far become visible before the count does.</doc-pin>
+  <doc-pin line="1638">Spin until the counter reaches <code>target</code> = programs × barriers so far; <code>acquire</code> makes the other programs' writes visible after it.</doc-pin>
+  <doc-pin line="1647-1648">The last program to leave zeroes the counters, so the next call, or the next CUDA-graph replay, starts clean.</doc-pin>
+</doc-code>
+<div class="why"><p><b>Why one persistent kernel with barriers?</b> The phases depend on each other: the rounds need every program's histogram. Separate launches per phase would add launch latency, and sizing each from GPU data would need a host read. A cooperative launch guarantees that all programs are resident, so the spin cannot deadlock; if the grid does not fit, the launch fails instead (PR <a href="https://github.com/vllm-project/vllm/pull/66792">#66792</a>, "Cooperative launch"). On ROCm the kernel launches without the cooperative flag (<code>topk_topp_triton.py:176-178</code>).</p></div>
+<h4 id="k-tier">K4 · <code>_tier()</code> and <code>_pick()</code>: select through the levels</h4>
+<p><code>_select_row()</code> tries the tiers in order: 32 if k ≤ 32, then 64, then 128 (also for top-p-only rows), then 256 (<code>vllm/v1/worker/gpu/sample/topk_topp_triton.py:661-668</code>). A row that no tier resolves is queued for the histogram rounds (669-682).</p>
+<doc-anim id="k-tier-w" bubble caption="Click the code or the bubble to step: _tier() at C = 32 on toy row T, with the toy sizes of the table above (k = 4).">
+<doc-code src="vllm/v1/worker/gpu/sample/topk_topp_triton.py" lines="735-774" file="vllm/v1/worker/gpu/sample/topk_topp_triton.py" start="735" sha="2cff16864d"><script type="text/plain">    need = tl.where(use_k, k, C // 2)  # top-p only: room for crowded bins at the cut
+    s = tl.arange(0, SUPERGROUPS_P2)
+    in_row = s < supergroups
+    level2 = tl.load(level2_row + s, mask=in_row, other=-float("inf"), volatile=True)
+    ok, top2, count2 = _pick(level2, s, in_row, need, row_max, scratch, C)
+    rank = tl.arange(0, C)
+    group = tl.reshape(top2[:, None] * 16 + tl.arange(0, 16)[None, :], [C * 16])
+    in_row = tl.reshape(
+        (rank < count2)[:, None] & (tl.arange(0, 16) >= 0)[None, :], [C * 16]
+    ) & (group < groups)
+    level1 = tl.load(
+        level1_row + group, mask=in_row, other=-float("inf"), volatile=True
+    )
+    ok1, top1, count1 = _pick(level1, group, in_row, need, row_max, scratch + C, C)
+    index = tl.reshape(top1[:, None] * 16 + tl.arange(0, 16)[None, :], [C * 16])
+    in_row = tl.reshape(
+        (rank < count1)[:, None] & (tl.arange(0, 16) >= 0)[None, :], [C * 16]
+    ) & (index < vocab)
+    x = tl.load(row_ptr + index, mask=in_row, other=-float("inf"))
+    ok0, top0, count0 = _pick(x, index, in_row, need, row_max, scratch + 2 * C, C)
+    ok = ok & ok1 & ok0
+    valid = rank < count0
+    xs = tl.load(row_ptr + top0, mask=valid, other=-float("inf"))
+    # Every logit in the picked bins, in exact order (logit descending, then index).
+    top = tl.sort(tl.where(valid, _key(xs, top0), 0x7FFFFFFFFFFFFFFF))
+    value = _key_value(top)
+    keep = valid & (rank < k)
+    if use_p:
+        best = tl.max(tl.where(valid, value, -float("inf")))
+        weight = tl.where(keep, tl.exp(value - best), 0.0)
+        kept_mass = tl.sum(weight)
+        total = tl.where(
+            use_k, kept_mass, row_sum.to(tl.float32) * tl.exp(row_max - best)
+        )
+        keep = keep & (tl.cumsum(weight, 0) - weight < p * total)
+        # A refined pick is complete only for the best need logits.
+        nucleus = tl.sum(keep.to(tl.int32))
+        ok = ok & (use_k | ((kept_mass >= p * total) & (nucleus <= need)))
+    tl.store(kept_row + rank, top, mask=keep & ok)
+    return ok, tl.sum(keep.to(tl.int32))</script></doc-code>
+  <div data-line="735" data-step="need = k. A top-p-only row has no k, so it asks for half the tier, leaving room for a crowded bin at the cut."><div class="walk-vars"><span class="tok acc">need 4</span><span class="tok">C 32</span></div></div>
+  <div data-line="736-739" data-step="Level 2: load the supergroup maxima and pick the best bins holding ≥ need of them. Only 2 exist, so both are picked."><div class="walk-vars"><span class="tok">count2 2</span></div></div>
+  <div data-line="740-748" data-step="Level 1: the groups of those supergroups; load their maxima and pick again. Bin 58 completes the count of 4 with a tie."><div class="walk-vars"><span class="tok acc">count1 5 groups</span></div></div>
+  <div data-line="749-754" data-step="Level 0: the logits of those groups; pick the best bins once more."><div class="walk-vars"><span class="tok acc">count0 5 logits</span></div></div>
+  <div data-line="755-760" data-step="Sort the picked logits by key (logit descending, then id) and decode the values back."><div class="walk-vars"><span class="tok">t2 t8 t4 t0 t6</span></div></div>
+  <div data-line="761" data-step="Keep the first k in key order: the tie at 2.25 goes to t0."><div class="walk-vars"><span class="tok acc">keep t2 t8 t4 t0</span></div></div>
+  <div data-line="762-772" data-step="Top-p: weights exp(value − best), a running sum, keep while the mass before a token is below p × total. Not used here."></div>
+  <div data-line="773-774" data-step="Store the kept keys; the fill phase writes them back after masking the row. Return whether the tier decided the cut."><div class="walk-vars"><span class="tok acc">state = 4 kept</span></div></div>
+</doc-anim>
+<doc-anim id="k-pick-w" bubble caption="Click the code or the bubble to step: _pick() at level 1 of the toy table (8 group maxima, need 4).">
+<doc-code src="vllm/v1/worker/gpu/sample/topk_topp_triton.py" lines="783-813" file="vllm/v1/worker/gpu/sample/topk_topp_triton.py" start="783" sha="2cff16864d"><script type="text/plain">    j = tl.arange(0, 512)
+    b = _bin(values, row_max, 32.0, 512)
+    hist = tl.histogram(b, 512, mask=mask)
+    cum = tl.cumsum(hist, 0)
+    last = tl.min(tl.where(cum >= need, j, 511))
+    count = tl.sum(tl.where(j == last, cum, 0))
+    take = mask & (b <= last)
+    finite = mask & (values > -float("inf"))
+    num_finite = tl.sum(finite.to(tl.int32))
+    if num_finite < need:  # the cut falls on -inf (masked logits): every finite item
+        count = num_finite
+        take = finite
+    elif count > C:  # crowded bin (or the open last one): refine it
+        above = count - tl.sum(tl.where(j == last, hist, 0))
+        inside = mask & (b == last)
+        top = tl.max(tl.where(inside, values, -float("inf")))
+        low = tl.min(tl.where(inside & (values > -float("inf")), values, float("inf")))
+        scale = 511.0 / tl.maximum(top - low, 1e-30)
+        b2 = tl.minimum((top - values) * scale, 511.0).to(tl.int32)
+        cum2 = tl.cumsum(tl.histogram(b2, 512, mask=inside), 0)
+        last2 = tl.min(tl.where(above + cum2 >= need, j, 511))
+        count = above + tl.sum(tl.where(j == last2, cum2, 0))
+        take = mask & ((b < last) | (inside & (b2 <= last2)))
+    pos = tl.cumsum(take.to(tl.int32), 0) - 1
+    tl.store(slots + pos, items.to(tl.int32), mask=take & (pos < C))
+    tl.debug_barrier()
+    rank = tl.arange(0, C)
+    picked = tl.load(slots + rank, mask=rank < count, other=0)
+    tl.debug_barrier()
+    fits = (num_finite < need) | ((count >= need) & (count <= C))
+    return fits, picked, count</script></doc-code>
+  <div data-line="783-785" data-step="Bin each value by its distance below the row max, 32 bins per nat, 512 bins; then count with tl.histogram."><div class="walk-vars"><span class="tok acc">bins 0 30 48 58 58 66 76 122</span></div></div>
+  <div data-line="786-788" data-step="Running count over the bins; the first bin where it reaches need is the last bin to take, with everything above it."><div class="walk-vars"><span class="tok acc">last 58</span><span class="tok">count 5</span></div></div>
+  <div data-line="789-794" data-step="Fewer finite items than need (a grammar mask left few tokens): take every finite one."></div>
+  <div data-line="795-805" data-step="If the bins hold more than C items, re-bin the last bin over its own value range and cut it again: the recursion step."></div>
+  <div data-line="806-810" data-step="Compact the picked items into a small scratch list with a running sum, the same packing trick for every level."><div class="walk-vars"><span class="tok">G1 G4 G2 G0 G3</span></div></div>
+  <div data-line="812-813" data-step="It fits when the count reaches need without passing C. Otherwise the row tries the next tier."><div class="walk-vars"><span class="tok acc">fits True</span></div></div>
+</doc-anim>
+<h4 id="k-rounds">K5 · Histogram rounds for the rows that miss</h4>
+<p>A row with k = 1,000, a top-p nucleus of thousands of tokens, or a crowd of equal logits misses every tier. All programs then share its work, in rounds:</p>
+<ol>
+  <li><code>_histogram()</code> bins the row's finite logits into 8,192 bins of 1/512 nat over the 16 nats below the max. The last bin is open below (lines 823-887).</li>
+  <li><code>_plan_row()</code> finds the bin that holds the k-th logit, and the bins that can hold the top-p cut from mass bounds per bin (935-1133).</li>
+  <li>If those bins hold at most 4,096 logits, <code>_gather_part()</code> masks everything below and gathers their indices (1253-1318). <code>_cut_window()</code> then sorts that window and cuts it exactly (1398-1441).</li>
+  <li>Otherwise the row's span narrows to those bins, and the next round bins it again. It is the same recursion as radix select, on value ranges.</li>
+</ol>
+<h4 id="k-radix">K6 · <code>_radix_select()</code>: the last resort</h4>
+<doc-anim id="k-radix-w" bubble caption="Click the code or the bubble to step: _radix_select() in count mode, with toy row T's passes (k = 4).">
+<doc-code src="vllm/v1/worker/gpu/sample/topk_topp_triton.py" lines="1497-1536" file="vllm/v1/worker/gpu/sample/topk_topp_triton.py" start="1497" sha="2cff16864d"><script type="text/plain">    remaining = target
+    digit = 0
+    done = 0
+    while (digit < 16) & (done == 0):
+        counts, masses = _digit_histogram(
+            row_ptr,
+            vocab,
+            bound_hi,
+            bound_lo,
+            prefix_hi,
+            prefix_lo,
+            digit,
+            row_max,
+            MASS,
+            BLOCK,
+        )
+        hist = masses if MASS else counts
+        from_top = tl.sum(hist) - tl.cumsum(hist, 0) + hist
+        chosen = tl.maximum(tl.max(tl.where(from_top >= remaining, bins, -1)), 0)
+        remaining -= tl.sum(tl.where(bins > chosen, hist, 0.0))
+        in_bucket = tl.sum(tl.where(bins == chosen, counts, 0.0))
+        if digit < 8:
+            prefix_hi = prefix_hi * 16 + chosen
+        else:
+            prefix_lo = prefix_lo * 16 + chosen
+        stop = (in_bucket <= 1) | (digit == 15)
+        if not MASS:
+            stop = stop | (in_bucket == remaining)
+        if stop:
+            done = 1
+            pad_hi = tl.where(
+                digit < 8, prefix_hi << (28 - 4 * tl.minimum(digit, 7)), prefix_hi
+            )
+            pad_lo = tl.where(
+                digit < 8, 0, prefix_lo << (28 - 4 * tl.maximum(digit - 8, 0))
+            )
+            above = (pad_hi > bound_hi) | ((pad_hi == bound_hi) & (pad_lo > bound_lo))
+            out_hi = tl.where(above, pad_hi, bound_hi)
+            out_lo = tl.where(above, pad_lo, bound_lo)
+        digit += 1</script></doc-code>
+  <div data-line="1497-1499" data-step="The chosen prefix starts empty; remaining = k. Each pass has 16 bins, one per 4-bit digit value."><div class="walk-vars"><span class="tok acc">remaining 4</span></div></div>
+  <div data-line="1500-1512" data-step="One pass over the row: count the keys whose prefix matches, per value of the next 4-bit digit (in MASS mode, also their exp mass)."><div class="walk-vars"><span class="tok acc">pass 1: C 1, B 1, A 4, 9 3 …</span></div></div>
+  <div data-line="1513-1515" data-step="from_top[b] = items in buckets ≥ b. Choose the highest bucket where it reaches remaining."><div class="walk-vars"><span class="tok acc">chosen A</span></div></div>
+  <div data-line="1516-1517" data-step="Subtract what the buckets above contribute; note how many keys share the chosen bucket."><div class="walk-vars"><span class="tok">remaining 2</span><span class="tok">in_bucket 4</span></div></div>
+  <div data-line="1518-1521" data-step="Append the digit to the prefix: the high 32 bits (the logit) first, then the low 32 bits (the inverted index)."><div class="walk-vars"><span class="tok">prefix A</span></div></div>
+  <div data-line="1522-1524" data-step="Stop when one key is left in the bucket, the digits run out, or the bucket holds exactly the remaining count."></div>
+  <div data-line="1525-1535" data-step="Pad the prefix with zeros to a full 64-bit bound. Every key ≥ the bound is kept."><div class="walk-vars"><span class="tok acc">toy: bound A4F → keep t2 t8 t4 t0</span></div></div>
+</doc-anim>
+<p><code>_radix_row()</code> calls it once for k. For top-p it calls it again in <code>MASS</code> mode, with target p × the mass kept by the k bound. Then it masks the row against the bound (1450-1476). One program does all of this, with 16 passes over the row in the worst case. That is why it runs only for rows the rounds could not narrow.</p>
+
+<h3 id="topk-compare">Old path vs new: passes, syncs, memory traffic</h3>
+<figure class="sp-fig"><svg viewBox="0 0 1000 340" class="sp-svg" role="img" aria-label="Two timelines of one top-k call on one Llama-3 row. Old: one program reads a stats block, reads the whole row while gathering outliers, searches the buffer in a few passes, then reads the row again and writes it masked. New: launch 1 reads the row once in 32 parallel splits and writes 6.6 percent of it as maxima; after a grid barrier launch 2 selects from about 6 KiB and at least 8 splits write the masked row once.">
+  <text x="20" y="26" class="t-title">Old (≤ 6d779a4ff1): one program per row, pivot search</text>
+  <rect x="20" y="40" width="46" height="34" class="rd"/><text x="43" y="62" text-anchor="middle" class="t-box">stats</text>
+  <rect x="70" y="40" width="240" height="34" class="rd"/><text x="185" y="62" text-anchor="middle" class="t-box">read row, gather outliers</text>
+  <rect x="314" y="40" width="30" height="34" class="sm"/><rect x="348" y="40" width="30" height="34" class="sm"/><rect x="382" y="40" width="30" height="34" class="sm"/>
+  <text x="363" y="92" text-anchor="middle" class="t-note">search passes over the buffer</text>
+  <rect x="416" y="40" width="250" height="34" class="rd"/><text x="541" y="62" text-anchor="middle" class="t-box">mask: read row</text>
+  <rect x="670" y="40" width="250" height="34" class="wr"/><text x="795" y="62" text-anchor="middle" class="t-box">write row</text>
+  <text x="20" y="122" class="t-note">1 launch · 1 SM per row · 2 full reads + 1 write, in series · ties by |a − b| &lt; 1e-9</text>
+  <text x="20" y="170" class="t-title">New (2cff16864d): two launches, every program shares the rows</text>
+  <rect x="20" y="184" width="16" height="34" class="rd"/><rect x="38" y="184" width="16" height="34" class="rd"/><rect x="56" y="184" width="16" height="34" class="rd"/><rect x="74" y="184" width="16" height="34" class="rd"/><text x="98" y="206" class="t-note">… 32 splits read the row once, in parallel; write maxima (6.6%)</text>
+  <line x1="20" y1="232" x2="980" y2="232" class="bar"/><text x="980" y="226" text-anchor="end" class="t-note">launch 2</text>
+  <rect x="20" y="242" width="24" height="34" class="sm"/><text x="52" y="264" class="t-note">select: ~6 KiB</text>
+  <line x1="176" y1="238" x2="176" y2="282" class="barrier"/><text x="184" y="264" class="t-note">grid barrier</text>
+  <rect x="290" y="242" width="31" height="34" class="wr"/><rect x="323" y="242" width="31" height="34" class="wr"/><rect x="356" y="242" width="31" height="34" class="wr"/><text x="396" y="264" class="t-note">… ≥ 8 splits write the masked row once</text>
+  <text x="20" y="314" class="t-note">2 launches · every SM busy · 1 full read + 1 write (the PR's speed-of-light) · exact 64-bit keys</text>
+  <rect x="700" y="14" width="14" height="14" class="rd"/><text x="720" y="26" class="t-note">full read</text>
+  <rect x="795" y="14" width="14" height="14" class="sm"/><text x="815" y="26" class="t-note">small read</text>
+  <rect x="905" y="14" width="14" height="14" class="wr"/><text x="925" y="26" class="t-note">write</text>
+</svg>
+<figcaption>One top-k row, widths only roughly to scale. Pass counts come from the code at both pins; neither path reads the GPU from the host.</figcaption>
+</figure>
+<table class="sp-tab">
+  <tr><th></th><th>old pivot kernel</th><th>new kernel</th></tr>
+  <tr><td>launches per call</td><td>1 (top-k rows), 7 (p-only, ≤ 64 rows), 8 (both)</td><td>2</td></tr>
+  <tr><td>programs on one row</td><td>1</td><td>up to 32 splits (levels), ≥ 8 (fill), all programs (rounds)</td></tr>
+  <tr><td>full-row reads, top-k 20 on Llama-3</td><td>2 (pass 1 + mask), plus the stats block and search passes</td><td>1 (levels), plus about 6 KiB in the select</td></tr>
+  <tr><td>full-row writes</td><td>1, plus the outlier buffer</td><td>1, plus 33 KiB of maxima</td></tr>
+  <tr><td>host syncs</td><td>0</td><td>0 (PR: <code>VLLM_GPU_SYNC_CHECK=error</code> on a spec-decode run)</td></tr>
+  <tr><td>grid barriers</td><td>none</td><td>1 after select; 2 to 4 per histogram round, at most 4 rounds</td></tr>
+  <tr><td>ties at the cut</td><td>tolerance 1e-9 and a copy budget</td><td>exact keys: exactly k, lowest ids</td></tr>
+</table>
+
+<h3 id="topk-numbers">What PR #66792 measured</h3>
+<p>All numbers are from PR <a href="https://github.com/vllm-project/vllm/pull/66792">#66792</a>: kernel time with the input restored and the caches flushed before each call, mean of 20 calls. Geomean change over 112 cases (8 to 2,048 rows; V = 131,072 and 248,320; synthetic and real logits), new vs old Triton kernel:</p>
+<table class="sp-tab">
+  <tr><th>GPU</th><th>Vera Rubin</th><th>B300</th><th>B200</th><th>H100</th><th>A100</th><th>RTX PRO 6000</th></tr>
+  <tr><td>geomean change</td><td>−66%</td><td>−69%</td><td>−70%</td><td>−65%</td><td>−66%</td><td>−42%</td></tr>
+  <tr><td>cases ≥ 10% slower</td><td>0</td><td>0</td><td>0</td><td>0</td><td>0</td><td>5 of 112</td></tr>
+</table>
+<p>A 65–70% cut in time is the "~3x faster" of the PR title. The B300 and RTX PRO 6000 rows were measured on an earlier commit of the PR. The PR also reports −43% on AMD MI355X, with 18 of 112 cases slower; this site covers NVIDIA only.</p>
+<table class="sp-tab">
+  <tr><th>real Qwen3.6 verify rows, top-k 20, top-p 0.95, V = 248,320</th><th>8 rows</th><th>64 rows</th><th>512 rows</th><th>2,048 rows</th></tr>
+  <tr><td>B300: old → new (µs)</td><td>214.2 → 29.7</td><td>275.6 → 52.2</td><td>987.5 → 228.4</td><td>3,321.4 → 803.3</td></tr>
+  <tr><td>B300: share of SOL, old / new</td><td>1% / 7%</td><td>6% / 30%</td><td>13% / 56%</td><td>15% / 63%</td></tr>
+  <tr><td>H100: old → new (µs)</td><td>209.9 → 28.0</td><td>296.0 → 72.0</td><td>1,100.5 → 403.8</td><td>4,169.3 → 1,532.3</td></tr>
+</table>
+<p>End to end: Qwen3.6-35B-A3B with a DSpark drafter (K = 7) on B300, with the model's default top-k 20 and top-p 0.95. Inter-token latency fell from 5.05 to 4.82 ms at concurrency 1 (−4.5%). At 256 it fell from 56.46 to 55.04 ms (−2.5%; −3.1% with both builds on the same GPU).</p>
+<p> For GLM-5.3-Flash (top-p 0.95 only) the kernel is no faster at 8 rows (77.0 µs both) and 68% faster at 2,048 rows on B300. Accuracy was about the same (Qwen3.6 on B300: GSM8K 95.5% vs 95.2%, AIME 2025 avg@8 88.8% vs 90.8%).</p>
+
+<h3 id="topk-tradeoffs">Why the new way is better, and what it costs</h3>
+<ul>
+  <li><b>Exact.</b> The new tests check every path against an FP64 reference: exactly k, ties to the lowest id, top-p mass within 10<sup>−7</sup>. The old kernel kept a wrong set on several large-k cases (a forced token, grammar masks, k = 1,000 with p = 0.95). For p ≥ 0.999 on real rows the old kernel's mass was off by up to 5×10<sup>−3</sup>; the new one stays within 3×10<sup>−7</sup>.</li>
+  <li><b>All SMs busy at small batches.</b> The old kernel gave one program to a row, so 8 rows used 8 SMs; now splits and a shared queue spread every row over the GPU. That is where the biggest cuts are (−86% at 8 rows on B300).</li>
+  <li><b>One path for every batch.</b> The split top-p pipeline and the host-side <code>has_topp_only_rows</code> flag are gone. One compiled variant serves every batch size and k/p mix, compiled in the JIT warm-up (17–20 s cold on B200, 45 s on A100, then cached).</li>
+</ul>
+<p>Costs, from the PR's "Tradeoffs and limitations":</p>
+<ul>
+  <li><b>Huge ties.</b> More than 4,096 logits tied at the cut fall to the one-program radix select. An example is a mask written as <code>finfo.min</code> instead of −∞, with k above the allowed count. At 64 rows and k = 300 on B200 that takes 7.0 ms, against 1.9 ms for the old kernel. The old kernel kept the wrong number of tokens there.</li>
+  <li><b>Workspace.</b> About 115 KiB per row at V = 248k, reserved at start-up for the largest batch (capped at 4,096 rows: 460 MiB), against 140 MiB for the old kernel on B200. With speculative decoding the sampler reserves rows for 1 + K per request (<code>vllm/v1/worker/gpu/sample/topk_topp_sampler.py:31-47</code>).</li>
+  <li><b>Cooperative launch.</b> The grid is capped by the compiled kernel's occupancy; two concurrent calls on different streams of one GPU would share the barrier counter.</li>
+  <li><b>RTX PRO 6000 (SM120).</b> 5 synthetic top-p cases at V = 131k with 512 to 2,048 rows are 22–36% slower. There the old kernel's working set fit in the GPU's 128 MB L2.</li>
+  <li><b>Inputs.</b> FP32 logits and a vocabulary below 2<sup>20</sup> on CUDA SM80+ (or ROCm gfx942/gfx950); otherwise the PyTorch sort.</li>
+</ul>
+<p><b>Alternatives the PR weighed.</b> All of these PRs were still open, not merged, at <code>2cff16864d</code>:</p>
+<ul>
+  <li>A CUDA C++ kernel with the same algorithm (<a href="https://github.com/vllm-project/vllm/pull/66521">#66521</a>): about 14% faster, but SM90+ only, with an ahead-of-time build.</li>
+  <li>A <span class="tip">CuTe DSL<template><h5>CuTe DSL</h5><p>CUTLASS's Python front end for writing kernels. FlashAttention-4 is written in it.</p></template></span> port (<a href="https://github.com/vllm-project/vllm/pull/66630">#66630</a>): 17.5–20 s of JIT in every worker.</li>
+  <li>FlashInfer's top-k fast path (<a href="https://github.com/vllm-project/vllm/pull/65649">#65649</a>): only for a uniform k ≤ 256.</li>
+  <li>Patches to the old kernel (<a href="https://github.com/vllm-project/vllm/pull/62596">#62596</a>, <a href="https://github.com/vllm-project/vllm/pull/65004">#65004</a>).</li>
+</ul>
+<details class="quiz"><summary>Why does the toy row need 3 radix passes for k = 4 but would need only 2 for k = 3?</summary><p>For k = 3 pass 2 picks bucket 9 inside A with a running sum of 1 ≥ 1 and a single key (A9B), so it stops. For k = 4 the cut falls on the tied pair A4F / A49, and only the id digit separates them.</p></details>
+<details class="quiz"><summary>A row has k = 1,000. Which path cuts it?</summary><p>No tier: the largest tier is 256. The row is queued for the histogram rounds. If its cut bins hold at most 4,096 logits, they are gathered, sorted and cut. Otherwise the row narrows over up to 4 rounds. If it is still crowded, the one-program radix select cuts it.</p></details>
+
+<!-- ═════════════════════ 6 ═════════════════════ -->
 <h2 id="gumbel">The draw: Gumbel-max sampling <span class="eli5-tag">ELI5</span></h2>
 <p class="lead">To sample from softmax(logits), add independent <span class="tip">Gumbel<template><h5>Gumbel sampling</h5><p>The Gumbel-max trick: add random Gumbel noise to the logits and take the argmax. This samples from softmax(logits) without sorting or a cumulative sum.</p><p class="tip-more"><a href="#gumbel">More ›</a></p></template></span> noise to each logit and take the argmax. Token x wins with probability exactly softmax(x). No sort, no cumulative sum, no random state: the noise is a hash of the seed, the position and the token id.</p>
 <details class="eli5"><summary>Like a race with random head winds</summary>
@@ -4021,7 +4545,7 @@ token = argmax_x ( logit_x / T + g_x )         = a sample from softmax(logit / T
 <table class="sp-tab">
   <tr><th>#</th><th>bug</th><th>fix</th></tr>
   <tr><td>1</td><td>Penalties and bad words ignored real tokens under async scheduling</td><td><a href="https://github.com/vllm-project/vllm/pull/26467">#26467</a> · <a href="https://github.com/vllm-project/vllm/commit/5bc26c438d096bac6148b49f5aec7ac7736d72d0">5bc26c438d</a></td></tr>
-  <tr><td>2</td><td>Top-p kept too many tied tokens</td><td><a href="https://github.com/vllm-project/vllm/pull/62046">#62046</a> · <a href="https://github.com/vllm-project/vllm/commit/ce49c47cbb241b59a32ef110079a5261dbd08e49">ce49c47cbb</a></td></tr>
+  <tr><td>2</td><td>Top-p kept too many tied tokens (in the old split top-p pipeline, removed by <a href="https://github.com/vllm-project/vllm/pull/66792">#66792</a>)</td><td><a href="https://github.com/vllm-project/vllm/pull/62046">#62046</a> · <a href="https://github.com/vllm-project/vllm/commit/ce49c47cbb241b59a32ef110079a5261dbd08e49">ce49c47cbb</a></td></tr>
   <tr><td>3</td><td>Consecutive seeds gave related samples on CPU</td><td><a href="https://github.com/vllm-project/vllm/pull/60221">#60221</a> · <a href="https://github.com/vllm-project/vllm/commit/fd0216d3b598501e28041d84ed0b7dd16453aac6">fd0216d3b5</a></td></tr>
   <tr><td>4</td><td>Prompt logprobs broke after a preemption in <span class="tip">prefill<template><h5>Prefill</h5><p>Computing the keys and values (K/V) for the prompt's tokens, many in one step. Decode then adds one token per step. vLLM runs both in one batch.</p><p class="tip-more"><a href="01-continuous-batching.html#prefill-decode">More ›</a></p></template></span></td><td><a href="https://github.com/vllm-project/vllm/pull/29071">#29071</a> · <a href="https://github.com/vllm-project/vllm/commit/7df331c66b242a3109a95fb434a1badd196966d7">7df331c66b</a></td></tr>
   <tr><td>5</td><td>The memory profile missed the sampler's float32 copy</td><td><a href="https://github.com/vllm-project/vllm/pull/57926">#57926</a> · <a href="https://github.com/vllm-project/vllm/commit/7f56f453ede3fabd7311dcb6099ca6b6d8c49770">7f56f453ed</a></td></tr>
@@ -4031,11 +4555,11 @@ token = argmax_x ( logit_x / T + g_x )         = a sample from softmax(logit / T
 <h3>1 · Penalties and bad words ignored real tokens under async scheduling</h3>
 <p><b>Symptom.</b> With async scheduling, repetition penalties and bad words had little effect. <b>Cause.</b> The first V1 runner read each request's output ids from the CPU. Under async scheduling those lists held placeholders for the last step's token, so the newest token was never penalised. <b>Fix</b> (<a href="https://github.com/vllm-project/vllm/pull/26467">#26467</a>, <a href="https://github.com/vllm-project/vllm/commit/5bc26c438d096bac6148b49f5aec7ac7736d72d0">5bc26c438d</a>): copy the real sampled ids in when a request uses penalties or bad words. <span class="tip">Model Runner V2<template><h5>MRV2 (Model Runner V2)</h5><p>The rewritten GPU model runner in <code>vllm/v1/worker/gpu/</code>. It keeps per-request state on the GPU and builds each step's inputs with Triton kernels.</p><p class="tip-more"><a href="../arch-overview-tutorial/arch-overview-tutorial.html#model-runner-v2-compared-with-the-first-v1-runne">More ›</a></p></template></span> avoids the issue by counting on the GPU (§3).</p>
 
-<h3>2 · Top-p kept too many tied tokens</h3>
-<p><b>Symptom.</b> With many tokens tied at the top-p cut, more were kept than top-p allows. <b>Cause.</b> The split top-p mask kernel walks a row in blocks of 8,192 entries. It restarted its count of kept boundary copies in every block, so each block could keep its own quota. <b>Fix</b> (<a href="https://github.com/vllm-project/vllm/pull/62046">#62046</a>, <a href="https://github.com/vllm-project/vllm/commit/ce49c47cbb241b59a32ef110079a5261dbd08e49">ce49c47cbb</a>): one line carries the count across blocks.</p>
+<h3>2 · Top-p kept too many tied tokens (old kernel)</h3>
+<p><b>Symptom.</b> With many tokens tied at the top-p cut, more were kept than top-p allows. <b>Cause.</b> The old split top-p mask kernel restarted its count of kept tied copies in every block of 8,192 entries. <b>Fix</b> (<a href="https://github.com/vllm-project/vllm/pull/62046">#62046</a>, <a href="https://github.com/vllm-project/vllm/commit/ce49c47cbb241b59a32ef110079a5261dbd08e49">ce49c47cbb</a>): one line carries the count across blocks. That pipeline is gone since <a href="https://github.com/vllm-project/vllm/pull/66792">#66792</a>; the current kernel breaks ties by token id in its keys (§5). The old code is walked in <a href="08-sampling_legacy.html#l8-split">the legacy page</a>.</p>
 
 <h3>3 · Consecutive seeds gave related samples on CPU</h3>
-<p><b>Symptom.</b> On the CPU backend, requests with seeds s and s + 1, as <code>n</code> &gt; 1 produces, sampled related tokens. <b>Cause.</b> The fused CPU Gumbel kernel read its noise from a table at an offset given by the seed. Seed s + 1 saw the same noise shifted by one token. <b>Fix</b> (<a href="https://github.com/vllm-project/vllm/pull/60221">#60221</a>, <a href="https://github.com/vllm-project/vllm/commit/fd0216d3b598501e28041d84ed0b7dd16453aac6">fd0216d3b5</a>): hash (seed, token) for every draw, as the GPU kernel does (§5).</p>
+<p><b>Symptom.</b> On the CPU backend, requests with seeds s and s + 1, as <code>n</code> &gt; 1 produces, sampled related tokens. <b>Cause.</b> The fused CPU Gumbel kernel read its noise from a table at an offset given by the seed. Seed s + 1 saw the same noise shifted by one token. <b>Fix</b> (<a href="https://github.com/vllm-project/vllm/pull/60221">#60221</a>, <a href="https://github.com/vllm-project/vllm/commit/fd0216d3b598501e28041d84ed0b7dd16453aac6">fd0216d3b5</a>): hash (seed, token) for every draw, as the GPU kernel does (§6).</p>
 
 <h3>4 · Prompt logprobs broke after a preemption in prefill</h3>
 <p><b>Symptom.</b> Errors or missing prompt logprobs for long prompts under memory pressure. <b>Cause.</b> Prompt logprobs are gathered chunk by chunk during <span class="tip">chunked prefill<template><h5>Chunked prefill</h5><p>Splitting a long prompt over several steps, one budget-sized chunk at a time, so decodes keep running in between. On by default. The pooling code calls such a step a partial prefill.</p><p class="tip-more"><a href="01-continuous-batching.html#the-budget-in-real-numbers">More ›</a></p></template></span>. A request preempted between chunks was still listed as owing prompt logprobs but had no rows that step. <b>Fix</b> (<a href="https://github.com/vllm-project/vllm/pull/29071">#29071</a>, <a href="https://github.com/vllm-project/vllm/commit/7df331c66b242a3109a95fb434a1badd196966d7">7df331c66b</a>): track prompt-logprob requests separately and skip those not scheduled. MRV2 also skips requests resumed after their prompt (<code>prompt_logprob.py:147</code>).</p>
@@ -4051,19 +4575,22 @@ token = argmax_x ( logit_x / T + g_x )         = a sample from softmax(logit / T
 <p class="lead">These walks follow engine step 3's three logits rows through the real code. A uses temperature 0.7, top_p 0.9, repetition penalty 1.2 and 2 logprobs; B is greedy; C is still prefilling. Start with the call stack.</p>
 <doc-calls title="From logits to tokens" caption="Tap a row to see its code.">
 <script type="text/plain">
-  GPUModelRunner.sample_tokens()                 @ vllm/v1/worker/gpu/model_runner.py:2279
-    GPUModelRunner.sample()                      @ vllm/v1/worker/gpu/model_runner.py:1739   -- logits rows only
-      Sampler.__call__()                         @ vllm/v1/worker/gpu/sample/sampler.py:131  -- W1
-        Sampler.sample()                         @ vllm/v1/worker/gpu/sample/sampler.py:275  -- W3
-          Sampler.apply_sampling_params()        @ vllm/v1/worker/gpu/sample/sampler.py:223  -- W2
-            PenaltiesState.apply()               @ vllm/v1/worker/gpu/sample/penalties.py:88 -- W4
-          apply_top_k_top_p()                    @ vllm/v1/sample/ops/topk_topp_sampler.py:198
+  GPUModelRunner.sample_tokens()                 @ vllm/v1/worker/gpu/model_runner.py:2416
+    GPUModelRunner.sample()                      @ vllm/v1/worker/gpu/model_runner.py:1829   -- logits rows only
+      Sampler.__call__()                         @ vllm/v1/worker/gpu/sample/sampler.py:133  -- W1
+        Sampler.sample()                         @ vllm/v1/worker/gpu/sample/sampler.py:281  -- W3
+          Sampler.apply_sampling_params()        @ vllm/v1/worker/gpu/sample/sampler.py:226  -- W2
+            PenaltiesState.apply()               @ vllm/v1/worker/gpu/sample/penalties.py:85 -- W4
+          apply_top_k_top_p()                    @ vllm/v1/worker/gpu/sample/topk_topp_sampler.py:211
+            apply_top_k_top_p_triton()           @ vllm/v1/worker/gpu/sample/topk_topp_triton.py:92  -- K1
+              _levels_kernel                     @ vllm/v1/worker/gpu/sample/topk_topp_triton.py:338 -- K2
+              _filter_kernel                     @ vllm/v1/worker/gpu/sample/topk_topp_triton.py:390 -- K3
           gumbel_sample()                        @ vllm/v1/worker/gpu/sample/gumbel.py:393   -- W5
-        compute_topk_scores()                    @ vllm/v1/worker/gpu/sample/logprob.py:112  -- W8
-    GPUModelRunner.postprocess_sampled()         @ vllm/v1/worker/gpu/model_runner.py:1821   -- W7
+        compute_topk_scores()                    @ vllm/v1/worker/gpu/sample/logprob.py:138  -- W8
+    GPUModelRunner.postprocess_sampled()         @ vllm/v1/worker/gpu/model_runner.py:1918   -- W7
 </script>
 
-<script type="text/plain" data-excerpt="vllm/v1/worker/gpu/model_runner.py:2279" data-start="2273" data-sha="6d779a4ff1">
+<script type="text/plain" data-excerpt="vllm/v1/worker/gpu/model_runner.py:2416" data-start="2410" data-sha="2cff16864d">
                 output_intermediate_tensors, model_inputs["positions"]
             )[: input_batch.num_tokens]
         return None
@@ -4072,16 +4599,16 @@ token = argmax_x ( logit_x / T + g_x )         = a sample from softmax(logit / T
     @step_eplb_after()
     def sample_tokens(
         self, grammar_output: GrammarOutput | None
-    ) -> AsyncOutput | ModelRunnerOutput | None:
+    ) -> AsyncModelRunnerOutput | ModelRunnerOutput | None:
         if self.execute_model_state is None:
             # The prior execute_model call must have failed.
             return None
 
 </script>
-<script type="text/plain" data-excerpt="vllm/v1/worker/gpu/model_runner.py:1739" data-start="1733" data-sha="6d779a4ff1">
-                block_table[:, 0].copy_(state_slots)
+<script type="text/plain" data-excerpt="vllm/v1/worker/gpu/model_runner.py:1829" data-start="1823" data-sha="2cff16864d">
+                block_table[: input_batch.num_reqs, 0].copy_(state_slots)
         slot_mappings = block_table_provider.get_dummy_slot_mappings(
-            input_batch.num_tokens
+            input_batch.num_tokens_after_padding
         )
         return block_tables, slot_mappings
 
@@ -4093,7 +4620,7 @@ token = argmax_x ( logit_x / T + g_x )         = a sample from softmax(logit / T
     ) -> tuple[SamplerOutput, torch.Tensor, torch.Tensor]:
         shard_metadata = None
 </script>
-<script type="text/plain" data-excerpt="vllm/v1/worker/gpu/sample/sampler.py:131" data-start="125" data-sha="6d779a4ff1">
+<script type="text/plain" data-excerpt="vllm/v1/worker/gpu/sample/sampler.py:133" data-start="127" data-sha="2cff16864d">
         max_token_ids = self.logprob_token_ids_state.max_num_token_ids(idx_mapping_np)
         if max_num_logprobs == NO_LOGPROBS and max_token_ids == 0:
             return None
@@ -4108,7 +4635,7 @@ token = argmax_x ( logit_x / T + g_x )         = a sample from softmax(logit / T
         expanded_idx_mapping = input_batch.expanded_idx_mapping
         idx_mapping = input_batch.idx_mapping
 </script>
-<script type="text/plain" data-excerpt="vllm/v1/worker/gpu/sample/sampler.py:275" data-start="269" data-sha="6d779a4ff1">
+<script type="text/plain" data-excerpt="vllm/v1/worker/gpu/sample/sampler.py:281" data-start="275" data-sha="2cff16864d">
 
         # Apply top_k and/or top_p. This might or might not return a new tensor.
         return self.sampling_states.apply_top_k_top_p(
@@ -4123,7 +4650,7 @@ token = argmax_x ( logit_x / T + g_x )         = a sample from softmax(logit / T
         idx_mapping_np: np.ndarray,
         pos: torch.Tensor,
 </script>
-<script type="text/plain" data-excerpt="vllm/v1/worker/gpu/sample/sampler.py:223" data-start="217" data-sha="6d779a4ff1">
+<script type="text/plain" data-excerpt="vllm/v1/worker/gpu/sample/sampler.py:226" data-start="220" data-sha="2cff16864d">
             num_sampled=num_sampled,
             num_rejected=num_rejected,
             sampling_mask_tensors=sampling_mask_tensors,
@@ -4138,7 +4665,7 @@ token = argmax_x ( logit_x / T + g_x )         = a sample from softmax(logit / T
         idx_mapping_np: np.ndarray,
         pos: torch.Tensor,
 </script>
-<script type="text/plain" data-excerpt="vllm/v1/worker/gpu/sample/penalties.py:88" data-start="82" data-sha="6d779a4ff1">
+<script type="text/plain" data-excerpt="vllm/v1/worker/gpu/sample/penalties.py:85" data-start="79" data-sha="2cff16864d">
             self._new_penalties_reqs.clear()
 
         self.repetition_penalty.copy_to_uva()
@@ -4153,7 +4680,7 @@ token = argmax_x ( logit_x / T + g_x )         = a sample from softmax(logit / T
         apply_penalties(
             logits,
 </script>
-<script type="text/plain" data-excerpt="vllm/v1/sample/ops/topk_topp_sampler.py:198" data-start="192" data-sha="6d779a4ff1">
+<script type="text/plain" data-excerpt="vllm/v1/worker/gpu/sample/topk_topp_sampler.py:211" data-start="205" data-sha="2cff16864d">
     offset = (offset + logits.numel() + 3) // 4 * 4
     state.view(torch.int64)[1] = offset
     generator.set_state(state)
@@ -4164,11 +4691,56 @@ def apply_top_k_top_p(
     logits: torch.Tensor,
     k: torch.Tensor | None,
     p: torch.Tensor | None,
-    has_topp_only_rows: bool = True,
 ) -> torch.Tensor:
-    """Apply top-k and/or top-p masking to logits.
+    """Apply top-k and/or top-p masking to logits."""
+    if p is None and k is None:
 </script>
-<script type="text/plain" data-excerpt="vllm/v1/worker/gpu/sample/gumbel.py:393" data-start="387" data-sha="6d779a4ff1">
+<script type="text/plain" data-excerpt="vllm/v1/worker/gpu/sample/topk_topp_triton.py:92" data-start="86" data-sha="2cff16864d">
+    """Whether the kernel runs on this platform's GPUs for this vocab size. Triton
+    specializes a vocab of 1, which does not compile."""
+    vocab_ok = 1 < vocab_size < _MAX_VOCAB_SIZE
+    return HAS_TRITON and vocab_ok and _supported_device()
+
+
+def apply_top_k_top_p_triton(
+    logits: torch.Tensor,
+    k: torch.Tensor | None,
+    p: torch.Tensor | None,
+) -> torch.Tensor:
+    """Mask logits outside the per-row top-k, then outside the top-p nucleus.
+
+</script>
+<script type="text/plain" data-excerpt="vllm/v1/worker/gpu/sample/topk_topp_triton.py:338" data-start="332" data-sha="2cff16864d">
+@functools.cache
+def num_sms(device: torch.device) -> int:
+    return torch.cuda.get_device_properties(device).multi_processor_count
+
+
+@triton.jit(do_not_specialize=LEVELS_INTS)
+def _levels_kernel(
+    logits_ptr,
+    k_ptr,
+    p_ptr,
+    stride,
+    level1_ptr,
+    level2_ptr,
+</script>
+<script type="text/plain" data-excerpt="vllm/v1/worker/gpu/sample/topk_topp_triton.py:390" data-start="384" data-sha="2cff16864d">
+    program = row * MAX_SPLITS + split
+    tl.store(stats_ptr + 2 * program, tl.cast(row_max, tl.float64))
+    tl.store(stats_ptr + 2 * program + 1, row_sum)
+
+
+@triton.jit(do_not_specialize=FILTER_INTS)
+def _filter_kernel(
+    logits_ptr,
+    k_ptr,
+    p_ptr,
+    stride,
+    level1_ptr,
+    level2_ptr,
+</script>
+<script type="text/plain" data-excerpt="vllm/v1/worker/gpu/sample/gumbel.py:393" data-start="387" data-sha="2cff16864d">
             tl.where(mask & (values == maximum), block, PADDED_NUM_BLOCKS), axis=0
         )
     sampled = tl.load(local_argmax_ptr + row * local_argmax_stride + winner)
@@ -4183,11 +4755,11 @@ def gumbel_sample(
     pos: torch.Tensor,  # [num_tokens]
     apply_temperature: bool,
 </script>
-<script type="text/plain" data-excerpt="vllm/v1/worker/gpu/sample/logprob.py:112" data-start="106" data-sha="6d779a4ff1">
-        BLOCK_SIZE=1024,  # type: ignore
-        TOPK_BLOCK_SIZE=topk_block_size,
-    )
-    return logprobs
+<script type="text/plain" data-excerpt="vllm/v1/worker/gpu/sample/logprob.py:138" data-start="132" data-sha="2cff16864d">
+        values = values.gather(-1, order)
+        order = values.sort(dim=-1, descending=True, stable=True).indices
+        token_ids = token_ids.gather(-1, order)
+    return token_ids
 
 
 def compute_topk_scores(
@@ -4198,7 +4770,7 @@ def compute_topk_scores(
     logprob_token_ids_state: "LogprobTokenIdsState | None" = None,
     expanded_idx_mapping: torch.Tensor | None = None,
 </script>
-<script type="text/plain" data-excerpt="vllm/v1/worker/gpu/model_runner.py:1821" data-start="1815" data-sha="6d779a4ff1">
+<script type="text/plain" data-excerpt="vllm/v1/worker/gpu/model_runner.py:1918" data-start="1912" data-sha="2cff16864d">
                 ),
             )
 
@@ -4215,13 +4787,19 @@ def compute_topk_scores(
 </script></doc-calls>
 <h3 id="pw-state">W6 · Storing A's settings at admission</h3>
 <doc-anim id="pw-state-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): SamplingStates.add_request(): A's settings go into GPU-visible rows once, at admission.">
-<doc-code src="vllm/v1/worker/gpu/sample/states.py" lines="41-72" file="vllm/v1/worker/gpu/sample/states.py" start="41" sha="6d779a4ff1"><script type="text/plain">    def add_request(self, req_idx: int, sampling_params: SamplingParams) -> bool:
+<doc-code src="vllm/v1/worker/gpu/sample/states.py" lines="60-97" file="vllm/v1/worker/gpu/sample/states.py" start="60" sha="2cff16864d"><script type="text/plain">    def add_request(self, req_idx: int, sampling_params: SamplingParams) -> bool:
         temperature = sampling_params.temperature
         top_k = sampling_params.top_k
         top_p = sampling_params.top_p
         min_p = sampling_params.min_p
 
         self.temperature.np[req_idx] = temperature
+        if self.draft_temperature is not self.temperature:
+            self.draft_temperature.np[req_idx] = (
+                max(temperature * self.draft_temperature_scale, _MAX_TEMP)
+                if temperature != 0.0 and self.draft_temperature_scale != 0.0
+                else 0.0
+            )
         self.top_p.np[req_idx] = top_p
         if top_k <= 0 or top_k > self.vocab_size:
             top_k = self.vocab_size
@@ -4247,14 +4825,14 @@ def compute_topk_scores(
             or top_k != self.vocab_size
             or top_p != 1.0
         )</script></doc-code>
-  <div data-line="42-52" data-step="Write A's settings into its slot's row. top_k 0 means &quot;off&quot;, stored as the vocabulary size."><div class="walk-vars"><span class="tok acc">temp 0.7</span><span class="tok">top_p 0.9</span><span class="tok">top_k 128256</span></div></div>
-  <div data-line="54-58" data-step="No seed given: draw one now. With a seed, the same request gives the same text."><div class="walk-vars"><span class="tok">seed random</span></div></div>
-  <div data-line="60-65" data-step="Logprobs per token: 2 for A; −1 would mean the whole vocabulary."><div class="walk-vars"><span class="tok">num_logprobs 2</span></div></div>
-  <div data-line="67-72" data-step="Return whether A's logits need processing at all: yes, since temperature ≠ 1."><div class="walk-vars"><span class="tok acc">needs processing True</span></div></div>
+  <div data-line="61-77" data-step="Write A's settings into its slot's row. top_k 0 means &quot;off&quot;, stored as the vocabulary size. A separate draft temperature exists only for speculative decoding."><div class="walk-vars"><span class="tok acc">temp 0.7</span><span class="tok">top_p 0.9</span><span class="tok">top_k 128256</span></div></div>
+  <div data-line="79-83" data-step="No seed given: draw one now. With a seed, the same request gives the same text."><div class="walk-vars"><span class="tok">seed random</span></div></div>
+  <div data-line="85-90" data-step="Logprobs per token: 2 for A; −1 would mean the whole vocabulary."><div class="walk-vars"><span class="tok">num_logprobs 2</span></div></div>
+  <div data-line="92-97" data-step="Return whether A's logits need processing at all: yes, since temperature ≠ 1."><div class="walk-vars"><span class="tok acc">needs processing True</span></div></div>
 </doc-anim>
 <h3 id="pw-call">W1 · <code>Sampler.__call__()</code></h3>
 <doc-anim id="pw-call-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): Sampler.__call__() for engine step 3's three logits rows (A, B, C).">
-<doc-code src="vllm/v1/worker/gpu/sample/sampler.py" lines="136-221" file="vllm/v1/worker/gpu/sample/sampler.py" start="136" sha="6d779a4ff1"><script type="text/plain">        expanded_idx_mapping = input_batch.expanded_idx_mapping
+<doc-code src="vllm/v1/worker/gpu/sample/sampler.py" lines="138-224" file="vllm/v1/worker/gpu/sample/sampler.py" start="138" sha="2cff16864d"><script type="text/plain">        expanded_idx_mapping = input_batch.expanded_idx_mapping
         idx_mapping = input_batch.idx_mapping
         idx_mapping_np = input_batch.idx_mapping_np
         cu_num_logits_np = input_batch.cu_num_logits_np
@@ -4309,11 +4887,12 @@ def compute_topk_scores(
         # (seq_len < prefill_len) which aren't done prefilling and produce no
         # output token. num_rejected is always 0 here (one logit per request).
         num_sampled, num_rejected = get_num_sampled_and_rejected(
-            input_batch.seq_lens.new_ones(input_batch.num_reqs),
+            input_batch.seq_lens.new_empty(input_batch.num_reqs),
             input_batch.seq_lens,
             input_batch.cu_num_logits,
             input_batch.idx_mapping,
             self.req_states.prefill_len.gpu,
+            single_token=True,
         )
 
         sampling_mask_tensors = None
@@ -4340,21 +4919,24 @@ def compute_topk_scores(
             sampling_mask_tensors=sampling_mask_tensors,
         )
         return sampler_output</script></doc-code>
-  <div data-line="136-143" data-step="Per-row lookups: which request owns each logits row, and that row's position and token."><div class="walk-vars"><span class="tok acc">rows A, B, C</span><span class="tok">pos [12, 3, 5]</span></div></div>
-  <div data-line="147" data-step="Count NaN logits first, before anything changes them (off by default)."></div>
-  <div data-line="149" data-step="Does any row want logprobs? A asks for 2."><div class="walk-vars"><span class="tok acc">logprobs_dims (2, 0)</span></div></div>
-  <div data-line="151-161" data-step="Process the logits and draw one token per row (W2, W3)."><div class="walk-vars"><span class="tok acc">sampled [",", B's argmax, C's]</span></div></div>
-  <div data-line="168-183" data-step="Logprobs come from the raw logits by default, not the processed ones (§6)."><div class="walk-vars"><span class="tok">mode raw_logprobs</span></div></div>
-  <div data-line="190-196" data-step="C is still prefilling, so its row produces no token: num_sampled is 0 for C."><div class="walk-vars"><span class="tok acc">num_sampled [1, 1, 0]</span></div></div>
-  <div data-line="210-221" data-step="Everything stays on the GPU. The copy to the CPU starts later, without waiting."><div class="walk-vars"><span class="tok">SamplerOutput</span></div></div>
+  <div data-line="138-145" data-step="Per-row lookups: which request owns each logits row, and that row's position and token."><div class="walk-vars"><span class="tok acc">rows A, B, C</span><span class="tok">pos [12, 3, 5]</span></div></div>
+  <div data-line="149" data-step="Count NaN logits first, before anything changes them (off by default)."></div>
+  <div data-line="151" data-step="Does any row want logprobs? A asks for 2."><div class="walk-vars"><span class="tok acc">logprobs_dims (2, 0)</span></div></div>
+  <div data-line="153-163" data-step="Process the logits and draw one token per row (W2, W3)."><div class="walk-vars"><span class="tok acc">sampled [",", B's argmax, C's]</span></div></div>
+  <div data-line="170-185" data-step="Logprobs come from the raw logits by default, not the processed ones (§7)."><div class="walk-vars"><span class="tok">mode raw_logprobs</span></div></div>
+  <div data-line="192-199" data-step="C is still prefilling, so its row produces no token: num_sampled is 0 for C."><div class="walk-vars"><span class="tok acc">num_sampled [1, 1, 0]</span></div></div>
+  <div data-line="213-224" data-step="Everything stays on the GPU. The copy to the CPU starts later, without waiting."><div class="walk-vars"><span class="tok">SamplerOutput</span></div></div>
 </doc-anim>
 <h3 id="pw-params">W2 · <code>apply_sampling_params()</code></h3>
 <doc-anim id="pw-params-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): apply_sampling_params(): the processing pipeline, in order.">
-<doc-code src="vllm/v1/worker/gpu/sample/sampler.py" lines="235-273" file="vllm/v1/worker/gpu/sample/sampler.py" start="235" sha="6d779a4ff1"><script type="text/plain">        if not np.any(self.needs_logits_processing[idx_mapping_np]):
+<doc-code src="vllm/v1/worker/gpu/sample/sampler.py" lines="238-277" file="vllm/v1/worker/gpu/sample/sampler.py" start="238" sha="2cff16864d"><script type="text/plain">        if not np.any(self.needs_logits_processing[idx_mapping_np]):
             return logits
 
-        # Copy logits to a new FP32 tensor.
-        logits = torch.empty_like(logits, dtype=torch.float32).copy_(logits)
+        # Copy logits to a new FP32 tensor. It must be contiguous even for one
+        # row: Triton specializes the sampling kernels on the row stride.
+        logits = torch.empty_like(
+            logits, dtype=torch.float32, memory_format=torch.contiguous_format
+        ).copy_(logits)
 
         ctx = LogitsContext(
             expanded_idx_mapping=expanded_idx_mapping,
@@ -4386,21 +4968,19 @@ def compute_topk_scores(
             return logits
 
         # Apply top_k and/or top_p. This might or might not return a new tensor.
-        return self.sampling_states.apply_top_k_top_p(
-            logits, expanded_idx_mapping, idx_mapping_np
-        )</script></doc-code>
-  <div data-line="235-236" data-step="Skip everything if no row needs processing, for example an all-greedy batch. A needs it, so continue."><div class="walk-vars"><span class="tok">needs [A yes, B no, C no]</span></div></div>
-  <div data-line="239" data-step="Copy the logits to float32: processing changes them in place."><div class="walk-vars"><span class="tok acc">[3, 128256] fp32</span></div></div>
-  <div data-line="241-249" data-step="Bundle the row layout for the processors."></div>
-  <div data-line="252-253" data-step="Logit bias, then penalties, then bad words, then any custom processors. The order matters: bias adds, penalties scale."><div class="walk-vars"><span class="tok acc">" is" 1.0 → 0.833</span></div></div>
-  <div data-line="257" data-step="A thinking budget may force the end-of-thinking token. It runs last so nothing can undo it."></div>
-  <div data-line="260-262" data-step="Divide by temperature. B (0) and rows at 1.0 are skipped inside the kernel."><div class="walk-vars"><span class="tok acc">"," 3.1 → 4.43</span></div></div>
-  <div data-line="265" data-step="min-p: drop tokens far below the top one. A does not use it."><div class="walk-vars"><span class="tok">min_p 0</span></div></div>
-  <div data-line="267-268" data-step="From sample(), top-k and top-p are left for the next stage, so a fused sampler can do them."></div>
+        return self.sampling_states.apply_top_k_top_p(</script></doc-code>
+  <div data-line="238-239" data-step="Skip everything if no row needs processing, for example an all-greedy batch. A needs it, so continue."><div class="walk-vars"><span class="tok">needs [A yes, B no, C no]</span></div></div>
+  <div data-line="241-245" data-step="Copy the logits to a contiguous float32 tensor: processing changes them in place, and the Triton top-k/top-p kernel is compiled for one row stride."><div class="walk-vars"><span class="tok acc">[3, 128256] fp32</span></div></div>
+  <div data-line="247-255" data-step="Bundle the row layout for the processors."></div>
+  <div data-line="258-259" data-step="Logit bias, then penalties, then bad words, then any custom processors. The order matters: bias adds, penalties scale."><div class="walk-vars"><span class="tok acc">" is" 1.0 → 0.833</span></div></div>
+  <div data-line="263" data-step="A thinking budget may force the end-of-thinking token. It runs last so nothing can undo it."></div>
+  <div data-line="266-268" data-step="Divide by temperature. B (0) and rows at 1.0 are skipped inside the kernel."><div class="walk-vars"><span class="tok acc">"," 3.1 → 4.43</span></div></div>
+  <div data-line="271" data-step="min-p: drop tokens far below the top one. A does not use it."><div class="walk-vars"><span class="tok">min_p 0</span></div></div>
+  <div data-line="273-277" data-step="From sample(), top-k and top-p are left for the next stage, so a fused sampler can do them."></div>
 </doc-anim>
 <h3 id="pw-pen">W4 · The penalty kernel</h3>
 <doc-anim id="pw-pen-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): _penalties_kernel(): one program per (row, vocabulary block).">
-<doc-code src="vllm/v1/worker/gpu/sample/penalties.py" lines="124-185" file="vllm/v1/worker/gpu/sample/penalties.py" start="124" sha="6d779a4ff1"><script type="text/plain">    token_idx = tl.program_id(0).to(tl.int64)
+<doc-code src="vllm/v1/worker/gpu/sample/penalties.py" lines="122-183" file="vllm/v1/worker/gpu/sample/penalties.py" start="122" sha="2cff16864d"><script type="text/plain">    token_idx = tl.program_id(0).to(tl.int64)
     req_state_idx = tl.load(expanded_idx_mapping_ptr + token_idx)
     rep_penalty = tl.load(repetition_penalty_ptr + req_state_idx)
     freq_penalty = tl.load(frequency_penalty_ptr + req_state_idx)
@@ -4462,19 +5042,19 @@ def compute_topk_scores(
     logits -= pres_penalty * output_bin_mask
     # Store back to logits.
     tl.store(logits_ptr + token_idx * logits_stride + block, logits, mask=mask)</script></doc-code>
-  <div data-line="124-128" data-step="Load A's three penalty settings."><div class="walk-vars"><span class="tok acc">rep 1.2</span><span class="tok">freq 0</span><span class="tok">pres 0</span></div></div>
-  <div data-line="130-137" data-step="A row without penalties returns before touching the logits."></div>
-  <div data-line="139-143" data-step="Load one block of 8,192 logits."><div class="walk-vars"><span class="tok">block 0</span></div></div>
-  <div data-line="145-149" data-step="How often each token already appears in A's output, kept on the GPU."><div class="walk-vars"><span class="tok">output counts</span></div></div>
-  <div data-line="151-161" data-step="With speculative decoding, also count the drafts before this row."></div>
-  <div data-line="164-173" data-step="Unpack the prompt bitmask: one bit per vocabulary token, set if it appears in the prompt."><div class="walk-vars"><span class="tok acc">" is" in prompt</span></div></div>
-  <div data-line="176-178" data-step="Repetition penalty: divide a positive logit by 1.2, multiply a negative one."><div class="walk-vars"><span class="tok acc">" is" 1.0 → 0.833</span></div></div>
-  <div data-line="181-183" data-step="Frequency penalty subtracts per occurrence, presence penalty once per token."></div>
-  <div data-line="185" data-step="Store the block back."></div>
+  <div data-line="122-126" data-step="Load A's three penalty settings."><div class="walk-vars"><span class="tok acc">rep 1.2</span><span class="tok">freq 0</span><span class="tok">pres 0</span></div></div>
+  <div data-line="128-135" data-step="A row without penalties returns before touching the logits."></div>
+  <div data-line="137-141" data-step="Load one block of 8,192 logits."><div class="walk-vars"><span class="tok">block 0</span></div></div>
+  <div data-line="143-147" data-step="How often each token already appears in A's output, kept on the GPU."><div class="walk-vars"><span class="tok">output counts</span></div></div>
+  <div data-line="149-159" data-step="With speculative decoding, also count the drafts before this row."></div>
+  <div data-line="162-171" data-step="Unpack the prompt bitmask: one bit per vocabulary token, set if it appears in the prompt."><div class="walk-vars"><span class="tok acc">" is" in prompt</span></div></div>
+  <div data-line="174-176" data-step="Repetition penalty: divide a positive logit by 1.2, multiply a negative one."><div class="walk-vars"><span class="tok acc">" is" 1.0 → 0.833</span></div></div>
+  <div data-line="179-181" data-step="Frequency penalty subtracts per occurrence, presence penalty once per token."></div>
+  <div data-line="183" data-step="Store the block back."></div>
 </doc-anim>
 <h3 id="pw-minp">W9 · The min-p kernel</h3>
 <doc-anim id="pw-minp-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): _min_p_kernel(): keep tokens within a factor of the best one.">
-<doc-code src="vllm/v1/worker/gpu/sample/min_p.py" lines="17-45" file="vllm/v1/worker/gpu/sample/min_p.py" start="17" sha="6d779a4ff1"><script type="text/plain">    token_idx = tl.program_id(0).to(tl.int64)
+<doc-code src="vllm/v1/worker/gpu/sample/min_p.py" lines="17-45" file="vllm/v1/worker/gpu/sample/min_p.py" start="17" sha="2cff16864d"><script type="text/plain">    token_idx = tl.program_id(0).to(tl.int64)
     req_state_idx = tl.load(expanded_idx_mapping_ptr + token_idx)
     min_p = tl.load(min_p_ptr + req_state_idx).to(tl.float32)
     if min_p == 0.0:
@@ -4490,7 +5070,7 @@ def compute_topk_scores(
             other=float("-inf"),
         )
         max_val = tl.max(tl.maximum(logits, max_val))
-    max_val = max_val.to(tl.float32)  # type: ignore
+    max_val = max_val.to(tl.float32)
 
     threshold = max_val + tl.log(min_p)
     for i in range(0, vocab_size, BLOCK_SIZE):
@@ -4510,7 +5090,7 @@ def compute_topk_scores(
 </doc-anim>
 <h3 id="pw-sample">W3 · <code>sample()</code>: fused or Triton path</h3>
 <doc-anim id="pw-sample-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): sample() and _sample_random(): choose the path, then draw.">
-<doc-code src="vllm/v1/worker/gpu/sample/sampler.py" lines="287-357" file="vllm/v1/worker/gpu/sample/sampler.py" start="287" sha="6d779a4ff1"><script type="text/plain">        processed_logits = self.apply_sampling_params(
+<doc-code src="vllm/v1/worker/gpu/sample/sampler.py" lines="293-359" file="vllm/v1/worker/gpu/sample/sampler.py" start="293" sha="2cff16864d"><script type="text/plain">        processed_logits = self.apply_sampling_params(
             logits,
             expanded_idx_mapping,
             idx_mapping,
@@ -4521,8 +5101,8 @@ def compute_topk_scores(
             seq_lens_upper_bound_np,
             skip_top_k_top_p=True,
         )
-        top_k, top_p, has_topp_only_rows = self.sampling_states.get_top_k_top_p(
-            expanded_idx_mapping, idx_mapping_np, logits.shape[-1]
+        top_k, top_p = self.sampling_states.get_top_k_top_p(
+            expanded_idx_mapping, idx_mapping_np
         )
         # Don't use a fused sampler if no requests use top_k/top_p, if there are
         # any greedy requests or per-request seeds, or if post-processed
@@ -4544,7 +5124,6 @@ def compute_topk_scores(
             pos,
             top_k,
             top_p,
-            has_topp_only_rows,
             use_fused_sampler,
         )
 
@@ -4556,7 +5135,6 @@ def compute_topk_scores(
         pos: torch.Tensor,
         top_k: torch.Tensor | None,
         top_p: torch.Tensor | None,
-        has_topp_only_rows: bool,
         use_fused_sampler: bool,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if use_fused_sampler:
@@ -4567,9 +5145,7 @@ def compute_topk_scores(
             else:  # Use XPU sampler
                 sampled, _ = xpu_sample(processed_logits, top_k, top_p)
         else:
-            processed_logits = apply_top_k_top_p(
-                processed_logits, top_k, top_p, has_topp_only_rows=has_topp_only_rows
-            )
+            processed_logits = apply_top_k_top_p(processed_logits, top_k, top_p)
             sampled = gumbel_sample(
                 processed_logits,
                 expanded_idx_mapping,
@@ -4581,17 +5157,17 @@ def compute_topk_scores(
                 use_fp64=self.use_fp64_gumbel,
             )
         return sampled, processed_logits</script></doc-code>
-  <div data-line="287-297" data-step="Run the pipeline above, stopping before top-k and top-p."><div class="walk-vars"><span class="tok">processed_logits</span></div></div>
-  <div data-line="298-300" data-step="Per-row top-k and top-p, or None when no row uses them."><div class="walk-vars"><span class="tok acc">top_p [0.9, 1, 1]</span><span class="tok">top_k None</span></div></div>
-  <div data-line="304-309" data-step="A fused sampler is allowed only if some row uses top-k or top-p, and every row samples, with no explicit seed and no processed logprobs. B is greedy, so not this time."><div class="walk-vars"><span class="tok acc">fused False</span></div></div>
-  <div data-line="310-312" data-step="The fused path uses FlashInfer (or the XPU kernel) when available."></div>
-  <div data-line="336-342" data-step="(Fused path: one kernel applies top-k/top-p and samples.)"></div>
-  <div data-line="344-346" data-step="Apply top-k and top-p with the Triton pivot kernel: A keeps &quot;,&quot; and &quot;.&quot;."><div class="walk-vars"><span class="tok acc">A keeps 2 of 128,256</span></div></div>
-  <div data-line="347-356" data-step="Draw with Gumbel-max (W5). Temperature was already applied, so the kernel does not divide again."><div class="walk-vars"><span class="tok acc">A → ","</span><span class="tok">B → argmax</span></div></div>
+  <div data-line="293-303" data-step="Run the pipeline above, stopping before top-k and top-p."><div class="walk-vars"><span class="tok">processed_logits</span></div></div>
+  <div data-line="304-306" data-step="Per-row top-k and top-p, or None when no row uses them."><div class="walk-vars"><span class="tok acc">top_p [0.9, 1, 1]</span><span class="tok">top_k None</span></div></div>
+  <div data-line="310-315" data-step="A fused sampler is allowed only if some row uses top-k or top-p, and every row samples, with no explicit seed and no processed logprobs. B is greedy, so not this time."><div class="walk-vars"><span class="tok acc">fused False</span></div></div>
+  <div data-line="316-318" data-step="The fused path uses FlashInfer (or the XPU kernel) when available."></div>
+  <div data-line="340-346" data-step="(Fused path: one kernel applies top-k/top-p and samples.)"></div>
+  <div data-line="348" data-step="Apply top-k and top-p (§5). On CUDA this is the Triton kernel; A is a top-p-only row, so it tries the 128 tier: A keeps &quot;,&quot; and &quot;.&quot;."><div class="walk-vars"><span class="tok acc">A keeps 2 of 128,256</span></div></div>
+  <div data-line="349-358" data-step="Draw with Gumbel-max (W5). Temperature was already applied, so the kernel does not divide again."><div class="walk-vars"><span class="tok acc">A → ","</span><span class="tok">B → argmax</span></div></div>
 </doc-anim>
 <h3 id="pw-gumbel">W5 · The Gumbel-max draw</h3>
 <doc-anim id="pw-gumbel-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): gumbel_noised_argmax(): one vocabulary block of A's row.">
-<doc-code src="vllm/v1/worker/gpu/sample/gumbel.py" lines="183-212" file="vllm/v1/worker/gpu/sample/gumbel.py" start="183" sha="6d779a4ff1"><script type="text/plain">    """Argmax of logits under Gumbel-max sampling, or plain argmax at temp 0.
+<doc-code src="vllm/v1/worker/gpu/sample/gumbel.py" lines="183-212" file="vllm/v1/worker/gpu/sample/gumbel.py" start="183" sha="2cff16864d"><script type="text/plain">    """Argmax of logits under Gumbel-max sampling, or plain argmax at temp 0.
 
     `keys` indexes the noise, so the same token draws the same noise wherever it
     appears; `pos` and `seed` place the draw in the request's stream, which is
@@ -4631,27 +5207,27 @@ def compute_topk_scores(
 </doc-anim>
 <h3 id="pw-lp">W8 · Logprobs</h3>
 <doc-anim id="pw-lp-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): compute_topk_scores(): A's logprobs, fast path.">
-<doc-code src="vllm/v1/worker/gpu/sample/logprob.py" lines="122-134" file="vllm/v1/worker/gpu/sample/logprob.py" start="122" sha="6d779a4ff1"><script type="text/plain">    assert num_logprobs >= 0
+<doc-code src="vllm/v1/worker/gpu/sample/logprob.py" lines="148-160" file="vllm/v1/worker/gpu/sample/logprob.py" start="148" sha="2cff16864d"><script type="text/plain">    assert num_logprobs >= 0
     batch_size, vocab_size = logits.shape
 
     if max_per_req_token_ids == 0:
         # Fast path: no request asked for custom logprob_token_ids.
         logprob_token_ids = sampled_token_ids.unsqueeze(-1)
         if num_logprobs > 0:
-            topk_indices = torch.topk(logits, num_logprobs, dim=-1).indices
+            topk_indices = _topk_token_ids(logits, num_logprobs)
             logprob_token_ids = torch.cat((logprob_token_ids, topk_indices), dim=1)
         if logits_mode:
             scores = logits.gather(-1, logprob_token_ids).to(torch.float32)
         else:
             scores = compute_token_logprobs(logits, logprob_token_ids)</script></doc-code>
-  <div data-line="122-123" data-step="Three rows, vocabulary 128,256."></div>
-  <div data-line="125-127" data-step="Column 0 is always the sampled token."><div class="walk-vars"><span class="tok acc">[","]</span></div></div>
-  <div data-line="128-130" data-step="Add the top-2 tokens by raw logit."><div class="walk-vars"><span class="tok">[",", ",", "."]</span></div></div>
-  <div data-line="131-134" data-step="log_softmax at those ids, from the raw logits."><div class="walk-vars"><span class="tok acc">−0.36, −0.36, −2.26</span></div></div>
+  <div data-line="148-149" data-step="Three rows, vocabulary 128,256."></div>
+  <div data-line="151-153" data-step="Column 0 is always the sampled token."><div class="walk-vars"><span class="tok acc">[","]</span></div></div>
+  <div data-line="154-156" data-step="Add the top-2 tokens by raw logit."><div class="walk-vars"><span class="tok">[",", ",", "."]</span></div></div>
+  <div data-line="157-160" data-step="log_softmax at those ids, from the raw logits."><div class="walk-vars"><span class="tok acc">−0.36, −0.36, −2.26</span></div></div>
 </doc-anim>
 <h3 id="pw-post">W7 · After sampling: GPU state and counts</h3>
 <doc-anim id="pw-post-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): _post_update_kernel(): after sampling, update A's state on the GPU.">
-<doc-code src="vllm/v1/worker/gpu/input_batch.py" lines="584-633" file="vllm/v1/worker/gpu/input_batch.py" start="584" sha="6d779a4ff1"><script type="text/plain">    req_id = tl.program_id(0)
+<doc-code src="vllm/v1/worker/gpu/input_batch.py" lines="628-677" file="vllm/v1/worker/gpu/input_batch.py" start="628" sha="2cff16864d"><script type="text/plain">    req_id = tl.program_id(0)
     req_state_idx = tl.load(idx_mapping_ptr + req_id)
     if req_state_idx < 0:
         # Filter rows with negative index entries.
@@ -4701,11 +5277,11 @@ def compute_topk_scores(
     if computed_delta != 0:
         num_computed = tl.load(num_computed_tokens_ptr + req_state_idx)
         tl.store(num_computed_tokens_ptr + req_state_idx, num_computed + computed_delta)</script></doc-code>
-  <div data-line="584-588" data-step="One program per request; padding rows are skipped."></div>
-  <div data-line="597-604" data-step="The sampled token becomes A's last token, the input of the next step."><div class="walk-vars"><span class="tok acc">last_sampled ","</span><span class="tok">total_len 14</span></div></div>
-  <div data-line="606-611" data-step="Append it to A's token history on the GPU."></div>
-  <div data-line="613-620" data-step="Count it for penalties: &quot;,&quot; now has output count 1. The CPU never has to send this."><div class="walk-vars"><span class="tok acc">count(",") 1</span></div></div>
-  <div data-line="622-633" data-step="Advance num_computed_tokens by the rows computed, minus rejected drafts."><div class="walk-vars"><span class="tok">computed 12 → 13</span></div></div>
+  <div data-line="628-632" data-step="One program per request; padding rows are skipped."></div>
+  <div data-line="641-648" data-step="The sampled token becomes A's last token, the input of the next step."><div class="walk-vars"><span class="tok acc">last_sampled ","</span><span class="tok">total_len 14</span></div></div>
+  <div data-line="650-655" data-step="Append it to A's token history on the GPU."></div>
+  <div data-line="657-664" data-step="Count it for penalties: &quot;,&quot; now has output count 1. The CPU never has to send this."><div class="walk-vars"><span class="tok acc">count(",") 1</span></div></div>
+  <div data-line="666-677" data-step="Advance num_computed_tokens by the rows computed, minus rejected drafts."><div class="walk-vars"><span class="tok">computed 12 → 13</span></div></div>
 </doc-anim>
 
 <!-- ═════════════════════ refs ═════════════════════ -->
@@ -4715,10 +5291,14 @@ def compute_topk_scores(
   <li>Holtzman et al., <a href="https://arxiv.org/abs/1904.09751">The Curious Case of Neural Text Degeneration</a> (2019): nucleus (top-p) sampling.</li>
   <li>Nguyen et al., <a href="https://arxiv.org/abs/2407.01082">Turning Up the Heat: Min-p Sampling</a> (2024).</li>
   <li>Keskar et al., <a href="https://arxiv.org/abs/1909.05858">CTRL</a> (2019): the repetition penalty used here.</li>
-  <li>Park et al., <a href="https://arxiv.org/abs/2602.01518">Qrita</a>: pivot-based top-k and top-p on GPUs, cited by <code>topk_topp_triton.py</code>.</li>
+  <li>Park et al., <a href="https://arxiv.org/abs/2602.01518">Qrita</a>: pivot-based top-k and top-p on GPUs, the method of the old kernel (<a href="08-sampling_legacy.html">legacy page</a>).</li>
+  <li>PR <a href="https://github.com/vllm-project/vllm/pull/66792">#66792</a> (<a href="https://github.com/vllm-project/vllm/commit/9792639fe1c5dd5f98f58e113913d82a7dc631a1">9792639fe1</a>, 2026-12-03): the current exact top-k/top-p kernel. Its description holds every benchmark table, the trade-offs and the alternatives quoted in §5. Related: <a href="https://github.com/vllm-project/vllm/pull/66521">#66521</a> (CUDA kernel), <a href="https://github.com/vllm-project/vllm/pull/66630">#66630</a> (CuTe DSL), <a href="https://github.com/vllm-project/vllm/pull/65649">#65649</a> (FlashInfer top-k), <a href="https://github.com/vllm-project/vllm/pull/62596">#62596</a> and <a href="https://github.com/vllm-project/vllm/pull/65004">#65004</a> (fixes to the old kernel), <a href="https://github.com/vllm-project/vllm/pull/64130">#64130</a> (closed; ROCm testing credited by #66792).</li>
+  <li>PR <a href="https://github.com/vllm-project/vllm/pull/75728">#75728</a> (<a href="https://github.com/vllm-project/vllm/commit/28813522cd95f1b49abcffa2d9a47616b507893e">28813522cd</a>, 2026-12-18) moved the sampler ops into <code>vllm/v1/worker/gpu/sample/</code>. PRs <a href="https://github.com/vllm-project/vllm/pull/72565">#72565</a> and <a href="https://github.com/vllm-project/vllm/pull/73249">#73249</a> made the sampler's FP32 copy contiguous.</li>
+  <li>vLLM design doc: <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/design/model_runner_v2.md">Model Runner V2</a>, §6 "Triton-Native Sampler" (<a href="https://docs.vllm.ai/en/latest/design/model_runner_v2.html">docs.vllm.ai</a>). It covers the Gumbel draw and the per-request state, not the top-k/top-p kernel.</li>
+  <li>Radix select: the most-significant-digit radix sort of Knuth, <i>The Art of Computer Programming</i> vol. 3, §5.2.5, stopped after the bucket that holds the k-th key.</li>
   <li>The Gumbel-max trick: Gumbel (1954); Maddison, Tarlow and Minka, <a href="https://arxiv.org/abs/1411.0030">A* Sampling</a> (2014) give a clear modern account.</li>
-  <li>In this repo: <code>vllm/sampling_params.py</code> (every setting and its default), <code>vllm/config/model.py:313</code> (<code>logprobs_mode</code>).</li>
-  <li>The fixes in §7: <a href="https://github.com/vllm-project/vllm/pull/26467">#26467</a>, <a href="https://github.com/vllm-project/vllm/pull/62046">#62046</a>, <a href="https://github.com/vllm-project/vllm/pull/60221">#60221</a>, <a href="https://github.com/vllm-project/vllm/pull/29071">#29071</a>, <a href="https://github.com/vllm-project/vllm/pull/57926">#57926</a>, <a href="https://github.com/vllm-project/vllm/pull/26005">#26005</a>.</li>
+  <li>In this repo: <code>vllm/sampling_params.py</code> (every setting and its default), <code>vllm/config/model.py:330</code> (<code>logprobs_mode</code>).</li>
+  <li>The fixes in §8: <a href="https://github.com/vllm-project/vllm/pull/26467">#26467</a>, <a href="https://github.com/vllm-project/vllm/pull/62046">#62046</a>, <a href="https://github.com/vllm-project/vllm/pull/60221">#60221</a>, <a href="https://github.com/vllm-project/vllm/pull/29071">#29071</a>, <a href="https://github.com/vllm-project/vllm/pull/57926">#57926</a>, <a href="https://github.com/vllm-project/vllm/pull/26005">#26005</a>.</li>
 </ul>
 
 <!-- ═════════════════════ glossary ═════════════════════ -->
@@ -4727,6 +5307,12 @@ def compute_topk_scores(
   <dt>logits row</dt><dd>One vector of 128,256 scores for one request's next token.</dd>
   <dt>logits processor</dt><dd>A stage that changes scores before sampling: logit bias, penalties, bad words, custom plug-ins.</dd>
   <dt>temperature</dt><dd>Divides every logit; 0 means greedy.</dd>
+  <dt>radix select</dt><dd>Find the k-th largest key digit by digit: bucket by the next digit, count, keep the bucket that holds the k-th key, repeat inside it.</dd>
+  <dt>ordered key</dt><dd>A float's bits remapped so that unsigned integer order equals float order (<code>_ordered()</code>).</dd>
+  <dt>histogram select</dt><dd>The same bucket–count–recurse step on value ranges: bins of distance below the row max.</dd>
+  <dt>group / supergroup maxima</dt><dd>The max of every 16 / 256 logits, written by <code>_levels_kernel</code>; they rule out most of the row.</dd>
+  <dt>tier</dt><dd>A fast path that sorts at most C = 32, 64, 128 or 256 picked logits to decide the cut.</dd>
+  <dt>grid barrier / cooperative launch</dt><dd>A wait until every program of the kernel has arrived, safe only when all programs are resident, which a cooperative launch guarantees.</dd>
   <dt>top-k / top-p / min-p</dt><dd>Keep the k best / the smallest set with total probability p / tokens within a factor of the best.</dd>
   <dt>Gumbel-max</dt><dd>Sampling by adding Gumbel noise to logits and taking the argmax.</dd>
   <dt>greedy</dt><dd>Always take the highest logit (temperature 0).</dd>
@@ -4738,13 +5324,13 @@ def compute_topk_scores(
 <!-- ═════════════════════ read the code ═════════════════════ -->
 <h2>Read the code</h2>
 <ol class="read-path">
-  <li><code>vllm/sampling_params.py:271</code> — the settings and their defaults.</li>
+  <li><code>vllm/sampling_params.py:276</code> — the settings and their defaults.</li>
   <li><code>vllm/v1/worker/gpu/sample/sampler.py:42</code> — <code>Sampler</code>: the pipeline order.</li>
-  <li><code>vllm/v1/worker/gpu/sample/states.py:17</code> — <code>SamplingStates</code>: per-slot settings.</li>
-  <li><code>vllm/v1/worker/gpu/sample/penalties.py:107</code> — the penalty kernel.</li>
+  <li><code>vllm/v1/worker/gpu/sample/states.py:22</code> — <code>SamplingStates</code>: per-slot settings.</li>
+  <li><code>vllm/v1/worker/gpu/sample/penalties.py:105</code> — the penalty kernel.</li>
   <li><code>vllm/v1/worker/gpu/sample/gumbel.py:172</code> — Gumbel-max.</li>
-  <li><code>vllm/v1/sample/ops/topk_topp_triton.py:1618</code> — top-k and top-p.</li>
-  <li><code>vllm/v1/worker/gpu/sample/logprob.py:112</code> and <code>prompt_logprob.py:33</code> — logprobs.</li>
+  <li><code>vllm/v1/worker/gpu/sample/topk_topp_sampler.py:211</code> — the dispatch, then <code>vllm/v1/worker/gpu/sample/topk_topp_triton.py:3</code> (the docstring) and <code>:92</code> — top-k and top-p.</li>
+  <li><code>vllm/v1/worker/gpu/sample/logprob.py:138</code> and <code>prompt_logprob.py:33</code> — logprobs.</li>
   <li><code>vllm/v1/worker/gpu/sample/logits_processor/interface.py</code> — the plug-in interface for custom processors.</li>
 </ol>
 <p class="page-nav">← Previous: <a href="07-speculative-decoding.html">7 · Speculative decoding</a> · Next: <a href="09-cpu-gpu-overlap.html">9 · CPU–GPU overlap</a> →</p>

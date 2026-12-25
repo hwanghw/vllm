@@ -1,0 +1,336 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="code-base" content="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/">
+<title>FA4 Code Walk 3: Load and MMA Warps</title>
+<link rel="stylesheet" href="/home/wangh/.claude/skills/html-design/runtime/htmlplan.css">
+<link rel="stylesheet" href="/home/wangh/.claude/skills/html-design/runtime/htmldesign.css">
+<script src="/home/wangh/.claude/skills/html-design/runtime/htmlplan.js" defer></script>
+<script src="/home/wangh/.claude/skills/html-design/runtime/htmldesign.js" defer></script>
+<style>
+/* page-local styles, prefix fw- (shared by the Code 1-4 pages) */
+.pt-series { font: 13px/1.5 var(--mono); margin: 10px 0 0; padding: 6px 10px; border-left: 3px solid var(--accent); }
+.pt-series b { color: var(--accent); }
+.fw-first { border: 2px solid var(--accent); background: var(--accent-soft); border-radius: var(--r-sm); padding: 10px 14px; margin: 14px 0 18px; font-size: 15px; }
+.fw-first b { color: var(--accent); }
+.fw-vllm { border: 1px dashed var(--purple); background: var(--purple-soft); border-radius: var(--r-sm); padding: 8px 12px; margin: 12px 0 16px; font-size: 14px; }
+.fw-vllm > b:first-child { display: block; font-size: 12px; text-transform: uppercase; letter-spacing: .04em; color: var(--purple); margin-bottom: 3px; }
+.fw-vllm p { margin: 4px 0; }
+table.fw-t { font-size: 14px; }
+table.fw-t td:first-child { white-space: nowrap; }
+table.fw-t td.n { font-family: var(--mono); text-align: right; white-space: nowrap; }
+table.fw-t tr.hi td { background: var(--accent-soft); }
+.fw-wr { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 6px 0 14px; }
+.fw-wr > div { border-radius: var(--r-sm); padding: 6px 10px; font-size: 14px; }
+.fw-wr > .w { background: var(--red-soft); border: 1px solid var(--red); }
+.fw-wr > .r { background: var(--green-soft); border: 1px solid var(--green); }
+.fw-wr b { display: block; font-size: 12px; text-transform: uppercase; letter-spacing: .04em; }
+@media (max-width: 640px) { .fw-wr { grid-template-columns: 1fr; } }
+.fw-calc { font: 12.5px/1.55 var(--mono); color: var(--ink-2); background: var(--sunk); border-radius: 6px; padding: 6px 10px; margin: 6px 0; white-space: pre-wrap; }
+.fw-tlw { overflow-x: auto; }
+table.fw-tl { font-size: 12.5px; min-width: 760px; border-collapse: separate; border-spacing: 3px; }
+table.fw-tl th { font-size: 12px; text-align: left; }
+table.fw-tl td { vertical-align: top; border-radius: 4px; padding: 3px 6px; }
+table.fw-tl td.t { font: 11px var(--mono); color: var(--ink-3); white-space: nowrap; }
+table.fw-tl td.ld { background: var(--blue-soft); border: 1px solid var(--blue); }
+table.fw-tl td.mm { background: var(--amber-soft); border: 1px solid var(--amber); }
+table.fw-tl td.sm { background: var(--red-soft); border: 1px solid var(--red); }
+table.fw-tl td.co { background: var(--purple-soft); border: 1px solid var(--purple); }
+table.fw-tl td.wt { border: 1px dashed var(--ink-3); color: var(--ink-2); }
+</style>
+<body class="design">
+
+<header>
+  <p class="kicker">Paper tutorials · FlashAttention-4 code walk · Code 3</p>
+  <h1>FA4 Code Walk 3: Kernel Setup, the Load Warp and the MMA Warp</h1>
+  <p class="dek">The device side, first half. One CTA allocates its shared and tensor memory, sets up the pipelines and splits into warp roles. Then two producers run: the load warp brings Q, K and V in with TMA, and the MMA warp issues every tensor-core instruction. Everything is shown for CTA (5, 0, 0) of E8K.</p>
+  <p class="meta">Code: <a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/flash_fwd_sm100.py"><code>flash_fwd_sm100.py</code></a> <code>kernel</code> (line 1220), <code>load</code> (1899), <code>mma</code> (2287) at <code>928cdea0</code> · the CTA trace: <a href="08-code-1-overview.html#trace">Code 1 §2</a></p>
+  <nav class="pt-series" aria-label="FlashAttention-4 code series">FlashAttention-4 code series: <a href="08-flashattention-4-explained.html">08 Paper</a> · <a href="08a-fa4-cute-dsl.html">8A CuTe DSL</a> · <a href="08b-fa4-sm100-forward.html">8B SM100 forward</a> · <a href="08c-fa4-inference-features.html">8C Inference features</a> · <a href="08d-fa4-in-vllm.html">8D FA4 in vLLM</a> · <a href="08e-fa4-sm100-changes.html">8E Recent SM100 changes</a><br>Code walk: <a href="08-code-1-overview.html">1 overview</a> · <a href="08-code-2-host.html">2 host</a> · <b>3 producers</b> · <a href="08-code-4-consumers.html">4 consumers</a> · <a href="08-code-5-input-features.html">5 input features</a> · <a href="08-code-6-variants.html">6 variants</a></nav>
+</header>
+
+<main>
+
+<div class="fw-first"><b>Before this page:</b> 8B explains the design this code implements: the <a href="08b-fa4-sm100-forward.html#fa4b-roles">warp roles</a>, the <a href="08b-fa4-sm100-forward.html#fa4b-budget">TMEM map and SMEM budget</a>, the <a href="08b-fa4-sm100-forward.html#fa4b-flow">load and MMA order</a>. 8A explains the CuTe words: <a href="08a-fa4-cute-dsl.html#fa4a-pipe">pipelines and phases</a>, <a href="08a-fa4-cute-dsl.html#fa4a-mma">tcgen05 MMA</a>, <a href="08a-fa4-cute-dsl.html#fa4a-tmem">TMEM allocation</a>.</div>
+
+<div class="overview">
+  <h4>In one screen</h4>
+  <p><b><span class="tip">CTA<template><h5>CTA (cooperative thread array)</h5><p>CUDA's thread block, as CUTLASS and the FA4 code name it: up to 1,024 threads on one SM that share its shared memory. FA4's SM100 kernel runs 16 warps (512 threads) per CTA; E8K launches 4,096 CTA slots.</p><p class="tip-more"><a href="../cuda-tutorial/01-cuda-basics.html#cb-launch">More ›</a></p></template></span> (5, 0, 0) runs <span class="tip">work tile<template><h5>Work tile</h5><p>One unit of output a CTA computes: (m_block, head, batch), plus a split index under split-KV. For E8K: 256 query rows (two 128-row Q tiles) of one head of one sequence, 32 × 32 × 4 = 4,096 tiles.</p><p class="tip-more"><a href="08-code-2-host.html#grid">More ›</a></p></template></span> (work_m 31, head 5, batch 0):</b> tile H = rows 7936–8063, tile L = rows 8064–8191, key blocks 63 down to 0.</p>
+  <ol>
+    <li><b>Kernel setup</b> (§1): 16 <span class="tip">warps<template><h5>Warp</h5><p>32 GPU threads that execute the same instruction together. Kernels often hand out work per warp, for example one warp per key/value (KV) head.</p></template></span> get fixed roles. Shared memory holds sQ, the 3-slot K/V ring and sO; tensor memory holds S, P and O in all 512 columns. Each role resizes its registers and enters its loop.</li>
+    <li><b>Load warp</b> (§2): 130 <span class="tip">TMA<template><h5>TMA (Tensor Memory Accelerator)</h5><p>A Hopper hardware unit that copies a whole tile between high-bandwidth memory (HBM) and shared memory from one instruction, freeing threads for math.</p></template></span> copies: K63, Qᴴ, Qᴸ, V63, then K and V for blocks 62 … 0. After issuing them it claims the next tile with <span class="tip">CLC<template><h5>CLC (Cluster Launch Control)</h5><p>Blackwell hardware scheduling: a CTA that finishes its work tile asks the GPU to cancel a CTA that has not started yet and takes over that CTA's tile. E8K launches one slot per tile (4,096), but only about 148 CTAs ever run, each looping over tiles.</p><p class="tip-more"><a href="08-code-2-host.html#grid">More ›</a></p></template></span>.</li>
+    <li><b>MMA warp</b> (§3): one thread issues 256 <code>tcgen05.mma</code> tile products: 2 S tiles, then 63 iterations of [P·V, next S] for both tiles, then 2 final P·V.</li>
+    <li><b>Pipelines</b> (§4): seven <span class="tip">mbarrier<template><h5>mbarrier</h5><p>A 64-bit barrier object in shared memory. It counts arrivals and, for TMA, expected bytes ("transaction count"). When both reach zero its phase bit flips, and waiters continue. See §7.</p></template></span> pipelines and one named-barrier set connect the roles. Block 61, the first unmasked one, is drawn as a per-warp timeline with every slot and phase.</li>
+  </ol>
+</div>
+
+<!-- ═════════════════════ 1 kernel setup ═════════════════════ -->
+<h2 id="kernel-setup">1 · Kernel setup: roles, memory, registers</h2>
+<p class="lead">The kernel starts as 512 identical threads. Before it branches into roles it fixes the shared layout: which warp does what, where each buffer sits in shared and tensor memory, and which barriers connect them. All of that is decided in <code>__init__</code> and laid out at the top of <code>kernel</code>.</p>
+
+<h3>The warp map</h3>
+<doc-code src="flash_attn/cute/flash_fwd_sm100.py" lines="449-459" caption="__init__: the role of every warp, then the thread count (16 warps × 32 = 512).">
+  <doc-pin line="449" tone="info" title="Softmax, tile H">Warps 0–3: 128 threads, one per row of Sᴴ. Row 8000 is tile-H row 64: warp 2, lane 0.</doc-pin>
+  <doc-pin line="450" title="Softmax, tile L">Warps 4–7, rows 8064–8191.</doc-pin>
+  <doc-pin line="451" title="Correction">Warps 8–11, one thread per row of O; row 8000 is warp 10, lane 0.</doc-pin>
+  <doc-pin line="452" tone="info" title="MMA">Warp 12: one elected thread issues every tcgen05.mma.</doc-pin>
+  <doc-pin line="454" title="Load">Warp 14: one thread issues every TMA copy.</doc-pin>
+  <doc-pin line="455" title="Warp 15">Empty in E8K: with clc_late_claim the load warp claims tiles (below).</doc-pin>
+  <doc-pin line="457" title="tmem_alloc_cols">512 on sm_100: the whole tensor memory.</doc-pin>
+</doc-code>
+<p>Why each role exists, and how many registers each gets, is in <a href="08b-fa4-sm100-forward.html#fa4b-roles">8B §2</a>. The load warp claims the next tile itself when these conditions hold, which they do for <span class="tip">E8K<template><h5>E8K (running example)</h5><p><code>flash_attn_func</code> on q, k, v of shape (4, 8192, 32, 128) in BF16, causal, on a B200: the dense prefill example of 8B and the code walk. One CTA, blockIdx (5,0,0), owns rows 7936–8191 of head 5, batch 0.</p><p class="tip-more"><a href="08b-fa4-sm100-forward.html#fa4b-example">More ›</a></p></template></span>:</p>
+<doc-code src="flash_attn/cute/flash_fwd_sm100.py" lines="510-517" caption="clc_late_claim: 1-CTA, CLC, longest-first scheduler, no split, one load warp.">
+  <doc-pin line="511" tone="info" title="True for E8K">The claim happens after the current tile's loads (§2), so a CTA does not hold a tile it cannot start yet.</doc-pin>
+</doc-code>
+
+<h3>The tensor-memory map</h3>
+<p>8B draws the map (<a href="08b-fa4-sm100-forward.html#fa4b-tmem-map">figure in §3</a>). The code that defines it:</p>
+<doc-code src="flash_attn/cute/flash_fwd_sm100.py" lines="519-524" caption="S at columns 0 and 128; O right after both S tiles.">
+  <doc-pin line="519" title="tmem_s_offset">[0, 128]: Sᴴ in columns 0–127, Sᴸ in 128–255.</doc-pin>
+  <doc-pin line="520" title="tmem_o_offset">[256, 384]: Oᴴ and Oᴸ, 128 FP32 columns each.</doc-pin>
+  <doc-pin line="524" tone="info" title="tmem_total">384 + 128 = 512, checked against tmem_alloc_cols at line 538.</doc-pin>
+</doc-code>
+<doc-code src="flash_attn/cute/flash_fwd_sm100.py" lines="539-542" caption="P sits over the right half of S: two BF16 values per 32-bit column, so 128 values need 64 columns.">
+  <doc-pin line="539" tone="info" title="64">tmem_s_to_p_offset = 128 // 2.</doc-pin>
+  <doc-pin line="540" title="tmem_p_offset">[64, 192]: Pᴴ in columns 64–127, Pᴸ in 192–255. The comment on line 542 is out of date.</doc-pin>
+</doc-code>
+
+<h3>The top of <code>kernel</code></h3>
+<p>Every thread runs these lines. Warp 0 prefetches the <span class="tip">TMA<template><h5>TMA (Tensor Memory Accelerator)</h5><p>A Hopper hardware unit that copies a whole tile between high-bandwidth memory (HBM) and shared memory from one instruction, freeing threads for math.</p></template></span> descriptors (<a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/flash_fwd_sm100.py#L1299-L1302">:1299–1302</a>) so the first copy does not wait for them. Then shared memory is carved up and the tensor-memory allocator is set up:</p>
+<doc-code src="flash_attn/cute/flash_fwd_sm100.py" lines="1316-1335" caption="SMEM: one struct (Code 2 §6). TMEM: allocated by the MMA warp, its address handed to the other roles through a named barrier.">
+  <doc-pin line="1317" title="storage">The SharedStorage struct of Code 2 §6: 232,448 bytes.</doc-pin>
+  <doc-pin line="1320" tone="info" title="TmemPtr barrier">Named barrier 2, for MMA + softmax + correction warps: 13 × 32 = 416 threads.</doc-pin>
+  <doc-pin line="1333" title="allocator_warp_id">Warp 12 allocates and frees TMEM.</doc-pin>
+</doc-code>
+<p>Next come the pipelines (lines 1367–1478, table in §4), then the shared-memory tensors. Two of them share memory:</p>
+<doc-code src="flash_attn/cute/flash_fwd_sm100.py" lines="1504-1509" caption="sV is sK with V's layout: the K/V ring is one buffer, and each slot holds whichever tile was loaded last.">
+  <doc-pin line="1509" tone="info" title="Alias">recast_ptr(sK.iterator, …): same address, different layout. Slot 1 holds V63, then K61, then V60 …</doc-pin>
+</doc-code>
+<doc-code src="flash_attn/cute/flash_fwd_sm100.py" lines="1545-1552" caption="The TMEM tensors: tStS holds S for both stages, tOtO holds O starting at column 256, tOrP views P as the A operand of P·V.">
+  <doc-pin line="1548" title="tStS">(128 × 128 FP32) × 2 stages at columns 0 and 128.</doc-pin>
+  <doc-pin line="1551" tone="info" title="tOtO">Shifted by tmem_o_offset[0] = 256.</doc-pin>
+  <doc-pin line="1552" title="tOrP">BF16 P inside the S columns (lines 4410–4420).</doc-pin>
+</doc-code>
+<p>The <code>BlockInfo</code> object (<a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/flash_fwd_sm100.py#L1587-L1600">:1587–1600</a>) gets <code>tile_m</code> = 256 and <code>tile_n</code> = 128: key ranges are computed per <span class="tip">work tile<template><h5>Work tile</h5><p>One unit of output a CTA computes: (m_block, head, batch), plus a split index under split-KV. For E8K: 256 query rows (two 128-row Q tiles) of one head of one sequence, 32 × 32 × 4 = 4,096 tiles.</p><p class="tip-more"><a href="08-code-2-host.html#grid">More ›</a></p></template></span>, not per Q tile. The <span class="tip">CLC<template><h5>CLC (Cluster Launch Control)</h5><p>Blackwell hardware scheduling: a CTA that finishes its work tile asks the GPU to cancel a CTA that has not started yet and takes over that CTA's tile. E8K launches one slot per tile (4,096), but only about 148 CTAs ever run, each looping over tiles.</p><p class="tip-more"><a href="08-code-2-host.html#grid">More ›</a></p></template></span> scheduler state (<a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/flash_fwd_sm100.py#L1640-L1660">:1640–1660</a>) wraps the hardware scheduler and a 16-byte response pipeline.</p>
+
+<h3>The branch into roles</h3>
+<p>Each role first changes its register budget with <span class="tip"><code>setmaxnreg</code><template><h5>setmaxnreg</h5><p>A PTX instruction that changes how many registers each thread of a warpgroup may use. Roles that need few registers give theirs back so another warpgroup can grow. The CTA starts with 128 per thread (65,536 / 512).</p></template></span>, then calls its loop:</p>
+<doc-code src="flash_attn/cute/flash_fwd_sm100.py" lines="1745-1750" caption="The MMA warp: shrink to 56 registers, allocate all 512 TMEM columns, publish the address.">
+  <doc-pin line="1746" title="56 registers">num_regs_other.</doc-pin>
+  <doc-pin line="1748" tone="info" title="tmem.allocate(512)">tcgen05.alloc: one CTA per SM owns all of tensor memory.</doc-pin>
+  <doc-pin line="1749" title="Publish">Arrive on TmemPtr; the softmax and correction warps wait on it before reading the address.</doc-pin>
+</doc-code>
+<doc-code src="flash_attn/cute/flash_fwd_sm100.py" lines="1806-1814" caption="The softmax warps grow to 192 registers: each thread keeps a 128-value FP32 row of S plus temporaries.">
+  <doc-pin line="1811" tone="info" title="192">num_regs_softmax. Correction gets 72 (line 1862), load, MMA, epilogue and warp 15 get 56.</doc-pin>
+  <doc-pin line="1813" title="Wait for the TMEM address">The same named barrier the MMA warp arrived on.</doc-pin>
+</doc-code>
+<p>The other branches follow the same pattern: warp 15 (<a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/flash_fwd_sm100.py#L1690-L1697">:1690–1697</a>) runs <code>empty_warp</code> because of the late claim. The load warp (<a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/flash_fwd_sm100.py#L1709-L1711">:1709</a>), epilogue warp (:1786) and correction warps (:1857) enter their loops. Softmax warps pick their stage from the warp number: warps 0–3 stage 0, warps 4–7 stage 1 (line 1843).</p>
+<div class="fw-vllm"><b>vLLM's copy</b><p>Same warp map, at <a href="https://github.com/vllm-project/flash-attention/blob/b995998b455d2490e7864671af5bec495d6f9739/flash_attn/cute/flash_fwd_sm100.py#L325-L331">fork lines 325–331</a>. For vLLM's own call (<span class="tip">varlen<template><h5>Varlen</h5><p>Variable-length: one kernel call over several sequences of different lengths packed end to end, described by cumulative offsets such as <code>cu_seqlens_q</code>.</p></template></span>, page 64) K and V are loaded with <code>cp.async</code> instead of TMA (<code>paged_kv_non_tma</code>). The load branch differs: <a href="08-code-5-input-features.html#paged-kv">Code 5 §2</a>, and 8C <a href="08c-fa4-inference-features.html#fa4c-paged">§2</a>.</p></div>
+
+<!-- ═════════════════════ 2 load ═════════════════════ -->
+<h2 id="load-warp">2 · The load warp: 130 TMA copies</h2>
+<p class="lead">Warp 14 owns every copy from global into shared memory. One thread issues a <span class="tip">TMA<template><h5>TMA (Tensor Memory Accelerator)</h5><p>A Hopper hardware unit that copies a whole tile between high-bandwidth memory (HBM) and shared memory from one instruction, freeing threads for math.</p></template></span> copy per tile and moves on. The TMA unit reports completion by adding the delivered bytes to the slot's <span class="tip">mbarrier<template><h5>mbarrier with transaction count</h5><p>The producer arms the "full" barrier with the bytes it expects (32,768 for one tile). TMA counts delivered bytes down; the barrier's phase flips when the count reaches zero, which wakes the consumer.</p><p class="tip-more"><a href="08a-fa4-cute-dsl.html#fa4a-pipe">More ›</a></p></template></span>.</p>
+<doc-code src="flash_attn/cute/flash_fwd_sm100.py" lines="1956-1959" caption="Producer state: Q's phase as a plain bit, K/V's as a PipelineState that tracks slot index and phase.">
+  <doc-pin line="1956" title="q_producer_phase 1">A producer waits on the "empty" barrier with the opposite parity, so the first wait passes at once.</doc-pin>
+  <doc-pin line="1957" tone="info" title="kv_producer_state">Slot 0, phase 1, 3 slots. advance() moves to the next slot and flips the phase after slot 2.</doc-pin>
+</doc-code>
+<p>The warp then takes its first <span class="tip">work tile<template><h5>Work tile</h5><p>One unit of output a CTA computes: (m_block, head, batch), plus a split index under split-KV. For E8K: 256 query rows (two 128-row Q tiles) of one head of one sequence, 32 × 32 × 4 = 4,096 tiles.</p><p class="tip-more"><a href="08-code-2-host.html#grid">More ›</a></p></template></span>, <code>initial_work_tile_info()</code> (<a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/flash_fwd_sm100.py#L1975-L1977">:1975–1977</a>): <code>work_m, head_idx, batch_idx, split_idx</code> = 31, 5, 0, 0 (Code 2 <a href="08-code-2-host.html#grid">§5</a>). It builds the copy functions for this (batch, head) (<code>load_Q</code>, <code>load_K</code>, <code>load_V</code> at lines 2031–2140) and asks <code>BlockInfo</code> for the key range:</p>
+<doc-code src="flash_attn/cute/flash_fwd_sm100.py" lines="2158-2163" caption="The key-block range of the work tile. For causal work tile 31 it is all 64 blocks.">
+  <doc-pin line="2158" tone="info" title="(0, 64)">n_block_max = ceil(32 · 256 / 128) = 64, n_block_min = 0 (block_info.py:28; <a href="08-code-6-variants.html#masking">Code 6 §1</a> walks it).</doc-pin>
+</doc-code>
+<doc-code src="flash_attn/cute/flash_fwd_sm100.py" lines="2171-2198" caption="The prologue: K of the last block, both Q tiles, V of the last block. Each line notes the slot and phase for CTA (5, 0, 0).">
+  <doc-pin line="2172" title="n_block_first">64 − 1 = 63.</doc-pin>
+  <doc-pin line="2183" tone="info" title="K63 → slot 0">Wait empty[0] with phase 1 (passes: fresh barrier). Arm full[0] with 32,768 bytes; TMA keys 8064–8191.</doc-pin>
+  <doc-pin line="2186" title="Qᴴ → sQ stage 0">Rows 7936–8063; pipeline_q stage 0, phase 1.</doc-pin>
+  <doc-pin line="2188" title="advance">kv_producer_state → slot 1, phase 1.</doc-pin>
+  <doc-pin line="2190" title="Qᴸ → sQ stage 1">Rows 8064–8191.</doc-pin>
+  <doc-pin line="2194" title="q phase flips">1 → 0, for the next work tile's Q loads.</doc-pin>
+  <doc-pin line="2197" tone="info" title="V63 → slot 1">Wait empty[1], phase 1. V is needed only after the first P exists, so it goes last.</doc-pin>
+</doc-code>
+<doc-code src="flash_attn/cute/flash_fwd_sm100.py" lines="2199-2226" collapsed caption="The main load loop: for each remaining block, K then V of that block. The S ping-pong branch (q_stage 1, Code 5 §6) lags V by one block.">
+  <doc-pin line="2199" title="63 iterations">n_block_max − 1 − n_block_min = 63.</doc-pin>
+  <doc-pin line="2200" title="n_block">62, 61, …, 0.</doc-pin>
+  <doc-pin line="2212" tone="info" title="K(n)">i = 0: K62 → slot 2 (phase 1). i = 1: K61 → slot 1 (phase 0).</doc-pin>
+  <doc-pin line="2225" tone="info" title="V(n)">i = 0: V62 → slot 0 (phase 0: waits until the MMA has released K63). i = 1: V61 → slot 2.</doc-pin>
+</doc-code>
+<p>The producer phase on a slot's empty barrier starts at 1 and flips each time the ring wraps. A load into a slot that is still in use waits. The table lists the first eight loads; <code>trace.py</code> computes all 130.</p>
+<table class="fw-t">
+<tr><th>Load j</th><th>Tile</th><th>Line</th><th>Slot</th><th>Producer waits on empty[slot] with phase</th><th>…which completes when</th></tr>
+<tr><td class="n">0</td><td>K63</td><td class="n">2183</td><td class="n">0</td><td class="n">1</td><td>at once (fresh barrier)</td></tr>
+<tr><td class="n">1</td><td>V63</td><td class="n">2197</td><td class="n">1</td><td class="n">1</td><td>at once</td></tr>
+<tr><td class="n">2</td><td>K62</td><td class="n">2212</td><td class="n">2</td><td class="n">1</td><td>at once</td></tr>
+<tr><td class="n">3</td><td>V62</td><td class="n">2225</td><td class="n">0</td><td class="n">0</td><td>the <span class="tip">MMA<template><h5>MMA (matrix multiply-accumulate)</h5><p>One tensor-core instruction family: D = A × B + D on a tile. On Blackwell one thread issues a 128 × N × K MMA with <code>tcgen05.mma</code> and the result lands in TMEM. In FA4: S = Q·Kᵀ and O += P·V.</p><p class="tip-more"><a href="08a-fa4-cute-dsl.html#fa4a-mma">More ›</a></p></template></span> warp has finished both S = Q·K63ᵀ (released at line 2562)</td></tr>
+<tr class="hi"><td class="n">4</td><td>K61</td><td class="n">2212</td><td class="n">1</td><td class="n">0</td><td>both P·V63 are done (released at line 2600, MMA iteration 0)</td></tr>
+<tr class="hi"><td class="n">5</td><td>V61</td><td class="n">2225</td><td class="n">2</td><td class="n">0</td><td>both S = Q·K62ᵀ are done (line 2642, iteration 0)</td></tr>
+<tr><td class="n">6</td><td>K60</td><td class="n">2212</td><td class="n">0</td><td class="n">1</td><td>P·V62 done (iteration 1)</td></tr>
+<tr><td class="n">7</td><td>V60</td><td class="n">2225</td><td class="n">1</td><td class="n">1</td><td>S = Q·K61ᵀ done (iteration 1)</td></tr>
+</table>
+<div class="example" data-label="Running example · the loads of work tile (31, 5, 0)">
+<div class="fw-calc">Q, K, V tile bytes: 128 × 128 × 2 = 32,768 each (tma_copy_bytes, Code 2 §4)
+TMA copies in work tile (31, 5, 0): 2 Q + 64 K + 64 V = 130, i.e. 4,259,840 bytes
+the general load: slot = j % 3, producer phase = 1 <span class="tip">XOR<template><h5>XOR</h5><p>Bitwise exclusive or. Swizzled layouts XOR row bits into the column address so consecutive rows land in different shared-memory banks.</p><p class="tip-more"><a href="08a-fa4-cute-dsl.html#fa4a-layout">More ›</a></p></template></span> ((j // 3) % 2), consumer phase = (j // 3) % 2</div>
+<p>Block 61 is loads 4 and 5: K61 waits for slot 1, which V63 occupies until both P·V63 products are done.</p>
+</div>
+<p>After the last V, the late claim:</p>
+<doc-code src="flash_attn/cute/flash_fwd_sm100.py" lines="2269-2271" caption="The CLC claim, issued only after this tile's 130 copies are queued.">
+  <doc-pin line="2270" tone="info" title="prefetch_next_work">Ask the hardware for a CTA that has not launched (tile_scheduler.py:107). The answer arrives on a 16-byte mbarrier pipeline.</doc-pin>
+  <doc-pin line="2271" title="advance_to_next_work">Wait for the answer and map it to a work tile; every role reads the same answer.</doc-pin>
+</doc-code>
+<p>When no <span class="tip">CTA<template><h5>CTA (cooperative thread array)</h5><p>CUDA's thread block, as CUTLASS and the FA4 code name it: up to 1,024 threads on one SM that share its shared memory. FA4's SM100 kernel runs 16 warps (512 threads) per CTA; E8K launches 4,096 CTA slots.</p><p class="tip-more"><a href="../cuda-tutorial/01-cuda-basics.html#cb-launch">More ›</a></p></template></span> is left to claim, the loop ends. The producer tails (<a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/flash_fwd_sm100.py#L2278-L2284">:2278–2284</a>) wait until every slot has been released, so the CTA does not exit while the MMA warp still reads shared memory.</p>
+<div class="why"><ul>
+<li><b>Why claim late.</b> <a href="https://github.com/Dao-AILab/flash-attention/pull/3062">#3062</a> moved the claim from the scheduler warp at tile start to the load warp after the loads: "balances the long causal tiles at the end of the launch". On this exact shape it measured 1.046× end to end on <span class="tip">B200<template><h5>B200</h5><p>NVIDIA data-center Blackwell GPU, compute capability 10.0 (SM100): 148 SMs, TMEM, 2-CTA MMA, 2.25 PFLOP/s dense BF16. The GPU of both running examples.</p><p class="tip-more"><a href="08-flashattention-4-explained.html#fa4-hw">More ›</a></p></template></span> (8B <a href="08b-fa4-sm100-forward.html#fa4b-sched">§9</a>).</li>
+</ul></div>
+
+<!-- ═════════════════════ 3 mma ═════════════════════ -->
+<h2 id="mma-warp">3 · The MMA warp: 256 tile products from one thread</h2>
+<p class="lead">Warp 12 issues every <span class="tip"><code>tcgen05.mma</code><template><h5>tcgen05.mma</h5><p>Blackwell's tensor-core MMA. One thread issues it; it reads A from shared or tensor memory, B from shared memory, and accumulates into tensor memory. It runs asynchronously: <code>tcgen05.commit</code> arrives on an mbarrier when the issued MMAs finish.</p><p class="tip-more"><a href="08a-fa4-cute-dsl.html#fa4a-mma">More ›</a></p></template></span>. It waits on pipelines, issues, commits, and moves on; it never touches the data. Per key block it issues four 128 × 128 × 128 products: P·V and the next S for tile H, then the same for tile L.</p>
+<doc-code src="flash_attn/cute/flash_fwd_sm100.py" lines="2432-2436" caption="Consumer state: every consumer phase starts at 0.">
+  <doc-pin line="2433" tone="info" title="mma_kv_consumer_state">Slot 0, phase 0: waits until full[0] completes its first phase (K63 landed).</doc-pin>
+  <doc-pin line="2436" title="P_full_O_rescaled_phase">0: the parity for "P written and O rescaled", flipped once per iteration.</doc-pin>
+</doc-code>
+<p>The key range is computed as in the load warp, giving <code>block_iter_count</code> = 64 − 0 = 64 (<a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/flash_fwd_sm100.py#L2471-L2477">:2471–2477</a>). The prologue issues S for both tiles from K63:</p>
+<doc-code src="flash_attn/cute/flash_fwd_sm100.py" lines="2527-2563" collapsed caption="The prologue: S = Q·K63ᵀ for stage 0 and stage 1, then release K63's slot.">
+  <doc-pin line="2530" title="Wait for Q">pipeline_q stage 0, then stage 1, phase 0.</doc-pin>
+  <doc-pin line="2533" title="Wait for K63">Slot 0, phase 0; once, for stage 0.</doc-pin>
+  <doc-pin line="2552" tone="info" title="Sᴴ = Qᴴ·K63ᵀ">Into TMEM columns 0–127 (stage 0), then Sᴸ into 128–255.</doc-pin>
+  <doc-pin line="2557" title="S ready">producer_commit on pipeline_s_p_o: tcgen05.commit arrives when the MMA is done.</doc-pin>
+  <doc-pin line="2562" tone="info" title="Release K63">Slot 0 becomes free for V62 when both MMAs finish.</doc-pin>
+</doc-code>
+<p>Then the main loop. Each iteration consumes one V and one K. Step through its first iterations with the values for <span class="tip">CTA<template><h5>CTA (cooperative thread array)</h5><p>CUDA's thread block, as CUTLASS and the FA4 code name it: up to 1,024 threads on one SM that share its shared memory. FA4's SM100 kernel runs 16 warps (512 threads) per CTA; E8K launches 4,096 CTA slots.</p><p class="tip-more"><a href="../cuda-tutorial/01-cuda-basics.html#cb-launch">More ›</a></p></template></span> (5, 0, 0); the slot and phase pairs are (index, phase) of <code>mma_kv_consumer_state</code>.</p>
+<doc-anim id="mma-walk" bubble caption="Click the code or the bubble to step (Shift+click goes back): the MMA main loop of CTA (5, 0, 0), iterations 0, 1 and the start of 2.">
+<doc-code src="flash_attn/cute/flash_fwd_sm100.py" lines="2569-2647"></doc-code>
+  <div data-line="2574" data-step="Iteration 0 (P·V for block 63). The consumer state already moved past K63, so it waits for V63 in slot 1."><div class="walk-vars"><span class="tok">i 0</span><span class="tok acc">kv (1, 0): V63</span><span class="tok">O_should_accumulate False</span><span class="tok">P_full_O_rescaled_phase 0</span></div></div>
+  <div data-line="2581" data-step="Stage 0: wait until softmax wrote Pᴴ for block 63 and correction released Oᴴ. Both arrive on the same barrier."><div class="walk-vars"><span class="tok">stage 0</span><span class="tok acc">acquire(0, phase 0)</span></div></div>
+  <div data-line="2585" data-step="Oᴴ = Pᴴ·V63 with zero_init. Tile H sees no key of block 63, so Pᴴ is all zero and Oᴴ becomes exactly 0."><div class="walk-vars"><span class="tok acc">Oᴴ (cols 256–383) = 0</span><span class="tok">split at P column 96</span></div></div>
+  <div data-line="2606-2608" data-step="Stage 0 moves the consumer state on and waits for K62, loaded into slot 2."><div class="walk-vars"><span class="tok acc">kv (2, 0): K62</span></div></div>
+  <div data-line="2634-2639" data-step="Sᴴ = Qᴴ·K62ᵀ into columns 0–127, which Pᴴ·V63 has just finished reading. Commit: softmax H may start block 62."><div class="walk-vars"><span class="tok acc">Sᴴ ← Qᴴ·K62ᵀ</span><span class="tok">commit s_p_o[0]</span></div></div>
+  <div data-line="2599-2601" data-step="Stage 1 does the same for tile L. After Oᴸ = Pᴸ·V63, slot 1 is released: the load warp's K61 was waiting for it."><div class="walk-vars"><span class="tok">stage 1</span><span class="tok acc">release slot 1 (V63)</span></div></div>
+  <div data-line="2642-2643" data-step="After Sᴸ = Qᴸ·K62ᵀ, release K62's slot 2 (V61 goes there) and advance: slot 0, phase 1 holds V62."><div class="walk-vars"><span class="tok acc">release slot 2 (K62)</span><span class="tok acc">kv (0, 1): V62</span></div></div>
+  <div data-line="2646-2647" data-step="End of iteration 0: flip the P/O parity and accumulate from now on."><div class="walk-vars"><span class="tok acc">P_full_O_rescaled_phase 1</span><span class="tok acc">O_should_accumulate True</span></div></div>
+  <div data-line="2608" data-step="Iteration 1: P·V62 for both tiles (acquire with phase 1), then K61 from slot 1, phase 1: S for the traced block 61."><div class="walk-vars"><span class="tok">i 1</span><span class="tok acc">kv (1, 1): K61</span><span class="tok">Sᴴ ← Qᴴ·K61ᵀ</span></div></div>
+  <div data-line="2581" data-step="Iteration 2: V61 in slot 2 (phase 1) has landed. The acquire with phase 0 waits for softmax and correction to finish block 61; then O += P·V61."><div class="walk-vars"><span class="tok">i 2</span><span class="tok">kv (2, 1): V61</span><span class="tok acc">acquire(0, phase 0)</span></div></div>
+</doc-anim>
+<p>The bubble stops at iteration 2. Iterations 3 to 62 repeat the pattern, and the slot and phase follow the rule in §2. After the loop the <span class="tip">MMA<template><h5>MMA (matrix multiply-accumulate)</h5><p>One tensor-core instruction family: D = A × B + D on a tile. On Blackwell one thread issues a 128 × N × K MMA with <code>tcgen05.mma</code> and the result lands in TMEM. In FA4: S = Q·Kᵀ and O += P·V.</p><p class="tip-more"><a href="08a-fa4-cute-dsl.html#fa4a-mma">More ›</a></p></template></span> warp releases both Q tiles and issues the last P·V:</p>
+<doc-code src="flash_attn/cute/flash_fwd_sm100.py" lines="2651-2680" collapsed caption="The tail: release Q, wait for V0, the last P·V for each stage, and the O-final signal for the correction warps.">
+  <doc-pin line="2652" title="Release Q">Both sQ stages are free for the next work tile.</doc-pin>
+  <doc-pin line="2656" title="V0">Slot 1, phase 0: load j = 127.</doc-pin>
+  <doc-pin line="2659" title="Acquire">Phase 1 after 63 flips.</doc-pin>
+  <doc-pin line="2675" tone="info" title="pipeline_o_acc">Unlike the loop, the last P·V needs an explicit "O final" signal (comment at 2670–2674).</doc-pin>
+</doc-code>
+<p>Every P·V goes through <code>gemm_pv</code>. For <span class="tip">BF16<template><h5>bf16</h5><p>16-bit floating point with float32's exponent range: 2 bytes per number. Most models are served in it.</p></template></span> it issues the MMA in two parts. Columns 0–95 of P start as soon as the acquire passes. Columns 96–127 wait on <code>pipeline_p_lastsplit</code> at the same parity:</p>
+<doc-code src="flash_attn/cute/flash_fwd_sm100.py" lines="4364-4368" caption="gemm_pv: the barrier for the last split of P, passed down to the gemm call (the dense BF16 path continues at line 4388).">
+  <doc-pin line="4365" tone="info" title="Last-split barrier">Softmax commits it after storing P columns 96–127 (Code 4 §1).</doc-pin>
+  <doc-pin line="4368" title="mbar_phase">P_full_O_rescaled_phase: the same parity as the acquire.</doc-pin>
+</doc-code>
+<div class="fw-calc">tile products per <span class="tip">work tile<template><h5>Work tile</h5><p>One unit of output a CTA computes: (m_block, head, batch), plus a split index under split-KV. For E8K: 256 query rows (two 128-row Q tiles) of one head of one sequence, 32 × 32 × 4 = 4,096 tiles.</p><p class="tip-more"><a href="08-code-2-host.html#grid">More ›</a></p></template></span>: prologue 2 S + 63 × (2 P·V + 2 S) + tail 2 P·V = 256
+each 128 × 128 × 128: 2 · 128³ = 4,194,304 <span class="tip">FLOPs<template><h5>FLOP, TFLOP/s, PFLOP/s</h5><p>Floating-point operations (a multiply-add counts as 2). TFLOP/s = 10¹², PFLOP/s = 10¹⁵ per second: a B200 peaks at 2.25 PFLOP/s dense BF16, 8,192 FLOPs per clock per SM.</p></template></span>  →  1.07 × 10⁹ FLOPs for work tile (31, 5, 0)</div>
+<div class="why"><ul>
+<li><b>Why the next S right after P·V of the same tile.</b> Both use that tile's <span class="tip">TMEM<template><h5>TMEM (tensor memory)</h5><p>Blackwell's per-SM accumulator memory for the tensor cores: 128 lanes × 512 columns of 32-bit cells (256 KiB). MMA results land here instead of in registers.</p><p class="tip-more"><a href="08a-fa4-cute-dsl.html#fa4a-tmem">More ›</a></p></template></span> columns: P·V reads P (in the S columns), then S overwrites them. In issue order the <span class="tip">tensor core<template><h5>Tensor cores</h5><p>Matrix-multiply units inside each streaming multiprocessor (SM). They do most of the math in linear layers and attention; Triton's <code>tl.dot</code> runs on them. Their instructions are MMAs (matrix multiply-accumulate).</p></template></span> finishes P·V first, so no barrier is needed between them (the comment at lines 2611–2613).</li>
+<li><b>Why release V only after stage 1.</b> Both tiles' P·V read the same V slot (lines 2598–2601).</li>
+</ul></div>
+<div class="fw-vllm"><b>vLLM's copy</b><p>The fork's MMA loop has the same order for the dense BF16 path. It lacks Dao's later <span class="tip">MXFP8<template><h5>MXFP8</h5><p>OCP Microscaling 8-bit float: FP8 values in blocks of 32, each block with one power-of-two (E8M0) scale. FA4's newest QK path on Blackwell accepts it.</p><p class="tip-more"><a href="../vllm-inference/15-quantization.html#fmt-fp8">More ›</a></p></template></span> branches (<code>qk_blockscaled</code>, <code>pv_ones_step_sum</code>), so its line numbers are lower; 8D <a href="08d-fa4-in-vllm.html#fa4d-fork">§4</a> lists the diff.</p></div>
+
+<!-- ═════════════════════ 4 pipelines ═════════════════════ -->
+<h2 id="pipelines">4 · The pipelines, and block 61 as a timeline <span class="eli5-tag">ELI5</span></h2>
+<p class="lead">Seven <span class="tip">mbarrier<template><h5>mbarrier</h5><p>A 64-bit barrier object in shared memory. It counts arrivals and, for TMA, expected bytes ("transaction count"). When both reach zero its phase bit flips, and waiters continue. See §7.</p></template></span> pipelines and one set of named barriers connect the roles. Each pipeline is a ring of slots with a "full" and an "empty" barrier per slot. A waiter passes when the barrier's <span class="tip">phase bit<template><h5>Phase bit</h5><p>Each mbarrier completes phase after phase. A waiter names the parity (0 or 1) of the phase it waits for; it passes once that phase is complete. Producers start at parity 1 so their first wait on a fresh "empty" barrier passes.</p><p class="tip-more"><a href="08a-fa4-cute-dsl.html#fa4a-pipe">More ›</a></p></template></span> shows that the awaited phase is complete.</p>
+<details class="eli5"><summary>Like a row of mailboxes with a flag that flips</summary><p>Each slot is a mailbox with a flag. The mail carrier (producer) may only put a letter in when the flag says "empty"; the reader (consumer) may only take it when the flag says "full". Instead of up or down, the flag counts rounds: the reader of round 3 waits for "round 3 delivered", so a letter from round 2 can never be mistaken for it. The phase bit is the last bit of that round number.</p></details>
+<table class="fw-t">
+<tr><th>Pipeline (created at)</th><th>Class</th><th>Producer → consumer</th><th>Slots for <span class="tip">E8K<template><h5>E8K (running example)</h5><p><code>flash_attn_func</code> on q, k, v of shape (4, 8192, 32, 128) in BF16, causal, on a B200: the dense prefill example of 8B and the code walk. One CTA, blockIdx (5,0,0), owns rows 7936–8191 of head 5, batch 0.</p><p class="tip-more"><a href="08b-fa4-sm100-forward.html#fa4b-example">More ›</a></p></template></span></th><th>Carries</th></tr>
+<tr><td><code>pipeline_q</code> (1368)</td><td><code>PipelineTmaUmma</code></td><td>load → <span class="tip">MMA<template><h5>MMA (matrix multiply-accumulate)</h5><p>One tensor-core instruction family: D = A × B + D on a tile. On Blackwell one thread issues a 128 × N × K MMA with <code>tcgen05.mma</code> and the result lands in TMEM. In FA4: S = Q·Kᵀ and O += P·V.</p><p class="tip-more"><a href="08a-fa4-cute-dsl.html#fa4a-mma">More ›</a></p></template></span></td><td class="n">2</td><td>Qᴴ, Qᴸ (<span class="tip">TMA<template><h5>TMA (Tensor Memory Accelerator)</h5><p>A Hopper hardware unit that copies a whole tile between high-bandwidth memory (HBM) and shared memory from one instruction, freeing threads for math.</p></template></span>, 32,768 bytes each)</td></tr>
+<tr><td><code>pipeline_kv</code> (1387)</td><td><code>PipelineTmaUmma</code></td><td>load → MMA</td><td class="n">3</td><td>a K or V tile</td></tr>
+<tr><td><code>pipeline_s_p_o</code> (1409)</td><td><code>PipelineUmmaAsync</code></td><td>MMA → softmax + correction</td><td class="n">2</td><td>"S ready"; back: "P written and O rescaled"</td></tr>
+<tr><td><code>pipeline_p_lastsplit</code> (1417)</td><td><code>PipelineAsyncUmma</code></td><td>softmax → MMA</td><td class="n">2</td><td>P columns 96–127 written</td></tr>
+<tr><td><code>pipeline_o_acc</code> (1427)</td><td><code>PipelineUmmaAsync</code></td><td>MMA → correction</td><td class="n">2</td><td>the tile's last P·V is done</td></tr>
+<tr><td><code>pipeline_sm_stats</code> (1459)</td><td><code>PipelineAsync</code></td><td>softmax → correction</td><td class="n">2</td><td>empty side: <code>sScale</code> slot read</td></tr>
+<tr><td><code>sm_stats_barrier</code> (1467)</td><td>named barriers 3–10</td><td>softmax warp w ↔ correction warp 8 + (w % 4)</td><td class="n">8</td><td>full side: α or ℓ written to <code>sScale</code></td></tr>
+<tr><td><code>pipeline_o_epi</code> (1472)</td><td><code>PipelineAsync</code></td><td>correction → epilogue</td><td class="n">2</td><td>normalised O is in <code>sO</code></td></tr>
+</table>
+<p>The names say where each barrier's arrivals come from: <code>Tma</code> = the TMA unit counting bytes, <code>Umma</code> = <code>tcgen05.commit</code>, <code>Async</code> = threads arriving. <code>pipeline_s_p_o</code> is the unusual one, as its comment says:</p>
+<doc-code src="flash_attn/cute/flash_fwd_sm100.py" lines="1405-1416" caption="pipeline_s_p_o: the MMA warp is the 'producer' of S; softmax and correction threads together are the 'consumer' whose release means P is written and O is rescaled.">
+  <doc-pin line="1413" tone="info" title="Two kinds of consumer">softmax_correction_threads_cluster: the slot is released only when both groups have arrived.</doc-pin>
+</doc-code>
+<p>For E8K the softmax-to-correction "full" signal is a <span class="tip">named barrier<template><h5>Named barrier</h5><p>One of 16 hardware barriers per CTA (<code>bar.sync</code> / <code>bar.arrive</code> with an id). A fixed number of threads must arrive; here 64: one softmax warp and its correction warp.</p><p class="tip-more"><a href="08a-fa4-cute-dsl.html#fa4a-warps">More ›</a></p></template></span>, not an mbarrier, because <code>sm_stats_mbarrier</code> is False. The id is 3 + 4·stage + (warp % 4) (<code>sm_stats_commit</code>, line 4310). Row 8000's softmax warp 2 and correction warp 10 meet on barrier 5.</p>
+
+<h3 id="block61">Block 61, warp by warp</h3>
+<p>Block 61 is the first unmasked block of the <span class="tip">work tile<template><h5>Work tile</h5><p>One unit of output a CTA computes: (m_block, head, batch), plus a split index under split-KV. For E8K: 256 query rows (two 128-row Q tiles) of one head of one sequence, 32 × 32 × 4 = 4,096 tiles.</p><p class="tip-more"><a href="08-code-2-host.html#grid">More ›</a></p></template></span>. Its K and V are loads 4 and 5; its S is issued in MMA iteration 1, its P·V in iteration 2. The table shows tile H; tile L does the same on stage 1 at the same time. Read rows top to bottom as the order of events. Dashed cells are waits.</p>
+<div class="fw-tlw">
+<table class="fw-tl">
+<tr><th></th><th>Load (warp 14)</th><th>MMA (warp 12)</th><th>Softmax H (warps 0–3)</th><th>Correction (warps 8–11)</th></tr>
+<tr><td class="t">t1</td><td class="ld wt">K61: wait empty[1], phase 0 (V63 still in use)</td><td class="mm">iteration 0: Pᴴ·V63, Pᴸ·V63, then release slot 1</td><td></td><td></td></tr>
+<tr><td class="t">t2</td><td class="ld">TMA K61 → slot 1; arm full[1] with 32,768 B</td><td class="mm">iteration 0 ends: release slot 2 (K62)</td><td class="sm">block 62 (masked step)</td><td class="co">block 62: α = 0 → rescale Oᴴ</td></tr>
+<tr><td class="t">t3</td><td class="ld">TMA V61 → slot 2 (after empty[2], phase 0)</td><td class="mm wt">iteration 1: wait full[0] phase 1 (V62); P·V62</td><td></td><td></td></tr>
+<tr><td class="t">t4</td><td></td><td class="mm">wait full[1] phase 1 (K61 landed); Sᴴ = Qᴴ·K61ᵀ → cols 0–127; commit s_p_o[0]</td><td></td><td></td></tr>
+<tr><td class="t">t5</td><td></td><td class="mm">Sᴸ = Qᴸ·K61ᵀ; release slot 1 (K61)</td><td class="sm wt">wait s_p_o[0] full, parity 0 (third S of stage 0)</td><td></td></tr>
+<tr><td class="t">t6</td><td class="ld">K60 → slot 0 (after V62 released)</td><td></td><td class="sm"><span class="tip">tcgen05.ld<template><h5>tcgen05 · 5th-generation tensor core</h5><p>Blackwell's MMA instructions. One thread issues a whole 128 × N × K multiply; the call returns at once and a barrier signals completion.</p><p>The paper's Figure 2 legend names them <code>tcgen05.mma</code>; Figure 1 labels the unit "BF16 UMMA".</p></template></span> row; max 21.909 vs stored 19.628 → keep, α = 1</td><td></td></tr>
+<tr><td class="t">t7</td><td></td><td></td><td class="sm">sScale[64] = 1.0; arrive on named barrier 5</td><td class="co wt">wait named barrier 5</td></tr>
+<tr><td class="t">t8</td><td></td><td></td><td class="sm">exp2 (16 of 128 columns by polynomial) → <span class="tip">BF16<template><h5>bf16</h5><p>16-bit floating point with float32's exponent range: 2 bytes per number. Most models are served in it.</p></template></span></td><td class="co">read α = 1.0; release sm_stats slot 0; ballot = 0 → skip rescale</td></tr>
+<tr><td class="t">t9</td><td></td><td class="mm wt">iteration 2: wait full[2] phase 1 (V61); acquire s_p_o[0] phase 0</td><td class="sm">store P columns 0–95 (3 of 4 tcgen05.st); release s_p_o[0]</td><td class="co">release s_p_o[0] (O needs no change)</td></tr>
+<tr><td class="t">t10</td><td></td><td class="mm">Oᴴ += Pᴴ·V61 for P columns 0–95</td><td class="sm">store columns 96–127; commit p_lastsplit[0]</td><td></td></tr>
+<tr><td class="t">t11</td><td></td><td class="mm">wait p_lastsplit[0] parity 0; Oᴴ += rest; then Sᴴ = Qᴴ·K60ᵀ</td><td class="sm">row sum ℓ = 13.639 · 1 + 31.450 = 45.089</td><td></td></tr>
+<tr><td class="t">t12</td><td></td><td class="mm">after stage 1's P·V61: release slot 2 (V61)</td><td></td><td></td></tr>
+</table>
+</div>
+<p>Values in the softmax and correction cells are for row 8000 (Code 4 §1 has the arithmetic). The order between lanes is the order the barriers enforce. Real timing overlaps much more: while softmax H works on block 61, the MMA warp is already issuing tile L's products.</p>
+<doc-note tone="warn"><b>Easy to get wrong: a consumer release is not immediate.</b> <code>pipeline_kv.consumer_release</code> on the MMA warp is a <code>tcgen05.commit</code>: the empty barrier completes when the MMAs issued so far have finished reading the slot, not when the line runs. That is why the load at t1 waits even though line 2600 has already executed.</doc-note>
+
+<!-- ═════════════════════ pitfalls ═════════════════════ -->
+<h2 id="pitfalls">Easy to get wrong</h2>
+<p class="lead">Four readings of the producer code that look right and are not.</p>
+<div class="fw-wr"><div class="w"><b>Wrong</b>Slot n of the K/V ring holds K(n).</div><div class="r"><b>Right</b>K and V alternate through 3 shared slots: load j goes to slot j % 3. Block 61's K is in slot 1 and its V in slot 2 (§2).</div></div>
+<div class="fw-wr"><div class="w"><b>Wrong</b>Producer and consumer wait on the same phase.</div><div class="r"><b>Right</b>Producers start at phase 1 on the empty barriers, consumers at 0 on the full ones. For one load the two phases differ (§2 table).</div></div>
+<div class="fw-wr"><div class="w"><b>Wrong</b>The <span class="tip">MMA<template><h5>MMA (matrix multiply-accumulate)</h5><p>One tensor-core instruction family: D = A × B + D on a tile. On Blackwell one thread issues a 128 × N × K MMA with <code>tcgen05.mma</code> and the result lands in TMEM. In FA4: S = Q·Kᵀ and O += P·V.</p><p class="tip-more"><a href="08a-fa4-cute-dsl.html#fa4a-mma">More ›</a></p></template></span> warp computes S, so all 32 threads work.</div><div class="r"><b>Right</b>One elected thread issues; the tensor core runs asynchronously; the warp only waits and signals (§3).</div></div>
+<div class="fw-wr"><div class="w"><b>Wrong</b>The load warp loads one Q tile per <span class="tip">work tile<template><h5>Work tile</h5><p>One unit of output a CTA computes: (m_block, head, batch), plus a split index under split-KV. For E8K: 256 query rows (two 128-row Q tiles) of one head of one sequence, 32 × 32 × 4 = 4,096 tiles.</p><p class="tip-more"><a href="08-code-2-host.html#grid">More ›</a></p></template></span>.</div><div class="r"><b>Right</b>Two: Qᴴ and Qᴸ share one K/V stream. That is the point of <code>q_stage</code> 2 (§2).</div></div>
+
+<!-- ═════════════════════ glossary ═════════════════════ -->
+<h2 id="gloss">Glossary</h2>
+<p class="lead">Device-side terms of this page; Code 4 adds the consumer terms.</p>
+<dl class="glossary">
+<dt>Role (warp role)</dt><dd>The fixed job of a warp: load, MMA, softmax, correction, epilogue, empty.</dd>
+<dt><code>PipelineState</code></dt><dd>A slot index and a phase bit; <code>advance()</code> steps the slot and flips the phase on wrap.</dd>
+<dt>full / empty barrier</dt><dd>The two mbarriers of a pipeline slot: data ready, and slot free.</dd>
+<dt><code>tx_count</code></dt><dd>Bytes a TMA copy must deliver before the full barrier completes.</dd>
+<dt><code>tcgen05.commit</code></dt><dd>Arrive on an mbarrier when all MMAs issued so far are done.</dd>
+<dt>K/V ring</dt><dd>The 3 shared-memory slots that hold K and V tiles in turn.</dd>
+<dt>Late claim</dt><dd>The load warp's CLC request for the next tile, after this tile's loads.</dd>
+<dt><code>setmaxnreg</code></dt><dd>Changes a warpgroup's per-thread register budget.</dd>
+<dt>Named barrier</dt><dd>A hardware barrier by id for a fixed thread count.</dd>
+<dt>B200</dt><dd>NVIDIA data-center Blackwell GPU, compute capability 10.0 (SM100): 148 SMs, TMEM, 2-CTA MMA, 2.25 PFLOP/s dense BF16.</dd>
+<dt>bf16</dt><dd>16-bit floating point with float32's exponent range: 2 bytes per number.</dd>
+<dt>CLC (Cluster Launch Control)</dt><dd>Blackwell hardware scheduling: a CTA that finishes its work tile asks the GPU to cancel a CTA that has not started yet and takes over that CTA's tile.</dd>
+<dt>CTA (cooperative thread array)</dt><dd>CUDA's thread block, as CUTLASS and the FA4 code name it: up to 1,024 threads on one SM that share its shared memory.</dd>
+<dt>E8K (running example)</dt><dd><code>flash_attn_func</code> on q, k, v of shape (4, 8192, 32, 128) in BF16, causal, on a B200: the dense prefill example of 8B and the code walk.</dd>
+<dt>FLOP, TFLOP/s, PFLOP/s</dt><dd>Floating-point operations (a multiply-add counts as 2); TFLOP/s and PFLOP/s are 10¹² and 10¹⁵ of them per second.</dd>
+<dt>mbarrier</dt><dd>A 64-bit barrier object in shared memory with an arrival count, a transaction byte count and a phase bit; producers arrive, consumers wait.</dd>
+<dt>MMA (matrix multiply-accumulate)</dt><dd>One tensor-core instruction family: D = A × B + D on a tile.</dd>
+<dt>MXFP8</dt><dd>OCP Microscaling 8-bit float: FP8 values in blocks of 32, each block with one power-of-two (E8M0) scale.</dd>
+<dt>Phase bit</dt><dd>The one-bit parity of an mbarrier's completed phases; a waiter passes the phase it expects and returns once that phase has completed.</dd>
+<dt>SMEM (shared memory)</dt><dd>The fast on-chip memory of one SM that a CTA's threads share: 228 KiB per SM on a B200, up to 227 KiB for one CTA.</dd>
+<dt>TMA (Tensor Memory Accelerator)</dt><dd>A Hopper hardware unit that copies a whole tile between high-bandwidth memory (HBM) and shared memory from one instruction, freeing threads for math.</dd>
+<dt>TMEM (tensor memory)</dt><dd>Blackwell's per-SM accumulator memory for the tensor cores: 128 lanes × 512 columns of 32-bit cells (256 KiB).</dd>
+<dt>Varlen</dt><dd>Variable-length: one kernel call over several sequences of different lengths packed end to end, described by cumulative offsets such as <code>cu_seqlens_q</code>.</dd>
+<dt>Work tile</dt><dd>One unit of output a CTA computes: (m_block, head, batch), plus a split index under split-KV.</dd>
+<dt>XOR</dt><dd>Bitwise exclusive or.</dd>
+</dl>
+
+<!-- ═════════════════════ read ═════════════════════ -->
+<h2 id="read">Read the code</h2>
+<p class="lead">In this order; all in <code>flash_fwd_sm100.py</code> at <code>928cdea0</code>.</p>
+<ol class="read-path">
+<li><a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/flash_fwd_sm100.py#L449-L542"><code>:449–542</code></a> warp map, late claim, TMEM offsets.</li>
+<li><a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/flash_fwd_sm100.py#L1220-L1897"><code>:1220–1897</code></a> <code>kernel</code>: allocation, pipelines, role branches.</li>
+<li><a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/flash_fwd_sm100.py#L1899-L2285"><code>:1899–2285</code></a> <code>load</code>; <a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/flash_fwd_sm100.py#L4191-L4298"><code>:4191–4298</code></a> <code>load_Q</code>, <code>load_KV</code>.</li>
+<li><a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/flash_fwd_sm100.py#L2287-L2700"><code>:2287–2700</code></a> <code>mma</code>; <a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/flash_fwd_sm100.py#L4352-L4388"><code>:4352–4388</code></a> <code>gemm_pv</code>.</li>
+<li><a href="https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/pipeline.py"><code>pipeline.py</code></a> and CUTLASS's <code>cutlass/pipeline/helpers.py</code> (<code>make_pipeline_state</code>: producer phase 1, consumer phase 0).</li>
+</ol>
+
+<h2 id="refs">References</h2>
+<p class="lead">Sources for this page.</p>
+<ul>
+<li>Dao-AILab/flash-attention at <a href="https://github.com/Dao-AILab/flash-attention/tree/928cdea0aaa96ea99a366109cc64d4207a69b84d">928cdea0</a>; PR <a href="https://github.com/Dao-AILab/flash-attention/pull/3062">#3062</a> (late CLC claim).</li>
+<li>NVIDIA PTX ISA: <a href="https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#tcgen05-mma-instructions">tcgen05.mma</a>, <a href="https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#tensor-memory">tensor memory</a>, <a href="https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#parallel-synchronization-and-communication-instructions-mbarrier">mbarrier</a>.</li>
+<li>vLLM design doc on <span class="tip">attention backends<template><h5>Attention backend</h5><p>The class that runs attention for a layer: FlashAttention, FlashInfer, <code>TRITON_ATTN</code>, the MLA (multi-head latent attention) backends and others. Picked per GPU and model, or with <code>--attention-backend</code>.</p><p class="tip-more"><a href="03-flash-attention-in-vllm.html#is-it-only-paged-and-flash-attention">More ›</a></p></template></span>: <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/design/attention_backends.md">docs/design/attention_backends.md</a>.</li>
+<li>Script <code>W/UFA4/w1/gen/trace.py</code>: K/V ring slots and phases, MMA iteration phases, row-8000 values.</li>
+</ul>
+
+</main>
+</body>
+</html>

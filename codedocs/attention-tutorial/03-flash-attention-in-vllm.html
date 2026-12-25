@@ -1,7 +1,7 @@
 <!doctype html>
 <html data-htmlplan-packed lang="en">
 <meta charset="utf-8">
-<meta name="code-base" content="https://github.com/vllm-project/vllm/blob/6d779a4ff1f8d1e5dd4c7990bb8c314f40b9cba5/">
+<meta name="code-base" content="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/">
 <title>FlashAttention in vLLM</title>
 <style data-htmlplan>
 /* htmlplan — one stylesheet for every coding artifact.
@@ -3875,8 +3875,9 @@ window.addEventListener('hashchange', () => { const hid = decodeURIComponent(loc
   <p class="kicker">vLLM · attention tutorial · 03</p>
   <h1>FlashAttention in vLLM, From Naive Code to GPU Kernels</h1>
   <p class="dek">Start from five lines of PyTorch, turn them into the tiled FlashAttention algorithm, then read the real kernels: vLLM's own paged Triton kernel, and FlashAttention-2, -3 and -4. Every matrix step is worked with the same small numbers.</p>
-  <p class="meta">vLLM <code>b2c69fecae</code> · flash-attention as pinned by vLLM: <code>vllm-project/flash-attention@1b32c5c</code> · page 01 is <a href="01-attention-tutorial.html">Attention, From Zero</a> · <a href="../vllm-inference/00-vllm-inference.html">How vLLM Does Inference</a> · <b>dotted text</b> = hover (or tap) for a worked example · example B end to end as slides: <a href="02-native-attention-slides.html">Native attention, slide by slide</a> and <a href="04-flash-attention-slides.html">FlashAttention, slide by slide</a></p>
-  <nav class="pt-series" aria-label="Paper tutorials">Paper tutorials: <a href="05-flashattention-1-explained.html">FlashAttention-1</a> · <a href="06-flashattention-2-explained.html">FlashAttention-2</a> · <a href="07-flashattention-3-explained.html">FlashAttention-3</a> · <a href="08-flashattention-4-explained.html">FlashAttention-4</a> · <a href="09-pagedattention-explained.html">PagedAttention</a> · <a href="10-vllm-blog-2023-explained.html">vLLM launch blog</a> · Slides: <a href="02-native-attention-slides.html">Native attention, slide by slide</a> · <a href="04-flash-attention-slides.html">FlashAttention, slide by slide</a></nav>
+  <p class="meta">vLLM <code>2cff16864d</code> (main, 2026-12-22) · flash-attention excerpts from <code>vllm-project/flash-attention@1b32c5c</code>, vLLM's pin before PR #63139 (main pins <code>b995998</code>; the quoted FA2/FA3/FA4 lines are unchanged) · page 01 is <a href="01-attention-tutorial.html">Attention, From Zero</a> · <a href="../vllm-inference/00-vllm-inference.html">How vLLM Does Inference</a> · <b>dotted text</b> = hover (or tap) for a worked example · example B end to end as slides: <a href="02-native-attention-slides.html">Native attention, slide by slide</a> and <a href="04-flash-attention-slides.html">FlashAttention, slide by slide</a></p>
+  <nav class="pt-series" aria-label="Paper tutorials">Paper tutorials: <a href="05-flashattention-1-explained.html">FlashAttention-1</a> · <a href="06-flashattention-2-explained.html">FlashAttention-2</a> · <a href="07-flashattention-3-explained.html">FlashAttention-3</a> · <a href="08-flashattention-4-explained.html">FlashAttention-4</a> · <a href="09-pagedattention-explained.html">PagedAttention</a> · <a href="10-vllm-blog-2023-explained.html">vLLM launch blog</a> · <a href="11-radixattention-explained.html">RadixAttention</a> · Slides: <a href="02-native-attention-slides.html">Native attention, slide by slide</a> · <a href="04-flash-attention-slides.html">FlashAttention, slide by slide</a></nav>
+  <nav class="pt-series" aria-label="Attention backends in vLLM">Attention backends: <b>03 FlashAttention in vLLM</b> · <a href="03b-attention-backends.html">3B Backends compared</a> · <span title="not written yet">3C FlashInfer in vLLM</span> · <span title="not written yet">3D TRITON_ATTN in vLLM</span></nav>
 </header>
 
 <main>
@@ -3892,7 +3893,7 @@ window.addEventListener('hashchange', () => { const hid = decodeURIComponent(loc
     <li><b>Paged FlashAttention in vLLM</b> — the same loop, but each K/V tile is found through the <span class="tip">block table<template><h5>Block table</h5><p>Per request, the ids of the blocks that hold its key/value (KV) cache, in order. A's is [1, 3, 4, 2]; key position p sits in block <code>table[p // block_size]</code>. The PagedAttention paper's operating-system analogy calls it a page table, and FlashAttention's code calls it <code>page_table</code>.</p><p class="tip-more"><a href="../vllm-inference/00-vllm-inference.html#block-table-read">More ›</a></p></template></span>. vLLM's <span class="tip">Triton<template><h5>Triton</h5><p>A Python-like language for writing GPU kernels. Many of vLLM's small kernels are written in it: input preparation, sampling, the <code>TRITON_ATTN</code> attention backend.</p></template></span> kernel shows it in plain code (§6).</li>
     <li><b>FlashAttention-2, -3 and -4</b> — the same algorithm, tuned for three GPU generations: Ampere, Hopper and Blackwell (§7–§9).</li>
     <li><b>The KV cache inside FlashAttention</b> — each layer first writes this step’s K/V at <code>slot_mapping</code>. Then the kernel reads every key, old and new, from the cache through the block table. §10 opens both kernels, for prefill and decode (<a href="#fa-kv">§10</a>).</li>
-    <li><b>Backends</b> — FlashAttention is one of about 50 <span class="tip">attention backends<template><h5>Attention backend</h5><p>The class that runs attention for a layer: FlashAttention, FlashInfer, <code>TRITON_ATTN</code>, the MLA (multi-head latent attention) backends and others. Picked per GPU and model, or with <code>--attention-backend</code>.</p><p class="tip-more"><a href="#is-it-only-paged-and-flash-attention">More ›</a></p></template></span> that all share the paged KV-cache layout (§11).</li>
+    <li><b>Backends</b> — FlashAttention is one of about 50 <span class="tip">attention backends<template><h5>Attention backend</h5><p>The class that runs attention for a layer: FlashAttention, FlashInfer, <code>TRITON_ATTN</code>, the MLA (multi-head latent attention) backends and others. Picked per GPU and model, or with <code>--attention-backend</code>.</p><p class="tip-more"><a href="#is-it-only-paged-and-flash-attention">More ›</a></p></template></span> that all share the paged KV-cache layout (§11). FlashAttention, FlashInfer and <code>TRITON_ATTN</code> side by side, and which one your GPU gets: <a href="03b-attention-backends.html">Attention Backends Compared</a>.</li>
   </ol>
   <doc-flow id="ladder" caption="Each rung keeps the same math and changes where the work happens.">
 <script type="text/plain">
@@ -4499,7 +4500,7 @@ O3 = O3[0, 0, :, :2]            # drop batch, head and padding
 </ul>
 <p>To rerun everything, use the two scripts next to this page: <code>cuda_attn.py</code> (outputs, time and memory) and <code>cuda_kernels.py</code> (kernel names). Run them with <code>~/venv-cuda/bin/python cuda_attn.py</code>. The inputs use a fixed random seed. A laptop GPU's timings still vary by a few percent from run to run.</p>
 
-<doc-note tone="info"><strong>Does vLLM use <code>scaled_dot_product_attention</code>?</strong> Not for generating text. SDPA takes dense <code>[batch, heads, n, d]</code> tensors, but vLLM's decoder backends must read the paged KV cache through a block table and pack requests of different lengths into one batch. vLLM refuses SDPA as a decoder backend (<code>vllm/config/attention.py:232</code>) and uses it only for multimodal encoders such as vision transformers (<code>vllm/v1/attention/ops/vit_attn_wrappers.py:253</code>). §5 shows the path vLLM really takes.</doc-note>
+<doc-note tone="info"><strong>Does vLLM use <code>scaled_dot_product_attention</code>?</strong> Not for generating text. SDPA takes dense <code>[batch, heads, n, d]</code> tensors, but vLLM's decoder backends must read the paged KV cache through a block table and pack requests of different lengths into one batch. vLLM refuses SDPA as a decoder backend (<code>vllm/config/attention.py:273</code>) and uses it only for multimodal encoders such as vision transformers (<code>vllm/v1/attention/ops/vit_attn_wrappers.py:156</code>). §5 shows the path vLLM really takes.</doc-note>
 
 <!-- ═════════════════════ 5 (vLLM path) ═════════════════════ -->
 <h2>Where attention runs in vLLM</h2>
@@ -4507,15 +4508,15 @@ O3 = O3[0, 0, :, :2]            # drop batch, head and padding
 
 <doc-class id="attn-classes" caption="The model calls Attention; Attention calls a backend implementation chosen at start-up.">
 <script type="text/plain">
-class Attention @ vllm/model_executor/layers/attention/attention.py:256 [accent] # One per layer; holds its KV cache slice
+class Attention @ vllm/model_executor/layers/attention/attention.py:259 [accent] # One per layer; holds its KV cache slice
   attn_type = DECODER
   !forward(query, key, value)
-abstract AttentionImpl @ vllm/v1/attention/backend.py:885 # Backend contract
+abstract AttentionImpl @ vllm/v1/attention/backend.py:867 # Backend contract
   forward(layer, q, k, v, kv_cache, …)
-class FlashAttentionImpl @ vllm/v1/attention/backends/flash_attn.py:1154 # One backend among many
+class FlashAttentionImpl @ vllm/v1/attention/backends/flash_attn.py:1248 # One backend among many
   !do_kv_cache_update(…, slot_mapping)
   !forward(...)
-dataclass FlashAttentionMetadata @ vllm/v1/attention/backends/flash_attn.py:614 # Built once per step
+dataclass FlashAttentionMetadata @ vllm/v1/attention/backends/flash_attn.py:687 # Built once per step
   query_start_loc
   seq_lens
   block_table
@@ -4528,7 +4529,7 @@ FlashAttentionImpl ..> FlashAttentionMetadata : reads
 | FlashAttentionImpl | FlashAttentionMetadata |
 </script>
 
-<script type="text/plain" data-excerpt="vllm/model_executor/layers/attention/attention.py:256" data-start="256" data-sha="6d779a4ff1">
+<script type="text/plain" data-excerpt="vllm/model_executor/layers/attention/attention.py:259" data-start="259" data-sha="2cff16864d">
 class Attention(nn.Module, AttentionLayerBase):
     """Attention layer.
 
@@ -4545,7 +4546,7 @@ class Attention(nn.Module, AttentionLayerBase):
         self,
         num_heads: int,
 </script>
-<script type="text/plain" data-excerpt="vllm/v1/attention/backend.py:885" data-start="885" data-sha="6d779a4ff1">
+<script type="text/plain" data-excerpt="vllm/v1/attention/backend.py:867" data-start="867" data-sha="2cff16864d">
 class AttentionImpl(AttentionImplBase[T], Generic[T]):
     """Standard attention implementation with forward method."""
 
@@ -4562,7 +4563,7 @@ class AttentionImpl(AttentionImplBase[T], Generic[T]):
         num_heads: int,
         head_size: int,
 </script>
-<script type="text/plain" data-excerpt="vllm/v1/attention/backends/flash_attn.py:1154" data-start="1154" data-sha="6d779a4ff1">
+<script type="text/plain" data-excerpt="vllm/v1/attention/backends/flash_attn.py:1248" data-start="1248" data-sha="2cff16864d">
 class FlashAttentionImpl(AttentionImpl):
     can_return_lse_for_decode: bool = True
     supports_dcp: bool = True
@@ -4579,7 +4580,7 @@ class FlashAttentionImpl(AttentionImpl):
         logits_soft_cap: float | None = None,
         attn_type: AttentionType = AttentionType.DECODER,
 </script>
-<script type="text/plain" data-excerpt="vllm/v1/attention/backends/flash_attn.py:614" data-start="614" data-sha="6d779a4ff1">
+<script type="text/plain" data-excerpt="vllm/v1/attention/backends/flash_attn.py:687" data-start="687" data-sha="2cff16864d">
 class FlashAttentionMetadata:
     # NOTE(sang): Definition of context_len, query_len, and seq_len.
     # |---------- N-1 iteration --------|
@@ -4622,7 +4623,7 @@ step The output goes back to the layer, then through the feed-forward network to
 </script>
 </doc-anim>
 
-<doc-code src="vllm/model_executor/layers/attention/attention.py" lines="592-609" caption="Attention.forward(): the write op first, then the attention op; the dummy dependency keeps the order under torch.compile." file="vllm/model_executor/layers/attention/attention.py" start="592" sha="6d779a4ff1"><script type="text/plain">        if self.use_direct_call:
+<doc-code src="vllm/model_executor/layers/attention/attention.py" lines="610-627" caption="Attention.forward(): the write op first, then the attention op; the dummy dependency keeps the order under torch.compile." file="vllm/model_executor/layers/attention/attention.py" start="610" sha="2cff16864d"><script type="text/plain">        if self.use_direct_call:
             # Skip this if sharing KV cache with an earlier attention layer.
             if (
                 not self.attn_backend.forward_includes_kv_cache_update
@@ -4640,8 +4641,8 @@ step The output goes back to the layer, then through the feed-forward network to
                 output,
                 self.layer_name,
                 kv_cache_dummy_dep=kv_cache_dummy_dep,</script>
-  <doc-pin line="600" tone="info" title="① Write">→ impl.do_kv_cache_update()</doc-pin>
-  <doc-pin line="603" tone="info" title="② Read">→ impl.forward()</doc-pin>
+  <doc-pin line="618" tone="info" title="① Write">→ impl.do_kv_cache_update()</doc-pin>
+  <doc-pin line="621" tone="info" title="② Read">→ impl.forward()</doc-pin>
 </doc-code>
 <p>What the two kernels do inside, with the running example’s KV blocks and bytes, for prefill and decode: <a href="#fa-kv">§10, the KV cache inside FlashAttention</a>.</p>
 
@@ -4655,7 +4656,7 @@ step The output goes back to the layer, then through the feed-forward network to
 <p>So <b>FlashAttention reads the paged KV cache</b>: vLLM passes it the <code>block_table</code>, and the kernel fetches each K/V tile from the block the table points to. Paging decides <i>where K and V are stored</i>; FlashAttention decides <i>how attention is computed over them</i>. vLLM always uses both together. The storage side is explained in <a href="../vllm-inference/02-kv-cache-manager.html">How the KV Cache Manager Works</a>; §6 shows the reading side in kernel code.</p>
 
 <h3>The paged KV cache: B, H, N, C</h3>
-<p>Every attention backend now describes one layer's KV cache with the same logical shape <code>[B, H, N, C]</code> (<code>vllm/v1/kv_cache_interface.py:299</code>):</p>
+<p>Every attention backend now describes one layer's KV cache with the same logical shape <code>[B, H, N, C]</code> (<code>vllm/v1/kv_cache_interface.py:436</code>):</p>
 <table>
   <tr><th>Letter</th><th>Meaning</th><th>Llama-3-8B, default <span class="tip"><code>block_size</code><template><h5>block_size</h5><p>Tokens per key/value (KV) block: 64 by default, unless the attention backend needs another size. These pages use 4 to keep the pictures small. FlashAttention's code calls it <code>page_size</code>.</p></template></span></th></tr>
   <tr><td><b>B</b></td><td>number of <b>blocks</b> in the pool</td><td>decided at start-up from free GPU memory, e.g. 20,000</td></tr>
@@ -4663,7 +4664,7 @@ step The output goes back to the layer, then through the feed-forward network to
   <tr><td><b>N</b></td><td>tokens per block (<code>block_size</code>)</td><td>64</td></tr>
   <tr><td><b>C</b></td><td>bytes per token per head: K and V side by side, <code>(head_size + head_size_v) × bytes</code></td><td><code>(128 + 128) × 2 = 512</code></td></tr>
 </table>
-<p>So one block of one layer holds <code>8 × 64 × 512 = 262,144</code> bytes = 256 KiB. FlashAttention sees it as <code>[num_blocks, num_kv_heads, block_size, 2 · head_size]</code> and <span class="tip">splits it into K and V views<template><h5>the K/V split</h5><p><code>kv_cache.transpose(1, 2).split(head_size, dim=-1)</code> turns <code>[B, H, N, 2·128]</code> into two views <code>[B, N, H, 128]</code>: the first 128 numbers of each cell are K, the last 128 are V. No data is copied.</p></template></span> (<code>vllm/v1/attention/backends/flash_attn.py:1359</code>).</p>
+<p>So one block of one layer holds <code>8 × 64 × 512 = 262,144</code> bytes = 256 KiB. FlashAttention sees it as <code>[num_blocks, num_kv_heads, block_size, 2 · head_size]</code> and <span class="tip">splits it into K and V views<template><h5>the K/V split</h5><p><code>kv_cache.transpose(1, 2).split(head_size, dim=-1)</code> turns <code>[B, H, N, 2·128]</code> into two views <code>[B, N, H, 128]</code>: the first 128 numbers of each cell are K, the last 128 are V. No data is copied.</p></template></span> (<code>vllm/v1/attention/backends/flash_attn.py:1458</code>).</p>
 <p><code>[B, H, N, C]</code> is the <i>logical</i> order. In memory, the default layout <code>LBNHC</code> stores each block as its tokens one after another, with each token's 8 heads side by side (<a href="#fa-kv-write">§10</a>). So the strides are not the ones the shape suggests:</p>
 <div class="example" data-label="Where one number lives · running example, block_size 4">
   <p>Take A's key at position 12, KV head 3, number 5. Position 12 is logical block 3 of A, which is physical block #2, offset 0 (slot 8). One block is 4 slots × 8 heads × 256 numbers = 8,192 numbers.</p>
@@ -4692,7 +4693,7 @@ step The output goes back to the layer, then through the feed-forward network to
   <p>With a causal mask, A's three rows see 1, 2 and 3 keys. B's single row sees all 4 keys, read from blocks 7 and 3.</p>
 </div>
 <p>The same metadata for vLLM's running example, from a prefill step to a decode step, is in <a href="../vllm-inference/03-model-execution.html#bp-tables">One Forward Pass, §8</a>.</p>
-<p>The tensors the backend receives for this step. Shapes come from the docstring of <code>FlashAttentionImpl.forward()</code> (<code>vllm/v1/attention/backends/flash_attn.py:1300</code>). The toy column is the example above (1 head, head size 2); the right column is Llama-3-8B on one GPU with the default <code>block_size</code> of 64.</p>
+<p>The tensors the backend receives for this step. Shapes come from the docstring of <code>FlashAttentionImpl.forward()</code> (<code>vllm/v1/attention/backends/flash_attn.py:1399</code>). The toy column is the example above (1 head, head size 2); the right column is Llama-3-8B on one GPU with the default <code>block_size</code> of 64.</p>
 <table>
   <tr><th>Tensor</th><th>Shape</th><th>Toy step</th><th>Llama-3-8B</th></tr>
   <tr><td><code>query</code></td><td><code>[num_tokens, num_heads, head_size]</code></td><td><code>[4, 1, 2]</code></td><td><code>[4, 32, 128]</code></td></tr>
@@ -4705,10 +4706,10 @@ step The output goes back to the layer, then through the feed-forward network to
   <tr><td><code>block_table</code></td><td><code>[num_reqs, max_blocks_per_req]</code></td><td><code>[2, 2]</code></td><td><code>[2, 1]</code> (4 tokens fit in one block of 64)</td></tr>
   <tr><td><code>slot_mapping</code></td><td><code>[num_tokens]</code></td><td><code>[4]</code></td><td><code>[4]</code></td></tr>
 </table>
-<p><code>Attention.forward()</code> allocates <code>output</code> as <code>[num_tokens, num_heads · head_size]</code> and views it as <code>[num_tokens, num_heads, head_size]</code> (<code>vllm/model_executor/layers/attention/attention.py:579</code>, line 586). After attention, <span class="tip"><code>o_proj</code><template><h5>o_proj</h5><p>The attention output projection, [n, 4096] → [n, 4096]. It mixes the heads; under tensor parallelism (TP) it ends with an all-reduce.</p></template></span> (<code>W_O</code>) maps <code>[4, 4096] @ [4096, 4096] → [4, 4096]</code>.</p>
+<p><code>Attention.forward()</code> allocates <code>output</code> as <code>[num_tokens, num_heads · head_size]</code> and views it as <code>[num_tokens, num_heads, head_size]</code> (<code>vllm/model_executor/layers/attention/attention.py:597</code>, line 604). After attention, <span class="tip"><code>o_proj</code><template><h5>o_proj</h5><p>The attention output projection, [n, 4096] → [n, 4096]. It mixes the heads; under tensor parallelism (TP) it ends with an all-reduce.</p></template></span> (<code>W_O</code>) maps <code>[4, 4096] @ [4096, 4096] → [4, 4096]</code>.</p>
 
 <p><code>FlashAttentionImpl.forward()</code> passes exactly these fields to the FlashAttention kernel, whichever version runs (§7–§9):</p>
-<doc-code src="vllm/v1/attention/backends/flash_attn.py" lines="1496-1509" caption="vLLM's call into the FlashAttention kernel (FA2/3/4 behind one wrapper): varlen queries, paged keys." file="vllm/v1/attention/backends/flash_attn.py" start="1496" sha="6d779a4ff1"><script type="text/plain">            _FA4_DENSE_ATTENTION_KERNEL(
+<doc-code src="vllm/v1/attention/backends/flash_attn.py" lines="1599-1612" caption="vLLM's call into the FlashAttention kernel (FA2/3/4 behind one wrapper): varlen queries, paged keys." file="vllm/v1/attention/backends/flash_attn.py" start="1599" sha="2cff16864d"><script type="text/plain">            _FA4_DENSE_ATTENTION_KERNEL(
                 q=query[:num_actual_tokens],
                 k=key_cache,
                 v=value_cache,
@@ -4722,9 +4723,9 @@ step The output goes back to the layer, then through the feed-forward network to
                 alibi_slopes=self.alibi_slopes,
                 window_size=sliding_window_size,
                 block_table=block_table,</script>
-  <doc-pin line="1501" tone="info" title="cu_seqlens_q">= query_start_loc: where each request's queries start</doc-pin>
-  <doc-pin line="1503" tone="info" title="seqused_k">= seq_lens: keys per request</doc-pin>
-  <doc-pin line="1509" tone="info" title="block_table">KV blocks of each request</doc-pin>
+  <doc-pin line="1604" tone="info" title="cu_seqlens_q">= query_start_loc: where each request's queries start</doc-pin>
+  <doc-pin line="1606" tone="info" title="seqused_k">= seq_lens: keys per request</doc-pin>
+  <doc-pin line="1612" tone="info" title="block_table">KV blocks of each request</doc-pin>
 </doc-code>
 
 <p><b>Go deeper:</b> <a href="../vllm-inference/03-model-execution.html">One forward pass, §3</a> shows how each layer finds its KV cache and this step's metadata through the <span class="tip">forward context<template><h5>Forward context</h5><p>A per-step global that the model runner sets before the forward pass: attention metadata, slot mappings, CUDA graph mode, data-parallel (DP) token counts. Attention layers read it instead of taking extra arguments.</p></template></span>, with Llama-3-8B shapes.</p>
@@ -4798,11 +4799,11 @@ step The output goes back to the layer, then through the feed-forward network to
 <text x="925" y="174" class="fi-colh" text-anchor="middle">③ epilogue</text>
 <text x="480" y="137" class="fi-mono" text-anchor="middle">Q = [0, 2]</text>
 <text x="710" y="137" class="fi-note" text-anchor="middle">Q still on chip</text>
-<g class="fi-tipg" tabindex="0" data-tip="positions 0–1 // block_size 2 = logical block 0&#10;block_table[0] = 7&#10;  (line 571)">
+<g class="fi-tipg" tabindex="0" data-tip="positions 0–1 // block_size 2 = logical block 0&#10;block_table[0] = 7&#10;  (line 581)">
 <rect x="382" y="195" width="196" height="30" rx="6" class="fi-chip fi-t1"/>
 <text x="480" y="216" class="fi-mono" text-anchor="middle">pos 0–1 → table[0]</text>
 </g>
-<g class="fi-tipg" tabindex="0" data-tip="positions 2–3 // block_size 2 = logical block 1&#10;block_table[1] = 3&#10;  (line 571)">
+<g class="fi-tipg" tabindex="0" data-tip="positions 2–3 // block_size 2 = logical block 1&#10;block_table[1] = 3&#10;  (line 581)">
 <rect x="612" y="195" width="196" height="30" rx="6" class="fi-chip fi-t2"/>
 <text x="710" y="216" class="fi-mono" text-anchor="middle">pos 2–3 → table[1]</text>
 </g>
@@ -4810,18 +4811,18 @@ step The output goes back to the layer, then through the feed-forward network to
 <text x="480" y="258" class="fi-mono" text-anchor="middle">block 7: The, cat</text>
 <rect x="612" y="237" width="196" height="30" rx="6" class="fi-chip fi-t2"/>
 <text x="710" y="258" class="fi-mono" text-anchor="middle">block 3: sat, on</text>
-<g class="fi-tipg" tabindex="0" data-tip="S = scale · Q·K&#10;  = [0·2 + 2·2, 0·1 + 2·2] / 1.414&#10;  = [4, 4] / 1.414&#10;  = [2.828, 2.828]&#10;  (line 689)">
+<g class="fi-tipg" tabindex="0" data-tip="S = scale · Q·K&#10;  = [0·2 + 2·2, 0·1 + 2·2] / 1.414&#10;  = [4, 4] / 1.414&#10;  = [2.828, 2.828]&#10;  (line 706)">
 <rect x="387" y="279" width="186" height="30" rx="6" class="fi-chip fi-t1"/>
 <text x="480" y="300" class="fi-mono" text-anchor="middle">S [2.828, 2.828]</text>
 </g>
-<g class="fi-tipg" tabindex="0" data-tip="S = scale · Q·K&#10;  = [0·2 + 2·1, 0·1 + 2·2] / 1.414&#10;  = [2, 4] / 1.414&#10;  = [1.414, 2.828]&#10;  (line 689)">
+<g class="fi-tipg" tabindex="0" data-tip="S = scale · Q·K&#10;  = [0·2 + 2·1, 0·1 + 2·2] / 1.414&#10;  = [2, 4] / 1.414&#10;  = [1.414, 2.828]&#10;  (line 706)">
 <rect x="617" y="279" width="186" height="30" rx="6" class="fi-chip fi-t2"/>
 <text x="710" y="300" class="fi-mono" text-anchor="middle">S [1.414, 2.828]</text>
 </g>
-<g class="fi-tipg" tabindex="0" data-tip="M = max(M, rowmax S)&#10;  = max(−∞, 2.828)&#10;  = 2.828&#10;alpha = e^(−∞ − 2.828)&#10;  = 0&#10;  (softmax_step, line 708)">
+<g class="fi-tipg" tabindex="0" data-tip="M = max(M, rowmax S)&#10;  = max(−∞, 2.828)&#10;  = 2.828&#10;alpha = e^(−∞ − 2.828)&#10;  = 0&#10;  (softmax_step, line 725)">
 <text x="480" y="332" class="fi-note" text-anchor="middle">M 2.828 · alpha 0</text>
 </g>
-<g class="fi-tipg" tabindex="0" data-tip="M = max(2.828, 2.828)&#10;  = 2.828&#10;alpha = e^(2.828 − 2.828)&#10;  = 1&#10;  (softmax_step, line 708)">
+<g class="fi-tipg" tabindex="0" data-tip="M = max(2.828, 2.828)&#10;  = 2.828&#10;alpha = e^(2.828 − 2.828)&#10;  = 1&#10;  (softmax_step, line 725)">
 <text x="710" y="332" class="fi-note" text-anchor="middle">M 2.828 · alpha 1</text>
 </g>
 <g class="fi-tipg" tabindex="0" data-tip="P = e^(S − M)&#10;  = [e^0, e^0]&#10;  = [1, 1]">
@@ -4832,21 +4833,21 @@ step The output goes back to the layer, then through the feed-forward network to
 <rect x="635" y="343" width="150" height="30" rx="6" class="fi-chip fi-t2"/>
 <text x="710" y="364" class="fi-mono" text-anchor="middle">P [0.243, 1]</text>
 </g>
-<g class="fi-tipg" tabindex="0" data-tip="L = L·alpha + sum(P)&#10;  = 1·0 + 2&#10;  = 2&#10;acc = acc·alpha + P·V&#10;  = 0 + 1·[2, 2] + 1·[1, 2]&#10;  = [3, 4]&#10;  (lines 709, 739)">
+<g class="fi-tipg" tabindex="0" data-tip="L = L·alpha + sum(P)&#10;  = 1·0 + 2&#10;  = 2&#10;acc = acc·alpha + P·V&#10;  = 0 + 1·[2, 2] + 1·[1, 2]&#10;  = [3, 4]&#10;  (lines 726, 756)">
 <rect x="400" y="394" width="160" height="136" rx="10" class="fi-state "/>
 <text x="480" y="422" class="fi-mono " text-anchor="middle">M = 2.828</text>
 <text x="480" y="450" class="fi-mono " text-anchor="middle">L = 2</text>
 <text x="480" y="478" class="fi-mono " text-anchor="middle">acc =</text>
 <text x="480" y="506" class="fi-mono " text-anchor="middle">[3, 4]</text>
 </g>
-<g class="fi-tipg" tabindex="0" data-tip="L = 2·1 + (0.243 + 1)&#10;  = 3.243&#10;acc = [3, 4]·1 + 0.243·[3, 0] + 1·[0, 3]&#10;  = [3.729, 7]&#10;  (lines 709, 739)">
+<g class="fi-tipg" tabindex="0" data-tip="L = 2·1 + (0.243 + 1)&#10;  = 3.243&#10;acc = [3, 4]·1 + 0.243·[3, 0] + 1·[0, 3]&#10;  = [3.729, 7]&#10;  (lines 726, 756)">
 <rect x="630" y="394" width="160" height="136" rx="10" class="fi-state "/>
 <text x="710" y="422" class="fi-mono " text-anchor="middle">M = 2.828</text>
 <text x="710" y="450" class="fi-mono " text-anchor="middle">L = 3.243</text>
 <text x="710" y="478" class="fi-mono " text-anchor="middle">acc =</text>
 <text x="710" y="506" class="fi-mono " text-anchor="middle">[3.729, 7]</text>
 </g>
-<g class="fi-tipg" tabindex="0" data-tip="out = acc / L&#10;  = [3.729 / 3.243, 7 / 3.243]&#10;  = [1.150, 2.158]&#10;  (line 799)">
+<g class="fi-tipg" tabindex="0" data-tip="out = acc / L&#10;  = [3.729 / 3.243, 7 / 3.243]&#10;  = [1.150, 2.158]&#10;  (line 816)">
 <rect x="845" y="394" width="160" height="136" rx="10" class="fi-state fi-qbox"/>
 <text x="925" y="422" class="fi-mono " text-anchor="middle">acc / L</text>
 <text x="925" y="450" class="fi-mono " text-anchor="middle">=</text>
@@ -4874,28 +4875,28 @@ step The output goes back to the layer, then through the feed-forward network to
 <p>The same formulas as in §3, with the kernel's names: <code>S</code>, <code>M</code>, <code>P</code>, <code>L</code> for <code>s</code>, <code>m</code>, <code>p</code>, <code>l</code>. Here <code>q = [0, 2]</code>, and the line numbers are those of <code>triton_unified_attention.py</code>.</p>
 <table>
   <tr><th>Value</th><th>Formula</th><th>What it means</th><th>Tile j = 0: block 7 (The, cat)</th><th>Tile j = 1: block 3 (sat, on)</th></tr>
-  <tr><td>block</td><td><code>block_table[pos // block_size]</code> (line 571)</td><td>which physical cache block holds these positions</td><td>positions 0–1 → <code>table[0] = 7</code></td><td>positions 2–3 → <code>table[1] = 3</code></td></tr>
-  <tr><td><code>S</code></td><td><code>scale · Q·K</code> (line 689)</td><td>how well <code>q</code> matches each key in this block</td><td><code>[0,2]·[2,2] = 4</code>, <code>[0,2]·[1,2] = 4</code>; <code>[4, 4] / 1.414 = [2.828, 2.828]</code></td><td><code>[0,2]·[2,1] = 2</code>, <code>[0,2]·[1,2] = 4</code>; <code>[2, 4] / 1.414 = [1.414, 2.828]</code></td></tr>
-  <tr><td><code>M</code> (new)</td><td><code>max(M, rowmax(S))</code> (line 708)</td><td>the largest score seen so far</td><td><code>max(−∞, 2.828) = 2.828</code></td><td><code>max(2.828, 2.828) = 2.828</code></td></tr>
-  <tr><td><code>alpha</code></td><td><code>e^(M_old − M_new)</code> (line 708)</td><td>how much to shrink what earlier tiles added, if the max grew (see "What alpha does" in §3)</td><td><code>e^(−∞) = 0</code>: no earlier tile</td><td><code>e^0 = 1</code>: the max did not grow</td></tr>
-  <tr><td><code>P</code></td><td><code>e^(S − M_new)</code> (line 708)</td><td>each key's weight before normalising</td><td><code>[e^0, e^0] = [1, 1]</code></td><td><code>[e^(1.414 − 2.828), e^0] = [0.243, 1]</code></td></tr>
-  <tr><td><code>L</code></td><td><code>L × alpha + sum(P)</code> (line 708)</td><td>running sum of weights: the denominator. It starts at 1 (line 521), but the first <code>alpha = 0</code> wipes that</td><td><code>1 × 0 + (1 + 1) = 2</code></td><td><code>2 × 1 + (0.243 + 1) = 3.243</code></td></tr>
-  <tr><td><code>acc</code></td><td><code>acc × alpha</code> (line 709), then <code>+= P·V</code> (line 739)</td><td>running weighted sum of value rows: the numerator</td><td><code>0 + 1·[2,2] + 1·[1,2] = [3, 4]</code></td><td><code>[3, 4] × 1 + 0.243·[3,0] + 1·[0,3] = [3.729, 7]</code></td></tr>
-  <tr><td>output</td><td><code>acc / L</code> (line 799)</td><td>numerator ÷ denominator</td><td colspan="2"><code>[3.729, 7] / 3.243 = [1.150, 2.158]</code>, the same <code>out_on</code> as page 01, §4</td></tr>
+  <tr><td>block</td><td><code>block_table[pos // block_size]</code> (line 581)</td><td>which physical cache block holds these positions</td><td>positions 0–1 → <code>table[0] = 7</code></td><td>positions 2–3 → <code>table[1] = 3</code></td></tr>
+  <tr><td><code>S</code></td><td><code>scale · Q·K</code> (line 706)</td><td>how well <code>q</code> matches each key in this block</td><td><code>[0,2]·[2,2] = 4</code>, <code>[0,2]·[1,2] = 4</code>; <code>[4, 4] / 1.414 = [2.828, 2.828]</code></td><td><code>[0,2]·[2,1] = 2</code>, <code>[0,2]·[1,2] = 4</code>; <code>[2, 4] / 1.414 = [1.414, 2.828]</code></td></tr>
+  <tr><td><code>M</code> (new)</td><td><code>max(M, rowmax(S))</code> (line 725)</td><td>the largest score seen so far</td><td><code>max(−∞, 2.828) = 2.828</code></td><td><code>max(2.828, 2.828) = 2.828</code></td></tr>
+  <tr><td><code>alpha</code></td><td><code>e^(M_old − M_new)</code> (line 725)</td><td>how much to shrink what earlier tiles added, if the max grew (see "What alpha does" in §3)</td><td><code>e^(−∞) = 0</code>: no earlier tile</td><td><code>e^0 = 1</code>: the max did not grow</td></tr>
+  <tr><td><code>P</code></td><td><code>e^(S − M_new)</code> (line 725)</td><td>each key's weight before normalising</td><td><code>[e^0, e^0] = [1, 1]</code></td><td><code>[e^(1.414 − 2.828), e^0] = [0.243, 1]</code></td></tr>
+  <tr><td><code>L</code></td><td><code>L × alpha + sum(P)</code> (line 725)</td><td>running sum of weights: the denominator. It starts at 1 (line 531), but the first <code>alpha = 0</code> wipes that</td><td><code>1 × 0 + (1 + 1) = 2</code></td><td><code>2 × 1 + (0.243 + 1) = 3.243</code></td></tr>
+  <tr><td><code>acc</code></td><td><code>acc × alpha</code> (line 726), then <code>+= P·V</code> (line 756)</td><td>running weighted sum of value rows: the numerator</td><td><code>0 + 1·[2,2] + 1·[1,2] = [3, 4]</code></td><td><code>[3, 4] × 1 + 0.243·[3,0] + 1·[0,3] = [3.729, 7]</code></td></tr>
+  <tr><td>output</td><td><code>acc / L</code> (line 816)</td><td>numerator ÷ denominator</td><td colspan="2"><code>[3.729, 7] / 3.243 = [1.150, 2.158]</code>, the same <code>out_on</code> as page 01, §4</td></tr>
 </table>
 <p>The only new row compared with §3 is the first one: the block lookup. Everything after it is the same online softmax, run on whatever block the table points to.</p>
 
 <h3>1 · Which work does this program own?</h3>
-<doc-code src="vllm/v1/attention/ops/triton_unified_attention.py" lines="443-445" caption="Triton launches a grid of programs; each reads its coordinates." file="vllm/v1/attention/ops/triton_unified_attention.py" start="443" sha="6d779a4ff1"><script type="text/plain">    q_block_global_idx = tl.program_id(0)
+<doc-code src="vllm/v1/attention/ops/triton_unified_attention.py" lines="453-455" caption="Triton launches a grid of programs; each reads its coordinates." file="vllm/v1/attention/ops/triton_unified_attention.py" start="453" sha="2cff16864d"><script type="text/plain">    q_block_global_idx = tl.program_id(0)
     kv_head_idx = tl.program_id(1)
     segm_idx = tl.program_id(2) if IS_3D else 0</script>
-  <doc-pin line="443" tone="info" title="Which Q tile">across all requests of the batch</doc-pin>
-  <doc-pin line="444" tone="info" title="Which KV head"><span class="tip">GQA<template><h5>GQA (grouped-query attention)</h5><p>Several query heads share one key/value (KV) head. Llama-3-8B has 32 query heads and 8 KV heads, so its KV cache is 4 times smaller.</p><p class="tip-more"><a href="01-attention-tutorial.html#multi-head-attention">More ›</a></p></template></span>: its query heads ride along</doc-pin>
+  <doc-pin line="453" tone="info" title="Which Q tile">across all requests of the batch</doc-pin>
+  <doc-pin line="454" tone="info" title="Which KV head"><span class="tip">GQA<template><h5>GQA (grouped-query attention)</h5><p>Several query heads share one key/value (KV) head. Llama-3-8B has 32 query heads and 8 KV heads, so its KV cache is 4 times smaller.</p><p class="tip-more"><a href="01-attention-tutorial.html#multi-head-attention">More ›</a></p></template></span>: its query heads ride along</doc-pin>
 </doc-code>
 <p>Each Triton <span class="tip">program<template><h5>Triton program = one thread block</h5><p>Triton code is written for a whole thread block. <code>tl.program_id(0)</code> is this program's index along the grid's first axis. The grid here is <code>(query tiles, KV heads[, segments])</code>, so programs for different requests and heads run on different SMs at once.</p></template></span> handles one tile of query rows for one KV head. In our example there is one query row (decode) and one head.</p>
 
 <h3>2 · Load the queries and start the running values</h3>
-<p>Each program works on a 2-D tile. The kernel's own comments give the shapes (<code>triton_unified_attention.py</code> lines 493, 522, 627, 633, 682):</p>
+<p>Each program works on a 2-D tile. The kernel's own comments give the shapes (<code>triton_unified_attention.py</code> lines 503, 532, 637, 643, 699):</p>
 <table>
   <tr><th>Name</th><th>Shape</th><th>Llama-3-8B decode</th><th>Toy decode of "on"</th></tr>
   <tr><td><code>Q</code></td><td><code>(BLOCK_M, HEAD_SIZE_PADDED)</code></td><td><code>(16, 128)</code></td><td>row 0 = <code>q_on [0, 2]</code>; other rows masked</td></tr>
@@ -4905,32 +4906,32 @@ step The output goes back to the layer, then through the feed-forward network to
   <tr><td><code>P · V</code>, <code>acc</code></td><td><code>(BLOCK_M, TILE_SIZE) @ (TILE_SIZE, HEAD_SIZE) → (BLOCK_M, HEAD_SIZE)</code></td><td><code>(16, 128)</code></td><td>row 0 = <code>[3, 4]</code> after tile 0</td></tr>
   <tr><td><code>M</code>, <code>L</code>, <code>alpha</code></td><td><code>(BLOCK_M,)</code> — one per row</td><td><code>(16,)</code></td><td>row 0 = <code>2.828</code>, <code>2</code>, <code>0</code></td></tr>
 </table>
-<p>The rows of a tile are not just query positions. With grouped-query attention several query heads share one KV head, so the kernel packs <span class="tip">positions × query heads into the BLOCK_M rows<template><h5>Llama-3-8B: 32 query heads, 8 KV heads</h5><p><code>num_queries_per_kv = 32 / 8 = 4</code>, so <code>BLOCK_M = 16</code> and <code>BLOCK_Q = 16 / 4 = 4</code> query positions (lines 1125–1128).</p><p>Row <code>r</code> holds position <code>r // 4</code> and query head <code>kv_head × 4 + r % 4</code> (lines 479, 482):</p><table class="mx"><tr><td>r 0–3</td><td>pos 0, heads 0–3</td></tr><tr><td>r 4–7</td><td>pos 1, heads 0–3</td></tr><tr><td>r 8–11</td><td>pos 2, heads 0–3</td></tr><tr><td>r 12–15</td><td>pos 3, heads 0–3</td></tr></table><p>All 16 rows share the same K and V tile, so it is loaded once and used 4 times as often.</p></template></span>. Decode tiles hold 16 keys for 16-bit caches and prefill tiles 32 (<code>_get_tile_size()</code>, line 972).</p>
-<doc-code src="vllm/v1/attention/ops/triton_unified_attention.py" lines="518-523" caption="M, L and acc are the m, l and acc of §3 — for a whole tile of rows at once." file="vllm/v1/attention/ops/triton_unified_attention.py" start="518" sha="6d779a4ff1"><script type="text/plain">    M = init_softmax_M(
+<p>The rows of a tile are not just query positions. With grouped-query attention several query heads share one KV head, so the kernel packs <span class="tip">positions × query heads into the BLOCK_M rows<template><h5>Llama-3-8B: 32 query heads, 8 KV heads</h5><p><code>num_queries_per_kv = 32 / 8 = 4</code>, so <code>BLOCK_M = 16</code> and <code>BLOCK_Q = 16 / 4 = 4</code> query positions (lines 1302–1305).</p><p>Row <code>r</code> holds position <code>r // 4</code> and query head <code>kv_head × 4 + r % 4</code> (lines 489, 492):</p><table class="mx"><tr><td>r 0–3</td><td>pos 0, heads 0–3</td></tr><tr><td>r 4–7</td><td>pos 1, heads 0–3</td></tr><tr><td>r 8–11</td><td>pos 2, heads 0–3</td></tr><tr><td>r 12–15</td><td>pos 3, heads 0–3</td></tr></table><p>All 16 rows share the same K and V tile, so it is loaded once and used 4 times as often.</p></template></span>. Decode tiles hold 16 keys for 16-bit caches and prefill tiles 32 (<code>_get_tile_size()</code>, line 995).</p>
+<doc-code src="vllm/v1/attention/ops/triton_unified_attention.py" lines="528-533" caption="M, L and acc are the m, l and acc of §3 — for a whole tile of rows at once." file="vllm/v1/attention/ops/triton_unified_attention.py" start="528" sha="2cff16864d"><script type="text/plain">    M = init_softmax_M(
         sink_ptr, query_offset_1, query_mask_1, segm_idx, BLOCK_M, USE_SINKS, IS_3D
     )
     L = tl.full([BLOCK_M], 1.0, dtype=tl.float32)
     # acc : (BLOCK_M, HEAD_SIZE_PADDED)
     acc = tl.zeros([BLOCK_M, HEAD_SIZE_PADDED], dtype=tl.float32)</script>
-  <doc-pin line="521" tone="info" title="L starts at 1, not 0">The first tile's rescale factor is alpha = e^(−∞) = 0, and it multiplies the starting L away. So the start value never reaches the result.</doc-pin>
-  <doc-pin line="523" tone="info" title="acc">one row per query, one column per element of the head (head size)</doc-pin>
+  <doc-pin line="531" tone="info" title="L starts at 1, not 0">The first tile's rescale factor is alpha = e^(−∞) = 0, and it multiplies the starting L away. So the start value never reaches the result.</doc-pin>
+  <doc-pin line="533" tone="info" title="acc">one row per query, one column per element of the head (head size)</doc-pin>
 </doc-code>
 
 <h3 id="fa-bt-walk">3 · Walk the K/V tiles through the block table</h3>
 <p>The 2024 CUDA kernel did the same lookup once per warp and KV block (<code>block_table[block_idx]</code>), then computed every address by hand: <a href="../cuda-tutorial/04-paged-attention-kernel.html#pk-key">CUDA tutorial, page 04</a>.</p>
-<doc-code src="vllm/v1/attention/ops/triton_unified_attention.py" lines="567-573" caption="The only paging-specific line: logical position → physical block." file="vllm/v1/attention/ops/triton_unified_attention.py" start="567" sha="6d779a4ff1"><script type="text/plain">    for j in range(loop_lo, loop_hi):
+<doc-code src="vllm/v1/attention/ops/triton_unified_attention.py" lines="577-583" caption="The only paging-specific line: logical position → physical block." file="vllm/v1/attention/ops/triton_unified_attention.py" start="577" sha="2cff16864d"><script type="text/plain">    for j in range(loop_lo, loop_hi):
         seq_offset = j * TILE_SIZE + offs_t
         tile_mask = seq_offset < max_seq_prefix_len
 
         physical_block_idx = tl.load(
             block_tables_ptr + block_table_offset + seq_offset // BLOCK_SIZE
         ).to(tl.int64)</script>
-  <doc-pin line="571" tone="info" title="Block-table lookup">block_tables[seq, pos // BLOCK_SIZE]</doc-pin>
+  <doc-pin line="581" tone="info" title="Block-table lookup">block_tables[seq, pos // BLOCK_SIZE]</doc-pin>
 </doc-code>
-<p>For tile <code>j = 1</code>: <span class="tip">positions <code>[2, 3]</code> → physical block 3<template><h5>the lookup with numbers</h5><p><code>seq_offset = j × TILE_SIZE + [0, 1] = [2, 3]</code></p><p><code>seq_offset // BLOCK_SIZE = [1, 1]</code> → entry 1 of block table <code>[7, 3]</code> → physical block <b>3</b>.</p><p>Slot inside the block: <code>seq_offset % BLOCK_SIZE = [0, 1]</code> → sat is slot 0, on is slot 1.</p></template></span>. The kernel then <span class="tip">computes addresses and loads K and V<template><h5>address arithmetic</h5><p>A tensor is one flat array; its address is <code>base + Σ index × stride</code>. For K: <code>block × stride_0 + slot × stride_1 + head × stride_2 + dim × stride_3</code> (<code>triton_unified_attention.py:615–640</code>). <code>tl.load</code> with a <code>mask</code> fills positions past the sequence end with 0.</p></template></span>.</p>
+<p>For tile <code>j = 1</code>: <span class="tip">positions <code>[2, 3]</code> → physical block 3<template><h5>the lookup with numbers</h5><p><code>seq_offset = j × TILE_SIZE + [0, 1] = [2, 3]</code></p><p><code>seq_offset // BLOCK_SIZE = [1, 1]</code> → entry 1 of block table <code>[7, 3]</code> → physical block <b>3</b>.</p><p>Slot inside the block: <code>seq_offset % BLOCK_SIZE = [0, 1]</code> → sat is slot 0, on is slot 1.</p></template></span>. The kernel then <span class="tip">computes addresses and loads K and V<template><h5>address arithmetic</h5><p>A tensor is one flat array; its address is <code>base + Σ index × stride</code>. For K: <code>block × stride_0 + slot × stride_1 + head × stride_2 + dim × stride_3</code> (<code>triton_unified_attention.py:625–657</code>). <code>tl.load</code> with a <code>mask</code> fills positions past the sequence end with 0.</p></template></span>.</p>
 
 <h3>4 · Scores, mask, online softmax, blend</h3>
-<doc-code src="vllm/v1/attention/ops/triton_unified_attention.py" lines="683-708" hl="689,694,708" collapsed caption="S = scale · Q·Kᵀ on tensor cores, then masking, then one online-softmax step." file="vllm/v1/attention/ops/triton_unified_attention.py" start="683" sha="6d779a4ff1"><script type="text/plain">        S = tl.zeros(shape=(BLOCK_M, TILE_SIZE), dtype=tl.float32)
+<doc-code src="vllm/v1/attention/ops/triton_unified_attention.py" lines="700-725" hl="706,711,725" collapsed caption="S = scale · Q·Kᵀ on tensor cores, then masking, then one online-softmax step." file="vllm/v1/attention/ops/triton_unified_attention.py" start="700" sha="2cff16864d"><script type="text/plain">        S = tl.zeros(shape=(BLOCK_M, TILE_SIZE), dtype=tl.float32)
         if USE_PER_TOKEN_HEAD_SCALES:
             # Per-token-head quant: fuse softmax_scale with per-head k_scale
             # to avoid a separate BLOCK_M × TILE_SIZE multiply on S.
@@ -4956,11 +4957,11 @@ step The output goes back to the layer, then through the feed-forward network to
             )
 
         M, L, P, alpha = softmax_step(S, M, L)</script>
-  <doc-pin line="689" tone="info" title="tl.dot = tensor cores">S for this tile only</doc-pin>
-  <doc-pin line="694" tone="info" title="Mask">causal, <span class="tip">sliding window<template><h5>Sliding window</h5><p>Attention over only the last W tokens, for example 4,096. Blocks that fall out of the window can be freed.</p></template></span>, padding → −∞</doc-pin>
-  <doc-pin line="708" tone="info" title="Online softmax">returns new M, L, P and alpha</doc-pin>
+  <doc-pin line="706" tone="info" title="tl.dot = tensor cores">S for this tile only</doc-pin>
+  <doc-pin line="711" tone="info" title="Mask">causal, <span class="tip">sliding window<template><h5>Sliding window</h5><p>Attention over only the last W tokens, for example 4,096. Blocks that fall out of the window can be freed.</p></template></span>, padding → −∞</doc-pin>
+  <doc-pin line="725" tone="info" title="Online softmax">returns new M, L, P and alpha</doc-pin>
 </doc-code>
-<doc-code src="vllm/v1/attention/ops/triton_attention_helpers.py" lines="506-518" caption="softmax_step(): exactly the m / alpha / l update of §3, for every row of the tile." file="vllm/v1/attention/ops/triton_attention_helpers.py" start="506" sha="6d779a4ff1"><script type="text/plain">    m_j = tl.maximum(M, tl.max(S, axis=1))
+<doc-code src="vllm/v1/attention/ops/triton_attention_helpers.py" lines="506-518" caption="softmax_step(): exactly the m / alpha / l update of §3, for every row of the tile." file="vllm/v1/attention/ops/triton_attention_helpers.py" start="506" sha="2cff16864d"><script type="text/plain">    m_j = tl.maximum(M, tl.max(S, axis=1))
     # Keep an empty row's maximum at -inf for later tiles; use a finite shift
     # only for the exponent arithmetic below.
     safe_m_j = tl.where(m_j > float("-inf"), m_j, 0.0)
@@ -4977,9 +4978,9 @@ step The output goes back to the layer, then through the feed-forward network to
   <doc-pin line="515" tone="info" title="alpha">e^(old max − new max)</doc-pin>
   <doc-pin line="517" tone="info" title="L">old sum × alpha + this tile's sum</doc-pin>
 </doc-code>
-<p>Back in the kernel, <code>acc = acc * alpha[:, None]</code> (line 709) rescales: <code>(16, 128) * (16, 1)</code>, each row by its own alpha. This is <span class="tip">broadcasting<template><h5>broadcasting: a size-1 dimension is stretched</h5>
+<p>Back in the kernel, <code>acc = acc * alpha[:, None]</code> (line 726) rescales: <code>(16, 128) * (16, 1)</code>, each row by its own alpha. This is <span class="tip">broadcasting<template><h5>broadcasting: a size-1 dimension is stretched</h5>
     <div class="mx-eq"><span class="lbl"><table class="mx"><tr><td>3</td><td>0</td></tr><tr><td>1</td><td>2</td></tr></table><small>acc [2, 2]</small></span><span class="op">*</span><span class="lbl"><table class="mx"><tr><td class="hl">0.5</td></tr><tr><td class="hl">2</td></tr></table><small>alpha[:, None] [2, 1]</small></span><span class="op">=</span><span class="lbl"><table class="mx"><tr><td>1.5</td><td>0</td></tr><tr><td>2</td><td>4</td></tr></table><small>[2, 2]</small></span></div>
-    <p><code>alpha</code> has shape <code>[2]</code>: one number per row. <code>alpha[:, None]</code> adds a size-1 column, giving <code>[2, 1]</code>. The multiply then copies that column across, so row 1 is scaled by 0.5 and row 2 by 2. Without <code>[:, None]</code>, <code>[2, 2] * [2]</code> would scale <i>columns</i> instead — a silent bug.</p></template></span>. Then <span class="tip"><code>acc += tl.dot(P, V)</code><template><h5>P · V for one tile</h5><div class="mx-eq"><span class="lbl"><table class="mx"><tr><td>0.243</td><td>1</td></tr></table><small>P (1×2)</small></span><span class="op">·</span><span class="lbl"><table class="mx"><tr><td>3</td><td>0</td></tr><tr><td>0</td><td>3</td></tr></table><small>V tile: sat, on</small></span><span class="op">=</span><span class="lbl"><table class="mx"><tr><td>0.729</td><td>3</td></tr></table><small>added to acc</small></span></div></template></span> (line 739) blends this tile's values. After the loop, <code>acc = acc / L[:, None]</code> (line 799) normalises once.</p>
+    <p><code>alpha</code> has shape <code>[2]</code>: one number per row. <code>alpha[:, None]</code> adds a size-1 column, giving <code>[2, 1]</code>. The multiply then copies that column across, so row 1 is scaled by 0.5 and row 2 by 2. Without <code>[:, None]</code>, <code>[2, 2] * [2]</code> would scale <i>columns</i> instead — a silent bug.</p></template></span>. Then <span class="tip"><code>acc += tl.dot(P, V)</code><template><h5>P · V for one tile</h5><div class="mx-eq"><span class="lbl"><table class="mx"><tr><td>0.243</td><td>1</td></tr></table><small>P (1×2)</small></span><span class="op">·</span><span class="lbl"><table class="mx"><tr><td>3</td><td>0</td></tr><tr><td>0</td><td>3</td></tr></table><small>V tile: sat, on</small></span><span class="op">=</span><span class="lbl"><table class="mx"><tr><td>0.729</td><td>3</td></tr></table><small>added to acc</small></span></div></template></span> (line 756) blends this tile's values. After the loop, <code>acc = acc / L[:, None]</code> (line 816) normalises once.</p>
 
 <doc-anim id="pagedtrace" caption="Press play: the Triton kernel decoding &quot;on&quot; over two K/V tiles found through block table [7, 3].">
   <div data-step="Start: M = −∞, L = 1, acc = [0, 0]. q_on = [0, 2].">
@@ -5135,9 +5136,13 @@ self.tmem_alloc_cols = cute.arch.get_max_tmem_alloc_cols("sm_100")
   <tr><td>running O, m, l in</td><td>HBM, between K/V tiles</td><td>registers</td><td>registers</td><td>tensor memory</td></tr>
   <tr><td>softmax overlap</td><td>none</td><td>none</td><td>ping-pong, intra-warpgroup</td><td>ping-pong + correction warps</td></tr>
   <tr><td>vLLM entry</td><td>—</td><td><code>_vllm_fa2_C.varlen_fwd</code></td><td><code>_vllm_fa3_C.fwd</code></td><td><code>cute.interface._flash_attn_fwd</code></td></tr>
-  <tr><td>chosen when</td><td>—</td><td>other NVIDIA GPUs</td><td>compute capability 9</td><td>compute capability 10</td></tr>
+  <tr><td>chosen when</td><td>—</td><td>other NVIDIA GPUs</td><td>compute capability 9 (BF16/FP16 KV cache)</td><td>compute capability 10; on 9 for an FP8 KV cache with head size 64–256, or head size above 256</td></tr>
 </table>
-<p>The version is picked by <code>get_flash_attn_version()</code> (<code>vllm/v1/attention/backends/fa_utils.py:70</code>).</p>
+<p>The version is picked by <code>get_flash_attn_version()</code> (<code>vllm/v1/attention/backends/fa_utils.py:75</code>).</p>
+<doc-note tone="info" title="FP8 KV cache on Hopper changed in December 2026">Since PR #63139 (merged 2026-12-04), an H100 or H200 runs an FP8 KV cache on FA4, not FA3, for head sizes 64, 96, 128, 192 and 256. The rule, a step-by-step walk and the reported speed-ups are in <a href="07-flashattention-3-explained.html#fa3-vllm-fp8">FlashAttention-3 Explained, §9</a>. Before that PR (vLLM ≤ <code>6d779a4f</code>), FP8 ran on FA3 too. The <a href="07-flashattention-3-explained_legacy.html">legacy page</a> walks that one-rule version, a simpler first look at how an FP8 cache reaches FlashAttention.</doc-note>
+<doc-note tone="info" title="Head size 512 on Hopper got its own FA4 kernels in December 2026"><a href="https://github.com/vllm-project/vllm/pull/72532">PR #72532</a> (merged 2026-12-11) moved vLLM's flash-attention fork to <code>cb32b88</code>. The new pin adds a faster head_dim 512 forward for Hopper in BF16/FP16 (<a href="https://github.com/vllm-project/flash-attention/pull/219">flash-attention#219</a>; Gemma 4's global layers use head size 512). </doc-note>
+<doc-note tone="info" title="… and what the head-512 kernels bring">The PR reports on an H100: 2.1× on long prefill, 1.7–1.8× on general prefill and up to 1.48× on decode under CUDA graphs, at most 1 <span class="tip">ulp<template><h5>ulp (unit in the last place)</h5><p>The gap between two neighbouring floating-point numbers. "At most 1 ulp" means the new kernel's outputs differ from the old ones by at most one step of the last bit.</p></template></span> from before. vLLM now compiles the two new kernels (a split-KV combine and a K/V-cluster prefill) during warm-up, so serving compiles no FA4 kernel. <a href="https://github.com/vllm-project/vllm/pull/74433">PR #74433</a> (2026-12-15) moved the pin on to <code>b995998</code> and fixed that warm-up.</doc-note>
+<doc-note tone="info" title="Why head size 512 runs on FA4">Head size 512 runs on FA4 because FA3 stops at 256 (<code>vllm/v1/attention/backends/fa_utils.py:146-147</code>). The head-512 kernel code: <a href="08-code-6-variants.html#hd512">FA4 Code Walk 6, §6</a>. Which backend and version each GPU gets: <a href="03b-attention-backends.html#ab-select">Attention Backends Compared</a>.</doc-note>
 
 <!-- ═════════════════════ 10 (KV cache inside FlashAttention) ═════════════════════ -->
 <h2 id="fa-kv">The KV cache inside FlashAttention: write, then read <span class="eli5-tag">ELI5</span></h2>
@@ -5154,7 +5159,7 @@ self.tmem_alloc_cols = cute.arch.get_max_tmem_alloc_cols("sm_100")
   </table>
   <p>One slot is one token of one layer: 8 KV heads × (128 K + 128 V) × 2 bytes = <b>4 KiB</b>.</p>
 </div>
-<doc-note tone="warn"><b>block_size 4 is a teaching size.</b> The FlashAttention backend accepts multiples of 16 (<code>vllm/v1/attention/backends/flash_attn.py:462</code>), and the default is 64 (<code>vllm/config/cache.py:185</code>). On an H100 the code paths below are the same for 4 and 64. On an A100, FlashAttention-2 would reject 4; <a href="#fa-kv-fa2">the A100 part</a> shows why.</doc-note>
+<doc-note tone="warn"><b>block_size 4 is a teaching size.</b> The FlashAttention backend accepts multiples of 16 (<code>vllm/v1/attention/backends/flash_attn.py:531</code>), and the default is 64 (<code>vllm/config/cache.py:201</code>). On an H100 the code paths below are the same for 4 and 64. On an A100, FlashAttention-2 would reject 4; <a href="#fa-kv-fa2">the A100 part</a> shows why.</doc-note>
 <p>This section goes one level below <a href="../vllm-inference/03-model-execution.html#bp-layer">One Forward Pass, §8</a>, which follows A's writes and reads step by step, and <a href="../vllm-inference/03-model-execution.html#ew-fa">E12</a>, which walks <code>FlashAttentionImpl.forward()</code>. Here we open the two kernels: the CUDA scatter that writes, and FlashAttention-3's loader that reads.</p>
 
 <details class="eli5"><summary>Like a filing clerk and a reader</summary><p>A clerk files each new page into the drawer slot written on it (the slot). A reader then answers a question by taking the index card of that customer (the block table) and reading every listed drawer, including the page just filed. The reader never takes pages from the clerk's hands.</p><p>Prefill is a reader with many questions about one folder; decode is one question about the whole folder. <i>Where it stops being true:</i> thousands of readers work at once, and each copies whole drawers into a small desk (shared memory) before reading.</p></details>
@@ -5185,7 +5190,7 @@ md -> fa : where to look
 fa -> o
 </script>
 </doc-flow>
-<p><b>RoPE</b> in the first box is <span class="tip">rotary position embedding<template><h5>RoPE · rotary position embedding</h5><p>Before attention, each q and k vector is rotated by an angle proportional to its token position. The dot product of two rotated vectors then depends only on how far apart the tokens are. <b>Example:</b> q = [1, 0] at position 3 and k = [1, 0] at position 1, with 0.5 rad per position: q·k = cos(1.5 − 0.5) = 0.540, the same as at positions 12 and 10.</p></template></span>. It tells attention where each token sits by turning q and k. Each 128-wide head is split into 64 pairs, and every pair is rotated by position × its own frequency θ_i = base^(−2i/128), from 1 rad per position down to about 2.5 millionths. Llama-3 uses base 500,000 (<code>rope_theta</code>). vLLM applies it in the model, before the attention op: <code>q, k = self.rotary_emb(positions, q, k)</code> at <code>vllm/model_executor/models/llama.py:231</code>.</p>
+<p><b>RoPE</b> in the first box is <span class="tip">rotary position embedding<template><h5>RoPE · rotary position embedding</h5><p>Before attention, each q and k vector is rotated by an angle proportional to its token position. The dot product of two rotated vectors then depends only on how far apart the tokens are. <b>Example:</b> q = [1, 0] at position 3 and k = [1, 0] at position 1, with 0.5 rad per position: q·k = cos(1.5 − 0.5) = 0.540, the same as at positions 12 and 10.</p></template></span>. It tells attention where each token sits by turning q and k. Each 128-wide head is split into 64 pairs, and every pair is rotated by position × its own frequency θ_i = base^(−2i/128), from 1 rad per position down to about 2.5 millionths. Llama-3 uses base 500,000 (<code>rope_theta</code>). vLLM applies it in the model, before the attention op: <code>q, k = self.rotary_emb(positions, q, k)</code> at <code>vllm/model_executor/models/llama.py:232</code>.</p>
 <p>That order matters for the cache: the k written to a slot is <b>already rotated</b> for its position. At decode, A's new query at position 12 is rotated once and meets keys 0–11 exactly as they were stored, so no cached key is touched again. How RoPE works, with this example, the 64 frequencies and a walk through vLLM's rotation code, is in <a href="01-attention-tutorial.html#rope">Attention, from zero: RoPE</a>.</p>
 <doc-anim id="fakv-seq" caption="Press play: engine step 3 in layer 1, from the new rows to the output. The write finishes before the read starts.">
 <doc-seq>
@@ -5267,22 +5272,22 @@ step Eight output rows go back. Layer 2 repeats both ops on its own cache tensor
 </doc-anim>
 
 <h3 id="fa-kv-write">The write: who calls it, and what the CUDA kernel does</h3>
-<p>The FlashAttention backend does not write the cache inside <code>forward()</code>: it sets <code>forward_includes_kv_cache_update = False</code> (<code>vllm/v1/attention/backends/flash_attn.py:464</code>). So <code>Attention.forward()</code> calls two <span class="tip">custom ops<template><h5>Custom op</h5><p>A function registered with PyTorch as one opaque operation. torch.compile does not look inside, so vLLM wraps attention, the key/value (KV) cache write and the mixture-of-experts (MoE) layers as custom ops and cuts graphs there.</p><p class="tip-more"><a href="../vllm-inference/03-model-execution.html#ew-ops">More ›</a></p></template></span> in order: the write, then the attention. The write op finds the layer's cache and this step's <code>slot_mapping</code> in the forward context.</p>
+<p>The FlashAttention backend does not write the cache inside <code>forward()</code>: it sets <code>forward_includes_kv_cache_update = False</code> (<code>vllm/v1/attention/backends/flash_attn.py:533</code>). So <code>Attention.forward()</code> calls two <span class="tip">custom ops<template><h5>Custom op</h5><p>A function registered with PyTorch as one opaque operation. torch.compile does not look inside, so vLLM wraps attention, the key/value (KV) cache write and the mixture-of-experts (MoE) layers as custom ops and cuts graphs there.</p><p class="tip-more"><a href="../vllm-inference/03-model-execution.html#ew-ops">More ›</a></p></template></span> in order: the write, then the attention. The write op finds the layer's cache and this step's <code>slot_mapping</code> in the forward context.</p>
 <doc-calls title="Write, then read: the call chain in one layer" caption="Tap a row to see its code. The last row runs on the GPU as 8 thread blocks of 512 threads in engine step 3.">
 <script type="text/plain">
-  Attention.forward()                               @ vllm/model_executor/layers/attention/attention.py:537
-    unified_kv_cache_update(key, value)             @ vllm/model_executor/layers/attention/attention.py:797 -- the WRITE op
-      FlashAttentionImpl.do_kv_cache_update()       @ vllm/v1/attention/backends/flash_attn.py:1524
-        reshape_and_cache_flash()                   @ vllm/_custom_ops.py:2682 -- torch.ops._C_cache_ops
+  Attention.forward()                               @ vllm/model_executor/layers/attention/attention.py:552
+    unified_kv_cache_update(key, value)             @ vllm/model_executor/layers/attention/attention.py:847 -- the WRITE op
+      FlashAttentionImpl.do_kv_cache_update()       @ vllm/v1/attention/backends/flash_attn.py:1627
+        reshape_and_cache_flash()                   @ vllm/_custom_ops.py:2730 -- torch.ops._C_cache_ops
           reshape_and_cache_flash (C++ launcher)    @ csrc/cache_kernels.cu:924
             reshape_and_cache_flash_kernel          @ csrc/cache_kernels.cu:336 -- one thread block per new row
-    unified_attention_with_output(query, …)         @ vllm/model_executor/layers/attention/attention.py:840 -- the READ op
-      FlashAttentionImpl.forward()                  @ vllm/v1/attention/backends/flash_attn.py:1284
+    unified_attention_with_output(query, …)         @ vllm/model_executor/layers/attention/attention.py:890 -- the READ op
+      FlashAttentionImpl.forward()                  @ vllm/v1/attention/backends/flash_attn.py:1383
         flash_attn_varlen_func()                    @ vllm/vllm_flash_attn/flash_attn_interface.py:176
-          torch.ops._vllm_fa3_C.fwd                 @ vllm/vllm_flash_attn/flash_attn_interface.py:409 -- FA3 on an H100
+          torch.ops._vllm_fa3_C.fwd                 @ vllm/vllm_flash_attn/flash_attn_interface.py:412 -- FA3 on an H100
 </script>
 
-<script type="text/plain" data-excerpt="vllm/model_executor/layers/attention/attention.py:537" data-start="531" data-sha="6d779a4ff1">
+<script type="text/plain" data-excerpt="vllm/model_executor/layers/attention/attention.py:552" data-start="546" data-sha="2cff16864d">
                 static=True,
                 group_shape=GroupShape(-1, block_size)
                 if is_per_head
@@ -5297,7 +5302,7 @@ step Eight output rows go back. Layer 2 repeats both ops on its own cache tensor
         # For some alternate attention backends like MLA the attention output
         # shape does not match the query shape, so we optionally let the model
 </script>
-<script type="text/plain" data-excerpt="vllm/model_executor/layers/attention/attention.py:797" data-start="791" data-sha="6d779a4ff1">
+<script type="text/plain" data-excerpt="vllm/model_executor/layers/attention/attention.py:847" data-start="841" data-sha="2cff16864d">
         f"Expected slot_mapping to be a dict, got {type(slot_mapping)}. "
     )
     layer_slot_mapping = slot_mapping.get(layer_name)
@@ -5312,7 +5317,7 @@ def unified_kv_cache_update(
     """Returns a dummy that is passed to unified_attention to signal a side effect and
     the data dependency between them to ensure torch.compile preserves ordering.
 </script>
-<script type="text/plain" data-excerpt="vllm/v1/attention/backends/flash_attn.py:1524" data-start="1518" data-sha="6d779a4ff1">
+<script type="text/plain" data-excerpt="vllm/v1/attention/backends/flash_attn.py:1627" data-start="1621" data-sha="2cff16864d">
                 s_aux=self.sinks,
                 mask_mod=rswa_mask_mod_fn or mm_mask_mod,
                 aux_tensors=rswa_aux or mm_aux,
@@ -5327,7 +5332,7 @@ def unified_kv_cache_update(
         kv_cache: torch.Tensor,
         slot_mapping: torch.Tensor,
 </script>
-<script type="text/plain" data-excerpt="vllm/_custom_ops.py:2682" data-start="2676" data-sha="6d779a4ff1">
+<script type="text/plain" data-excerpt="vllm/_custom_ops.py:2730" data-start="2724" data-sha="2cff16864d">
         k_scale,
         v_scale,
         interleaved_v,
@@ -5342,7 +5347,7 @@ def reshape_and_cache_flash(
     slot_mapping: torch.Tensor,
     kv_cache_dtype: str,
 </script>
-<script type="text/plain" data-excerpt="csrc/cache_kernels.cu:924" data-start="918" data-sha="6d779a4ff1">
+<script type="text/plain" data-excerpt="csrc/cache_kernels.cu:924" data-start="918" data-sha="2cff16864d">
           slot_mapping.const_data_ptr<int64_t>(), block_stride, page_stride, \
           head_stride, key_stride, value_stride, num_heads, head_size,       \
           block_size, reinterpret_cast<const float*>(k_scale.data_ptr()),    \
@@ -5357,7 +5362,7 @@ void reshape_and_cache_flash(
     torch::stable::Tensor&
         value_cache,  // [num_blocks, block_size, num_heads, head_size]
 </script>
-<script type="text/plain" data-excerpt="csrc/cache_kernels.cu:336" data-start="330" data-sha="6d779a4ff1">
+<script type="text/plain" data-excerpt="csrc/cache_kernels.cu:336" data-start="330" data-sha="2cff16864d">
   for (int i = 0; i < x; i++) {
     v_op(value_dst[i * v_dim_stride], value_src[i]);
   }
@@ -5372,7 +5377,7 @@ __global__ void reshape_and_cache_flash_kernel(
     const int64_t* __restrict__ slot_mapping,  // [num_tokens]
     const int64_t block_stride, const int64_t page_stride,
 </script>
-<script type="text/plain" data-excerpt="vllm/model_executor/layers/attention/attention.py:840" data-start="834" data-sha="6d779a4ff1">
+<script type="text/plain" data-excerpt="vllm/model_executor/layers/attention/attention.py:890" data-start="884" data-sha="2cff16864d">
     mutates_args=[],
 )
 
@@ -5387,7 +5392,7 @@ def unified_attention_with_output(
     layer_name: LayerNameType,
     output_scale: torch.Tensor | None = None,
 </script>
-<script type="text/plain" data-excerpt="vllm/v1/attention/backends/flash_attn.py:1284" data-start="1278" data-sha="6d779a4ff1">
+<script type="text/plain" data-excerpt="vllm/v1/attention/backends/flash_attn.py:1383" data-start="1377" data-sha="2cff16864d">
             return None
         # A (1, 1) expanded view (one sequence, one KV head per rank) counts
         # as contiguous, so FA4 skips its copy and its CuTe layout check then
@@ -5402,7 +5407,7 @@ def unified_attention_with_output(
         value: torch.Tensor,
         kv_cache: torch.Tensor,
 </script>
-<script type="text/plain" data-excerpt="vllm/vllm_flash_attn/flash_attn_interface.py:176" data-start="170" data-sha="6d779a4ff1">
+<script type="text/plain" data-excerpt="vllm/vllm_flash_attn/flash_attn_interface.py:176" data-start="170" data-sha="2cff16864d">
         sm_margin,
     )
 
@@ -5417,7 +5422,7 @@ def flash_attn_varlen_func(
     cu_seqlens_q,
     max_seqlen_k,
 </script>
-<script type="text/plain" data-excerpt="vllm/vllm_flash_attn/flash_attn_interface.py:409" data-start="403" data-sha="6d779a4ff1">
+<script type="text/plain" data-excerpt="vllm/vllm_flash_attn/flash_attn_interface.py:412" data-start="406" data-sha="2cff16864d">
     elif fa_version == 3:
         assert alibi_slopes is None, "Alibi is not supported in FA3"
         if mask_mod is not None:
@@ -5435,7 +5440,7 @@ def flash_attn_varlen_func(
 <p>The tour walks the kernel for C's row 6 (<a href="../vllm-inference/00-vllm-inference.html#scatter">the scatter walk</a>). The two walks below add the launcher, which turns the cache view into strides, and the exact element each thread writes for A's row.</p>
 <p>The launcher (<code>csrc/cache_kernels.cu:924</code>) takes the token count from <code>slot_mapping</code>, not from <code>key</code> (line 945). Under a <span class="tip">CUDA graph<template><h5>CUDA graph</h5><p>A recording of a fixed sequence of GPU kernel launches with fixed shapes and memory addresses. Replaying it costs one launch instead of hundreds, which matters for small decode steps.</p><p class="tip-more"><a href="../vllm-inference/03-model-execution.html#capture-once-replay-every-step">More ›</a></p></template></span> <code>key</code> may carry padding rows; <code>slot_mapping</code> does not. In step 3 both have 8 rows, and an <span class="tip">NVFP4<template><h5>NVFP4</h5><p>NVIDIA's 4-bit float: E2M1 values (2 exponent bits, 1 mantissa bit: 0, 0.5, 1, 1.5, 2, 3, 4, 6) in blocks of 16, each block with an E4M3 scale (8-bit float: 4 exponent, 3 mantissa bits), plus one FP32 (32-bit float) scale per tensor. About 4.5 bits per value; FP4 (4-bit floating point) tensor cores on Blackwell.</p><p class="tip-more"><a href="../vllm-inference/15-quantization.html#fmt-fp4">More ›</a></p></template></span> cache would branch off to its own kernel (line 954). Then it reads the strides of the cache view:</p>
 <doc-anim id="fakv-launch-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): the C++ launcher of reshape_and_cache_flash for step 3, layer 1.">
-<doc-code src="csrc/cache_kernels.cu" lines="975-996" file="csrc/cache_kernels.cu" start="975" sha="6d779a4ff1"><script type="text/plain">  int block_size = key_cache.size(1);
+<doc-code src="csrc/cache_kernels.cu" lines="975-996" file="csrc/cache_kernels.cu" start="975" sha="2cff16864d"><script type="text/plain">  int block_size = key_cache.size(1);
 
   int64_t key_stride = key.stride(0);
   int64_t value_stride = value.stride(0);
@@ -5465,9 +5470,9 @@ def flash_attn_varlen_func(
   <div data-line="990" data-step="One thread block per new row."><div class="walk-vars"><span class="tok acc">grid 8</span></div></div>
   <div data-line="993-996" data-step="K and V have the same width, so the plain kernel runs with min(8 × 128, 512) threads: 16 warps."><div class="walk-vars"><span class="tok acc">block 512 threads</span></div></div>
 </doc-anim>
-<p>The physical order comes from the default KV cache layout <code>LBNHC</code>, the first entry of <code>_DEFAULT_LAYOUT_PREFERENCE</code> (<code>vllm/v1/attention/backends/utils.py:230</code>). The FlashAttention backend declares no layout of its own, so that default applies.</p>
+<p>The physical order comes from the default KV cache layout <code>LBNHC</code>, the first entry of <code>_DEFAULT_LAYOUT_PREFERENCE</code> (<code>vllm/v1/attention/backends/utils.py:298</code>). The FlashAttention backend declares no layout of its own, so that default applies.</p>
 <doc-anim id="fakv-write-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): reshape_and_cache_flash_kernel, part 1: where row 0 of step 3 goes (A's key and value at position 12).">
-<doc-code src="csrc/cache_kernels.cu" lines="347-372" file="csrc/cache_kernels.cu" start="347" sha="6d779a4ff1"><script type="text/plain">  const int64_t token_idx = blockIdx.x;
+<doc-code src="csrc/cache_kernels.cu" lines="347-372" file="csrc/cache_kernels.cu" start="347" sha="2cff16864d"><script type="text/plain">  const int64_t token_idx = blockIdx.x;
   const int64_t slot_idx = slot_mapping[token_idx];
   // NOTE: slot_idx can be -1 if the token is padded
   if (slot_idx < 0) {
@@ -5505,7 +5510,7 @@ def flash_attn_varlen_func(
   <div data-line="372" data-step="So the one-copy fast path is skipped. The per-head branch follows in part 2."></div>
 </doc-anim>
 <doc-anim id="fakv-copy-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): reshape_and_cache_flash_kernel, part 2: which thread writes which bytes of row 0.">
-<doc-code src="csrc/cache_kernels.cu" lines="389-419" file="csrc/cache_kernels.cu" start="389" sha="6d779a4ff1"><script type="text/plain">    const int lane = threadIdx.x & 31;     // 0..31 within warp
+<doc-code src="csrc/cache_kernels.cu" lines="389-419" file="csrc/cache_kernels.cu" start="389" sha="2cff16864d"><script type="text/plain">    const int lane = threadIdx.x & 31;     // 0..31 within warp
     const int warp_id = threadIdx.x >> 5;  // warp index within block
     const int warps_per_block = blockDim.x >> 5;
 
@@ -5543,17 +5548,18 @@ def flash_attn_varlen_func(
   <div data-line="414-418" data-step="The 128 numbers are 16 vectors: lanes 0–15 each store one 16-byte vector of K, then of V. Lanes 16–31 idle."><div class="walk-vars"><span class="tok acc">8 heads × 512 B = 4 KiB</span></div></div>
 </doc-anim>
 <p>One step of the write costs one launch per layer: 8 thread blocks in step 3, 3 in step 5. The 4 KiB of a slot are one contiguous run, so the 8 warps of a thread block together write 4 KiB in 16-byte pieces.</p>
-<p>With <code>--kv-cache-dtype fp8</code> the same kernel divides each value by the layer's <code>k_scale</code> or <code>v_scale</code> and stores one byte, so a slot is 2 KiB; FlashAttention-3 multiplies the scales back through <code>k_descale</code> and <code>v_descale</code>. Where those scales come from is in <a href="../vllm-inference/15-quantization.html#kv-fp8">Quantization in vLLM, §7</a>.</p>
+<p>With <code>--kv-cache-dtype fp8</code> the same kernel divides each value by the layer's <code>k_scale</code> or <code>v_scale</code> and stores one byte, so a slot is 2 KiB; FlashAttention multiplies the scales back through <code>k_descale</code> and <code>v_descale</code>.</p>
+<p>On an H100 that kernel is FA4's native FP8 forward for head sizes 64–256, since PR #63139 (<a href="07-flashattention-3-explained.html#fa3-vllm-fp8">FlashAttention-3 Explained, §9</a>). Before it, FA3 did this; the <a href="07-flashattention-3-explained_legacy.html">legacy page</a> walks that path. Where those scales come from is in <a href="../vllm-inference/15-quantization.html#kv-fp8">Quantization in vLLM, §7</a>.</p>
 <div class="why"><ul>
-  <li><b>Why write before read?</b> The kernel's only source of keys is the cache. A's query at position 12 must see its own key 12, and C's first chunk has no other source at all. So the write must land first; <code>kv_cache_dummy_dep</code> keeps <span class="tip">torch.compile<template><h5>torch.compile</h5><p>PyTorch's compiler. It traces the model into a graph, fuses small operations and generates Triton kernels. vLLM compiles once at start-up and cuts the graph at attention.</p><p class="tip-more"><a href="../vllm-inference/03-model-execution.html#how-torch-compile-cuts-the-model-into-pieces">More ›</a></p></template></span> from reordering the two ops (<code>vllm/model_executor/layers/attention/attention.py:609</code>).</li>
+  <li><b>Why write before read?</b> The kernel's only source of keys is the cache. A's query at position 12 must see its own key 12, and C's first chunk has no other source at all. So the write must land first; <code>kv_cache_dummy_dep</code> keeps <span class="tip">torch.compile<template><h5>torch.compile</h5><p>PyTorch's compiler. It traces the model into a graph, fuses small operations and generates Triton kernels. vLLM compiles once at start-up and cuts the graph at attention.</p><p class="tip-more"><a href="../vllm-inference/03-model-execution.html#how-torch-compile-cuts-the-model-into-pieces">More ›</a></p></template></span> from reordering the two ops (<code>vllm/model_executor/layers/attention/attention.py:627</code>).</li>
   <li><b>Why read the new K/V back from the cache, not from the k and v tensors?</b> One source gives one code path for any mix of decodes and chunks: every key of a request lives in one paged address space, <code>[0, seqused_k)</code>. The fork can append new keys inside the kernel, but vLLM's build compiles that out (<code>FLASHATTENTION_DISABLE_APPENDKV</code>).</li>
   <li><b>The cost:</b> the new rows make a round trip through HBM. In step 3 that is 32 KiB written and read back, small next to the 92 KiB of context and the 16 GB of weights the step reads anyway.</li>
 </ul></div>
 
 <h3 id="fa-kv-call">The call: what FlashAttention is told</h3>
-<p><code>FlashAttentionImpl.forward()</code> views the cache, reads the metadata and calls the kernel; <a href="../vllm-inference/03-model-execution.html#ew-fa">E12</a> walks those Python lines for engine steps 1 and 3. On an H100 the wrapper picks FA3 (<code>vllm/v1/attention/backends/fa_utils.py:92</code>, line 94). Here is the FA3 branch of <span class="tip"><code>flash_attn_varlen_func</code><template><h5>flash_attn_varlen_func</h5><p>FlashAttention's entry point for a ragged batch. <code>cu_seqlens_q</code>, <code>seqused_k</code> and <code>block_table</code> describe each request.</p></template></span> with step 3's values.</p>
+<p><code>FlashAttentionImpl.forward()</code> views the cache, reads the metadata and calls the kernel; <a href="../vllm-inference/03-model-execution.html#ew-fa">E12</a> walks those Python lines for engine steps 1 and 3. On an H100 with this BF16 cache the wrapper picks FA3 (<code>vllm/v1/attention/backends/fa_utils.py:99</code>, line 101). Here is the FA3 branch of <span class="tip"><code>flash_attn_varlen_func</code><template><h5>flash_attn_varlen_func</h5><p>FlashAttention's entry point for a ragged batch. <code>cu_seqlens_q</code>, <code>seqused_k</code> and <code>block_table</code> describe each request.</p></template></span> with step 3's values.</p>
 <doc-anim id="fakv-call-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): the FA3 branch of flash_attn_varlen_func, step 3 (A, B decode; C prefills 6).">
-<doc-code src="vllm/vllm_flash_attn/flash_attn_interface.py" lines="409-441" file="vllm/vllm_flash_attn/flash_attn_interface.py" start="409" sha="6d779a4ff1"><script type="text/plain">        out, softmax_lse, _, _ = torch.ops._vllm_fa3_C.fwd(
+<doc-code src="vllm/vllm_flash_attn/flash_attn_interface.py" lines="412-444" file="vllm/vllm_flash_attn/flash_attn_interface.py" start="412" sha="2cff16864d"><script type="text/plain">        out, softmax_lse, _, _ = torch.ops._vllm_fa3_C.fwd(
             q,
             k,
             v,
@@ -5586,20 +5592,20 @@ def flash_attn_varlen_func(
             scheduler_metadata,
             num_splits,
             None,  # pack_gqa</script></doc-code>
-  <div data-line="409" data-step="The C++ entry is mha_fwd in the fork's hopper/flash_api.cpp."></div>
-  <div data-line="410" data-step="All 8 query rows of the batch, decode and prefill together."><div class="walk-vars"><span class="tok acc">q [8, 32, 128]</span></div></div>
-  <div data-line="411-412" data-step="K and V are the two cache views, the whole pool. V starts 128 elements after K in the same buffer."><div class="walk-vars"><span class="tok acc">k [num_blocks, 4, 8, 128]</span><span class="tok">strides 8,192 · 2,048 · 256 · 1</span></div></div>
-  <div data-line="413-414" data-step="No new keys to append: the write op already put them in the cache."><div class="walk-vars"><span class="tok">k_new, v_new None</span></div></div>
-  <div data-line="416" data-step="The output is written in place."><div class="walk-vars"><span class="tok">out [8, 32, 128]</span></div></div>
-  <div data-line="417" data-step="Row ranges: A row 0, B row 1, C rows 2–7."><div class="walk-vars"><span class="tok acc">cu_seqlens_q [0, 1, 2, 8]</span></div></div>
-  <div data-line="418" data-step="No packed key tensor: the keys are paged, so the per-request key count comes next."><div class="walk-vars"><span class="tok">cu_seqlens_k None</span></div></div>
-  <div data-line="420-421" data-step="Keys per request. The kernel loads exactly this many rows per request and KV head."><div class="walk-vars"><span class="tok acc">seqused_k [13, 4, 6]</span></div></div>
-  <div data-line="422-423" data-step="The longest query and key counts size the plan: 6 rows × 4 heads = 24 fits one 64-row tile."><div class="walk-vars"><span class="tok">max_seqlen_q 6</span><span class="tok">max_seqlen_k 13</span></div></div>
-  <div data-line="424" data-step="The page table, int32, one row per request. FA3 calls it ptr_pagetable inside."><div class="walk-vars"><span class="tok acc">A [1, 3, 4, 2]</span><span class="tok">B [6]</span><span class="tok">C [5, 7]</span></div></div>
-  <div data-line="433-434" data-step="Scale 1/√128 ≈ 0.088, and the bottom-right causal mask."><div class="walk-vars"><span class="tok">causal True</span></div></div>
-  <div data-line="439" data-step="The tile plan, computed once per step by the metadata builder for all 32 layers."><div class="walk-vars"><span class="tok acc">scheduler_metadata int32</span></div></div>
-  <div data-line="440" data-step="An upper bound on splits. FULL CUDA graphs are on and 8 tokens is within the captured sizes, so vLLM passes 32."><div class="walk-vars"><span class="tok acc">num_splits 32</span></div></div>
-  <div data-line="441" data-step="pack_gqa None lets FA3 decide; vLLM's build forces it on."><div class="walk-vars"><span class="tok">PackGQA on</span></div></div>
+  <div data-line="412" data-step="The C++ entry is mha_fwd in the fork's hopper/flash_api.cpp."></div>
+  <div data-line="413" data-step="All 8 query rows of the batch, decode and prefill together."><div class="walk-vars"><span class="tok acc">q [8, 32, 128]</span></div></div>
+  <div data-line="414-415" data-step="K and V are the two cache views, the whole pool. V starts 128 elements after K in the same buffer."><div class="walk-vars"><span class="tok acc">k [num_blocks, 4, 8, 128]</span><span class="tok">strides 8,192 · 2,048 · 256 · 1</span></div></div>
+  <div data-line="416-417" data-step="No new keys to append: the write op already put them in the cache."><div class="walk-vars"><span class="tok">k_new, v_new None</span></div></div>
+  <div data-line="419" data-step="The output is written in place."><div class="walk-vars"><span class="tok">out [8, 32, 128]</span></div></div>
+  <div data-line="420" data-step="Row ranges: A row 0, B row 1, C rows 2–7."><div class="walk-vars"><span class="tok acc">cu_seqlens_q [0, 1, 2, 8]</span></div></div>
+  <div data-line="421" data-step="No packed key tensor: the keys are paged, so the per-request key count comes next."><div class="walk-vars"><span class="tok">cu_seqlens_k None</span></div></div>
+  <div data-line="423-424" data-step="Keys per request. The kernel loads exactly this many rows per request and KV head."><div class="walk-vars"><span class="tok acc">seqused_k [13, 4, 6]</span></div></div>
+  <div data-line="425-426" data-step="The longest query and key counts size the plan: 6 rows × 4 heads = 24 fits one 64-row tile."><div class="walk-vars"><span class="tok">max_seqlen_q 6</span><span class="tok">max_seqlen_k 13</span></div></div>
+  <div data-line="427" data-step="The page table, int32, one row per request. FA3 calls it ptr_pagetable inside."><div class="walk-vars"><span class="tok acc">A [1, 3, 4, 2]</span><span class="tok">B [6]</span><span class="tok">C [5, 7]</span></div></div>
+  <div data-line="436-437" data-step="Scale 1/√128 ≈ 0.088, and the bottom-right causal mask."><div class="walk-vars"><span class="tok">causal True</span></div></div>
+  <div data-line="442" data-step="The tile plan, computed once per step by the metadata builder for all 32 layers."><div class="walk-vars"><span class="tok acc">scheduler_metadata int32</span></div></div>
+  <div data-line="443" data-step="An upper bound on splits. FULL CUDA graphs are on and 8 tokens is within the captured sizes, so vLLM passes 32."><div class="walk-vars"><span class="tok acc">num_splits 32</span></div></div>
+  <div data-line="444" data-step="pack_gqa None lets FA3 decide; vLLM's build forces it on."><div class="walk-vars"><span class="tok">PackGQA on</span></div></div>
 </doc-anim>
 <p>Inside <code>mha_fwd</code> the first decision is how to load K and V. <span class="tip">TMA<template><h5>TMA (Tensor Memory Accelerator)</h5><p>A Hopper hardware unit that copies a whole tile between high-bandwidth memory (HBM) and shared memory from one instruction, freeing threads for math.</p></template></span> copies one rectangular box per tile, so a K/V tile must lie inside one KV block (FA3's code calls it a page):</p>
 <doc-code title="vllm-project/flash-attention@1b32c5c: hopper/flash_api.cpp:464–474" lang="cpp" start="464" wrap caption="FA3 uses TMA for a paged cache only when a K/V tile fits in one page and the Q tile is big.">
@@ -5620,6 +5626,8 @@ inline bool get_pagedkv_tma(Flash_fwd_params const& params) {
 </doc-code>
 <p>For step 3 the tile is 64 × 128 (one compute warpgroup, since 6 × 4 = 24 packed rows ≤ 64; <code>hopper/heuristics.h:10–14</code>, <code>hopper/tile_size.h:41–42</code>). A K/V tile of 128 rows spans 32 pages of 4 tokens, or two pages of 64. So <code>pagedkv_tma</code> is false and the kernel is compiled with <code>PagedKVNonTMA</code>: the loader threads gather the rows themselves. The <a href="07-flashattention-3-explained.html#fa3-hw-tma">FA3 paper page</a> explains TMA and why this fallback costs registers.</p>
 
+<doc-note tone="info" title="Sliding window: a December 2026 fix on the FA4 side">This step has no sliding window, so the window arguments are off. Layers with a window pass <code>window_size</code> in the same call.</doc-note>
+<doc-note tone="info" title="… and the fix">On Hopper, FA4's sliding-window ("local") kernels mishandled per-sequence causal masking: causal sequences in <span class="tip">DiffusionGemma<template><h5>DiffusionGemma</h5><p>A Gemma-based diffusion language model. Some of its sequences are causal and some bidirectional in the same batch, so FA4 takes a per-sequence causal flag.</p></template></span>'s sliding-window layers saw up to 1,023 future keys. <a href="https://github.com/vllm-project/flash-attention/pull/228">flash-attention#228</a>, pulled in by <a href="https://github.com/vllm-project/vllm/pull/72532">PR #72532</a> (2026-12-11), fixed it: <span class="tip">GSM8K<template><h5>GSM8K</h5><p>A benchmark of about 8,500 grade-school maths word problems; its accuracy is a common check that a kernel change did not break a model.</p></template></span> went from 0.895 to 0.945, against 0.955 for <code>TRITON_ATTN</code>, the reference. On one <span class="tip">H200<template><h5>H200</h5><p>NVIDIA Hopper GPU (compute capability 9.0) with 141 GB of HBM3e.</p></template></span>, FA4 then served 1.38–1.53× the output tokens/s of <code>TRITON_ATTN</code>. The FA3 lines quoted below are not affected.</doc-note>
 <h3 id="fa-kv-read">The read inside FA3: the paged loader</h3>
 <p>FA3 splits a thread block into a <b>producer</b> warpgroup that loads tiles and <b>consumer</b> warpgroups that compute (§8). Without TMA all 128 producer threads load. For each K/V tile they first look up the pages, then copy K and V rows with <span class="tip"><code>cp.async</code><template><h5>cp.async</h5><p>An Ampere-and-later instruction that copies 16 bytes from high-bandwidth memory (HBM) to shared memory in the background. FlashAttention-2 (FA2), and FlashAttention-3 (FA3) on vLLM's paged cache, load K and V with it.</p><p class="tip-more"><a href="#fa-kv-read">More ›</a></p></template></span>. The producer's main loop calls the paged helper here:</p>
 <doc-code title="vllm-project/flash-attention@1b32c5c: hopper/mainloop_fwd_sm90_tma_gmma_ws.hpp:882–899" lang="cpp" start="882" wrap caption="The first K/V tile: page lookup, then K. Tiles are taken last to first, as in FA2.">
@@ -5848,7 +5856,7 @@ inline bool get_pagedkv_tma(Flash_fwd_params const& params) {
 
 <h3 id="fa-kv-split">Split-KV for decode, and the combine step</h3>
 <p>A decode tile has 4 rows, so one tile per request and KV head can leave most SMs idle. <span class="tip">Split-KV<template><h5>Split-KV</h5><p>Several thread blocks share one query (Q) tile's keys, each taking a range of key/value (K/V) tiles. Each writes a partial output and its log-sum-exp, and a combine kernel merges them. It helps long decodes use all streaming multiprocessors (SMs). Also called flash-decoding.</p><p class="tip-more"><a href="#fa-kv-split">More ›</a></p></template></span> lets several thread blocks share one request's keys. vLLM decides only the upper bound:</p>
-<doc-code src="vllm/v1/attention/backends/flash_attn.py" lines="952-965" caption="The split bound: 32 when FULL CUDA graphs are on and the step is within the captured sizes, else 0 (FA3 decides)." file="vllm/v1/attention/backends/flash_attn.py" start="952" sha="6d779a4ff1"><script type="text/plain">        max_num_splits = 0  # 0 means use FA3's heuristics, not CG compatible
+<doc-code src="vllm/v1/attention/backends/flash_attn.py" lines="1046-1059" caption="The split bound: 32 when FULL CUDA graphs are on and the step is within the captured sizes, else 0 (FA3 decides)." file="vllm/v1/attention/backends/flash_attn.py" start="1046" sha="2cff16864d"><script type="text/plain">        max_num_splits = 0  # 0 means use FA3's heuristics, not CG compatible
         if (
             self.use_full_cuda_graph
             and self.max_cudagraph_size is not None
@@ -5862,10 +5870,10 @@ inline bool get_pagedkv_tma(Flash_fwd_params const& params) {
 
         if envs.VLLM_BATCH_INVARIANT:
             max_num_splits = 1</script>
-  <doc-pin line="952" tone="info" title="0">FA3's own heuristic, get_num_splits()</doc-pin>
-  <doc-pin line="962" tone="info" title="32">flash_attn_max_num_splits_for_cuda_graph (vllm/config/attention.py:67)</doc-pin>
+  <doc-pin line="1046" tone="info" title="0">FA3's own heuristic, get_num_splits()</doc-pin>
+  <doc-pin line="1056" tone="info" title="32">flash_attn_max_num_splits_for_cuda_graph (vllm/config/attention.py:72)</doc-pin>
 </doc-code>
-<p>The bound sizes buffers that a CUDA graph must allocate at capture: <code>[splits, 32 heads, tokens, 128]</code> fp32 partial outputs (<code>hopper/flash_api.cpp:1199</code>). The real split count is chosen per request on the GPU, when the <span class="tip">metadata builder<template><h5>Metadata builder</h5><p>A per-backend class that turns the common attention metadata into what its kernel needs. FlashAttention's builder also plans FlashAttention-3's work split ahead of time.</p><p class="tip-more"><a href="../vllm-inference/03-model-execution.html#ew-meta">More ›</a></p></template></span> calls <code>get_scheduler_metadata()</code> (<code>vllm/v1/attention/backends/flash_attn.py:750</code>):</p>
+<p>The bound sizes buffers that a CUDA graph must allocate at capture: <code>[splits, 32 heads, tokens, 128]</code> fp32 partial outputs (<code>hopper/flash_api.cpp:1199</code>). The real split count is chosen per request on the GPU, when the <span class="tip">metadata builder<template><h5>Metadata builder</h5><p>A per-backend class that turns the common attention metadata into what its kernel needs. FlashAttention's builder also plans FlashAttention-3's work split ahead of time.</p><p class="tip-more"><a href="../vllm-inference/03-model-execution.html#ew-meta">More ›</a></p></template></span> calls <code>get_scheduler_metadata()</code> (<code>vllm/v1/attention/backends/flash_attn.py:823</code>):</p>
 <doc-code title="vllm-project/flash-attention@1b32c5c: hopper/flash_prepare_scheduler.cu:143–164" lang="cpp" start="143" wrap caption="prepare_varlen_num_blocks_kernel: one split count per request, from the total work and the number of SMs.">
 <script type="text/plain">
     int num_splits_dynamic;
@@ -5956,7 +5964,8 @@ inline bool get_pagedkv_tma(Flash_fwd_params const& params) {
   <tr><td>No KV cache</td><td><code>TORCH_SDPA</code> (vision encoders), <code>NO_ATTENTION</code></td><td>encoders and models without attention</td></tr>
   <tr><td>State, not KV</td><td><code>MAMBA2</code>, <code>LINEAR</code>, <code>GDN_ATTN</code>, <code>SHORT_CONV</code></td><td><span class="tip">Mamba<template><h5>Mamba</h5><p>A state-space layer: instead of a key/value (KV) cache that grows, it keeps one fixed-size state per request. Hybrid models mix it with attention layers.</p></template></span> and linear-attention layers in hybrid models</td></tr>
 </table>
-<p>The full list is <code>AttentionBackendEnum</code> in <code>vllm/v1/attention/backends/registry.py</code>. Many entries are for other hardware; this page covers NVIDIA GPUs only. On NVIDIA the default order is <code>FLASH_ATTN</code>, <code>FLASHINFER</code>, <code>TRITON_ATTN</code>, <code>FLEX_ATTENTION</code>. On Blackwell (compute capability 10), FlashInfer comes first for causal attention (<code>vllm/platforms/cuda.py:158</code>). <code>--attention-backend</code> overrides the choice.</p>
+<p>The full list is <code>AttentionBackendEnum</code> in <code>vllm/v1/attention/backends/registry.py</code>. Many entries are for other hardware; this page covers NVIDIA GPUs only. On NVIDIA the default order is <code>FLASH_ATTN</code>, <code>FLASHINFER</code>, <code>TRITON_ATTN</code>, <code>FLEX_ATTENTION</code>. On data-center Blackwell (compute capability 10), FlashInfer comes first for causal attention (<code>vllm/platforms/cuda.py:158</code>); consumer Blackwell (compute capability 12, RTX 50) keeps the default order. <code>--attention-backend</code> overrides the choice.</p>
+<p class="pt-go">Compared in detail, with the selection flowchart, the feature table, the Triton/FlashInfer and Triton/FlashAttention composites and SM100 vs SM120: <a href="03b-attention-backends.html">Attention Backends Compared</a>. vLLM's own table: <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/design/attention_backends.md"><code>docs/design/attention_backends.md</code></a> (<a href="https://docs.vllm.ai/en/latest/design/attention_backends">docs.vllm.ai</a>).</p>
 
 <!-- ═════════════════════ glossary ═════════════════════ -->
 <h2>Glossary</h2>
@@ -5985,13 +5994,13 @@ inline bool get_pagedkv_tma(Flash_fwd_params const& params) {
 <!-- ═════════════════════ read the code ═════════════════════ -->
 <h2>Read the code</h2>
 <ol class="read-path">
-  <li><code>vllm/v1/attention/ops/triton_unified_attention.py:296</code> — <code>kernel_unified_attention</code>; read the loop from line 567 to line 739.</li>
+  <li><code>vllm/v1/attention/ops/triton_unified_attention.py:296</code> — <code>kernel_unified_attention</code>; read the loop from line 577 to line 756.</li>
   <li><code>vllm/v1/attention/ops/triton_attention_helpers.py:496</code> — <code>softmax_step()</code>, the online softmax.</li>
-  <li><code>vllm/v1/attention/backends/flash_attn.py:1284</code> — <code>FlashAttentionImpl.forward()</code>; the kernel call at line 1496.</li>
-  <li><code>vllm/vllm_flash_attn/flash_attn_interface.py:176</code> — <code>flash_attn_varlen_func</code>: the FA2 / FA3 / FA4 dispatch at lines 358, 403 and 448.</li>
-  <li><code>vllm/v1/attention/backends/flash_attn.py:1524</code> — <code>do_kv_cache_update()</code>, the cache write; then <code>csrc/cache_kernels.cu:924</code> (launcher) and line 336 (the kernel).</li>
-  <li><code>vllm/v1/attention/backends/flash_attn.py:909</code> — the metadata builder: split bound (line 952) and <code>scheduler_metadata</code> (line 1038).</li>
-  <li><code>vllm/v1/attention/backends/fa_utils.py:70</code> — which FlashAttention version runs.</li>
+  <li><code>vllm/v1/attention/backends/flash_attn.py:1383</code> — <code>FlashAttentionImpl.forward()</code>; the kernel call at line 1599.</li>
+  <li><code>vllm/vllm_flash_attn/flash_attn_interface.py:176</code> — <code>flash_attn_varlen_func</code>: the FA2 / FA3 / FA4 dispatch at lines 361, 406 and 451.</li>
+  <li><code>vllm/v1/attention/backends/flash_attn.py:1627</code> — <code>do_kv_cache_update()</code>, the cache write; then <code>csrc/cache_kernels.cu:924</code> (launcher) and line 336 (the kernel).</li>
+  <li><code>vllm/v1/attention/backends/flash_attn.py:999</code> — the metadata builder: split bound (line 1046) and <code>scheduler_metadata</code> (line 1132).</li>
+  <li><code>vllm/v1/attention/backends/fa_utils.py:75</code> — which FlashAttention version runs.</li>
   <li><code>vllm/v1/attention/backends/registry.py</code> — every attention backend.</li>
   <li>Outside vLLM (<code>vllm-project/flash-attention</code>): <a href="https://github.com/vllm-project/flash-attention/blob/1b32c5caf71f5183248bdeda0855d4669b1d8744/csrc/flash_attn/src/flash_fwd_kernel.h" target="_blank" rel="noopener"><code>csrc/flash_attn/src/flash_fwd_kernel.h</code></a> (FA2), <code>hopper/flash_fwd_kernel_sm90.h</code> (FA3), <code>flash_attn/cute/flash_fwd_sm100.py</code> (FA4). For the paged read: <code>hopper/paged_kv.h</code> (<code>PagedKVManager</code>), <code>hopper/mainloop_fwd_sm90_tma_gmma_ws.hpp</code> lines 882–975, <code>hopper/flash_prepare_scheduler.cu</code> (split counts) and <a href="https://github.com/vllm-project/flash-attention/blob/1b32c5caf71f5183248bdeda0855d4669b1d8744/csrc/flash_attn/src/utils.h#L301" target="_blank" rel="noopener"><code>csrc/flash_attn/src/utils.h</code></a>, line 301 (FA2).</li>
 </ol>

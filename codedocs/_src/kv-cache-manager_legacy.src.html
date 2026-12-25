@@ -1,0 +1,347 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="code-base" content="https://github.com/vllm-project/vllm/blob/6d779a4ff1f8d1e5dd4c7990bb8c314f40b9cba5/">
+<title>Legacy: How the KV Cache Manager Freed Blocks and Admitted Requests</title>
+<link rel="stylesheet" href="/home/wangh/.claude/skills/html-design/runtime/htmlplan.css">
+<link rel="stylesheet" href="/home/wangh/.claude/skills/html-design/runtime/htmldesign.css">
+<script src="/home/wangh/.claude/skills/html-design/runtime/htmlplan.js" defer></script>
+<script src="/home/wangh/.claude/skills/html-design/runtime/htmldesign.js" defer></script>
+<style>
+/* page-local styles, prefix kvl- */
+.kvl-legacy { border: 2px solid var(--amber, #b7791f); border-radius: 8px; padding: 10px 14px; margin: 10px 0 4px; background: var(--amber-soft, #fdf6e3); }
+.kvl-legacy p { margin: 4px 0; }
+.kvl-legacy ul { margin: 4px 0 4px 18px; padding: 0; }
+.blk.dep { border-style: double; border-width: 3px; }
+</style>
+<body class="design">
+
+<header>
+  <p class="kicker">vLLM inference · deep dive 2 · legacy page</p>
+  <h1>Legacy: How the KV Cache Manager Freed Blocks and Admitted Requests</h1>
+  <p class="dek">Until mid-December 2026 the free queue had two ends, and each attention type freed its own blocks. Admission added a flat margin for the speculative-decoding step, and a new request's block ids travelled as Python lists. This page walks those older, simpler rules with the running example of deep dive 2.</p>
+  <div class="kvl-legacy" role="note">
+    <p><b>Legacy:</b> this page describes vLLM as of commit <a href="https://github.com/vllm-project/vllm/commit/6d779a4ff1f8d1e5dd4c7990bb8c314f40b9cba5" target="_blank" rel="noopener"><code>6d779a4f</code></a> (2026-11-29). Its four topics stayed true until these pull requests were merged:</p>
+    <ul>
+      <li><a href="https://github.com/vllm-project/vllm/pull/74537" target="_blank" rel="noopener">PR #74537</a>, 2026-12-16 (commit <a href="https://github.com/vllm-project/vllm/commit/7918d71537db240db5d006b74778d4b58eaf9725" target="_blank" rel="noopener"><code>7918d715</code></a>): <code>evict_first</code> removed (§1).</li>
+      <li><a href="https://github.com/vllm-project/vllm/pull/63851" target="_blank" rel="noopener">PR #63851</a>, 2026-12-19 (commit <a href="https://github.com/vllm-project/vllm/commit/ca0459e04287ce3ee8be3c4332249aca53c7f140" target="_blank" rel="noopener"><code>ca0459e0</code></a>): the coordinator orders a request's blocks for freeing (§2).</li>
+      <li><a href="https://github.com/vllm-project/vllm/pull/75724" target="_blank" rel="noopener">PR #75724</a>, 2026-12-22 (commit <a href="https://github.com/vllm-project/vllm/commit/e1f75835d62144258d05ea90d75dd466c0a74282" target="_blank" rel="noopener"><code>e1f75835</code></a>): one estimate for admission and reservations (§3).</li>
+      <li><a href="https://github.com/vllm-project/vllm/pull/75084" target="_blank" rel="noopener">PR #75084</a>, 2026-12-17 (commit <a href="https://github.com/vllm-project/vllm/commit/4d32e849837ed55f4787c1f907cde4885aded57b" target="_blank" rel="noopener"><code>4d32e849</code></a>): new requests' block ids as int32 arrays (§4).</li>
+    </ul>
+    <p><b>Current behaviour:</b> freed blocks that another tier already holds are <i>deprioritized</i>: after empty blocks, before cached ones. The coordinator returns a request's blocks in eviction order across all groups. One estimate, "full sequence plus the first decode step", serves admission and reservations. <code>NewRequestData</code> carries <code>packed_block_ids</code>.</p>
+    <p>See <a href="02-kv-cache-manager.html">How the KV Cache Manager Works</a>, sections <a href="02-kv-cache-manager.html#the-block-pool-a-free-queue-and-reference-counts">§3</a>, <a href="02-kv-cache-manager.html#allocate-slots">§5</a> and <a href="02-kv-cache-manager.html#whats-new">§7</a>.</p>
+  </div>
+  <p class="meta">vLLM code as of <code>6d779a4f</code> · <code>vllm/v1/core/</code> · main page: <a href="02-kv-cache-manager.html">deep dive 2</a> · pictures use <code>block_size = 4</code> unless a PR's test says otherwise</p>
+</header>
+
+<main>
+
+<div class="overview">
+  <h4>In one screen</h4>
+  <p><b>What this page covers:</b> four rules of the <span class="tip">KV cache manager<template><h5>KV cache manager</h5><p>The scheduler-side object that decides which GPU memory blocks hold each request's keys and values. It shares blocks between requests with the same prefix and says "no" when memory runs out.</p><p class="tip-more"><a href="02-kv-cache-manager.html">More ›</a></p></template></span> as they were at <code>6d779a4f</code>. Where does a freed block go in the <span class="tip">free queue<template><h5>Free queue</h5><p><code>FreeKVCacheBlockQueue</code>: every block with ref_cnt 0, in reuse order. New allocations pop from the front. Example: <code>#10 #11 … #2 #4 #3 #1</code> after request A is freed.</p><p class="tip-more"><a href="02-kv-cache-manager.html#the-block-pool-a-free-queue-and-reference-counts">More ›</a></p></template></span>? In which order are a finished request's blocks released? How is a waiting request admitted, and how do its block ids reach the workers?</p>
+  <p><b>Why read it today:</b> each old rule is one short idea. The free queue had a front and a back, and one flag. A request was freed one group at a time, last block first. Admission added one flat margin.</p>
+  <p>Once these are clear, the current rules on the main page read as fixes to named problems, and the bugs behind them are easy to see in small numbers. Read this page first if the main page's three-zone queue or its admission estimate feels like too much at once.</p>
+  <ol>
+    <li><b>Two ends and a flag</b>: <code>free_blocks(…, evict_first=True)</code> put even cached blocks at the very front of the queue (§1).</li>
+    <li><b>Freed group by group</b>: each per-type manager released its own blocks, reversed (§2).</li>
+    <li><b>Admission with a flat margin</b>: an async KV load reserved <code>⌈(1 + spec + lookahead) / block_size⌉</code> blocks per group, and the full-sequence check ignored the first decode step (§3).</li>
+    <li><b>Block ids as lists</b>: <code>NewRequestData.block_ids</code>, one Python int per block (§4).</li>
+    <li><b>What changed</b>: the four pull requests, their reasons and their numbers (§5).</li>
+  </ol>
+  <doc-flow id="kvl-overview" stack="sched mgr coord pool out" caption="The legacy paths at 6d779a4f. Hover a box; click it for its section.">
+<script type="text/plain">
+legend: muted = the scheduler; accent = KV cache manager and coordinator; db = the block pool; green = the message to the workers
+sched = Scheduler / admit · free [muted href=#kvl-admit]
+  note: reserved_blocks = other loads + _spec_decode_step_blocks for an async load
+mgr   = KVCacheManager / allocate_slots · free [accent href=#kvl-admit]
+  note: full-sequence check against all free blocks, no decode step
+coord = KVCacheCoordinator / free [accent href=#kvl-free]
+  note: for each group: manager.free(request_id), reversed list
+pool  = BlockPool / free_blocks [db href=#kvl-evict]
+  note: no hash → front; hash → back; evict_first → front
+out   = NewRequestData / block_ids lists [green href=#kvl-ids]
+  note: A: block_ids=([1, 3],), one Python int per block
+| sched | mgr  | out |
+| .     | coord | pool |
+sched -> mgr : allocate_slots
+sched -> out : new request
+mgr -> coord : free
+coord -> pool : free_blocks
+</script>
+  </doc-flow>
+</div>
+
+<!-- ═════════════════════ 1 ═════════════════════ -->
+<h2 id="kvl-evict">The free queue had two ends, and a flag <span class="eli5-tag">ELI5</span></h2>
+<p class="lead"><code>BlockPool.free_blocks()</code> sorted each block that reached <code>ref_cnt == 0</code> into one of two lists. No hash went to the front; a hash went to the back. <code>evict_first=True</code> sent hashed blocks to the front as well, ahead of every empty block.</p>
+
+<details class="eli5"><summary>Like a library's shredding queue</summary>
+  <p>Books nobody can borrow again (no hash) go to the head of the shredding queue. Books someone might ask for (a hash) go to its tail, so they last longest. <code>evict_first</code> was a stamp "a copy is in the back room": stamped books went to the very head, even before the worthless ones. Where the picture stops being true: a "shredded" block is reused at once, not destroyed.</p>
+</details>
+<p>A <span class="tip">block hash<template><h5>Block hash</h5><p>hash(parent block's hash, this block's token ids, extra keys). A freed block that keeps its hash can still be hit by a later request with the same prefix. Example: A's blocks #1 #3 #4 #2 hold h1 h2 h3 h4.</p><p class="tip-more"><a href="02-kv-cache-manager.html#prefix-caching-finding-blocks-by-hash">More ›</a></p></template></span> makes a freed block worth keeping: a later request with the same prefix can hit it. So the pool reused empty blocks first and cached blocks last. The flag existed for blocks whose contents another storage tier, such as CPU memory, already held. Keeping those on the GPU longest wasted the GPU: the CPU could serve a hit too.</p>
+<doc-code src="vllm/v1/core/block_pool.py" lines="826-853" hl="840,849,851" caption="BlockPool.free_blocks() at 6d779a4f (the loop): one flag, evict_first, decides between the front and the back for a cached block.">
+  <doc-pin line="840" tone="warn" title="evict_first joins the no-hash case">A parameter of free_blocks(), default False. Two callers set it: the simple CPU offload connector in lazy mode, and UMBP. Then a hashed block counts as "reuse first", like an empty one.</doc-pin>
+  <doc-pin line="849" tone="warn" title="The very front">prepend_n puts the list in front of every block already free, empty ones included.</doc-pin>
+  <doc-pin line="851" tone="ok" title="The back">Normal cached blocks: kept as long as possible.</doc-pin>
+</doc-code>
+
+<div class="example" data-label="Example · lazy offload of A's last two blocks, block_size 4">
+  <p>Request A (12-token prompt, 5 output tokens, <a href="02-kv-cache-manager.html#big-picture">deep dive 2, §8</a>) has finished. Its blocks wait in the free queue with their hashes. Later frees left two empty blocks, #5 and #6, at the front. The simple connector in <span class="tip">lazy mode<template><h5>Lazy mode (simple connector)</h5><p>SimpleCPUOffloadConnector copies a GPU block to CPU only when it nears the front of the GPU free queue, just before eviction. Eager mode (the default) copies every block once it is computed.</p><p class="tip-more"><a href="11a-kv-offloading-simple.html#lazy">More ›</a></p></template></span> copies the two hashed blocks nearest the front, #2 (h4) and #4 (h3), to CPU memory.</p>
+  <p>It holds a reference on each block while it copies.</p>
+</div>
+<doc-anim id="kvl-queue" caption="Press play: what evict_first did to the free queue at 6d779a4f, and what replaced it. Front on the left.">
+  <div data-step="A has finished. #5 and #6 are empty; #2, #4, #3, #1 keep A's hashes h4, h3, h2, h1.">
+    <div class="blocks"><div class="blk free"><b>#5</b>empty</div><div class="blk free"><b>#6</b>empty</div><div class="blk cached"><b>#2</b>h4</div><div class="blk cached"><b>#4</b>h3</div><div class="blk free"><b>…</b></div><div class="blk cached"><b>#3</b>h2</div><div class="blk cached"><b>#1</b>h1</div></div>
+    <p class="frame-note">free queue: <code>#5 #6 #2 #4 … #3 #1</code></p>
+  </div>
+  <div data-step="The lazy store takes #2 and #4 out of the queue (ref_cnt 0 → 1) and copies them to CPU memory.">
+    <div class="blocks"><div class="blk free"><b>#5</b>empty</div><div class="blk free"><b>#6</b>empty</div><div class="blk free"><b>…</b></div><div class="blk cached"><b>#3</b>h2</div><div class="blk cached"><b>#1</b>h1</div></div>
+    <div class="blocks"><div class="blk used"><b>#2 · ref 1</b>copying h4</div><div class="blk used"><b>#4 · ref 1</b>copying h3</div></div>
+  </div>
+  <div data-step="The copy completes. free_blocks([#2, #4], evict_first=True) prepends them: they are now in front of the empty #5 and #6.">
+    <div class="blocks"><div class="blk cached"><b>#2</b>h4 · on CPU</div><div class="blk cached"><b>#4</b>h3 · on CPU</div><div class="blk free"><b>#5</b>empty</div><div class="blk free"><b>#6</b>empty</div><div class="blk free"><b>…</b></div><div class="blk cached"><b>#3</b>h2</div><div class="blk cached"><b>#1</b>h1</div></div>
+    <p class="frame-note">free queue: <code><b>#2 #4</b> #5 #6 … #3 #1</code></p>
+  </div>
+  <div data-step="A new request needs one block. get_new_blocks(1) pops #2 and evicts h4, although the empty #5 was free.">
+    <div class="blocks"><div class="blk new"><b>#2 · ref 1</b>new request</div><div class="blk cached"><b>#4</b>h3 · on CPU</div><div class="blk free"><b>#5</b>empty</div><div class="blk free"><b>#6</b>empty</div><div class="blk free"><b>…</b></div><div class="blk cached"><b>#3</b>h2</div><div class="blk cached"><b>#1</b>h1</div></div>
+    <p class="frame-note">a GPU prefix hit on h4 is lost while two empty blocks sit unused</p>
+  </div>
+  <div data-step="Since PR #74537: free_blocks([#2, #4]), then deprioritize_blocks([#2, #4]). They go after the empty blocks and before the normal cached ones, and the next pop takes #5.">
+    <div class="blocks"><div class="blk free"><b>#5</b>empty</div><div class="blk free"><b>#6</b>empty</div><div class="blk cached dep"><b>#2</b>h4 · deprioritized</div><div class="blk cached dep"><b>#4</b>h3 · deprioritized</div><div class="blk free"><b>…</b></div><div class="blk cached"><b>#3</b>h2</div><div class="blk cached"><b>#1</b>h1</div></div>
+    <p class="frame-note">free queue: <code>#5 #6 <b>#2 #4</b> … #3 #1</code> · current rule: <a href="02-kv-cache-manager.html#the-block-pool-a-free-queue-and-reference-counts">deep dive 2, §3</a></p>
+  </div>
+</doc-anim>
+
+<doc-note tone="warn"><strong>Easy to get wrong: "front" meant the very front.</strong> It is tempting to read <code>evict_first</code> as "first among the cached blocks". It was not: <code>prepend_n</code> (line 849) put the blocks before every free block, the empty ones too. Wrong: queue <code>#5 #6 #2 #4 …</code> after the free. Right: <code>#2 #4 #5 #6 …</code>.</doc-note>
+
+<p>The UMBP connector needed "first among the cached blocks", so it wrapped the flag in a workaround. It popped every leading empty block, freed its blocks with <code>evict_first=True</code>, and put the empty blocks back in front. PR #74537 calls this an O(U + K) helper, with U the leading empty blocks and K the blocks freed.</p>
+<doc-code src="vllm/distributed/kv_transfer/kv_connector/v1/umbp/scheduler.py" lines="95-112" caption="UMBP's _free_to_cached_front() at 6d779a4f: three queue operations around one evict_first call.">
+  <doc-pin line="104" tone="warn" title="Walk the empty run">O(U): count the leading blocks without a hash.</doc-pin>
+  <doc-pin line="110" tone="info" title="The flag">The blocks land at the very front…</doc-pin>
+  <doc-pin line="112" tone="ok" title="…then the empty run goes back in front">The result: empty blocks, then these, then the cached ones.</doc-pin>
+</doc-code>
+<p>The right primitive already existed. <span class="tip"><code>deprioritize_blocks()</code><template><h5>deprioritize_blocks()</h5><p>Moves free blocks into a middle zone of the free queue: after the empty (uncached) blocks, before the normal cached ones, in FIFO order. O(1) per block, because the queue remembers its first cached block. Added by PR #68820 for HiSparse.</p><p class="tip-more"><a href="02-kv-cache-manager.html#the-block-pool-a-free-queue-and-reference-counts">More ›</a></p></template></span> came with HiSparse in <a href="https://github.com/vllm-project/vllm/pull/68820" target="_blank" rel="noopener">PR #68820</a> (2026-11-24). The queue tracks its first appended (cached) block as <code>_cached_head</code>, so inserting just before it is O(1). That PR rejected the front of the queue for HiSparse's copies: "every copy dies at the next allocation, so copy reuse drops to zero". It also rejected walking the queue, which took 12.6 ms at 150k free blocks.</p>
+<doc-code src="vllm/v1/core/block_pool.py" lines="751-763" caption="deprioritize_blocks() at 6d779a4f: the middle zone, already there, used only by HiSparse and superseded Mamba states.">
+  <doc-pin line="760" tone="info" title="Only free blocks">ref_cnt 0 and linked in the queue.</doc-pin>
+  <doc-pin line="763" tone="ok" title="Before the first cached block">FIFO among the moved blocks.</doc-pin>
+</doc-code>
+<div class="why"><ul>
+  <li><b>Why the flag was added (PR #59383, November 2026):</b> lazily copied blocks went to the back like any cached block, so the GPU kept them longest although the CPU tier had them. The flag fixed that ordering for the simple connector. Deep dive 2 told this as <a href="02-kv-cache-manager.html#bug-5">bug 5</a>.</li>
+  <li><b>Why it was removed (PR #74537):</b> with <code>deprioritize_blocks()</code> in place, the flag was redundant and had the wrong position. Removing it also took a branch out of the hot <code>free_blocks()</code> loop and let UMBP drop its workaround.</li>
+</ul></div>
+<details class="quiz"><summary>In frame 3, which block does the second allocation after the free get?</summary><p><code>#4</code>, and h3 is evicted with it. Only the third allocation reaches the empty <code>#5</code>.</p></details>
+
+<!-- ═════════════════════ 2 ═════════════════════ -->
+<h2 id="kvl-free">Freeing a request: each group on its own</h2>
+<p class="lead">At <code>6d779a4f</code> the coordinator looped over its per-type managers, and each one freed its own block list, reversed. With one <span class="tip">KV cache group<template><h5>KV cache group</h5><p>Layers that share one allocation policy and one block table. Llama-3-8B has one group (all full attention); a hybrid model such as Gemma 3 has a full-attention group and sliding-window groups.</p><p class="tip-more"><a href="02-kv-cache-manager.html#attention-types">More ›</a></p></template></span> that is exactly "last block first". With several groups, one group's blocks all went in before the next group's.</p>
+<doc-code src="vllm/v1/core/kv_cache_coordinator.py" lines="365-374" caption="KVCacheCoordinator.free() at 6d779a4f: one manager after another.">
+  <doc-pin line="372" tone="info" title="Group by group">The order of single_type_managers decides which group's blocks enter the queue first.</doc-pin>
+  <doc-pin line="374" tone="warn" title="Each manager frees alone">No manager sees another group's blocks.</doc-pin>
+</doc-code>
+<doc-code src="vllm/v1/core/single_type_kv_cache_manager.py" lines="732-740" caption="SingleTypeKVCacheManager.free() at 6d779a4f: the request's list, reversed, straight into the pool.">
+  <doc-pin line="740" tone="info" title="Reverse order">A's list [#1, #3, #4, #2] becomes #2, #4, #3, #1.</doc-pin>
+</doc-code>
+<p>The trace below is the end of request A's life at <code>6d779a4f</code>, from the main page's running example: A stops after its fifth output token, and its four blocks go back.</p>
+<doc-trace id="kvl-free-trace" caption="Freeing A at 6d779a4f: the manager, the coordinator, the one full-attention manager, the pool. Next call ›, or ↓ Into for line by line.">
+<script type="text/plain">
+state: The free queue and A's blocks
+example: Request "0-9f1c2a7b" ‹A› has a 12-token prompt and max_tokens = 5. When step 6's output arrives, A owns [#1, #3, #4, #2], hashed h1, h2, h3, h4 (block_size 4, Llama-3-8B: one full-attention KV cache group). `#n` is `KVCacheBlock(block_id=n)`.
+
+== EngineCore · step 6's output: A stops -- KVCacheManager.free() reaches the one manager, which frees A's list reversed
+> KVCacheManager.free(request=Request("0-9f1c2a7b" ‹A›)) @ vllm/v1/core/kv_cache_manager.py:693-702 by="`Scheduler._free_request_blocks()`, from `update_from_output()` once A stops"
+  : Frees the request's blocks in reverse order, so its tail blocks are evicted first. The work happens in the coordinator and the per-group managers.
+  brief: frees A's blocks, tail first
+  in: request: Request = Request(request_id="0-9f1c2a7b" ‹A›, status=FINISHED_LENGTH_CAPPED, …)
+  out: return: None = None
+  out: $free_block_queue = #10 #11 #12 … #2 #4 #3 #1
+  702 Through the coordinator. | in: coordinator=UnitaryKVCacheCoordinator
+    > KVCacheCoordinator.free(request=Request("0-9f1c2a7b" ‹A›)) @ vllm/v1/core/kv_cache_coordinator.py:365-374
+      : Lets each group's manager free the request's blocks. A manager may first cache blocks that it keeps only after the request ends; full attention has none.
+      brief: each group's manager frees A's blocks
+      in: request: Request = Request(request_id="0-9f1c2a7b" ‹A›, …)
+      out: return: None = None
+      372-373 `cache_blocks_on_free()` does nothing for full attention. | in: single_type_managers=(FullAttentionManager,)
+      374 Free A's blocks in the one group. | in: request.request_id="0-9f1c2a7b"
+        > SingleTypeKVCacheManager.free(request_id="0-9f1c2a7b" ‹A›) @ vllm/v1/core/single_type_kv_cache_manager.py:732-740
+          : Pops the request's block list and its bookkeeping. It hands the blocks to the pool reversed, so the tail block, the one least likely to be shared, is evicted first.
+          brief: pops [#1, #3, #4, #2] and frees it reversed
+          in: request_id: str = "0-9f1c2a7b" ‹A›
+          out: return: None = None
+          out: self.req_to_blocks: defaultdict = A's entry removed
+          740 A's list is [#1, #3, #4, #2]; reversed it is #2, #4, #3, #1. | in: req_to_blocks["0-9f1c2a7b"]=[#1, #3, #4, #2] | out: ordered_blocks=[#2, #4, #3, #1]
+            > BlockPool.free_blocks(ordered_blocks=[#2, #4, #3, #1]) @ vllm/v1/core/block_pool.py:812-853
+              : Drops one user from each block. A block that reaches 0 goes to the front without a hash, to the back with one, or to the front with evict_first. Blocks of another pool would be handed to that pool.
+              brief: all four keep their hashes: to the back
+              in: ordered_blocks: Iterable[KVCacheBlock] = reversed([#1, #3, #4, #2]) = [#2, #4, #3, #1]
+              in: evict_first: bool = False -- only the lazy simple connector and UMBP set it
+              out: return: None = None
+              out: $free_block_queue = #10 #11 #12 … #2 #4 #3 #1
+              838 Each loses its one user: ref_cnt 1 → 0. | in: #2.ref_cnt=1; #4.ref_cnt=1; #3.ref_cnt=1; #1.ref_cnt=1 | out: #2.ref_cnt=0; #4.ref_cnt=0; #3.ref_cnt=0; #1.ref_cnt=0
+              839-846 All four have hashes and evict_first is False, so all four are evicted last. | in: #2.block_hash=h4; #4.block_hash=h3; #3.block_hash=h2; #1.block_hash=h1; evict_first=False | out: blocks_to_evict_last=[#2, #4, #3, #1]
+              849 No block goes to the front. | in: blocks_to_evict_first=[]
+              851 Append them in that order. #1, the prompt's start, is evicted last. | in: blocks_to_evict_last=[#2, #4, #3, #1] | out: $free_block_queue=#10 #11 #12 … #2 #4 #3 #1
+              < None
+          < None
+      < None
+  < None
+</script>
+</doc-trace>
+
+<div class="example" data-label="Example · a hybrid model with one full-attention and one sliding-window group, block_size 4">
+  <p>Say a request held full-attention blocks F1–F4 (tokens 0–15). In a sliding-window group with an 8-token window it held S3 and S4 (tokens 8–15); S1 and S2 were released as the window moved. At <code>6d779a4f</code> its free put this order into the queue's back:</p>
+  <table>
+    <tr><th>rule</th><th>order appended (first is evicted first)</th><th>what pressure takes first</th></tr>
+    <tr><td>6d779a4f: group by group</td><td><code>F4 F3 F2 F1</code>, then <code>S4 S3</code></td><td>the first four evictions take the whole full-attention table, F1 included; no hybrid hit is possible, although S3 and S4 are still cached</td></tr>
+    <tr><td>since PR #63851: by token end position</td><td><code>S4 F4 S3 F3 F2 F1</code></td><td>every group loses its tail together; F1 and F2, the start of the prefix, survive longest</td></tr>
+  </table>
+  <p>A hybrid prefix hit needs every group, so the first order can lose the whole prefix while half the blocks are still cached.</p>
+  <p>The pull request's own test (one full-attention and two sliding-window groups, half the cached blocks evicted) went from 0 to 64 tokens hit. The full hybrid story, with the rule that decides how long a hybrid hit can be, is on the main page's <a href="02-kv-cache-manager.html#bp-free">§8</a> and in <a href="02a-hybrid-kv-cache.html#free-order">deep dive 2A, §10</a>.</p>
+</div>
+<details class="quiz"><summary>For Llama-3-8B (one group), did PR #63851 change the order in which A's blocks are freed?</summary><p>No. With one group the coordinator still frees the list reversed: <code>#2 #4 #3 #1</code>. Only the place that decides moved, from the manager to the coordinator.</p></details>
+
+<!-- ═════════════════════ 3 ═════════════════════ -->
+<h2 id="kvl-admit">Admission: a flat margin for the speculative-decoding step</h2>
+<p class="lead">At <code>6d779a4f</code>, <code>allocate_slots()</code> made two checks: the request's full sequence against <i>all</i> free blocks, and this step's blocks against free blocks minus <code>reserved_blocks</code>. For an <span class="tip">async KV load<template><h5>Async KV load</h5><p>A KV connector (CPU offload, prefill/decode disaggregation) copies a request's prefix KV into its GPU blocks over several steps. The request is parked in <code>kv_holding_waiting</code> while the copy runs and cannot be preempted.</p><p class="tip-more"><a href="11b-kv-offloading.html">More ›</a></p></template></span>, the scheduler set <code>reserved_blocks</code> to the other loads' <span class="tip">reservations<template><h5>Reservation</h5><p>Blocks a parked async load will still need to finish its full sequence. A later async admission must leave them free, so the parked load can always be promoted. Summed in <code>_inflight_prefill_reserved_blocks()</code>.</p></template></span> plus a flat margin for the first <span class="tip">speculative-decoding<template><h5>Speculative decoding</h5><p>A drafter proposes k tokens; the target model checks all of them in one step. A decode step then writes 1 + k (+ lookahead) KV slots instead of 1. Example: k = 3 needs 4 slots per step.</p><p class="tip-more"><a href="07-speculative-decoding.html">More ›</a></p></template></span> step.</p>
+<p>The <b>first decode step</b> of a request writes <code>1 + spec + lookahead</code> KV slots. One is for the sampled token, <code>spec</code> for the draft tokens, and <code>lookahead</code> for drafters that write KV past the target's tokens. The scheduler turned that into blocks once, at start-up:</p>
+<doc-code src="vllm/v1/core/sched/scheduler.py" lines="402-412" caption="Scheduler.__init__() at 6d779a4f: one flat block count per KV cache group, whatever the request's length.">
+  <doc-pin line="404" tone="info" title="Slots of one spec step">1 + spec + lookahead; 0 without spec decoding.</doc-pin>
+  <doc-pin line="409" tone="warn" title="Always at least one block">cdiv(4, 16) = 1: a whole block, even when the step fits in the request's last block.</doc-pin>
+</doc-code>
+<doc-code src="vllm/v1/core/sched/scheduler.py" lines="1503-1513" caption="The waiting loop at 6d779a4f: an async load reserves the other loads' blocks plus the flat margin.">
+  <doc-pin line="1510" tone="warn" title="The flat margin">Added on top of the reservations, then subtracted from the free blocks inside allocate_slots().</doc-pin>
+</doc-code>
+<p>Inside <code>allocate_slots()</code>, the full-sequence check counted the request's tokens only, and compared them with all free blocks, ignoring <code>reserved_blocks</code>:</p>
+<doc-code src="vllm/v1/core/kv_cache_manager.py" lines="579-600" caption="allocate_slots() at 6d779a4f, check 1: the full sequence, without the first decode step and without reservations.">
+  <doc-pin line="586" tone="warn" title="No decode step">num_tokens is the request's length, not length + 1 + spec + lookahead.</doc-pin>
+  <doc-pin line="597" tone="warn" title="All free blocks">reserved_blocks is not subtracted here.</doc-pin>
+</doc-code>
+<doc-code src="vllm/v1/core/kv_cache_manager.py" lines="634-651" caption="allocate_slots() at 6d779a4f, check 2: this step's blocks against free minus reserved.">
+  <doc-pin line="636" tone="info" title="Reserved blocks">For an async load: other loads + the flat margin.</doc-pin>
+  <doc-pin line="651" tone="warn" title="All or nothing">None: the request is not admitted this step.</doc-pin>
+</doc-code>
+<p>A parked load's own reservation came from a third estimate, which added the decode step without capping it at <code>max_model_len</code>:</p>
+<doc-code src="vllm/v1/core/sched/scheduler.py" lines="3719-3735" caption="_request_remaining_blocks() at 6d779a4f: full sequence + decode step, uncapped.">
+  <doc-pin line="3724" tone="warn" title="Uncapped">A request at max_model_len still added 1 + spec + lookahead slots.</doc-pin>
+</doc-code>
+<doc-seq id="kvl-seq" caption="An async KV load asks for blocks at 6d779a4f. The flat margin enters through reserved_blocks.">
+<script type="text/plain">
+participants: sched "Scheduler" mgr "KVCacheManager" pool "BlockPool"
+sched -> sched : reserved = parked + _spec_decode_step_blocks
+sched -> mgr : allocate_slots(req, 0, ext=40, reserved)
+mgr -> pool : get_num_free_blocks()
+pool --> mgr : 3
+mgr -> mgr : check 1, full sequence = 3 blocks ≤ 3
+mgr -> mgr : check 2, 3 needed > 3 − 1 available
+mgr --> sched : None
+note over sched: stop admitting; head of queue waits
+</script>
+</doc-seq>
+
+<div class="example" data-label="Example 1 · the stall (PR #75724's test room-in-last-block: block_size 16, 3 draft tokens, pool of 4 blocks)">
+  <p>The pool has 4 blocks; block #0 is the null block, so 3 are free. A request has a 40-token prompt, and the connector can load all 40 tokens' KV. Nothing else is running.</p>
+  <table>
+    <tr><th>quantity</th><th>6d779a4f</th><th>since PR #75724</th></tr>
+    <tr><td>blocks for the load (40 tokens)</td><td>⌈40 / 16⌉ = 3</td><td>3</td></tr>
+    <tr><td>first decode step</td><td>flat margin ⌈(1 + 3 + 0) / 16⌉ = 1 block</td><td>40 + 4 = 44 tokens → ⌈44 / 16⌉ = 3 blocks: it fits in the last block, +0</td></tr>
+    <tr><td>check 1 (full sequence)</td><td>3 ≤ 3 free: pass</td><td>3 ≤ 3 free − 0 reserved: pass</td></tr>
+    <tr><td>check 2 (this step)</td><td>3 &gt; 3 − 1 = 2: <b>None</b></td><td>3 ≤ 3: <b>admitted</b></td></tr>
+    <tr><td>what the server shows</td><td><code>Running: 0, Waiting: N</code>, no error, <code>/health</code> 200, forever: nothing runs, so nothing frees a block</td><td>the load runs, the request decodes and finishes</td></tr>
+  </table>
+  <p>FCFS makes it worse: every request behind the stuck one waits too. The PR's end-to-end test (CPU offloading + n-gram k=16, a pool of one <code>max_model_len</code>) hung until its 300 s timeout on main and passed in 17.95 s with the fix.</p>
+</div>
+<div class="example" data-label="Example 2 · admitted, prefilled, preempted (toy numbers in the shape of PR #75724's test test_full_sequence_admission_covers_the_first_decode_step: block_size 16, 3 draft tokens)">
+  <p>Prefix caching is off. Request V has a 30-token prompt; 2 blocks are free.</p>
+  <table>
+    <tr><th>step</th><th>6d779a4f</th><th>since PR #75724</th></tr>
+    <tr><td>admission</td><td>check 1: ⌈30 / 16⌉ = 2 ≤ 2: admitted</td><td>⌈(30 + 4) / 16⌉ = 3 &gt; 2: waits until a block frees</td></tr>
+    <tr><td>prefill</td><td>30 tokens computed into 2 blocks</td><td>—</td></tr>
+    <tr><td>first decode</td><td>needs ⌈34 / 16⌉ = 3 blocks, 0 free: <code>allocate_slots()</code> returns None, V is preempted, its 30 tokens are thrown away</td><td>—</td></tr>
+    <tr><td>next try</td><td>admitted again, the same loop</td><td>admitted once 3 blocks are free; no preemption</td></tr>
+  </table>
+  <p>The test asserts <code>request.num_preemptions == 0</code>; it failed before the PR and passes after.</p>
+</div>
+<doc-note tone="info"><strong>A third problem, for sliding windows.</strong> The admission cap of a sliding-window or chunked-local group subtracted the request's whole block-table length, which includes the null blocks of a skipped prefix. After a long load a parked load's reservation shrank to about 0, later loads took its blocks, and none could run. PR #75724 now subtracts only the live blocks the request holds alone.</doc-note>
+<p>The worked example for sliding windows is on the hybrid page, <a href="02a-hybrid-kv-cache.html#admission">deep dive 2A, §9</a>; the current rule is in <a href="02-kv-cache-manager.html#kvm-admit">deep dive 2, §5</a>.</p>
+<div class="why"><ul>
+  <li><b>Why three estimates existed:</b> each was added for a different case: reservations for parked loads, the spec-step margin, the full-sequence gate. Four open pull requests (#63136, #64649, #70256, #63288) proposed separate patches for them. PR #75724 merged them into one: "fixed separately, these PRs add margins that interact."</li>
+  <li><b>What stayed:</b> only async loads are gated by reservations. Local admissions and running requests may use reserved blocks and rely on preemption.</li>
+</ul></div>
+
+<!-- ═════════════════════ 4 ═════════════════════ -->
+<h2 id="kvl-ids">Block ids as Python lists</h2>
+<p class="lead">At <code>6d779a4f</code>, <code>NewRequestData.block_ids</code> was a tuple with one Python list per KV cache group. Every worker rank unpickled one Python int per block and unboxed it again to stage its block-table row.</p>
+<doc-schema lang="py" title="NewRequestData at 6d779a4f" src="vllm/v1/core/sched/output.py" lines="42-58" caption="Sent once, when a request is first scheduled. block_ids: tuple[list[int], ...]."></doc-schema>
+<doc-code src="vllm/v1/core/sched/output.py" lines="60-84" caption="NewRequestData.from_request() at 6d779a4f.">
+  <doc-pin line="77" tone="info" title="Lists">From KVCacheBlocks.get_block_ids(): ([1, 3],) for A in engine step 1.</doc-pin>
+</doc-code>
+<doc-code src="vllm/v1/worker/gpu/model_runner.py" lines="1357-1359" caption="GPUModelRunner.add_requests() at 6d779a4f: the worker writes the lists into a fresh block-table row.">
+  <doc-pin line="1358" tone="info" title="One Python int per block">Unboxed again to stage the row.</doc-pin>
+</doc-code>
+<div class="example" data-label="Example · what one admission burst cost (PR #75084, GB200, Python 3.14.5, median of 30)">
+  <table>
+    <tr><th>burst</th><th>Python ints per rank</th><th>worker unpickle + stage, lists</th><th>with int32 arrays</th></tr>
+    <tr><td>A at engine step 1</td><td>2</td><td>negligible</td><td>negligible</td></tr>
+    <tr><td>64 requests × 64 blocks</td><td>64 × 64 = 4,096</td><td>0.26 ms</td><td>0.17 ms</td></tr>
+    <tr><td>64 requests × 6,250 blocks (100K tokens at block size 16)</td><td>64 × 6,250 = 400,000</td><td>~10.9 ms</td><td>~0.4 ms</td></tr>
+  </table>
+  <p>The scheduler side (build + pickle) went from about 8.5 to 9.4 ms for the big burst, because the Python manager still builds a list first. The PR ran no end-to-end serving benchmark.</p>
+</div>
+<p>Running requests kept lists (<code>CachedRequestData.new_block_ids</code>), then and now: most steps add at most one block per request, and pickling a short list is cheaper than an array.</p>
+
+<!-- ═════════════════════ 5 ═════════════════════ -->
+<h2 id="kvl-changed">What changed, and where to read on</h2>
+<p class="lead">Four pull requests replaced the four rules between 2026-12-16 and 2026-12-22. Each fixed a measured problem; the table gives the reason in the PR's own words and numbers.</p>
+<table>
+  <tr><th>topic</th><th>6d779a4f (this page)</th><th>now (2cff1686)</th><th>why (from the PR)</th><th>read on</th></tr>
+  <tr><td>cached blocks another tier holds</td><td><code>free_blocks(…, evict_first=True)</code>: very front, ahead of empty blocks</td><td><code>free_blocks()</code> then <code>deprioritize_blocks()</code>: after empty blocks, before cached ones, FIFO</td><td>#74537: <code>evict_first</code> was redundant; it evicted cached blocks while empty ones were free; UMBP's O(U + K) workaround becomes O(K)</td><td><a href="02-kv-cache-manager.html#the-block-pool-a-free-queue-and-reference-counts">deep dive 2, §3</a>; <a href="11a-kv-offloading-simple.html#lazy">11A, lazy mode</a></td></tr>
+  <tr><td>order of a finished request's blocks</td><td>each manager frees its list reversed, group after group</td><td><code>KVCacheCoordinator.pop_blocks_for_free()</code> + <code>_order_blocks_for_free()</code>: hybrid models by descending token end position</td><td>#63851: "the pool can evict every full-attention block before it evicts any sliding-window blocks"; tests 0 → 64 and 0 → 96 tokens hit</td><td><a href="02-kv-cache-manager.html#bp-free">deep dive 2, §8</a></td></tr>
+  <tr><td>admission and reservations</td><td>three estimates: flat <code>_spec_decode_step_blocks</code>, full sequence without the decode step, uncapped remaining blocks</td><td>one estimate: full sequence + <code>1 + spec + lookahead</code>, capped at <code>max_model_len</code>; async loads always get the full-sequence check against free − reserved</td><td>#75724: permanent stalls with async loads (<code>Running: 0, Waiting: N</code>), wasted prefills; five regression tests fail before, pass after</td><td><a href="02-kv-cache-manager.html#allocate-slots">deep dive 2, §5</a></td></tr>
+  <tr><td>new requests' block ids</td><td><code>NewRequestData.block_ids</code>: lists</td><td><code>NewRequestData.packed_block_ids</code>: one int32 <code>array</code> per group; <code>block_ids</code> is a read-only property</td><td>#75084: worker unpickle + stage 10.9 → 0.4 ms per rank for 64 × 6,250 blocks</td><td><a href="02-kv-cache-manager.html#bp-output">deep dive 2, §8</a></td></tr>
+</table>
+<p>Two more changes since <code>6d779a4f</code> are on the main page. Blocks cached in the current step are tracked in <code>BlockPool</code>, so a copy-on-write never reads uncomputed KV (PR #69899). And <code>get_new_blocks()</code> returns several blocks sorted by id (PR #74129). See <a href="02-kv-cache-manager.html#whats-new">deep dive 2, §7</a>.</p>
+
+<h3 id="kvl-older">Earlier changes, as the page listed them at 6d779a4f</h3>
+<p>Deep dive 2 at <code>6d779a4f</code> compared its code with the merge before it (<code>ef20ebb0ff</code>). That table is kept here as history; the <code>free_blocks()</code> row is the one this page's §1 explains.</p>
+<table>
+  <tr><th>Topic</th><th>Before</th><th>At 6d779a4f</th></tr>
+  <tr><td>Default <code>block_size</code></td><td>16</td><td><b>64</b> (<code>CacheConfig.DEFAULT_BLOCK_SIZE</code>)</td></tr>
+  <tr><td><code>KVCacheBlock</code></td><td><code>_block_hash</code> behind a property</td><td>plain <code>block_hash</code> field, plus a weak <code>pool</code> reference</td></tr>
+  <tr><td><code>free_blocks()</code></td><td>no hash → front, hash → back</td><td>same rule, plus an <code>evict_first</code> option and frees routed to the owning pool</td></tr>
+  <tr><td>Hit cap</td><td>inline <code>request.num_tokens - 1</code></td><td><code>Request.get_max_cache_hit_length()</code>, with a per-request limit</td></tr>
+  <tr><td>Admission</td><td>free blocks vs. needed + watermark</td><td>also a <code>reclaim_blocks</code> hook and a full-sequence shortfall</td></tr>
+  <tr><td>Specs</td><td><code>FullAttentionSpec</code>, <code>SlidingWindowSpec</code>, …</td><td><code>AttentionSpec</code> + <code>ManagerConfig</code> + <code>KVCacheSpecKind</code></td></tr>
+  <tr><td>Managers</td><td>Full, R-SWA, sliding window, chunked local, Mamba, cross-attention, sink</td><td>also circular buffer, DFlash sliding window and HiSparse managers</td></tr>
+  <tr><td>Slot mapping</td><td><code>vllm/v1/worker/block_table.py</code> (removed with Model Runner V1 in #63373)</td><td>Model Runner V2: <code>vllm/v1/worker/gpu/block_table.py</code></td></tr>
+  <tr><td>Line numbers</td><td><code>KVCacheManager</code> 117, <code>BlockPool</code> 143, <code>allocate_slots</code> 340</td><td>132, 107, 428</td></tr>
+</table>
+
+<!-- ═════════════════════ glossary ═════════════════════ -->
+<h2>Glossary</h2>
+<dl class="glossary">
+  <dt>free queue</dt><dd><code>FreeKVCacheBlockQueue</code>: blocks with ref_cnt 0 in reuse order, front first.</dd>
+  <dt>evict_first</dt><dd>A removed flag of <code>BlockPool.free_blocks()</code>: freed cached blocks went to the very front of the free queue.</dd>
+  <dt>deprioritize_blocks()</dt><dd>Moves free blocks to the middle zone of the queue: after empty blocks, before normal cached blocks, FIFO.</dd>
+  <dt>_cached_head</dt><dd>The free queue's first appended (cached) block; makes inserting before the cached zone O(1).</dd>
+  <dt>KV cache group</dt><dd>Layers that share one allocation policy and one block table.</dd>
+  <dt>async KV load</dt><dd>A connector copies a request's prefix KV into its blocks over several steps; the request is parked meanwhile.</dd>
+  <dt>reservation</dt><dd>Blocks a parked async load still needs; later async admissions must leave them free.</dd>
+  <dt>_spec_decode_step_blocks</dt><dd>The removed flat margin: <code>⌈(1 + spec + lookahead) / block_size⌉</code> per non-Mamba group.</dd>
+  <dt>block_ids / packed_block_ids</dt><dd>A new request's block ids: lists at <code>6d779a4f</code>, int32 arrays since PR #75084.</dd>
+  <dt>null block</dt><dd>Block <code>#0</code>, taken at start-up as a placeholder; never freed or cached.</dd>
+</dl>
+
+<!-- ═════════════════════ read the code ═════════════════════ -->
+<h2>Read the code</h2>
+<ol class="read-path">
+  <li><code>vllm/v1/core/block_pool.py:812</code> — <code>free_blocks()</code> with <code>evict_first</code>; <code>deprioritize_blocks()</code> at line 751.</li>
+  <li><code>vllm/distributed/kv_transfer/kv_connector/v1/umbp/scheduler.py:95</code> — UMBP's <code>_free_to_cached_front()</code> workaround.</li>
+  <li><code>vllm/v1/core/kv_cache_coordinator.py:365</code> — the coordinator's group-by-group free; <code>SingleTypeKVCacheManager.free()</code> at <code>vllm/v1/core/single_type_kv_cache_manager.py:732</code>.</li>
+  <li><code>vllm/v1/core/sched/scheduler.py:402</code> — <code>_spec_decode_step_blocks</code>; its use for async loads at line 1503; <code>_request_remaining_blocks()</code> at line 3719.</li>
+  <li><code>vllm/v1/core/kv_cache_manager.py:579</code> — the full-sequence check, then the decision at line 634.</li>
+  <li><code>vllm/v1/core/sched/output.py:42</code> — <code>NewRequestData</code> with <code>block_ids</code> lists.</li>
+</ol>
+<p class="page-nav">Main page: <a href="02-kv-cache-manager.html">2 · How the KV Cache Manager Works</a> · Hub: <a href="00-vllm-inference.html">How vLLM Does Inference</a></p>
+
+</main>
+</body>
+</html>

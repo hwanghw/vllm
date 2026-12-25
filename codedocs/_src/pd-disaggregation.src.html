@@ -1,0 +1,819 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="code-base" content="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/">
+<title>Prefill Here, Decode There</title>
+<link rel="stylesheet" href="/home/wangh/.claude/skills/html-design/runtime/htmlplan.css">
+<link rel="stylesheet" href="/home/wangh/.claude/skills/html-design/runtime/htmldesign.css">
+<script src="/home/wangh/.claude/skills/html-design/runtime/htmlplan.js" defer></script>
+<script src="/home/wangh/.claude/skills/html-design/runtime/htmldesign.js" defer></script>
+<style>
+/* pd: prefill/decode disaggregation page */
+.pd-tab td, .pd-tab th { font-size: 14px; }
+.pd-tab td.num { font-family: var(--mono); text-align: right; white-space: nowrap; }
+.pd-tab code { font-size: 13px; }
+.pd-bars { margin: 10px 0 6px; font-size: 13px; }
+.pd-bars .row { display: flex; align-items: center; gap: 8px; margin: 4px 0; }
+.pd-bars .name { flex: none; width: 15em; color: var(--ink-2); }
+.pd-bars .bar { flex: 1; display: flex; min-width: 0; }
+.pd-bars .seg { height: 20px; border-radius: 3px; font: 12px var(--mono); line-height: 20px; padding: 0 4px; white-space: nowrap; overflow: hidden; }
+.pd-bars .seg.c { background: var(--accent-soft); border: 1px solid var(--accent); }
+.pd-bars .seg.x { background: var(--blue-soft); border: 1px solid var(--blue); }
+.pd-bars .seg.d { background: var(--green-soft); border: 1px solid var(--green); }
+.pd-bars .tot { flex: none; width: 6.5em; text-align: right; font-family: var(--mono); }
+.pd-ranks { font: 13px var(--mono); margin: 6px 0; }
+.pd-ranks .row { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; margin: 4px 0; }
+.pd-ranks .lab { min-width: 7.5em; color: var(--ink-3); }
+.pd-ranks .c { border: 1px solid var(--line); border-radius: 4px; padding: 2px 6px; }
+.pd-ranks .c.dec { background: var(--green-soft); border-color: var(--green); }
+.pd-ranks .c.pre { background: var(--accent-soft); border-color: var(--accent); font-weight: 600; }
+.pd-ranks .c.held { background: var(--amber-soft); border-color: var(--amber); border-style: dashed; }
+.pd-ranks .c.none { color: var(--ink-3); border-style: dashed; }
+.pd-math { font: 13px var(--mono); background: var(--sunk); border-radius: 6px; padding: 6px 10px; margin: 6px 0; line-height: 1.55; }
+.pd-fig { margin: 14px 0 18px; overflow-x: auto; }
+.pd-fig figcaption { font-size: 13.5px; color: var(--ink-3); margin-top: 6px; }
+.pd-svg { width: 100%; min-width: 560px; height: auto; display: block; }
+.pd-svg text { font: 430 12.5px var(--sans); fill: var(--ink-2); }
+.pd-svg .t-t { font-weight: 650; font-size: 13.5px; fill: var(--ink); }
+.pd-svg .t-n { font: 600 11.5px var(--mono); fill: var(--ink); text-anchor: middle; }
+.pd-svg .grid { stroke: var(--line); stroke-width: 1; }
+.pd-svg .c1 { fill: var(--accent-soft); stroke: var(--accent); }
+.pd-svg .c2 { fill: var(--blue-soft); stroke: var(--blue); }
+.pd-svg .c3 { fill: var(--green-soft); stroke: var(--green); }
+.pd-svg .c4 { fill: var(--purple-soft); stroke: var(--purple); }
+.pd-svg .c5 { fill: var(--amber-soft); stroke: var(--amber); }
+.pd-svg .idle { fill: none; stroke: var(--line); stroke-dasharray: 4 3; }
+</style>
+<body class="design">
+<main>
+<header>
+  <p class="kicker">vLLM inference · deep dive 6A of 15 · read after deep dive 6</p>
+  <h1>Prefill Here, Decode There: Disaggregated Serving, the DP Prefill Hold and the PP Microbatch Cap</h1>
+  <p class="dek">A prompt is read in one burst of compute; the answer is written one token at a time, limited by memory reads. By the end you can follow one request through a proxy, a prefill instance and a decode instance, and say what moves between them and how long it takes. You can also explain two scheduler features that hold or split prefills on purpose: the cross-DP prefill hold and the pipeline-parallel microbatch cap.</p>
+  <p class="meta">vLLM code as of <code>2cff1686</code> (vLLM main, 2026-12-22) · NVIDIA GPUs, in-tree <code>NixlConnector</code> (pull mode) · <code>vllm/v1/core/sched/</code> (<code>scheduler.py</code>, <code>dp_prefill_hold.py</code>, <code>pp_utils.py</code>), <code>vllm/distributed/kv_transfer/kv_connector/v1/nixl/</code> · builds on <a href="06-distributed-vllm.html#disaggregated-prefill-kv-connectors-and-nixl">deep dive 6, §10</a> and the KV-connector hooks of <a href="11c-kv-offload-flow.html">deep dive 11C</a> · vLLM docs: <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/features/disagg_prefill.md">disagg_prefill.md</a> (<a href="https://docs.vllm.ai/en/latest/features/disagg_prefill.html">docs.vllm.ai</a>)</p>
+</header>
+
+<div class="overview">
+  <h4>In one screen</h4>
+  <p><b>What it does.</b> <span class="tip">Disaggregated serving<template><h5>Prefill/decode (P/D) disaggregation</h5><p>Two vLLM servers share one request: a <b>prefill instance</b> computes the prompt's key/value (KV) cache, a <b>decode instance</b> receives that cache and generates the answer. vLLM's docs call it "disaggregated prefilling".</p><p class="tip-more"><a href="#architecture">More ›</a></p></template></span> runs a request's prompt on one vLLM server (the <b>prefill instance, P</b>) and its answer on another (the <b>decode instance, D</b>). P computes the prompt's <span class="tip">KV cache<template><h5>KV cache</h5><p>The keys and values every attention layer computed for earlier tokens, kept in GPU memory in fixed-size blocks so later tokens can attend to them. Llama-3.1-8B in BF16 needs 128 KiB per token.</p><p class="tip-more"><a href="02-kv-cache-manager.html">More ›</a></p></template></span> and keeps it. D's GPU then reads those blocks straight out of P's GPU memory with <span class="tip">NIXL<template><h5>NIXL</h5><p>NVIDIA's inference transfer library. It moves key/value (KV) blocks GPU to GPU over NVLink or RDMA (remote direct memory access); vLLM's <code>NixlConnector</code> uses it.</p><p class="tip-more"><a href="06-distributed-vllm.html#disaggregated-prefill-kv-connectors-and-nixl">More ›</a></p></template></span>.</p>
+  <p>The answer streams back from D. Two scheduler features of the same release decide <em>when</em> prefills run on one server: the <span class="tip">DP<template><h5>DP (data parallelism)</h5><p>Several full copies of the model (replicas), each serving different requests.</p><p class="tip-more"><a href="05-distributed.html#data-parallelism-more-copies">More ›</a></p></template></span> prefill hold and the <span class="tip">PP<template><h5>PP (pipeline parallelism)</h5><p>Consecutive layers go to different GPUs (stages), and hidden states pass from stage to stage. Little communication, so it works across nodes.</p><p class="tip-more"><a href="05-distributed.html#pipeline-parallelism-layers-in-stages">More ›</a></p></template></span> microbatch cap.</p>
+  <ol>
+    <li><b>Why split</b> (<a href="#why">§1</a>): prefill is <span class="tip">compute-bound<template><h5>Compute-bound</h5><p>The math units are the limit, not memory. A 2,000-token prefill chunk is compute-bound on an H100.</p><p class="tip-more"><a href="01-continuous-batching.html#prefill-decode">More ›</a></p></template></span>, decode is <span class="tip">memory-bound<template><h5>Memory-bound</h5><p>The time goes to reading data, such as the weights and the key/value (KV) cache, while the math units wait. A step with a few decode tokens is memory-bound: it reads all 16 GB of Llama-3-8B's weights for very little math.</p><p class="tip-more"><a href="01-continuous-batching.html#prefill-decode">More ›</a></p></template></span>, and a prefill in a decode batch stalls every token of that step. Splitting helps latency, not throughput, and costs a transfer.</li>
+    <li><b>The parts</b> (<a href="#architecture">§3</a>): a proxy, P with <code>kv_role="kv_producer"</code>, D with <code>kv_role="kv_consumer"</code>, and one <code>NixlConnector</code> per instance with a scheduler half and a worker half.</li>
+    <li><b>One request</b> (<a href="#lifecycle">§4</a>–<a href="#connector-worker">§7</a>): the proxy sends P a <code>max_tokens=1</code> copy, and P keeps the blocks under a lease. D parks the request in <code>WAITING_FOR_REMOTE_KVS</code>, READs the blocks, and only then schedules it. P frees on D's notification.</li>
+    <li><b>The numbers</b> (<a href="#worked">§8</a>): an 8,192-token prompt is 1 GiB of KV. It moves in 21.5 ms at 400 Gb/s and 2.4 ms over <span class="tip">NVLink<template><h5>NVLink</h5><p>NVIDIA's GPU-to-GPU link inside a server: about 900 GB/s per H100. That is roughly 18 times a 400 Gb/s network port.</p><p class="tip-more"><a href="05-distributed.html#the-wires-nvlink-pcie-and-infiniband">More ›</a></p></template></span>; the prefill itself takes about 267 ms on an <span class="tip">H100<template><h5>H100</h5><p>NVIDIA Hopper data-center GPU: 80 GB of high-bandwidth memory (HBM) at 3.35 TB/s and about 990 TFLOPS of dense bf16.</p></template></span>.</li>
+    <li><b>The DP prefill hold</b> (<a href="#prefill-hold">§10</a>): with data-parallel attention and <span class="tip">expert parallelism<template><h5>EP (expert parallelism)</h5><p>A mixture-of-experts (MoE) layer's experts are spread over GPUs, and tokens travel to their experts' GPUs by all-to-all.</p><p class="tip-more"><a href="05-distributed.html#expert-parallelism-for-moe-models">More ›</a></p></template></span>, all ranks step together. So they hold prefills and release them in the same step, when a fitted cost model says it pays.</li>
+    <li><b>The PP microbatch cap</b> (<a href="#pp-cap">§11</a>): with pipeline parallelism, a light prefill backlog is cut into about <code>pp_size</code> chunks so every stage works at once.</li>
+  </ol>
+  <doc-flow id="pd-map" stack="client proxy psched dsched pgpu nixl dgpu" caption="One P/D request, the parts it touches. Hover or tap a box; click it for its section.">
+<script type="text/plain">
+legend: muted = outside vLLM; accent = a vLLM scheduler with its connector half (§5, §6); db = GPU memory; blue = the transport (§7, §8)
+client = Client / one completion request [muted href=#example]
+  note: an 8,192-token prompt, max_tokens 128
+proxy  = Proxy / toy_proxy_server.py [muted href=#architecture]
+  note: sends P a copy with max_tokens 1, then D the real one
+psched = Prefill instance P / kv_producer [accent href=#connector-scheduler]
+  note: prefills 8,192 tokens, keeps 128 blocks, returns their ids
+dsched = Decode instance D / kv_consumer [accent href=#scheduler-hooks]
+  note: parks the request in WAITING_FOR_REMOTE_KVS until the READ ends
+pgpu   = P's GPU KV cache / 1 GiB held under a 30 s lease [db href=#connector-scheduler]
+  note: freed when D's notification arrives
+dgpu   = D's GPU KV cache / 128 blocks allocated before the READ [db href=#scheduler-hooks]
+  note: D recomputes token 8,191 and samples the first answer token
+nixl   = NIXL READ / NVLink, InfiniBand or RoCE [blue href=#connector-worker]
+  note: one-sided: P's GPU runs no kernel for it
+| client | proxy  | .      |
+| psched | .      | dsched |
+| pgpu   | nixl   | dgpu   |
+client -> proxy : request
+proxy -> psched : max_tokens=1
+proxy -> dsched : kv_transfer_params
+psched -> pgpu
+dsched -> dgpu
+pgpu -> nixl : KV bytes
+nixl -> dgpu : 1 GiB
+</script>
+  </doc-flow>
+  <p><b>Reading order.</b> §1 and §2 set up the problem and the example; §4 is the whole flow on one chart; §5 to §7 walk the code; §8 does the arithmetic. §10 and §11 stand on their own and also apply without <span class="tip">P/D<template><h5>Disaggregated prefill</h5><p>Prefill and decode run on separate instances. The prefill instance computes the prompt's key/value (KV) cache and ships it to a decode instance. Also called P/D (prefill/decode) disaggregation.</p><p class="tip-more"><a href="05-distributed.html#disaggregated-prefill-two-kinds-of-instance">More ›</a></p></template></span>. Deep dive 6 has the parallelism background (<a href="06-distributed-vllm.html#the-dp-coordinator-load-stats-and-waves">DP waves</a>, pipeline parallelism); <a href="11c-kv-offload-flow.html">11C</a> to <a href="11e-kv-offload-tiers.html">11E</a> use the same connector hooks for offloading.</p>
+</div>
+
+<h2 id="why">Why split prefill from decode <span class="eli5-tag">ELI5</span></h2>
+<p class="lead">Prefill and decode want different hardware limits. A prefill keeps the GPU's arithmetic units busy; a decode step mostly waits for weights to stream in from memory. When both share a step, every running request waits for the prefill. Splitting them removes that wait, at the price of moving the KV cache across a link.</p>
+<details class="eli5"><summary>Like a kitchen that also does catering</summary><p>One stove serves the dining room one course at a time and also cooks a 200-plate catering order. While the big order is on the stove, every table waits for its next course. A second kitchen that only does catering fixes that, but now a runner must carry the trays across the street, and both kitchens must be staffed. If the street is long or the orders are small, one kitchen was better.</p></details>
+
+<h3 id="why-bound">Two phases, two limits</h3>
+<p>An H100 SXM does 989.5 TFLOP/s of dense BF16 math and reads 3.35 TB/s from <span class="tip">HBM<template><h5>HBM (high-bandwidth memory)</h5><p>The GPU's main memory: 80 GB on an H100 SXM, read at up to 3.35 TB/s. Weights and the KV cache live here.</p></template></span> (<a href="https://www.nvidia.com/en-us/data-center/h100/">NVIDIA H100 page</a>). The ratio is about 295 FLOPs per byte. A step that does fewer FLOPs per byte it reads is limited by memory; more, and it is limited by compute.</p>
+<table class="pd-tab">
+<tr><th>Llama-3.1-8B BF16 on one H100</th><th>FLOPs</th><th>bytes read (weights)</th><th>FLOPs per byte</th><th>limit</th><th>time, own estimate</th></tr>
+<tr><td>decode step, 32 requests × 1 token</td><td class="num">4.5 × 10<sup>11</sup></td><td class="num">16.1 GB</td><td class="num">28</td><td>memory</td><td class="num">≥ 4.8 ms</td></tr>
+<tr><td>prefill, one 8,192-token prompt</td><td class="num">1.32 × 10<sup>14</sup></td><td class="num">16.1 GB</td><td class="num">≈ 8,200</td><td>compute</td><td class="num">≈ 267 ms</td></tr>
+</table>
+<p class="hint">FLOPs: 2 × 6.98 × 10<sup>9</sup> matmul weights × tokens, plus 2 × 32 layers × 4,096 × n² for attention, the method of <a href="11f-kv-offload-performance.html#ex-recompute">11F's recompute example</a>. Decode time is the weight read at full bandwidth (8.03 × 10<sup>9</sup> × 2 B / 3.35 TB/s). Prefill time assumes 50 % of peak (MFU). Neither is a measurement.</p>
+
+<h3 id="why-mixed">What a mixed step costs the decodes</h3>
+<p>In one vLLM server, the scheduler fills each engine step with the running decodes first and then with prompt tokens up to the <span class="tip">token budget<template><h5>Token budget (max_num_batched_tokens)</h5><p>The most tokens one step may process across all requests: 8,192 by default for <code>vllm serve</code> on an H100. Decodes take 1 each; prefill chunks take the rest.</p><p class="tip-more"><a href="01-continuous-batching.html#the-budget-in-real-numbers">More ›</a></p></template></span> (<a href="01b-continuous-batching-architecture.html#scheduler">deep dive 1B</a>). The default budget on an H100-class API server is 8,192 tokens (<code>vllm/engine/arg_utils.py:3174-3187</code>), so the 8,192-token prompt fits in one step.</p>
+<p>That step takes about 267 ms instead of about 5 ms, and each of the 32 running requests gets its next token about 260 ms late. Smaller chunks spread the delay: 2,048-token chunks make four steps of about 60, 65, 69 and 73 ms (later chunks attend to more context).</p>
+<div class="pd-bars" aria-label="Step times, own estimate">
+  <div class="row"><span class="name">decode-only step</span><span class="bar"><span class="seg d" style="width:2%">5</span></span><span class="tot">≈ 5 ms</span></div>
+  <div class="row"><span class="name">+ 2,048-token chunk (× 4 steps)</span><span class="bar"><span class="seg c" style="width:26%">60–73</span></span><span class="tot">60–73 ms</span></div>
+  <div class="row"><span class="name">+ the whole 8,192-token prompt</span><span class="bar"><span class="seg c" style="width:100%">≈ 267 ms of prefill compute</span></span><span class="tot">≈ 267 ms</span></div>
+</div>
+<p>vLLM's doc names exactly these two reasons for disaggregation: tune <span class="tip">TTFT<template><h5>TTFT (time to first token)</h5><p>From the request's arrival to its first output token. In P/D it includes P's prefill, the proxy hop, the KV transfer and D's first step.</p></template></span> and <span class="tip">ITL<template><h5>ITL (inter-token latency)</h5><p>The gap between two output tokens of one request: one engine step on the decode side.</p></template></span> separately (each instance gets its own TP/PP), and control tail ITL. It adds that a well-chosen chunk size can do the same, "but in practice it's hard to figure out the correct chunk size value" (<code>docs/features/disagg_prefill.md:8-16</code>).</p>
+
+<h3 id="why-not">When it does not pay</h3>
+<p>The doc says plainly: "Disaggregated prefill DOES NOT improve throughput" (<code>docs/features/disagg_prefill.md:16</code>). Each prompt is still prefilled once, and the fleet is split into two pools that cannot lend each other capacity. On top of that, pull mode adds the transfer <em>after</em> P's prefill, so it is pure added TTFT. The table compares it with the prefill it follows, at three link speeds from <a href="11f-kv-offload-performance.html#bandwidth">11F's bandwidth ladder</a>.</p>
+<table class="pd-tab" id="tab-ratio">
+<tr><th>prompt</th><th>KV to move</th><th>prefill (est.)</th><th>NVLink 450 GB/s</th><th>400 Gb/s NIC, 50 GB/s</th><th>100 Gb/s NIC, 12.5 GB/s</th></tr>
+<tr><td class="num">512</td><td class="num">64 MiB</td><td class="num">14.6 ms</td><td class="num">0.15 ms</td><td class="num">1.3 ms (9 %)</td><td class="num">5.4 ms (37 %)</td></tr>
+<tr><td class="num">2,048</td><td class="num">256 MiB</td><td class="num">60 ms</td><td class="num">0.6 ms</td><td class="num">5.4 ms (9 %)</td><td class="num">21.5 ms (36 %)</td></tr>
+<tr><td class="num">8,192</td><td class="num">1 GiB</td><td class="num">267 ms</td><td class="num">2.4 ms</td><td class="num">21.5 ms (8 %)</td><td class="num">85.9 ms (32 %)</td></tr>
+<tr><td class="num">32,768</td><td class="num">4 GiB</td><td class="num">1,494 ms</td><td class="num">9.5 ms</td><td class="num">85.9 ms (6 %)</td><td class="num">344 ms (23 %)</td></tr>
+</table>
+<p class="hint">KV at 128 KiB per token (§2). Percent = transfer ÷ prefill. Prefill at 50 % MFU as above. The proxy's extra HTTP round trip and D's first step come on top and are not in the table.</p>
+<p>So it pays when decodes are many and latency-sensitive, prompts are long, and the link is fast. It does not pay for short prompts over a slow network, at low load (there are few decodes to disturb), or when prefix-cache hits make most prefills short anyway. Within one server, <span class="tip">chunked prefill<template><h5>Chunked prefill</h5><p>Splitting a long prompt over several steps, one budget-sized chunk at a time, so decodes keep running in between. On by default. The pooling code calls such a step a partial prefill.</p><p class="tip-more"><a href="01-continuous-batching.html#the-budget-in-real-numbers">More ›</a></p></template></span>, the <a href="#prefill-hold">DP prefill hold</a> and the <a href="#pp-cap">PP microbatch cap</a> are the cheaper tools.</p>
+<div class="why"><ul>
+<li><b>Why move KV and not recompute it on D?</b> Recomputing is the prefill again: 267 ms against 21.5 ms of transfer at 400 Gb/s. <a href="11f-kv-offload-performance.html#break-even">11F's break-even section</a> works the same trade for CPU and disk tiers.</li>
+<li><b>Why accept no throughput gain?</b> The goal is a latency target per phase. The doc lists TTFT/ITL tuning and tail ITL as the only two reasons.</li>
+</ul></div>
+
+<h2 id="example">The running example</h2>
+<p class="lead">One request runs through the whole page: an 8,192-token prompt to Llama-3.1-8B in BF16, one prefill instance and one decode instance, each on one H100 with <span class="tip">TP<template><h5>TP (tensor parallelism)</h5><p>Every layer's weights are split across GPUs; each GPU computes a slice, and an all-reduce adds the partial results. It needs fast links such as NVLink.</p><p class="tip-more"><a href="05-distributed.html#tensor-parallelism-slicing-every-layer">More ›</a></p></template></span> 1. Its KV cache is 1 GiB in 128 blocks.</p>
+<div class="example" data-label="Running example">
+<table class="pd-tab">
+<tr><th>what</th><th>value</th><th>where it comes from</th></tr>
+<tr><td>model</td><td>Llama-3.1-8B, BF16; 32 layers, 8 <span class="tip">KV heads<template><h5>KV head</h5><p>A key/value head. With grouped-query attention (GQA) there are fewer KV heads than query heads: Llama-3-8B stores 8 KV heads of 128 numbers per token per layer.</p></template></span> × 128 dims</td><td>the model's <code>config.json</code></td></tr>
+<tr><td>KV per token</td><td class="num">32 × 8 × 128 × 2 (K, V) × 2 B = 131,072 B = 128 KiB</td><td>arithmetic</td></tr>
+<tr><td>block</td><td class="num">64 tokens · 8 MiB (all 32 layers)</td><td>default block size 64, <code>vllm/config/cache.py:201</code></td></tr>
+<tr><td>one layer, one block</td><td class="num">K 128 KiB + V 128 KiB</td><td>64 × 8 × 128 × 2 B each</td></tr>
+<tr><td>request</td><td><code>POST /v1/completions</code>, 8,192 prompt tokens, <code>max_tokens</code> 128, streamed</td><td>the client</td></tr>
+<tr><td>its KV</td><td class="num">8,192 × 128 KiB = 1,073,741,824 B = 1 GiB · 128 blocks</td><td>arithmetic</td></tr>
+<tr><td>P</td><td><code>vllm serve … --kv-transfer-config '{"kv_connector":"NixlConnector","kv_role":"kv_producer"}'</code></td><td><code>docs/features/nixl_connector_usage.md</code></td></tr>
+<tr><td>D</td><td>the same with <code>"kv_role":"kv_consumer"</code></td><td>same</td></tr>
+<tr><td>proxy</td><td><code>tests/v1/kv_connector/nixl_integration/toy_proxy_server.py</code>, one P and one D</td><td>vLLM's test proxy</td></tr>
+<tr><td>link P→D</td><td>400 Gb/s <span class="tip">InfiniBand<template><h5>InfiniBand</h5><p>The network between servers in most GPU clusters: 400 Gb/s (about 50 GB/s) per port, with RDMA (remote direct memory access).</p><p class="tip-more"><a href="05-distributed.html#the-wires-nvlink-pcie-and-infiniband">More ›</a></p></template></span> NDR or <span class="tip">RoCE<template><h5>RoCE</h5><p>Remote direct memory access (RDMA) over Converged Ethernet: RDMA on ordinary Ethernet switches, an alternative to InfiniBand.</p></template></span> (ConnectX-7), 50 GB/s; NVLink 450 GB/s per direction if both GPUs share a node</td><td><a href="11f-kv-offload-performance.html#bandwidth">11F's ladder</a></td></tr>
+</table>
+</div>
+<p>Steps are named per instance: "P step 1" is P's first engine step for the request, "D step 1" is D's. Both instances keep stepping for other requests in between; the example only follows this one.</p>
+
+<h2 id="architecture">The parts: proxy, two instances, one connector</h2>
+<p class="lead">Three programs take part: a proxy that the client talks to, and two ordinary vLLM servers. Each server loads one <span class="tip">KV connector<template><h5>KV connector</h5><p>A plug-in that moves key/value (KV) cache between instances or to other storage: NIXL for prefill-to-decode transfer, LMCache for offloading.</p><p class="tip-more"><a href="06-distributed-vllm.html#disaggregated-prefill-kv-connectors-and-nixl">More ›</a></p></template></span>, which vLLM splits into two halves: a scheduler half inside the engine-core process and a worker half inside every GPU worker. Nothing else in vLLM knows it is part of a P/D pair.</p>
+<doc-flow id="pd-arch" stack="proxy pcore pwork dcore dwork fabric side" caption="The processes of a 1P1D setup and what crosses between them. Hover or tap a box; click it for its section." dashed="control messages, no KV bytes">
+<script type="text/plain">
+legend: muted = outside vLLM; accent = engine-core process (scheduler + connector scheduler half); green = GPU worker process (connector worker half + KV cache); blue = transport; -> = HTTP or in-process call
+proxy  = Proxy / round-robin over P and D [muted href=#lifecycle]
+  note: one HTTP call to P, then one streamed call to D
+pcore  = P engine core / Scheduler + NixlPullConnectorScheduler [accent href=#connector-scheduler]
+  note: holds finished requests' blocks; ZMQ handshake listener on port 5600
+dcore  = D engine core / Scheduler + NixlPullConnectorScheduler [accent href=#scheduler-hooks]
+  note: allocates 128 blocks, parks the request, sends heartbeats
+pwork  = P GPU worker / NixlPullConnectorWorker [green href=#connector-worker]
+  note: registered every layer's KV memory with its NIXL agent
+dwork  = D GPU worker / NixlPullConnectorWorker [green href=#connector-worker]
+  note: posts one READ per remote rank, polls it after each step
+side   = Side channel / ZMQ, once per P–D pair [blue href=#connector-worker]
+  note: D's worker fetches P's agent metadata and memory layout
+fabric = NIXL over UCX / NVLink, InfiniBand, RoCE [blue href=#worked]
+  note: carries 1 GiB of KV and small notifications
+| proxy | .      | .     |
+| pcore | side   | dcore |
+| pwork | fabric | dwork |
+proxy -> pcore : max_tokens=1
+proxy -> dcore : + P's params
+pcore -> pwork : metadata
+dcore -> dwork : metadata
+dwork --> side : handshake
+side --> pcore
+fabric -> dwork : KV READ
+pwork -> fabric
+</script>
+</doc-flow>
+<p>The connector class is <code>NixlConnector</code>, which at this commit is another name for <code>NixlPullConnector</code> (<code>vllm/distributed/kv_transfer/kv_connector/v1/nixl/connector.py:490</code>). Its constructor builds only the half that fits its process (<code>vllm/distributed/kv_transfer/kv_connector/v1/nixl/connector.py:406-425</code>). The base class <code>KVConnectorBase_V1</code> (<code>vllm/distributed/kv_transfer/kv_connector/v1/base.py:213</code>) is the same contract that the offloading connectors of <a href="11b-kv-offloading.html">deep dive 11B</a> implement.</p>
+<doc-class id="pd-classes" caption="The pull connector: one facade per process, one half per role. The push variant mirrors it with its own two halves.">
+<script type="text/plain">
+abstract KVConnectorBase_V1 @ vllm/distributed/kv_transfer/kv_connector/v1/base.py:213  # The connector contract
+  get_num_new_matched_tokens(request, n)
+  request_finished(request, block_ids)
+  start_load_kv(forward_context)
+class NixlPullConnector @ vllm/distributed/kv_transfer/kv_connector/v1/nixl/connector.py:406 [accent]  # NixlConnector is this class
+  connector_scheduler
+  connector_worker
+class NixlPullConnectorScheduler @ vllm/distributed/kv_transfer/kv_connector/v1/nixl/pull_scheduler.py:26 [accent]  # In the engine-core process
+  !_reqs_need_recv
+  !_reqs_need_send
+  _heartbeat_by_engine
+class NixlPullConnectorWorker @ vllm/distributed/kv_transfer/kv_connector/v1/nixl/pull_worker.py:33 [green]  # In each GPU worker
+  nixl_wrapper
+  !_recving_transfers
+  !_reqs_to_send
+KVConnectorBase_V1 <|-- NixlPullConnector
+NixlPullConnector *-- NixlPullConnectorScheduler : connector_scheduler
+NixlPullConnector *-- NixlPullConnectorWorker : connector_worker
+| KVConnectorBase_V1 | NixlPullConnectorScheduler |
+| NixlPullConnector  | NixlPullConnectorWorker    |
+</script>
+</doc-class>
+
+<h3 id="roles">Two kinds of role</h3>
+<p>The instance's <code>kv_role</code> and the request's own flags are different things, and the flags are what drive the transfer.</p>
+<table class="pd-tab">
+<tr><th>setting</th><th>set by</th><th>values</th><th>what reads it</th></tr>
+<tr><td><code>kv_role</code> (per instance)</td><td><code>--kv-transfer-config</code></td><td><code>kv_producer</code>, <code>kv_consumer</code>, <code>kv_both</code> (<code>vllm/config/kv_transfer.py:11-13</code>)</td><td>start-up checks and side switches: a consumer with more than one batch in flight defers block frees (<code>vllm/v1/core/sched/scheduler.py:211-218</code>); NIXL with PP &gt; 1 accepts only <code>kv_producer</code> (<code>vllm/distributed/kv_transfer/kv_connector/v1/nixl/connector.py:146-152</code>)</td></tr>
+<tr><td><code>do_remote_decode</code> (per request)</td><td>the proxy, on the copy it sends to P</td><td><code>True</code>: "decode happens elsewhere, so I am P"</td><td>P's connector: keep the blocks at finish and return their ids</td></tr>
+<tr><td><code>do_remote_prefill</code> (per request)</td><td>P's response, forwarded by the proxy to D</td><td><code>True</code>: "prefill happened elsewhere, so I am D"</td><td>D's connector: report the prompt as loadable, then READ it</td></tr>
+</table>
+<p>The request flags travel in the OpenAI request body as <code>kv_transfer_params</code>, a plain dict. Its keys at this commit are listed with P's <code>request_finished</code> in <a href="#connector-scheduler">§6</a>.</p>
+<doc-note tone="warn"><b>The doc's example and the code disagree on <code>kv_both</code>.</b> <code>docs/features/disagg_prefill.md:27</code> still shows <code>NixlConnector</code> with <code>"kv_role":"kv_both"</code>. The connector logs a deprecation warning for it (<code>vllm/distributed/kv_transfer/kv_connector/v1/nixl/connector.py:110-116</code>) and the NIXL usage guide says to use <code>kv_producer</code> on P and <code>kv_consumer</code> on D (<code>docs/features/nixl_connector_usage.md:446-458</code>, issue <a href="https://github.com/vllm-project/vllm/issues/33702">#33702</a>). Follow the code.</doc-note>
+<p><b>Other connectors.</b> <code>NixlConnector</code> is the in-tree default and the one this page follows. The factory also registers <code>MooncakeConnector</code>, <code>MooncakePullConnector</code>, <code>LMCacheConnectorV1</code>, <code>MoRIIOConnector</code> (AMD ROCm only; not covered here), <code>MultiConnector</code> and others (<code>vllm/distributed/kv_transfer/kv_connector/factory.py:186-294</code>). They plug into the same scheduler hooks of <a href="#scheduler-hooks">§5</a>.</p>
+
+<h2 id="lifecycle">One request from proxy to first token</h2>
+<p class="lead">The proxy runs the request twice. P gets a one-token copy, prefills, and answers with the ids of the blocks it is keeping. D gets the real request plus those ids, reserves its own blocks, pulls P's blocks with one NIXL READ, and only then schedules the request. P frees its blocks when D's notification arrives.</p>
+<doc-anim id="pd-life" caption="Press play or step with ›: request A from the client's POST to P freeing its blocks.">
+<doc-seq>
+<script type="text/plain">
+participants: proxy "Proxy" p "P" ds "D sched" dw "D worker"
+proxy -> p : POST, max_tokens=1, do_remote_decode
+p -> p : P step 1: prefill 8,192 tokens
+p -> p : request_finished: keep 128 blocks
+p --> proxy : 1 token + kv_transfer_params
+proxy -> ds : POST + kv_transfer_params, stream
+ds -> ds : D step 1: (8192, True), 128 blocks
+ds -> dw : SchedulerOutput.kv_connector_metadata
+dw -> p : ZMQ handshake (first time only)
+dw -> p : heartbeat "HB:" + P's request id
+dw -> p : NIXL READ, notif "<P id>:1"
+p --> dw : 1 GiB lands in D's 128 blocks
+--- D steps 2, 3, …: the worker polls after each step ---
+dw --> ds : finished_recving = {A}
+ds -> ds : num_computed_tokens 8,191, WAITING
+ds -> dw : schedule 1 token at position 8,191
+dw --> ds : first output token
+ds --> proxy : token 1 of 128, streamed
+p -> p : notif 1 of 1: free the 128 blocks
+</script>
+</doc-seq>
+<script type="text/plain">
+step The proxy copies the request, sets `do_remote_decode`, `max_tokens=1`, `stream=False`, and posts it to P.
+  go proxy -> p : 8,192 tokens
+step P prefills all 8,192 tokens in one step (about 267 ms) and samples one token. At finish its connector keeps the 128 blocks under a 30 s lease.
+  go p -> p : prefill
+  go p -> p : delay_free=True
+step P answers; the proxy drops the token and posts the original request to D with P's `kv_transfer_params`.
+  go p -> proxy : remote_block_ids
+  go proxy -> ds : params
+step D's scheduler learns that all 8,192 tokens can be loaded, asynchronously. It allocates 128 blocks and parks A.
+  go ds -> ds : WAITING_FOR_REMOTE_KVS
+step The plan for D step 1 carries A in `reqs_to_recv`: P's 128 block ids and D's 128 block ids.
+  go ds -> dw : reqs_to_recv
+step The first request from this P engine starts a background handshake. Each load round then sends heartbeats, which keep P's blocks for at least 20 s more.
+  go dw -> p : agent metadata
+  go dw -> p : HB
+step After D's forward pass the worker posts one READ for all of A's blocks. P's GPU runs no kernel; at 50 GB/s 1 GiB takes 21.5 ms.
+  go dw -> p : READ
+  go p -> dw : 1 GiB
+step After a later step the worker sees the transfer done and reports A in `finished_recving`.
+  go dw -> ds : finished_recving
+step The scheduler caches the 128 blocks, backs off one token, and schedules A: one token at position 8,191.
+  go ds -> ds : 8,191
+  go ds -> dw : 1 token
+step That forward pass samples A's first output token. D streams it out; 127 more follow, one per D step.
+  go dw -> ds : token
+  go ds -> proxy : stream
+step On P, the notification is one of one expected reader: the request is done sending and its blocks are freed.
+  go p -> p : free
+</script>
+</doc-anim>
+
+<h3 id="life-d-state">D's view, step by step</h3>
+<doc-anim id="pd-dstate" caption="Request A inside D's scheduler. Other requests keep decoding in every step.">
+  <div data-step="Before D step 1. A arrives with do_remote_prefill=True and 128 remote block ids. It is in the waiting queue.">
+    <div class="tok-row"><span class="tok-label">status</span><span class="tok">WAITING</span><span class="tok-label">computed</span><span class="tok">0</span></div>
+    <div class="blocks"><div class="blk free"><b>D</b>no blocks yet</div><div class="blk cached"><b>P</b>#… 128 blocks, leased</div></div>
+  </div>
+  <div data-step="D step 1. The connector reports 8,192 loadable tokens, async. allocate_slots gives A 128 blocks; A is parked with 0 tokens scheduled.">
+    <div class="tok-row"><span class="tok-label">status</span><span class="tok acc">WAITING_FOR_REMOTE_KVS</span><span class="tok-label">computed</span><span class="tok acc">8192</span><span class="tok-label">scheduled</span><span class="tok">0</span></div>
+    <div class="blocks"><div class="blk new"><b>D</b>128 blocks, empty</div><div class="blk cached"><b>P</b>128 blocks, leased</div></div>
+  </div>
+  <div data-step="End of D step 1. After the forward pass the worker posts the READ. The scheduler skips A in later steps until the read is reported.">
+    <div class="tok-row"><span class="tok-label">status</span><span class="tok">WAITING_FOR_REMOTE_KVS</span><span class="tok-label">READ</span><span class="tok acc">in flight</span></div>
+    <div class="blocks"><div class="blk new"><b>D</b>128 blocks, filling</div><div class="blk cached"><b>P</b>128 blocks, leased</div></div>
+  </div>
+  <div data-step="A later D step. The worker's poll sees the transfer done; the step's output carries finished_recving = {A}.">
+    <div class="tok-row"><span class="tok-label">status</span><span class="tok">WAITING_FOR_REMOTE_KVS</span><span class="tok-label">finished_recving</span><span class="tok acc">A</span></div>
+    <div class="blocks"><div class="blk used"><b>D</b>128 blocks, full</div><div class="blk cached"><b>P</b>128 blocks, until the notification</div></div>
+  </div>
+  <div data-step="The next schedule(). The blocks are hashed into D's prefix cache. computed drops to 8,191 and A goes back to WAITING.">
+    <div class="tok-row"><span class="tok-label">status</span><span class="tok acc">WAITING</span><span class="tok-label">computed</span><span class="tok acc">8191</span></div>
+    <div class="blocks"><div class="blk cached"><b>D</b>128 blocks, cached</div><div class="blk free"><b>P</b>freed on its own next step</div></div>
+  </div>
+  <div data-step="The same schedule() admits A: 1 new token, no new block. The step's forward pass samples the first output token.">
+    <div class="tok-row"><span class="tok-label">status</span><span class="tok acc">RUNNING</span><span class="tok-label">scheduled</span><span class="tok">1</span><span class="tok-label">output</span><span class="tok new">token 1</span></div>
+    <div class="blocks"><div class="blk used"><b>D</b>128 blocks</div></div>
+  </div>
+</doc-anim>
+<p><b>Time to first token, roughly.</b> P's prefill (about 267 ms) + the proxy's second HTTP call + the transfer (21.5 ms at 50 GB/s) + one or two D steps (about 5 ms each). On an idle system that is <em>more</em> than a single server's 267 ms. The gain appears under load, where D's steps no longer carry other requests' prefills.</p>
+<div class="why"><ul>
+<li><b>Why does P send its token at all?</b> The toy proxy only needs P's <code>kv_transfer_params</code>; the one token makes P run a normal request to completion (<code>tests/v1/kv_connector/nixl_integration/toy_proxy_server.py:161-176</code>). D recomputes the last prompt token and samples its own first token (§5).</li>
+<li><b>Why pull, not push?</b> In pull mode D reads when <em>it</em> has room, so P never needs D's block ids in advance. The push variant (<a href="#variants">§9</a>) trades that for lower TTFT.</li>
+</ul></div>
+
+<h2 id="scheduler-hooks">The scheduler's side, line by line</h2>
+<p class="lead">D's scheduler needs no P/D code of its own. It asks the connector how many tokens it can load and whether the load is asynchronous, then gives the request its blocks and parks it until the worker reports the load done. P's scheduler uses the same request-finish hook that every connector has, and keeps the blocks when the connector asks it to.</p>
+<doc-calls title="The hooks request A meets, in order" caption="Tap a row to see its code. D's rows run in D's engine-core process, P's in P's.">
+<script type="text/plain">
+  Scheduler.schedule() on D, step 1                  @ vllm/v1/core/sched/scheduler.py:1314 -- ask the connector about A
+    NixlPullConnectorScheduler.get_num_new_matched_tokens() @ vllm/distributed/kv_transfer/kv_connector/v1/nixl/pull_scheduler.py:37 -- (8192, True)
+    KVCacheManager.allocate_slots()                  @ vllm/v1/core/sched/scheduler.py:1671 -- 128 blocks, full sequence must fit
+    NixlPullConnectorScheduler.update_state_after_alloc() @ vllm/v1/core/sched/scheduler.py:1731 -- remember the local block ids
+    park A in WAITING_FOR_REMOTE_KVS                 @ vllm/v1/core/sched/scheduler.py:1763 -- num_computed_tokens = 8192
+    build_connector_meta()                           @ vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_scheduler.py:632 -- reqs_to_recv for the worker
+  Scheduler._update_from_kv_xfer_finished() on D     @ vllm/v1/core/sched/scheduler.py:4307 -- finished_recving = {A}
+  Scheduler._handle_blocked_waiting_request() on D   @ vllm/v1/core/sched/scheduler.py:4268 -- promote A
+    Scheduler._update_waiting_for_remote_kv()        @ vllm/v1/core/sched/scheduler.py:4203 -- cache blocks, 8,191 computed
+  Scheduler._free_request() on P                     @ vllm/v1/core/sched/scheduler.py:3711 -- A finished after 1 token
+    NixlPullConnectorScheduler.request_finished()    @ vllm/distributed/kv_transfer/kv_connector/v1/nixl/pull_scheduler.py:187 -- (True, params)
+  Scheduler._update_from_kv_xfer_finished() on P     @ vllm/v1/core/sched/scheduler.py:4332 -- finished_sending: free
+</script>
+</doc-calls>
+
+<h3 id="sh-ask">D step 1: ask, allocate, park</h3>
+<p>The waiting-queue loop first looks up D's own <span class="tip">prefix cache<template><h5>Prefix caching</h5><p>Reusing the key/value (KV) blocks of an identical earlier prefix instead of recomputing them. Blocks are found by a hash that covers every token up to the end of the block. vLLM's docs call it automatic prefix caching (APC).</p><p class="tip-more"><a href="02-kv-cache-manager.html#prefix-caching-finding-blocks-by-hash">More ›</a></p></template></span>, then hands the connector a block-aligned count of local hits. A's prompt is new to D, so the count is 0.</p>
+<doc-code src="vllm/v1/core/sched/scheduler.py" lines="1306-1320" hl="1314-1318" caption="The one call where the connector says how much it can supply.">
+  <doc-pin line="1310" tone="info" title="Block-aligned">A partial last block of local hits is dropped, so a longer remote hit can replace it cleanly. For A: 0.</doc-pin>
+  <doc-pin line="1314" tone="ok" title="(8192, True)">NIXL answers with every prompt token it can pull and "async": the load runs between steps.</doc-pin>
+  <doc-pin line="1319" tone="info" title="Opt-out">A request that needs prompt logprobs computes its prompt itself and loads nothing.</doc-pin>
+</doc-code>
+<doc-code src="vllm/v1/core/sched/scheduler.py" lines="1496-1506" caption="An async load schedules no compute for A this step. The next branch is the DP prefill hold of §10.">
+  <doc-pin line="1499" tone="ok" title="0 new tokens">The KV arrives by transfer, not by a forward pass.</doc-pin>
+  <doc-pin line="1501" tone="info" title="Prefill hold">A prompt with more than one token left to compute waits for an aligned step (§10).</doc-pin>
+</doc-code>
+<doc-code src="vllm/v1/core/sched/scheduler.py" lines="1660-1692" hl="1671-1678,1687-1689" collapsed caption="The allocation. An async load cannot be preempted, so the whole sequence must fit.">
+  <doc-pin line="1663" tone="info" title="Reserve">Blocks other in-flight prefills still need are kept aside.</doc-pin>
+  <doc-pin line="1677" tone="ok" title="8,192 external">Slots for A's 8,192 tokens: 128 blocks of 64.</doc-pin>
+  <doc-pin line="1678" tone="warn" title="Not cached yet">The blocks get no prefix-cache hash until their bytes have arrived.</doc-pin>
+  <doc-pin line="1687" tone="info" title="Full sequence">The check counts 8,193 tokens (the prompt plus the first decode), so 129 blocks must be free; 128 are taken.</doc-pin>
+</doc-code>
+<doc-code src="vllm/v1/core/sched/scheduler.py" lines="1762-1790" hl="1766,1782,1789" collapsed caption="Park A. It leaves the normal waiting queue and holds its blocks until the load ends.">
+  <doc-pin line="1766" tone="ok" title="New status">WAITING_FOR_REMOTE_KVS: skipped by every later schedule() until the worker reports it.</doc-pin>
+  <doc-pin line="1782" tone="info" title="8,192 computed">Set now, used only after the load; a failed load resets it.</doc-pin>
+  <doc-pin line="1789" tone="info" title="skip_request">A moves to the queue of requests that hold KV blocks while waiting.</doc-pin>
+</doc-code>
+
+<h3 id="sh-promote">A later D step: promote</h3>
+<p>The worker reports finished loads in the step's <code>KVConnectorOutput</code>. The scheduler only records them; the next <code>schedule()</code> moves A on.</p>
+<doc-code src="vllm/v1/core/sched/scheduler.py" lines="4320-4335" caption="One method for both directions: finished receives on D, finished sends on P.">
+  <doc-pin line="4326" tone="ok" title="D: mark ready">A joins finished_recving_kv_req_ids.</doc-pin>
+  <doc-pin line="4331" tone="warn" title="Aborted meanwhile">If A was cancelled during the load, its blocks are freed only now that no write is in flight.</doc-pin>
+  <doc-pin line="4335" tone="ok" title="P: free">The producer side of the same request ends here.</doc-pin>
+</doc-code>
+<doc-code src="vllm/v1/core/sched/scheduler.py" lines="4235-4253" hl="4237,4251-4252" caption="Cache the loaded blocks, then give D one token to compute.">
+  <doc-pin line="4237" tone="ok" title="Hash now">The 128 blocks enter D's prefix cache: a later request with the same prompt hits them on D.</doc-pin>
+  <doc-pin line="4251" tone="info" title="Full hit">8,192 computed = 8,192 tokens: nothing would be left to run.</doc-pin>
+  <doc-pin line="4252" tone="ok" title="8,191">So D recomputes the last prompt token and samples the first output token from it.</doc-pin>
+</doc-code>
+<p><code>_handle_blocked_waiting_request</code> then sets A back to <code>WAITING</code> and returns <code>True</code>, so the same pass schedules it (<code>vllm/v1/core/sched/scheduler.py:4268-4284</code>). From here on A is an ordinary request on D.</p>
+
+<h3 id="sh-free">P: finish, but keep the blocks</h3>
+<doc-code src="vllm/v1/core/sched/scheduler.py" lines="3720-3744" hl="3721,3739-3743" collapsed caption="P's _free_request. The connector can veto the free.">
+  <doc-pin line="3721" tone="ok" title="Ask the connector">NIXL returns (True, kv_transfer_params): delay the free, and here is what D needs.</doc-pin>
+  <doc-pin line="3739" tone="info" title="Still tracked">A joins _kv_transfer_req_ids and stays in self.requests, so P keeps polling for D.s notification.</doc-pin>
+  <doc-pin line="3742" tone="warn" title="Not freed">The blocks stay allocated until finished_sending or the lease runs out.</doc-pin>
+</doc-code>
+<p>P keeps stepping even with no other work: a finished request still held for a connector counts as "has finished requests" (<code>vllm/v1/core/sched/scheduler.py:3841-3849</code>). The params ride back to the client in the response's <code>kv_transfer_params</code> field.</p>
+<div class="why"><ul>
+<li><b>Why park instead of block?</b> The scheduler never waits on a network. Other requests run while A's READ is in flight; A costs only its 128 reserved blocks.</li>
+<li><b>Why must the full sequence fit?</b> A parked request cannot be <span class="tip">preempted<template><h5>Preemption</h5><p>When blocks run out, the scheduler takes the newest running request out, frees its blocks and puts it back in the waiting queue. It is recomputed later, not swapped out.</p><p class="tip-more"><a href="01-continuous-batching.html#preemption-when-the-blocks-run-out">More ›</a></p></template></span>. If D admitted more async loads than it can finish, they would hold blocks no one can take back (<code>vllm/v1/core/kv_cache_manager.py:561-568</code>).</li>
+<li><b>Why recompute one token?</b> Sampling needs the <span class="tip">logits<template><h5>Logits</h5><p>One raw score per vocabulary entry for the next token: 128,256 numbers for Llama-3. Softmax turns them into probabilities; the sampler picks from them.</p><p class="tip-more"><a href="03-model-execution.html#logits-and-sampling">More ›</a></p></template></span> of the last prompt position. P's logits are not transferred, only KV, so D runs that one position again.</li>
+</ul></div>
+
+<h2 id="connector-scheduler">NixlConnector's scheduler half</h2>
+<p class="lead">The scheduler half is bookkeeping. On D it turns <code>kv_transfer_params</code> into "load N tokens asynchronously" and queues a receive for the worker. On P it decides at finish whether to keep the blocks, stamps a lease on them, and writes the params D will need.</p>
+
+<h3 id="cs-d">On D: how many tokens, and which blocks</h3>
+<doc-code src="vllm/distributed/kv_transfer/kv_connector/v1/nixl/pull_scheduler.py" lines="62-67" caption="D's answer to the scheduler's question.">
+  <doc-pin line="62" tone="info" title="The D flag">Only requests that arrived with do_remote_prefill=True take this branch.</doc-pin>
+  <doc-pin line="64" tone="ok" title="8,192">The prompt minus any tokens P was told to leave out; 0 left out for Llama (see below).</doc-pin>
+  <doc-pin line="67" tone="ok" title="(8192, True)">Count minus local hits (0), and "async".</doc-pin>
+</doc-code>
+<doc-code src="vllm/distributed/kv_transfer/kv_connector/v1/nixl/pull_scheduler.py" lines="151-185" hl="166-173,184-185" collapsed caption="After allocation: record what to read into, then make sure it is read only once.">
+  <doc-pin line="152" tone="ok" title="128 block ids">The newly allocated, not-yet-hashed blocks are the READ's destination.</doc-pin>
+  <doc-pin line="166" tone="info" title="Queued">The worker learns about it from the next build_connector_meta().</doc-pin>
+  <doc-pin line="172" tone="info" title="Full local hit">If D already had every block, the worker only notifies P so P can free; nothing is read.</doc-pin>
+  <doc-pin line="184" tone="warn" title="One transfer">The flag is cleared, so a preempted and rescheduled A never asks P again.</doc-pin>
+</doc-code>
+<doc-code src="vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_scheduler.py" lines="657-682" hl="657,668-670" collapsed caption="The metadata for the worker: receives, sends with their leases, and heartbeats.">
+  <doc-pin line="657" tone="ok" title="Leases">On P, the requests whose blocks wait for a reader, each with its expiry time.</doc-pin>
+  <doc-pin line="661" tone="info" title="Clock">The scheduler's clock reading, so a worker on another node can rebase the expiry.</doc-pin>
+  <doc-pin line="668" tone="info" title="Every 5 s">Heartbeats for all waiting requests, at most every kv_lease_duration // 6 seconds.</doc-pin>
+  <doc-pin line="671" tone="ok" title="New ones now">A request just arrived on D renews its lease in the same step: a router may have held it for most of the 30 s.</doc-pin>
+</doc-code>
+
+<h3 id="cs-p">On P: keep the blocks, hand out their ids</h3>
+<doc-code src="vllm/distributed/kv_transfer/kv_connector/v1/nixl/pull_scheduler.py" lines="244-291" hl="244,262-263,272-291" collapsed caption="P's request_finished, for a request that ended normally.">
+  <doc-pin line="244" tone="ok" title="delay_free">True whenever the request has blocks: 128 for A.</doc-pin>
+  <doc-pin line="249" tone="info" title="30 s">The initial lease, kv_lease_duration.</doc-pin>
+  <doc-pin line="262" tone="ok" title="Expiry">P's perf_counter() + 30. D can decline a read that would arrive after it.</doc-pin>
+  <doc-pin line="270" tone="info" title="8,192">What P actually computed; D trusts this count when the two disagree.</doc-pin>
+  <doc-pin line="273" tone="warn" title="Flags flip">The params D receives say do_remote_prefill=True: "your prefill happened remotely".</doc-pin>
+  <doc-pin line="287" tone="info" title="20 s">How far one heartbeat extends the lease: 30 × 2 // 3.</doc-pin>
+</doc-code>
+<div class="example" data-label="A's kv_transfer_params, as P returns them">
+<pre><code>{"do_remote_prefill": True, "do_remote_decode": False,
+ "remote_block_ids": ([b0, b1, …, b127],),    # one list per KV cache group; Llama has one
+ "remote_engine_id": "&lt;P's engine id&gt;", "remote_request_id": "&lt;P's request id&gt;",
+ "remote_host": "&lt;P's side-channel host&gt;", "remote_port": 5600,
+ "tp_size": 1, "dcp_size": 1, "pp_size": 1,
+ "remote_num_tokens": 8192,
+ "remote_blocks_expiry_time": &lt;P's perf_counter() + 30&gt;, "remote_lease_extension": 20,
+ "remote_registration_generation": 0, "transfer_mode": "pull"}</code></pre>
+<p class="hint">Keys from <code>vllm/distributed/kv_transfer/kv_connector/v1/nixl/pull_scheduler.py:272-291</code>. Port 5600 is <code>VLLM_NIXL_SIDE_CHANNEL_PORT</code> plus the DP index 0 (<code>vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_scheduler.py:81-84</code>, <code>vllm/envs.py:263</code>). The proxy adds <code>transfer_id</code>, which only push mode reads.</p>
+</div>
+
+<h3 id="cs-backoff">When P stops short of the prompt</h3>
+<p>For some models P must not compute the last prompt tokens. A <span class="tip">Mamba<template><h5>Mamba</h5><p>A state-space layer: instead of a key/value (KV) cache that grows, it keeps one fixed-size state per request. Hybrid models mix it with attention layers.</p></template></span> layer's state can only move forward, so D needs P's state one token before the end to compute the last token itself. <code>_prefill_backoff</code> returns 1 for Mamba or bounded-replay models and otherwise the number of tokens a multi-module <span class="tip">MTP<template><h5>MTP (multi-token prediction)</h5><p>Extra layers trained with the model to predict tokens further ahead (DeepSeek-V3, Qwen3-Next, GLM). vLLM uses them as a built-in speculator.</p><p class="tip-more"><a href="07-speculative-decoding.html#proposing">More ›</a></p></template></span> <span class="tip">drafter<template><h5>Speculator (drafter, proposer)</h5><p>The cheap component that guesses the next K tokens: an EAGLE head, MTP (multi-token prediction) layers, an n-gram matcher or a small model. Model Runner V2's classes are named after it: <code>EagleSpeculator</code>, <code>MTPSpeculator</code>.</p><p class="tip-more"><a href="07-speculative-decoding.html#proposing">More ›</a></p></template></span> would need again; for Llama with no drafter it is 0 (<code>vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_scheduler.py:463-478</code>).</p>
+<p>On P, <code>on_new_request</code> cuts that many tokens off the prompt and sets <code>max_tokens=1</code> (<code>vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_scheduler.py:265-269</code>, <code>558-593</code>); D computes the same cut (<code>506-556</code>).</p>
+<div class="why"><ul>
+<li><b>Why a lease, not a fixed timeout?</b> The first version freed P's blocks after one fixed <code>VLLM_NIXL_ABORT_REQUEST_TIMEOUT</code>, default 480 s. If D crashed, P held "potentially several GBs of dead blocks for up to 8 minutes"; if D was only overloaded, a timeout could free blocks D still needed. Heartbeats solve both: a 30 s initial lease, renewed every 5 s by 20 s while D waits (<a href="https://github.com/vllm-project/vllm/pull/41383">#41383</a>; <code>docs/design/nixl_kv_cache_lease.md:5-17</code>).</li>
+<li><b>Why per request, not per D instance?</b> P does not know which D will read its blocks until the router picks one, after the prefill. A per-request lease keeps P/D selection out of P (<code>docs/design/nixl_kv_cache_lease.md:187</code>).</li>
+<li><b>Why heartbeats inside the forward loop?</b> No extra thread and no locks. The doc accepts that a long forward pass delays a heartbeat, since 5 s and 20 s are far longer than one step (<code>docs/design/nixl_kv_cache_lease.md:41-43</code>).</li>
+</ul></div>
+<doc-note tone="warn">The PR's test command sets <code>initial_kv_lease</code>, <code>heartbeat_interval</code> and <code>heartbeat_lease_extension</code>. At this commit only <code>kv_lease_duration</code> is read; the interval (÷ 6) and extension (× 2 ÷ 3) are derived from it (<code>vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_scheduler.py:86-92</code>, <code>vllm/distributed/kv_transfer/kv_connector/v1/nixl/utils.py:81-83</code>). The design doc's table matches the code.</doc-note>
+
+<h2 id="connector-worker">NixlConnector's worker half: the READ</h2>
+<p class="lead">The worker half moves the bytes. At start-up every worker registers its KV memory with a NIXL agent. On D, after each forward pass, it posts READs that name P's blocks and its own, and polls them after every step. On P it does almost nothing per request: it counts D's notifications and the heartbeats, and frees the blocks on the last notification or when the lease runs out.</p>
+
+<h3 id="cw-setup">Once: register, then handshake</h3>
+<p><code>register_kv_caches</code> registers one memory region per layer's KV tensor with the local NIXL agent (<code>vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_worker.py:1514-1714</code>). With the layout NIXL asks for, <code>LBHNC</code> (layer, block, head, token, channel; <code>vllm/distributed/kv_transfer/kv_connector/v1/nixl/connector.py:183-200</code>, <code>vllm/v1/kv_cache_layout.py:25</code>), each head's 64 tokens of a block sit together.</p>
+<p>The first time a D worker meets a request from a new P engine, it needs P's agent metadata. It asks P's side channel for it in a background thread (a <span class="tip">ZMQ<template><h5>ZMQ (ZeroMQ)</h5><p>A messaging library over sockets. vLLM uses it between the API server, EngineCore, the data-parallel (DP) coordinator and remote workers.</p></template></span> socket in P's engine core, <code>vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_scheduler.py:421-445</code>; <code>vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_worker.py:1100-1165</code> and <code>1480-1512</code>). <code>add_remote_agent</code> then prepares the descriptor lists for reading P's blocks (<code>vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_worker.py:2029</code>; <code>_prep_descs</code>, <code>vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_worker.py:1819</code>), so a later READ only turns block ids into descriptor ids "one add away".</p>
+
+<h3 id="cw-when">When the READ starts</h3>
+<doc-code src="vllm/v1/worker/gpu/kv_connector.py" lines="229-239" caption="Model Runner V2's pre_forward. Async loads start only after the forward pass.">
+  <doc-pin line="234" tone="info" title="Sync loads">A connector that loads before compute (not NIXL) starts here.</doc-pin>
+  <doc-pin line="237" tone="ok" title="After forward">Posting READs is CPU work; it waits until this step's kernels are queued.</doc-pin>
+</doc-code>
+<doc-code src="vllm/v1/worker/gpu/kv_connector.py" lines="284-301" hl="285,293,299-301" caption="post_forward: start the pending loads, then collect what finished.">
+  <doc-pin line="285" tone="ok" title="READ posted">For A this calls NixlPullConnector.start_load_kv() at the end of D step 1.</doc-pin>
+  <doc-pin line="293" tone="ok" title="Poll">The finished sets: finished_recving on D, finished_sending on P.</doc-pin>
+  <doc-pin line="299" tone="info" title="Polling mode">With polling on, results are held for a poll between steps instead (PR #69701, below).</doc-pin>
+</doc-code>
+
+<h3 id="cw-read">D: post the READ</h3>
+<doc-code src="vllm/distributed/kv_transfer/kv_connector/v1/nixl/pull_worker.py" lines="50-79" hl="53,77-79" collapsed caption="start_load_kv on D: heartbeats first, then one read per request.">
+  <doc-pin line="53" tone="info" title="Heartbeats">Sent before the reads, so this step's reads see this round's renewals.</doc-pin>
+  <doc-pin line="56" tone="info" title="Kernel blocks">Logical block ids become the kernel's physical ids (equal for Llama).</doc-pin>
+  <doc-pin line="77" tone="ok" title="Track A">A waits for its data, so its metadata is kept until the read finishes.</doc-pin>
+</doc-code>
+<doc-code src="vllm/distributed/kv_transfer/kv_connector/v1/nixl/pull_worker.py" lines="469-533" hl="469,475,520-530" collapsed caption="_read_blocks: one READ from one remote rank, with the notification attached.">
+  <doc-pin line="469" tone="ok" title="notif">"&lt;P's request id&gt;:1": the id P knows, and how many readers P must hear from.</doc-pin>
+  <doc-pin line="475" tone="info" title="Nothing to read">A full prefix hit on D sends only the notification, so P can free.</doc-pin>
+  <doc-pin line="520" tone="ok" title="READ">One prepared transfer: D's descriptor ids, P's descriptor ids, the notification.</doc-pin>
+  <doc-pin line="530" tone="ok" title="Non-blocking">transfer() returns at once; the NIC does the copy.</doc-pin>
+  <doc-pin line="533" tone="info" title="Handle">Checked with check_xfer_state() after later steps.</doc-pin>
+</doc-code>
+<p>The read is <em>one-sided</em>: D's NIC fetches from P's registered GPU memory and P's GPU runs nothing. NIXL delivers the notification to P's agent after the data. Once the handle reports done, <code>get_transfer_results</code> puts A in <code>done_recving</code> (<code>vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_worker.py:2462-2470</code>). It also checks the lease: a read finished after P's lease ran out is treated as failed, because P may have reused the blocks (<code>vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_worker.py:2501-2504</code>).</p>
+
+<h3 id="cw-p">P: count readers, renew leases, free</h3>
+<doc-code src="vllm/distributed/kv_transfer/kv_connector/v1/nixl/pull_worker.py" lines="625-666" hl="630-632,651-665" collapsed caption="_get_new_notifs on P, once per step.">
+  <doc-pin line="630" tone="info" title="Heartbeat">"HB:" followed by comma-separated request ids: extend those leases.</doc-pin>
+  <doc-pin line="634" tone="ok" title="Reader done">"&lt;id&gt;:1" splits into the request id and the expected count, 1.</doc-pin>
+  <doc-pin line="636" tone="warn" title="Unknown id">A notification for a request already freed (lease expired) is logged as an error.</doc-pin>
+  <doc-pin line="658" tone="ok" title="1 of 1">All readers reported: A goes to done_sending, and the scheduler frees its blocks.</doc-pin>
+</doc-code>
+<doc-code src="vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_worker.py" lines="2685-2689" caption="_handle_heartbeat: a lease only grows.">
+  <doc-pin line="2685" tone="ok" title="now + 20 s">The extension D received in the params.</doc-pin>
+  <doc-pin line="2689" tone="info" title="max">A late or repeated heartbeat never shortens a lease.</doc-pin>
+</doc-code>
+<p>Leases that run out without a notification are reclaimed by <code>_reap_expired_send_leases</code>, which scans every entry because heartbeats change expiries in place (<code>vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_worker.py:2642-2671</code>). On P, the expiry stamped by the scheduler is rebased onto the worker's own clock, since the two may sit on different nodes (<code>vllm/distributed/kv_transfer/kv_connector/v1/nixl/pull_worker.py:110-124</code>).</p>
+
+<h3 id="cw-hetero">Different TP sizes on P and D</h3>
+<p>Say P runs TP 1 and D runs TP 2. Each D rank holds 4 of the 8 KV heads, so each reads half of every block from P's one rank. That is 64 tokens × 4 heads × 128 × 2 B = 64 KiB of K and 64 KiB of V per layer per block, 512 MiB per rank. With <code>LBHNC</code> those 4 heads are one contiguous range.</p>
+<p>P must now hear from two readers: <code>dcp_consumer_count</code> counts the local ranks that read one remote rank (<code>vllm/distributed/kv_transfer/kv_connector/utils.py:1058-1071</code>), and the notification says <code>"&lt;id&gt;:2"</code>. The compatibility guide lists which TP, PP, <span class="tip">DCP<template><h5>DCP (decode context parallelism)</h5><p>Each request's key/value (KV) cache is spread over several GPUs. Each attends over its part, and the partial results are merged.</p><p class="tip-more"><a href="06-distributed-vllm.html#context-parallelism-dcp-and-pcp">More ›</a></p></template></span> and block-size mixes are supported (<code>docs/features/nixl_connector_compatibility.md</code>).</p>
+<div class="why"><ul>
+<li><b>Why READ (pull) and not WRITE?</b> D knows its block ids only after its own scheduler admits the request. Pulling lets D read when it has room, and P needs no knowledge of D's memory. The original integration supported "fully async send/recv" and "runtime NIXL handshake" this way (<a href="https://github.com/vllm-project/vllm/pull/17751">#17751</a>).</li>
+<li><b>Why post after the forward pass?</b> Posting is CPU work on the model thread. Doing it after the step's kernels are queued keeps it off the critical path (<code>vllm/v1/worker/gpu/kv_connector.py:237-238</code>).</li>
+<li><b>Why heartbeats over NIXL notifications?</b> They reuse the channel the reads already use, with no new socket, and piggyback on the forward loop (<code>docs/design/nixl_kv_cache_lease.md:29-31</code>).</li>
+</ul></div>
+
+<h2 id="worked">The numbers: bytes, links, and the prefill they replace</h2>
+<p class="lead">For the 8,192-token prompt, D must read 1 GiB from P. That takes 2.4 ms over NVLink, 21.5 ms at 400 Gb/s and 86 ms at 100 Gb/s, against about 267 ms of prefill compute. In pull mode the transfer starts only after P has finished, so it adds directly to TTFT.</p>
+<div class="example" data-label="Running example · the arithmetic">
+<table class="pd-tab">
+<tr><th>quantity</th><th>value</th><th>how</th></tr>
+<tr><td>KV bytes</td><td class="num">1,073,741,824 B = 1 GiB</td><td>8,192 tokens × 131,072 B</td></tr>
+<tr><td>blocks</td><td class="num">128 × 8 MiB</td><td>8,192 ÷ 64</td></tr>
+<tr><td>pieces per block</td><td class="num">32 layers × (K 128 KiB + V 128 KiB)</td><td>64 tokens × 8 heads × 128 × 2 B</td></tr>
+<tr><td>READs posted</td><td class="num">1 (TP 1 → TP 1)</td><td>one per remote rank, <code>_read_blocks</code></td></tr>
+<tr><td>notifications P waits for</td><td class="num">1</td><td>the <code>":1"</code> in the message</td></tr>
+<tr><td>prefill on P (est.)</td><td class="num">1.32 × 10<sup>14</sup> FLOPs → 267 ms</td><td>50 % of 989.5 TFLOP/s; <a href="11f-kv-offload-performance.html#ex-recompute">11F method</a></td></tr>
+<tr><td>KV produced per P GPU</td><td class="num">1 GiB per 267 ms = 4.0 GB/s ≈ 32 Gb/s</td><td>if P prefills such prompts back to back</td></tr>
+</table>
+</div>
+<table class="pd-tab" id="tab-links">
+<tr><th>link</th><th>speed</th><th>1 GiB</th><th>÷ 267 ms</th><th>P GPUs per link</th></tr>
+<tr><td>NVLink 4, H100 SXM, same node (900 GB/s both ways)</td><td class="num">450 GB/s</td><td class="num">2.39 ms</td><td class="num">0.9 %</td><td class="num">≈ 112</td></tr>
+<tr><td>400 Gb/s InfiniBand NDR or RoCE (ConnectX-7)</td><td class="num">50 GB/s</td><td class="num">21.5 ms</td><td class="num">8.1 %</td><td class="num">≈ 12</td></tr>
+<tr><td>200 Gb/s NIC</td><td class="num">25 GB/s</td><td class="num">42.9 ms</td><td class="num">16 %</td><td class="num">≈ 6</td></tr>
+<tr><td>100 Gb/s NIC</td><td class="num">12.5 GB/s</td><td class="num">85.9 ms</td><td class="num">32 %</td><td class="num">≈ 3</td></tr>
+</table>
+<p class="hint">Link speeds: <a href="https://www.nvidia.com/en-us/data-center/h100/">NVIDIA H100</a> (NVLink 900 GB/s) and <a href="https://networking-docs.nvidia.com/connectx7hw/specifications">ConnectX-7 specifications</a> (400 Gb/s per port); line rate ÷ 8, no protocol overhead. "÷ 267 ms" = transfer time as a share of the prefill; "P GPUs per link" = link speed ÷ 4.0 GB/s. All own arithmetic, not measurements; <a href="11f-kv-offload-performance.html#bandwidth">11F's ladder</a> has the same numbers next to <span class="tip">PCIe<template><h5>PCIe</h5><p>The bus that joins the CPU, GPUs and network cards in a server: about 64 GB/s each way for Gen5 ×16. Much slower than NVLink.</p><p class="tip-more"><a href="05-distributed.html#the-wires-nvlink-pcie-and-infiniband">More ›</a></p></template></span> and disks.</p>
+<div class="pd-bars" aria-label="TTFT on an idle system, own estimate">
+  <div class="row"><span class="name">one server, no P/D</span><span class="bar"><span class="seg c" style="width:73%">prefill 267</span></span><span class="tot">≈ 267 ms</span></div>
+  <div class="row"><span class="name">P/D over NVLink</span><span class="bar"><span class="seg c" style="width:73%">prefill 267</span><span class="seg x" style="width:1%"></span><span class="seg d" style="width:3%">D</span></span><span class="tot">≈ 279 ms</span></div>
+  <div class="row"><span class="name">P/D at 400 Gb/s</span><span class="bar"><span class="seg c" style="width:73%">prefill 267</span><span class="seg x" style="width:6%">21.5</span><span class="seg d" style="width:3%">D</span></span><span class="tot">≈ 299 ms</span></div>
+  <div class="row"><span class="name">P/D at 100 Gb/s</span><span class="bar"><span class="seg c" style="width:73%">prefill 267</span><span class="seg x" style="width:24%">85.9</span><span class="seg d" style="width:3%">D</span></span><span class="tot">≈ 363 ms</span></div>
+</div>
+<p class="hint">Orange: P's prefill. Blue: the READ. Green: D's steps until the first token, taken as two steps of about 5 ms (the step that notices the finished read and the step that runs the one recomputed token). The single server samples its first token at the end of the prefill step itself. The proxy's extra HTTP round trip is left out. None of this is measured.</p>
+<p>On an idle system P/D only adds time. The gain is in the decodes. On one server, the 32 decodes of §1 wait about 260 ms extra in the step that carries this prompt. On D, the same request costs them one recomputed token in one step.</p>
+<details class="quiz"><summary>D runs TP 2 and P runs TP 1. How many bytes does each D rank read, and what does P's notification count say?</summary><p>Each D rank holds 4 of the 8 KV heads, so it reads half of every block: 512 MiB. P waits for 2 notifications, and the message reads <code>"&lt;id&gt;:2"</code>. The total over the link is still 1 GiB.</p></details>
+<details class="quiz"><summary>The prompt is 512 tokens and the link is 100 Gb/s. Is P/D worth it for TTFT?</summary><p>The KV is 64 MiB and takes 5.4 ms, which is 37 % of the 14.6 ms prefill (§1's table). The ITL benefit can still be worth it, but TTFT clearly gets worse.</p></details>
+
+<h2 id="variants">Push, leases, checksums and other connectors</h2>
+<p class="lead">The pull connector of §5–§7 is the default. Recent pull requests added a push variant, leases, checksums, faster completion polling and other connectors that use the same hooks. Each row gives the reason from the PR and its numbers with the hardware they were measured on.</p>
+<table class="pd-tab">
+<tr><th>change</th><th>what and why</th><th>numbers and hardware (from the PR)</th></tr>
+<tr><td><code>NixlPushConnector</code>, <a href="https://github.com/vllm-project/vllm/pull/35264">#35264</a> (2026-06-12)</td><td>P writes its blocks into D "as soon as the model executor completes the forward pass". D registers its blocks with P first, or P waits for them (both orders handled). Purpose: lower TTFT. Design: <code>docs/design/nixl_kv_push_connector.md</code>.</td><td>1.2–3.0× better TTFT than pull on AWS P5en (NVIDIA H200), e.g. TP 4, 512 in / 64 out at 4 QPS: mean TTFT 110.9 → 74.5 ms, p99 740 → 100 ms. Also seen on AWS Trn2 (not NVIDIA; not checked here).</td></tr>
+<tr><td>Lease renewal, <a href="https://github.com/vllm-project/vllm/pull/41383">#41383</a> (2026-05-11)</td><td>Replaces one 480 s timeout with a 30 s lease that D renews by heartbeat (§6).</td><td>No benchmark; the problem was up to 8 minutes of dead blocks on P after a D crash.</td></tr>
+<tr><td>Polling for finished transfers, <a href="https://github.com/vllm-project/vllm/pull/69701">#69701</a> (2026-11-30)</td><td>The worker reports finished transfers while it waits for the next step, every 0.4 ms, instead of only in the step's output. Connectors opt in with <code>supports_transfer_polling</code> (<code>vllm/distributed/kv_transfer/kv_connector/v1/base.py:221</code>).</td><td>One GB200 node, 2 × TP1 P + 1 × TP2 D, <span class="tip">async scheduling<template><h5>Async scheduling</h5><p>The CPU plans step N+1 while the GPU still runs step N, so the GPU never waits for the scheduler. On by default.</p><p class="tip-more"><a href="01-continuous-batching.html#two-steps-in-flight-async-scheduling">More ›</a></p></template></span> depth 2: decode-side queueing about 15 ms shorter for Qwen3-32B and about 3 ms for Qwen3-8B.</td></tr>
+<tr><td>KV checksums, <a href="https://github.com/vllm-project/vllm/pull/72296">#72296</a> (2026-12-10)</td><td>Silent corruption across P/D gives wrong outputs with no transfer error. P checksums blocks after prefill, D verifies after loading; a mismatch follows <code>kv_load_failure_policy</code>. Off by default (<code>vllm/config/kv_transfer.py:122</code>).</td><td>NVIDIA B300: 4.29 GB (32 × 2,048 blocks, Llama-3.1-8B, about 32k tokens) checksummed in 0.935 ms, 4.59 TB/s.</td></tr>
+<tr><td>Spec-driven TP slicing, <a href="https://github.com/vllm-project/vllm/pull/67559">#67559</a> (2026-12-05)</td><td>Different P and D TP sizes take their byte ranges from the KV cache spec, so each layer type slices its own page.</td><td>Correctness: NIXL P/D tests on B200 pass for TP 1↔2 and PP 2 producers.</td></tr>
+<tr><td>Host-pinned KV on GB10, <a href="https://github.com/vllm-project/vllm/pull/60843">#60843</a> (2026-12-17)</td><td>On integrated GPUs (GB10 / DGX Spark) GPU buffers cannot be registered for zero-copy <span class="tip">RDMA<template><h5>RDMA</h5><p>Remote direct memory access: one machine reads or writes another machine's memory, even GPU memory, without either CPU copying the data. NCCL and NIXL use it across nodes.</p></template></span>; the KV cache can now live in GPU-registered host memory.</td><td>2 × DGX Spark, Qwen3.8-27B <span class="tip">NVFP4<template><h5>NVFP4</h5><p>NVIDIA's 4-bit float: E2M1 values (2 exponent bits, 1 mantissa bit: 0, 0.5, 1, 1.5, 2, 3, 4, 6) in blocks of 16, each block with an E4M3 scale (8-bit float: 4 exponent, 3 mantissa bits), plus one FP32 (32-bit float) scale per tensor. About 4.5 bits per value; FP4 (4-bit floating point) tensor cores on Blackwell.</p><p class="tip-more"><a href="15-quantization.html#fmt-fp4">More ›</a></p></template></span>: transfer 12–16× faster, TTFT −4 % at 240k tokens to −93 % at 2k tokens.</td></tr>
+<tr><td><code>MooncakePullConnector</code>, <a href="https://github.com/vllm-project/vllm/pull/61974">#61974</a> (2026-12-14)</td><td>The same pull design over Mooncake's transfer engine. Its "Why pull mode?": move RDMA planning off the compute-bound prefillers, and let only the decoder write its own KV cache, so no remote write lands in a recycled block after preemption.</td><td>Validated on 8 × H20, same-host P/D over RDMA.</td></tr>
+<tr><td>Mooncake layerwise transfer, <a href="https://github.com/vllm-project/vllm/pull/65613">#65613</a> (2026-12-08)</td><td>Opt-in: write each layer's KV during the prefill instead of after it, overlapping transfer and compute.</td><td>GLM-5.3-Flash on 8 × H20 (TP 4 P / TP 4 D): mean TTFT up to −42.7 %.</td></tr>
+<tr><td>Admission accounting, <a href="https://github.com/vllm-project/vllm/pull/75724">#75724</a> (2026-12-22)</td><td>Admission and the reservation for parked async loads estimated "blocks still needed" differently, which could stall D for good: "Running: 0, Waiting: N", with <code>/health</code> still OK. Now one estimate.</td><td>Bug fix; unit and end-to-end tests.</td></tr>
+<tr><td>0-token-step drain, <a href="https://github.com/vllm-project/vllm/pull/72823">#72823</a> (2026-12-16)</td><td>With TP 1 and a connector that tracks P's release acks in the scheduler, steps with no tokens skipped the completion check, so P's held blocks leaked.</td><td>Reported on Ascend hardware with vllm-ascend (not NVIDIA): KV usage stuck at 42.6 % for 12+ minutes.</td></tr>
+</table>
+<p>Pull still adds the transfer after the prefill. Push and layerwise modes overlap part of it, which is why they show the larger TTFT gains above. Piecewise prefix loading in <code>MultiConnector</code> (<a href="https://github.com/vllm-project/vllm/pull/54240">#54240</a>) lets D load one part of a prefix from one connector and the rest from another. An example is a local CPU tier plus a remote P (<code>docs/features/disagg_prefill.md:69-81</code>).</p>
+
+<h2 id="prefill-hold">The DP prefill hold <span class="eli5-tag">ELI5</span></h2>
+<p class="lead">With data-parallel attention and expert parallelism, every DP rank runs each step together, so one rank's prefill makes every rank's decodes wait. The prefill hold lets all ranks hold their prefills for a few steps and release them in the same step. A cost model fitted while serving decides, each step and identically on every rank, whether holding one more step is cheaper than releasing now.</p>
+<details class="eli5"><summary>Like renting skis until buying is cheaper</summary><p>You don't know how many days you will ski. Each day you rent, you pay a little; buying costs a lot once.</p><p>The classic rule: rent until what you have paid in rent would reach the price of buying, then buy. Here "renting" is holding: every held step costs the waiting requests one step of TTFT. "Buying" is releasing a step that is badly filled or badly balanced: it stalls every decode on every rank for the step's wasted time. The hold rents while that is cheaper.</p></details>
+
+<h3 id="hold-problem">The problem: one rank's prefill, every rank's stall</h3>
+<p>The source states it in one line: "Because all DP ranks step in lockstep, a prefill on any rank slows the step for every rank's running decodes" (<code>vllm/v1/core/sched/dp_prefill_hold.py:3-15</code>). The <span class="tip">MoE<template><h5>MoE (mixture of experts)</h5><p>The MLP (multilayer perceptron) is replaced by many small MLPs (experts), and a router picks a few per token. Qwen3-30B-A3B has 128 experts per layer and uses 8 per token.</p><p class="tip-more"><a href="04-moe-vs-dense.html#dense-and-moe-in-one-layer">More ›</a></p></template></span> layers exchange tokens between ranks with <span class="tip">all-to-all<template><h5>All-to-all</h5><p>Every rank sends a different piece to every other rank. Expert parallelism (EP) uses it to send tokens to their experts and back.</p></template></span>, so a step ends when the slowest rank ends (deep dive 6, <a href="06-distributed-vllm.html#the-dp-coordinator-load-stats-and-waves">DP waves</a> and <a href="06-distributed-vllm.html#padding-every-rank-runs-the-same-batch-size">padding</a>).</p>
+<p>If rank 0 prefills 4,000 tokens this step and rank 1 prefills 3,000 tokens the next step, the decodes on both ranks pay twice. Run both prefills in one step and they pay about once.</p>
+<p>It is off by default: <code>--enable-prefill-hold</code>, with <code>--prefill-hold-ttft-weight</code> (default 1.0) and <code>--prefill-hold-max-wait</code> (default 1.0 s) (<code>vllm/config/scheduler.py:259-281</code>). It needs DP &gt; 1 on a MoE model, rejects PP &gt; 1, and warns that it does nothing on a prefill-only or decode-only P/D instance (<code>vllm/config/vllm.py:1592-1616</code>).</p>
+
+<h3 id="hold-wiring">How the ranks agree without talking more</h3>
+<p>Each rank already joins a CPU <span class="tip">all-reduce<template><h5>All-reduce</h5><p>Every rank contributes a tensor and every rank gets the sum. Tensor parallelism (TP) needs one after <code>o_proj</code> and one after <code>down_proj</code> in every layer.</p><p class="tip-more"><a href="05-distributed.html#how-an-all-reduce-actually-runs-the-ring">More ›</a></p></template></span> on every DP sync. With the hold on, every rank adds a row of 7 floats, <code>_RankRow</code> (<code>vllm/v1/core/sched/dp_prefill_hold.py:52-73</code>):</p>
+<table class="pd-tab">
+<tr><th>field</th><th>meaning</th></tr>
+<tr><td><code>done</code>, <code>period</code>, <code>done_tokens</code></td><td>whether a step finished since the last row, the seconds since then, and the prefill tokens that step ran: the samples for the cost fit</td></tr>
+<tr><td><code>work</code>, <code>x</code></td><td>whether the rank has prefill to run, and how many tokens it would prefill next step if released</td></tr>
+<tr><td><code>decodes</code>, <code>queued</code></td><td>its running decodes, and its prefills that could start now</td></tr>
+</table>
+<p>Each rank writes its row into its own slot of a zeroed float64 buffer. The SUM all-reduce then works as an <span class="tip">all-gather<template><h5>All-gather</h5><p>Every rank contributes a slice, and every rank receives all slices joined together.</p></template></span>: 2 + 2 × 7 = 16 values for DP 2 (<code>vllm/config/parallel.py:1169-1219</code>).</p>
+<doc-calls title="One DP sync, on every rank" caption="Every rank feeds the same rows to the same deterministic update, so all reach the same decision.">
+<script type="text/plain">
+  DPEngineCoreProc._has_global_unfinished_reqs()   @ vllm/v1/engine/core.py:3050 -- syncs every step when the hold is on
+    Scheduler.collect_dp_state()                   @ vllm/v1/core/sched/scheduler.py:3632 -- this rank's row
+      PrefillHold.local_row()                      @ vllm/v1/core/sched/dp_prefill_hold.py:543 -- x, decodes, queued, …
+    ParallelConfig.sync_dp_state()                 @ vllm/config/parallel.py:1169 -- one all-reduce, all rows back
+    Scheduler.update_dp_state()                    @ vllm/v1/core/sched/scheduler.py:3635
+      PrefillHold.on_dp_sync()                     @ vllm/v1/core/sched/dp_prefill_hold.py:647
+        PrefillHoldPolicy.update()                 @ vllm/v1/core/sched/dp_prefill_hold.py:312 -- learn, add rent, decide
+  Scheduler.schedule()                             @ vllm/v1/core/sched/scheduler.py:863 -- defer_prefills = hold.hold
+</script>
+</doc-calls>
+<doc-code src="vllm/v1/core/sched/scheduler.py" lines="862-868" caption="Holding means deferring prefills on this rank, but only if it has decodes to run.">
+  <doc-pin line="865" tone="ok" title="The decision">The hold's flag from the last DP sync.</doc-pin>
+  <doc-pin line="868" tone="info" title="Exemption">A rank with no running decodes prefills anyway; the policy then releases everyone (no_local_decode).</doc-pin>
+</doc-code>
+<p>Deferred prefills are skipped in two places: in-progress chunks in the running loop (<code>vllm/v1/core/sched/scheduler.py:898-902</code>) and new prompts in the waiting loop (<code>vllm/v1/core/sched/scheduler.py:1500-1506</code>). A full prefix hit with one token left is never held.</p>
+
+<h3 id="hold-math">The math, from the code</h3>
+<p>The model predicts how much longer a mixed step takes than a pure decode step <code>t_dec</code>:</p>
+<div class="pd-math">extra_ms = F + a · M + b · S &nbsp;&nbsp; M = max<sub>r</sub> x<sub>r</sub> / 1000, S = Σ<sub>r</sub> x<sub>r</sub> / 1000 (thousands of tokens)</div>
+<p><code>F</code> is the fixed cost of any mixed step, <code>a</code> the cost per thousand tokens on the busiest rank (everyone waits for it), <code>b</code> the cost per thousand tokens in total.</p>
+<p><code>_Cost3D</code> fits the three, all ≥ 0, from measured step times by weighted least squares over about the last 200 mixed steps, with outliers down-weighted (<code>vllm/v1/core/sched/dp_prefill_hold.py:108-230</code>). <code>t_dec</code> is a 10 s moving average of pure-decode step times (<code>vllm/v1/core/sched/dp_prefill_hold.py:361-404</code>). Only <code>F</code> and <code>a</code> can be saved by waiting: <code>b · S</code> is paid whenever the tokens run.</p>
+<doc-code src="vllm/v1/core/sched/dp_prefill_hold.py" lines="436-455" hl="443-450,453" caption="_decide, once the cheap checks have passed: price releasing now against holding one more step.">
+  <doc-pin line="438" tone="info" title="Per-hold cap">h is what is left of max_wait for this hold; at 0 the hold ends with "deadline".</doc-pin>
+  <doc-pin line="443" tone="ok" title="Unfilled budget">Releasing a small prefill still pays all of F; the share of the ranks' prefill budget left empty is waste.</doc-pin>
+  <doc-pin line="448" tone="ok" title="Imbalance">Tokens on the busiest rank above the average make every rank wait.</doc-pin>
+  <doc-pin line="450" tone="ok" title="Buy">The decodes' stall from that waste, in request-seconds.</doc-pin>
+  <doc-pin line="453" tone="warn" title="Rent">Rent so far plus one more step of every queued request's wait, weighted by ttft_weight.</doc-pin>
+</doc-code>
+<p>While holding, each step's period adds <code>ttft_weight × queued × period</code> to the rent (<code>vllm/v1/core/sched/dp_prefill_hold.py:343-345</code>). A period in which any rank ran prefill adds nothing: with async scheduling a released step can still be running while the next hold starts.</p>
+
+<h3 id="hold-walk">Two ranks, three steps</h3>
+<div class="example" data-label="Toy setup (assumed, not measured)">
+<p>DP 2. Each rank runs 16 decodes; token budget 8,192 per rank, so <code>prefill_budget(16)</code> = 8,192 − 16 = 8,176 tokens and B<sub>avail</sub> = 16.352 thousand.</p>
+<p>Assume the fit has learned <code>t_dec</code> = 30 ms, F = 8 ms, a = 6 ms and b = 1 ms per thousand tokens; <code>ttft_weight</code> 1.0, <code>max_wait</code> 1.0 s. Prompt A (4,000 tokens) arrives on rank 0 before step 1, prompt B (3,000 tokens) on rank 1 before step 2. The numbers below come from running the policy's code at this commit on these rows, with the fit frozen.</p>
+</div>
+<doc-anim id="pd-hold" caption="Press play or step with ›: the policy's decision before each step.">
+  <div data-step="Before step 1. Rank 0 has A: x = 4,000. Rank 1 has nothing. Releasing would run a lone, unbalanced prefill.">
+    <div class="pd-ranks">
+      <div class="row"><span class="lab">rank 0</span><span class="c dec">16 decodes</span><span class="c held">A · 4,000 held</span></div>
+      <div class="row"><span class="lab">rank 1</span><span class="c dec">16 decodes</span><span class="c none">no prefill</span></div>
+    </div>
+    <div class="pd-math">M = 4, S = 4 · f_waste = 8 × (1 − 4/16.352) = 6.04 · a_waste = 6 × (4 − 4/2) = 12.0<br>buy = 0.5 × 32 × 18.04 / 1000 = 0.289 · rent 0 + 1 × 1 × 0.030 = 0.030 &lt; 0.289 → <b>wait</b></div>
+  </div>
+  <div data-step="Before step 2. B arrives on rank 1. The ranks are better balanced, so buying got cheaper; one held step added 0.030 of rent.">
+    <div class="pd-ranks">
+      <div class="row"><span class="lab">rank 0</span><span class="c dec">16 decodes</span><span class="c held">A · 4,000 held</span></div>
+      <div class="row"><span class="lab">rank 1</span><span class="c dec">16 decodes</span><span class="c held">B · 3,000 held</span></div>
+    </div>
+    <div class="pd-math">M = 4, S = 7 · f_waste = 8 × (1 − 7/16.352) = 4.58 · a_waste = 6 × (4 − 7/2) = 3.0<br>buy = 0.5 × 32 × 7.58 / 1000 = 0.121 · rent 0.030 + 1 × 2 × 0.030 = 0.090 &lt; 0.121 → <b>wait</b></div>
+  </div>
+  <div data-step="Before step 3. Nothing new arrives, but two queued requests add 0.060 of rent. Holding again would cost more than releasing.">
+    <div class="pd-ranks">
+      <div class="row"><span class="lab">rank 0</span><span class="c dec">16 decodes</span><span class="c pre">A · 4,000 runs</span></div>
+      <div class="row"><span class="lab">rank 1</span><span class="c dec">16 decodes</span><span class="c pre">B · 3,000 runs</span></div>
+    </div>
+    <div class="pd-math">buy = 0.121 (unchanged) · rent 0.090 + 1 × 2 × 0.030 = 0.150 ≥ 0.121 → <b>cost</b>: release both in step 3</div>
+  </div>
+</doc-anim>
+<table class="pd-tab">
+<tr><th>toy step times (t_dec + F + a·M + b·S)</th><th>step 1</th><th>step 2</th><th>step 3</th><th>3 steps</th><th>A's first token</th><th>B's first token</th></tr>
+<tr><td>no hold: A in step 1, B in step 2</td><td class="num">66 ms</td><td class="num">59 ms</td><td class="num">30 ms</td><td class="num">155 ms</td><td class="num">66 ms</td><td class="num">125 ms</td></tr>
+<tr><td>hold: both in step 3</td><td class="num">30 ms</td><td class="num">30 ms</td><td class="num">69 ms</td><td class="num">129 ms</td><td class="num">129 ms</td><td class="num">129 ms</td></tr>
+</table>
+<p>In this toy, each of the 32 decodes gets its third token 26 ms sooner. A waits 63 ms longer and B 4 ms longer. That is the trade the weight sets: a higher <code>ttft_weight</code> makes rent grow faster and holds end sooner.</p>
+
+<h3 id="hold-reasons">Every decision has a reason</h3>
+<table class="pd-tab">
+<tr><th>reason</th><th>hold?</th><th>when (<code>_decide</code>, <code>vllm/v1/core/sched/dp_prefill_hold.py:406-455</code>)</th></tr>
+<tr><td><code>no_decode</code></td><td>no</td><td>no rank has a decode: nothing to protect</td></tr>
+<tr><td><code>cold</code></td><td>no</td><td>no <code>t_dec</code> yet, or too few mixed steps fitted</td></tr>
+<tr><td><code>no_local_decode</code></td><td>no</td><td>a rank with no decodes will prefill anyway; everyone joins that step</td></tr>
+<tr><td><code>blocked</code></td><td>no</td><td>every rank with work has no room (<code>x</code> = 0)</td></tr>
+<tr><td><code>idle</code></td><td>yes</td><td>no rank has prefill work, and holding one step is predicted to pay off for a prefill that may arrive</td></tr>
+<tr><td><code>nothing</code></td><td>no</td><td>no prefill work and no reason to hold</td></tr>
+<tr><td><code>deadline</code></td><td>no</td><td>this hold has lasted <code>max_wait</code></td></tr>
+<tr><td><code>wait</code></td><td>yes</td><td>rent + one more step &lt; buy</td></tr>
+<tr><td><code>cost</code></td><td>no</td><td>otherwise: release</td></tr>
+</table>
+<p>Rank 0 logs the counts every 30 s as <code>DP prefill hold: cost=… deadline=… wait=…</code>. The deployment guide uses the share of <code>deadline</code> to tell whether <code>max_wait</code> is binding (<code>docs/serving/data_parallel_deployment.md:148-175</code>).</p>
+
+<div class="why"><ul>
+<li><b>Why fit a model online?</b> The PR promises "no offline profiling or fixed step-count thresholds". Earlier attempts at the same problem used intervals and wait limits that had to be tuned per deployment (<a href="https://github.com/vllm-project/vllm/pull/66927">#66927</a>; related <a href="https://github.com/vllm-project/vllm/pull/65655">#65655</a>, <a href="https://github.com/vllm-project/vllm/pull/62901">#62901</a>, <a href="https://github.com/vllm-project/vllm/pull/51199">#51199</a>, <a href="https://github.com/vllm-project/vllm/pull/67089">#67089</a>, closed <a href="https://github.com/vllm-project/vllm/pull/61834">#61834</a> and <a href="https://github.com/vllm-project/vllm/pull/48106">#48106</a>).</li>
+<li><b>Why a cap per hold and not a TTFT target?</b> An earlier revision had <code>--prefill-hold-ttft-target</code>. The PR dropped it because most of TTFT is outside the hold's control. The target had to be 120–240 s to stop binding while p99 TTFT was about 20 s, and a long cold prompt could miss any target with no hold at all.</li>
+<li><b>What a per-hold cap gives instead.</b> It is on the scale of the holds (median 0.2–0.9 s in simulation), needs no per-request state, and can always be met. The stated trade-off: it does not bound TTFT (#66927, "Why a per-hold cap instead of a TTFT target").</li>
+<li><b>Why piggyback on the DP sync?</b> "Minimal core footprint": a 7-float row on the existing all-reduce, no GPU sync, no extra RPC. The cost is that the sync now runs every step instead of every <code>dp_sync_interval</code> steps (#66927; <code>vllm/v1/engine/core.py:3053-3057</code>).</li>
+<li><b>Why reject PP?</b> "Overlapped stages break the step-cost model" (#66927).</li>
+</ul></div>
+<doc-note tone="warn"><b>Measured on AMD, not NVIDIA.</b> All of #66927's results are on 8 × MI355X (DeepSeek-V4.1-Flash, DP 8 + EP 8) or a simulator of that setup. Against a tuned #65655 at concurrency 1024: +4.1 % requests/s, TTFT p50 −50 %, p90 interactivity +50 %; at 256 and 512 the weight had to be lowered to about 0.15. No NVIDIA numbers are given, and none are claimed here.</doc-note>
+<p><b>A fix since.</b> <a href="https://github.com/vllm-project/vllm/pull/72943">#72943</a> (2026-12-16): a rank whose only waiting requests were full prefix hits reported <code>work</code> = 1 with <code>x</code> = 0, as if it were blocked. On DP 2 that dropped <code>n_avail</code> from 2 to 1, so <code>a_waste</code> became 0 and the peer's prefill was released early. Now <code>work</code> is set only if the queue yields a prefill (<code>vllm/v1/core/sched/dp_prefill_hold.py:572-581</code>).</p>
+
+<h2 id="pp-cap">The PP microbatch cap</h2>
+<p class="lead">With pipeline parallelism, a step's tokens cross the stages one after another, so one big chunk keeps one stage busy while the others idle. When the prefill backlog is light, the PP microbatch cap shrinks each step's token budget to about the backlog divided by <code>pp_size</code>. The prompt then runs as several chunks in flight at once, one per stage.</p>
+<h3 id="pp-formula">What it caps</h3>
+<p><code>PPMicrobatchCap.apply</code> is called on every step's token budget when PP &gt; 1 (<code>vllm/v1/core/sched/scheduler.py:838-839</code>):</p>
+<div class="pd-math">budget = min(max_num_batched_tokens, max(pp_microbatch_min_tokens, num_prefill_lookahead, ⌈prefill backlog / pp_size⌉) + running decode tokens)</div>
+<doc-code src="vllm/v1/core/sched/pp_utils.py" lines="39-71" hl="47-51,61-64,66-71" collapsed caption="apply(): the backlog is running prefills' remaining tokens plus waiting requests' uncached tokens.">
+  <doc-pin line="47" tone="info" title="Running prefills">Prompt tokens not yet computed, of requests already running.</doc-pin>
+  <doc-pin line="53" tone="ok" title="Nothing to split">Decode-only steps keep the full budget and skip the scan.</doc-pin>
+  <doc-pin line="62" tone="info" title="Early stop">Once the backlog reaches pp_size full budgets the cap cannot bind; stop scanning.</doc-pin>
+  <doc-pin line="64" tone="ok" title="Uncached only">Prefix-cache hits and tokens a KV connector already loaded are not backlog (#70906).</doc-pin>
+  <doc-pin line="66" tone="ok" title="The cap">At least 4,096 tokens by default, so chunks never get tiny.</doc-pin>
+  <doc-pin line="71" tone="info" title="Decodes on top">Running decodes always fit; the cap only limits prefill.</doc-pin>
+</doc-code>
+<p>It is on by default with <code>pp_microbatch_min_tokens</code> = 4096; 0 turns it off (<code>vllm/config/scheduler.py:124-128</code>). <code>create</code> returns <code>None</code> without PP, without chunked prefill, with <code>disable_chunked_mm_input</code>, or when Mamba layers need block-aligned chunks (<code>vllm/v1/core/sched/pp_utils.py:24-37</code>).</p>
+
+<h3 id="pp-example">The PR's prompt, chunk by chunk</h3>
+<div class="example" data-label="PP 4, max_num_batched_tokens 16,384 (the PR's setup)">
+<p>A 180k-token prompt with 161,984 tokens already in the prefix cache leaves 18,016 to compute. The cap is recomputed every step from what is left:</p>
+<table class="pd-tab">
+<tr><th>step</th><th>backlog</th><th>⌈backlog / 4⌉</th><th>cap = max(4,096, …)</th><th>chunk</th></tr>
+<tr><td>1</td><td class="num">18,016</td><td class="num">4,504</td><td class="num">4,504</td><td class="num">4,504</td></tr>
+<tr><td>2</td><td class="num">13,512</td><td class="num">3,378</td><td class="num">4,096</td><td class="num">4,096</td></tr>
+<tr><td>3</td><td class="num">9,416</td><td class="num">2,354</td><td class="num">4,096</td><td class="num">4,096</td></tr>
+<tr><td>4</td><td class="num">5,320</td><td class="num">1,330</td><td class="num">4,096</td><td class="num">4,096</td></tr>
+<tr><td>5</td><td class="num">1,224</td><td class="num">306</td><td class="num">4,096</td><td class="num">1,224</td></tr>
+</table>
+<p class="hint">Without the cap the same prompt runs as 16,384 + 1,632. The backlog drops at schedule time because the scheduler advances <span class="tip"><code>num_computed_tokens</code><template><h5>num_computed_tokens</h5><p>How many of a request's tokens already have their keys and values (K/V) in the cache. Each step the scheduler closes the gap to the tokens the request has: A at 12 of 13 gets 1.</p><p class="tip-more"><a href="01-continuous-batching.html#schedule-step-by-step">More ›</a></p></template></span> when it schedules a chunk, not when the chunk finishes. Our 8,192-token example on a PP 4 P instance would run as 4,096 + 4,096.</p>
+</div>
+<figure class="pd-fig" id="pp-fig">
+<svg class="pd-svg" viewBox="0 0 734 300" role="img" aria-label="Pipeline timeline of one 18,016-token prefill on PP 4, without and with the microbatch cap"><text class="t-t" x="0" y="14">No cap: chunk 1 = 16,384, chunk 2 = 1,632 tokens</text><text x="0" y="36">stage 0</text><line class="grid" x1="70" y1="44.0" x2="664.0" y2="44.0"/><g data-tip="chunk 1: 16,384 tokens&#10;stage 0: 0.00 → 4.00 units" tabindex="0"><rect class="c1" x="70.0" y="22" width="144.0" height="20" rx="3"/><text class="t-n" x="142.0" y="36">1</text></g><g data-tip="chunk 2: 1,632 tokens&#10;stage 0: 4.00 → 4.40 units" tabindex="0"><rect class="c2" x="214.0" y="22" width="14.3" height="20" rx="3"/><text class="t-n" x="221.2" y="36">2</text></g><text x="0" y="60">stage 1</text><line class="grid" x1="70" y1="68.0" x2="664.0" y2="68.0"/><g data-tip="chunk 1: 16,384 tokens&#10;stage 1: 4.00 → 8.00 units" tabindex="0"><rect class="c1" x="214.0" y="46" width="144.0" height="20" rx="3"/><text class="t-n" x="286.0" y="60">1</text></g><g data-tip="chunk 2: 1,632 tokens&#10;stage 1: 8.00 → 8.40 units" tabindex="0"><rect class="c2" x="358.0" y="46" width="14.3" height="20" rx="3"/><text class="t-n" x="365.2" y="60">2</text></g><text x="0" y="84">stage 2</text><line class="grid" x1="70" y1="92.0" x2="664.0" y2="92.0"/><g data-tip="chunk 1: 16,384 tokens&#10;stage 2: 8.00 → 12.00 units" tabindex="0"><rect class="c1" x="358.0" y="70" width="144.0" height="20" rx="3"/><text class="t-n" x="430.0" y="84">1</text></g><g data-tip="chunk 2: 1,632 tokens&#10;stage 2: 12.00 → 12.40 units" tabindex="0"><rect class="c2" x="502.0" y="70" width="14.3" height="20" rx="3"/><text class="t-n" x="509.2" y="84">2</text></g><text x="0" y="108">stage 3</text><line class="grid" x1="70" y1="116.0" x2="664.0" y2="116.0"/><g data-tip="chunk 1: 16,384 tokens&#10;stage 3: 12.00 → 16.00 units" tabindex="0"><rect class="c1" x="502.0" y="94" width="144.0" height="20" rx="3"/><text class="t-n" x="574.0" y="108">1</text></g><g data-tip="chunk 2: 1,632 tokens&#10;stage 3: 16.00 → 16.40 units" tabindex="0"><rect class="c2" x="646.0" y="94" width="14.3" height="20" rx="3"/><text class="t-n" x="653.2" y="108">2</text></g><line x1="660.3" y1="20" x2="660.3" y2="118" stroke="var(--red)" stroke-width="1.5" stroke-dasharray="3 2"/><text x="656.3" y="130" text-anchor="end">last token computed at 16.4</text><text class="t-t" x="0" y="150">Cap: chunk 1 = 4,504, chunks 2–4 = 4,096, chunk 5 = 1,224 tokens</text><text x="0" y="172">stage 0</text><line class="grid" x1="70" y1="180.0" x2="664.0" y2="180.0"/><g data-tip="chunk 1: 4,504 tokens&#10;stage 0: 0.00 → 1.10 units" tabindex="0"><rect class="c1" x="70.0" y="158" width="39.6" height="20" rx="3"/><text class="t-n" x="89.8" y="172">1</text></g><g data-tip="chunk 2: 4,096 tokens&#10;stage 0: 1.10 → 2.10 units" tabindex="0"><rect class="c2" x="109.6" y="158" width="36.0" height="20" rx="3"/><text class="t-n" x="127.6" y="172">2</text></g><g data-tip="chunk 3: 4,096 tokens&#10;stage 0: 2.10 → 3.10 units" tabindex="0"><rect class="c3" x="145.6" y="158" width="36.0" height="20" rx="3"/><text class="t-n" x="163.6" y="172">3</text></g><g data-tip="chunk 4: 4,096 tokens&#10;stage 0: 3.10 → 4.10 units" tabindex="0"><rect class="c4" x="181.6" y="158" width="36.0" height="20" rx="3"/><text class="t-n" x="199.6" y="172">4</text></g><g data-tip="chunk 5: 1,224 tokens&#10;stage 0: 4.10 → 4.40 units" tabindex="0"><rect class="c5" x="217.6" y="158" width="10.8" height="20" rx="3"/></g><text x="0" y="196">stage 1</text><line class="grid" x1="70" y1="204.0" x2="664.0" y2="204.0"/><g data-tip="chunk 1: 4,504 tokens&#10;stage 1: 1.10 → 2.20 units" tabindex="0"><rect class="c1" x="109.6" y="182" width="39.6" height="20" rx="3"/><text class="t-n" x="129.4" y="196">1</text></g><g data-tip="chunk 2: 4,096 tokens&#10;stage 1: 2.20 → 3.20 units" tabindex="0"><rect class="c2" x="149.2" y="182" width="36.0" height="20" rx="3"/><text class="t-n" x="167.2" y="196">2</text></g><g data-tip="chunk 3: 4,096 tokens&#10;stage 1: 3.20 → 4.20 units" tabindex="0"><rect class="c3" x="185.2" y="182" width="36.0" height="20" rx="3"/><text class="t-n" x="203.2" y="196">3</text></g><g data-tip="chunk 4: 4,096 tokens&#10;stage 1: 4.20 → 5.20 units" tabindex="0"><rect class="c4" x="221.2" y="182" width="36.0" height="20" rx="3"/><text class="t-n" x="239.2" y="196">4</text></g><g data-tip="chunk 5: 1,224 tokens&#10;stage 1: 5.20 → 5.50 units" tabindex="0"><rect class="c5" x="257.2" y="182" width="10.8" height="20" rx="3"/></g><text x="0" y="220">stage 2</text><line class="grid" x1="70" y1="228.0" x2="664.0" y2="228.0"/><g data-tip="chunk 1: 4,504 tokens&#10;stage 2: 2.20 → 3.30 units" tabindex="0"><rect class="c1" x="149.2" y="206" width="39.6" height="20" rx="3"/><text class="t-n" x="169.0" y="220">1</text></g><g data-tip="chunk 2: 4,096 tokens&#10;stage 2: 3.30 → 4.30 units" tabindex="0"><rect class="c2" x="188.8" y="206" width="36.0" height="20" rx="3"/><text class="t-n" x="206.8" y="220">2</text></g><g data-tip="chunk 3: 4,096 tokens&#10;stage 2: 4.30 → 5.30 units" tabindex="0"><rect class="c3" x="224.8" y="206" width="36.0" height="20" rx="3"/><text class="t-n" x="242.8" y="220">3</text></g><g data-tip="chunk 4: 4,096 tokens&#10;stage 2: 5.30 → 6.30 units" tabindex="0"><rect class="c4" x="260.8" y="206" width="36.0" height="20" rx="3"/><text class="t-n" x="278.8" y="220">4</text></g><g data-tip="chunk 5: 1,224 tokens&#10;stage 2: 6.30 → 6.60 units" tabindex="0"><rect class="c5" x="296.8" y="206" width="10.8" height="20" rx="3"/></g><text x="0" y="244">stage 3</text><line class="grid" x1="70" y1="252.0" x2="664.0" y2="252.0"/><g data-tip="chunk 1: 4,504 tokens&#10;stage 3: 3.30 → 4.40 units" tabindex="0"><rect class="c1" x="188.8" y="230" width="39.6" height="20" rx="3"/><text class="t-n" x="208.6" y="244">1</text></g><g data-tip="chunk 2: 4,096 tokens&#10;stage 3: 4.40 → 5.40 units" tabindex="0"><rect class="c2" x="228.3" y="230" width="36.0" height="20" rx="3"/><text class="t-n" x="246.3" y="244">2</text></g><g data-tip="chunk 3: 4,096 tokens&#10;stage 3: 5.40 → 6.40 units" tabindex="0"><rect class="c3" x="264.3" y="230" width="36.0" height="20" rx="3"/><text class="t-n" x="282.3" y="244">3</text></g><g data-tip="chunk 4: 4,096 tokens&#10;stage 3: 6.40 → 7.40 units" tabindex="0"><rect class="c4" x="300.3" y="230" width="36.0" height="20" rx="3"/><text class="t-n" x="318.3" y="244">4</text></g><g data-tip="chunk 5: 1,224 tokens&#10;stage 3: 7.40 → 7.70 units" tabindex="0"><rect class="c5" x="336.3" y="230" width="10.8" height="20" rx="3"/></g><line x1="347.1" y1="156" x2="347.1" y2="254" stroke="var(--red)" stroke-width="1.5" stroke-dasharray="3 2"/><text x="351.1" y="252">last token computed at 7.7</text><line class="grid" x1="70.0" y1="258" x2="70.0" y2="263"/><text x="66.0" y="276">0</text><line class="grid" x1="142.0" y1="258" x2="142.0" y2="263"/><text x="138.0" y="276">2</text><line class="grid" x1="214.0" y1="258" x2="214.0" y2="263"/><text x="210.0" y="276">4</text><line class="grid" x1="286.0" y1="258" x2="286.0" y2="263"/><text x="282.0" y="276">6</text><line class="grid" x1="358.0" y1="258" x2="358.0" y2="263"/><text x="354.0" y="276">8</text><line class="grid" x1="430.0" y1="258" x2="430.0" y2="263"/><text x="426.0" y="276">10</text><line class="grid" x1="502.0" y1="258" x2="502.0" y2="263"/><text x="498.0" y="276">12</text><line class="grid" x1="574.0" y1="258" x2="574.0" y2="263"/><text x="570.0" y="276">14</text><line class="grid" x1="646.0" y1="258" x2="646.0" y2="263"/><text x="642.0" y="276">16</text><text x="70" y="292">time in units: 1 unit = 4,096 tokens on one stage; bar labels are chunk numbers</text></svg>
+<figcaption>A toy: each stage spends time proportional to its chunk's tokens, 4,096 tokens = 1 unit, with no fixed cost per step. A chunk enters stage s+1 when it leaves stage s and stage s+1 is free. Hover a bar for its times. Own model, not a measurement; the PR measured c=1 TTFT halving (3.25 s → 1.62 s), close to this toy's 2.1×.</figcaption>
+</figure>
+
+<h3 id="pp-queue">How it fits the batch queue</h3>
+<p>Chunks can be in flight at the same time because the engine keeps a <em><span class="tip">batch queue<template><h5>Batch queue</h5><p>EngineCore's list of steps sent to the workers but not finished yet: 2 deep with async scheduling, so the next step is always ready.</p><p class="tip-more"><a href="09-cpu-gpu-overlap.html#async">More ›</a></p></template></span></em>. It schedules a new step while earlier ones are still in the pipeline (<a href="01c-continuous-batching-async.html#loop">deep dive 1C</a>). Its length is <code>max_concurrent_batches</code> = <code>pp_size + async_scheduling_depth − 1</code> = 4 + 2 − 1 = 5 for PP 4 with the default depth (<code>vllm/config/vllm.py:694-700</code>, <code>vllm/config/scheduler.py:311</code>, <code>vllm/v1/engine/core.py:236-242</code>).</p>
+<p>Four slots can hold one chunk per stage; the depth-2 async scheduling adds one more, so the next step can be planned while four are in flight. Without the cap the queue has room, but the first chunk alone covers almost the whole prompt, so there is nothing left to put in the other slots.</p>
+<p>Decodes have a similar rule of their own. Under PP with async scheduling, a request may decode again only <code>pp_size</code> steps after its last decode (<code>vllm/v1/core/sched/async_scheduler.py:13-16</code>, <code>52-55</code>; checked in <code>vllm/v1/core/sched/scheduler.py:892-896</code>). The cap adds the same idea for prefill: spread the work over the steps that are in flight.</p>
+<div class="why"><ul>
+<li><b>Why a cap from the backlog?</b> The PR's aim: a light prefill load "fills every stage instead of crossing them one stage at a time". A backlog of <code>pp_size × max_num_batched_tokens</code> or more gets the full budget, "so throughput under load is unchanged" (<a href="https://github.com/vllm-project/vllm/pull/68614">#68614</a>).</li>
+<li><b>Why not just lower <code>long_prefill_token_threshold</code>?</b> That is the alternative in draft <a href="https://github.com/vllm-project/vllm/pull/68560">#68560</a>. A fixed threshold also splits under load; sizing from the backlog keeps splitting while 2–3 prefills are outstanding and returns to the full budget when busy (#68614).</li>
+<li><b>Why a floor of 4,096?</b> Each step has a fixed cost; tiny chunks would pay it many times. The PR notes "<code>--pp-microbatch-min-tokens 4096</code> may want a larger value on models with a higher fixed per-step cost".</li>
+<li><b>Why count connector loads as done?</b> Loaded blocks enter the prefix cache only when the load completes, so the first version saw them as backlog and made the cap too large. <a href="https://github.com/vllm-project/vllm/pull/70906">#70906</a> counts a waiting request's <code>num_computed_tokens</code> as done: its test case went from 117 counted tokens to 21.</li>
+</ul></div>
+<table class="pd-tab">
+<tr><th>#68614 results: MiniMax-M2.7 <span class="tip">FP8<template><h5>FP8</h5><p>8-bit floating point, 1 byte per number. Weights, activations or the key/value (KV) cache can be stored in it, with a scale factor that keeps values in range.</p><p class="tip-more"><a href="15-quantization.html#fmt-fp8">More ›</a></p></template></span>, PP 4 × TP 1, one 4 × GB200 node (NVIDIA)</th><th>before</th><th>with the cap</th></tr>
+<tr><td>mean TTFT at 31 % of capacity (Poisson)</td><td class="num">5.11 s</td><td class="num">2.06 s (−60 %)</td></tr>
+<tr><td>closed loop c=1: TTFT</td><td class="num">3.25 s</td><td class="num">1.62 s</td></tr>
+<tr><td>closed loop c=2: throughput</td><td class="num">0.31 req/s</td><td class="num">0.97 req/s</td></tr>
+<tr><td>saturated throughput</td><td class="num">≈ 0.98–1.0 req/s</td><td class="num">unchanged</td></tr>
+<tr><td>decode (2k in / 256 out), c=4 and c=16</td><td></td><td class="num">13–18 % higher throughput</td></tr>
+</table>
+<p class="hint">"Before" is main; the c=2 and 31 % rows include the PR's second change, admitting new requests past idle empty steps. The PR's own limitations: one model, PP 4 only; PP 2, multi-node PP, P/D and mixed traffic not measured.</p>
+<doc-note tone="info"><b>With P/D.</b> NIXL allows PP &gt; 1 only on the producer (<code>vllm/distributed/kv_transfer/kv_connector/v1/nixl/connector.py:146-152</code>), so with NIXL the cap matters only on P instances, where requests arrive with no remote KV. A connector that allows PP on the consumer side would see a waiting remote-prefill request counted as backlog until it is admitted: #70906 lists this as a known gap. The DP prefill hold rejects PP, so the two never run together.</doc-note>
+
+<h2 id="why-table">Why it is built this way: then and now</h2>
+<p class="lead">vLLM's disaggregation started as a blocking pipe between two v0 engines. It is now a connector contract with asynchronous loads, NIXL's one-sided reads, and leases. Each row names what changed and the reason given in the PR.</p>
+<table class="pd-tab">
+<tr><th>then</th><th>now</th><th>why (from the PR)</th></tr>
+<tr><td>v0 engine (<a href="https://github.com/vllm-project/vllm/pull/10502">#10502</a>, 2024-12-01): P inserts KV into a <code>LookupBuffer</code> (<code>insert</code>), D blocks on <code>drop_select</code>; tensors move over a one-way <code>Pipe</code> such as <code>PyNcclPipe</code> (<a href="https://github.com/vllm-project/vllm/blob/652ba93da36d793e7f3ff8a0ecdb5d6b00107e68/vllm/distributed/kv_transfer/kv_lookup_buffer/base.py#L39-L126">kv_lookup_buffer/base.py</a>, <a href="https://github.com/vllm-project/vllm/blob/652ba93da36d793e7f3ff8a0ecdb5d6b00107e68/vllm/distributed/kv_transfer/kv_pipe/pynccl_pipe.py">kv_pipe/pynccl_pipe.py</a>, last commit before removal)</td><td>V1 connector with a scheduler half and a worker half; D parks the request and loads asynchronously (§5)</td><td>"As v0 engine is now fully removed, it is time to remove v0-related kv connector components such as kv pipe and kv lookup buffer" (<a href="https://github.com/vllm-project/vllm/pull/29705">#29705</a>, 2025-12-04)</td></tr>
+<tr><td>—</td><td><code>NixlConnector</code> (<a href="https://github.com/vllm-project/vllm/pull/17751">#17751</a>, 2025-05-12)</td><td>"dynamo-style" direct KV transfer, "fully async send/recv", "runtime NIXL handshake", xPyD</td></tr>
+<tr><td>one connector file</td><td><code>nixl/</code> with base, pull and push halves (<a href="https://github.com/vllm-project/vllm/pull/39354">#39354</a>, 2026-04-12)</td><td>room for a second transfer mode</td></tr>
+<tr><td>one 480 s <code>VLLM_NIXL_ABORT_REQUEST_TIMEOUT</code></td><td>30 s lease, renewed by heartbeats (<a href="https://github.com/vllm-project/vllm/pull/41383">#41383</a>, 2026-05-11)</td><td>"leads to P holding requests for too long when D crashes"; D also needs a way to keep blocks alive while it is congested</td></tr>
+<tr><td>pull only</td><td>pull (default) or push (<a href="https://github.com/vllm-project/vllm/pull/35264">#35264</a>, 2026-06-12)</td><td>"To improve TTFT"; 1.2–3.0× on AWS P5en (H200)</td></tr>
+<tr><td>finished transfers seen only in the step output</td><td>polled between steps (<a href="https://github.com/vllm-project/vllm/pull/69701">#69701</a>)</td><td>report finished transfers sooner with async scheduling; 3–15 ms less decode queueing on GB200</td></tr>
+<tr><td>prefill throttling by intervals and wait limits (<a href="https://github.com/vllm-project/vllm/pull/65655">#65655</a> and others)</td><td>cost-based DP prefill hold (<a href="https://github.com/vllm-project/vllm/pull/66927">#66927</a>)</td><td>self-calibrating, "no offline profiling or fixed step-count thresholds" (MI355X results, §10)</td></tr>
+<tr><td>full token budget every PP step</td><td>backlog-sized PP microbatch cap (<a href="https://github.com/vllm-project/vllm/pull/68614">#68614</a>, <a href="https://github.com/vllm-project/vllm/pull/70906">#70906</a>)</td><td>fill every stage under light load; mean TTFT −60 % at 31 % load on 4 × GB200</td></tr>
+</table>
+
+<h3 id="doc-vs-code">Where the docs and the code disagree</h3>
+<p>The code at <code>2cff1686</code> wins in each case.</p>
+<ul>
+<li><b>The "Development" section of <code>docs/features/disagg_prefill.md:160-196</code></b> still describes <code>LookupBuffer</code> (<code>insert</code>, <code>drop_select</code>) and <code>Pipe</code> as the "key abstractions". Those were removed by #29705; nothing at this commit implements them. The scheduler-connector / worker-connector split in the same section is still right.</li>
+<li><b>Its figure of layer-by-layer store and load</b> (<code>docs/features/disagg_prefill.md:194-196</code>) does not describe <code>NixlConnector</code>: pull mode reads a whole request after P finishes. Layer-wise transfer exists as an opt-in for <code>MooncakeConnector</code> (#65613).</li>
+<li><b>"Now supports 9 types of connectors"</b> (<code>docs/features/disagg_prefill.md:20</code>) is followed by a list of 8; the factory registers more than 20 names (<code>vllm/distributed/kv_transfer/kv_connector/factory.py:186-294</code>).</li>
+<li><b><code>"kv_role":"kv_both"</code></b> in the same doc's NIXL example (line 27) is deprecated for NIXL (§3).</li>
+<li><b>#41383's test command</b> uses three lease keys that the code no longer reads (§6).</li>
+</ul>
+<doc-quote via="doc" from="docs/features/disagg_prefill.md">Disaggregated prefill DOES NOT improve throughput.</doc-quote>
+<p>That line still holds, and §1's arithmetic shows why.</p>
+
+<h2 id="pitfalls">Easy to get wrong</h2>
+<p class="lead">Most surprises come from the two kinds of role, from the extra token on each side, and from what the two scheduler features do <em>not</em> promise.</p>
+<ol>
+<li><b><code>kv_role</code> does not make a request P or D.</b> The request's <code>do_remote_decode</code> / <code>do_remote_prefill</code> flags do. A request without <code>kv_transfer_params</code> sent to a <code>kv_consumer</code> is prefilled locally like on any server.</li>
+<li><b>Both sides compute one token you might not expect.</b> P samples one token that the proxy throws away. D recomputes the last prompt token after the load, because only KV moves, not logits (<code>vllm/v1/core/sched/scheduler.py:4251-4252</code>).</li>
+<li><b>P/D makes an idle system slower.</b> TTFT gains the transfer and the extra hop (§8). Measure under the load you care about.</li>
+<li><b>A router that holds the D request too long makes the request fail.</b> If P's lease ran out before D's READ, D declines the read (<code>vllm/distributed/kv_transfer/kv_connector/v1/nixl/pull_worker.py:187-207</code>), and the default <code>kv_load_failure_policy</code> is <code>"fail"</code>, not <code>"recompute"</code> (<code>vllm/config/kv_transfer.py:117</code>). Raise <code>kv_lease_duration</code> or set <code>"recompute"</code>.</li>
+<li><b>P keeps a crashed D's blocks for up to the lease.</b> 30 s by default. It used to be 480 s.</li>
+<li><b>Different TP sizes multiply the notifications.</b> P frees only after every reading D rank has notified it (<code>vllm/distributed/kv_transfer/kv_connector/v1/nixl/pull_worker.py:648-665</code>). A missing reader means P waits for the lease to expire.</li>
+<li><b>NIXL changes the KV layout.</b> For non-MLA models it asks for <code>LBHNC</code> (<code>vllm/distributed/kv_transfer/kv_connector/v1/nixl/connector.py:183-200</code>). Benchmarks of attention kernels without the connector may use a different layout.</li>
+<li><b>NIXL with PP &gt; 1 works only on P.</b> A <code>kv_consumer</code> or <code>kv_both</code> with PP &gt; 1 is rejected at start-up (<code>vllm/distributed/kv_transfer/kv_connector/v1/nixl/connector.py:146-152</code>).</li>
+<li><b>The prefill hold does not bound TTFT.</b> <code>max_wait</code> bounds one hold; a prompt that needs <code>k</code> prefill steps can be held up to about <code>k × max_wait</code> (<code>docs/serving/data_parallel_deployment.md:161</code>).</li>
+<li><b>The prefill hold does nothing on a P-only or D-only instance</b> and needs a MoE model with DP &gt; 1; with PP it refuses to start (<code>vllm/config/vllm.py:1592-1616</code>).</li>
+<li><b>The prefill hold syncs every step.</b> The DP all-reduce runs every step instead of every <code>dp_sync_interval</code> steps, which costs more on slow multi-node networks (<code>vllm/v1/engine/core.py:3053-3057</code>).</li>
+<li><b>The PP cap never goes below 4,096 tokens.</b> A 6,000-token prompt on PP 4 still runs as 4,096 + 1,904, two chunks for four stages. Lower <code>pp_microbatch_min_tokens</code> only if the model's fixed step cost is small.</li>
+<li><b>On a consumer with batches in flight, freed blocks come back a step late.</b> With async scheduling or PP, a KV consumer defers block frees so a load cannot land in a block an earlier step still writes (<code>vllm/v1/core/sched/scheduler.py:211-218</code>).</li>
+</ol>
+
+<h2 id="references">References</h2>
+<p class="lead">The vLLM docs at the pinned commit, their docs.vllm.ai pages (which follow main), the pull requests used on this page, and the hardware sources for the link speeds.</p>
+<ul>
+<li>Disaggregated prefilling: <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/features/disagg_prefill.md">docs/features/disagg_prefill.md</a> · <a href="https://docs.vllm.ai/en/latest/features/disagg_prefill.html">docs.vllm.ai</a></li>
+<li>NIXL connector usage: <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/features/nixl_connector_usage.md">docs/features/nixl_connector_usage.md</a> · <a href="https://docs.vllm.ai/en/latest/features/nixl_connector_usage.html">docs.vllm.ai</a></li>
+<li>NIXL compatibility (TP, PP, DCP, block sizes): <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/features/nixl_connector_compatibility.md">docs/features/nixl_connector_compatibility.md</a> · <a href="https://docs.vllm.ai/en/latest/features/nixl_connector_compatibility.html">docs.vllm.ai</a></li>
+<li>Lease renewal design: <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/design/nixl_kv_cache_lease.md">docs/design/nixl_kv_cache_lease.md</a> · <a href="https://docs.vllm.ai/en/latest/design/nixl_kv_cache_lease.html">docs.vllm.ai</a></li>
+<li>Push connector design: <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/design/nixl_kv_push_connector.md">docs/design/nixl_kv_push_connector.md</a> · <a href="https://docs.vllm.ai/en/latest/design/nixl_kv_push_connector.html">docs.vllm.ai</a></li>
+<li>Data parallel deployment, "Cross-DP Prefill Hold": <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/serving/data_parallel_deployment.md">docs/serving/data_parallel_deployment.md</a> · <a href="https://docs.vllm.ai/en/latest/serving/data_parallel_deployment.html">docs.vllm.ai</a></li>
+<li>NIXL itself: <a href="https://github.com/ai-dynamo/nixl">github.com/ai-dynamo/nixl</a></li>
+<li>Hardware: <a href="https://www.nvidia.com/en-us/data-center/h100/">NVIDIA H100</a> (989.5 TFLOP/s dense BF16 is half the sparse figure listed there; 3.35 TB/s; NVLink 900 GB/s), <a href="https://networking-docs.nvidia.com/connectx7hw/specifications">NVIDIA ConnectX-7 specifications</a> (400 Gb/s)</li>
+</ul>
+<p class="hint"><b>Pull requests.</b> <a href="https://github.com/vllm-project/vllm/pull/10502">#10502</a> v0 disaggregation · <a href="https://github.com/vllm-project/vllm/pull/17751">#17751</a> NIXL integration · <a href="https://github.com/vllm-project/vllm/pull/29705">#29705</a> v0 pieces removed · <a href="https://github.com/vllm-project/vllm/pull/39354">#39354</a> nixl/ directory · <a href="https://github.com/vllm-project/vllm/pull/41383">#41383</a> leases · <a href="https://github.com/vllm-project/vllm/pull/35264">#35264</a> push · <a href="https://github.com/vllm-project/vllm/pull/69701">#69701</a> polling · <a href="https://github.com/vllm-project/vllm/pull/72296">#72296</a> checksums · <a href="https://github.com/vllm-project/vllm/pull/67559">#67559</a> TP slicing · <a href="https://github.com/vllm-project/vllm/pull/60843">#60843</a> GB10 host-pinned KV · <a href="https://github.com/vllm-project/vllm/pull/61974">#61974</a> Mooncake pull · <a href="https://github.com/vllm-project/vllm/pull/65613">#65613</a> Mooncake layerwise · <a href="https://github.com/vllm-project/vllm/pull/54240">#54240</a> piecewise MultiConnector · <a href="https://github.com/vllm-project/vllm/pull/75724">#75724</a> admission accounting · <a href="https://github.com/vllm-project/vllm/pull/72823">#72823</a> 0-token drain · <a href="https://github.com/vllm-project/vllm/pull/66927">#66927</a> DP prefill hold · <a href="https://github.com/vllm-project/vllm/pull/72943">#72943</a> hold fix · <a href="https://github.com/vllm-project/vllm/pull/68614">#68614</a> PP microbatch cap · <a href="https://github.com/vllm-project/vllm/pull/70906">#70906</a> cap backlog fix · <a href="https://github.com/vllm-project/vllm/pull/68560">#68560</a> alternative cap (draft) · issue <a href="https://github.com/vllm-project/vllm/issues/33702">#33702</a> kv_both deprecation</p>
+<ul>
+<li>Related pages: <a href="06-distributed-vllm.html">6 · distributed inference</a> · <a href="01c-continuous-batching-async.html">1C · async scheduling and the batch queue</a> · <a href="11b-kv-offloading.html">11B</a>–<a href="11e-kv-offload-tiers.html">11E</a> · KV connectors for offloading · <a href="11f-kv-offload-performance.html">11F · bandwidth and break-even</a></li>
+</ul>
+
+<h2 id="glossary">Glossary</h2>
+<dl class="glossary">
+<dt>P/D disaggregation</dt><dd>Prefill on one vLLM instance (P), decode on another (D), with the KV cache moved between them.</dd>
+<dt>prefill / decode</dt><dd>Prefill computes the prompt's KV cache in one pass and is compute-bound; decode generates one token per request per step and is memory-bound.</dd>
+<dt>proxy (router)</dt><dd>The HTTP front end that sends each request first to P with <code>max_tokens=1</code>, then to D with P's <code>kv_transfer_params</code>.</dd>
+<dt>KV connector</dt><dd>vLLM's plug-in for moving KV cache in and out of an instance (<code>KVConnectorBase_V1</code>); one object per process, a scheduler half and a worker half.</dd>
+<dt>kv_role</dt><dd>The instance setting <code>kv_producer</code>, <code>kv_consumer</code> or (deprecated for NIXL) <code>kv_both</code>.</dd>
+<dt>kv_transfer_params</dt><dd>A dict in the request and response bodies that carries the P/D flags, P's block ids, address, sizes and lease.</dd>
+<dt>do_remote_decode / do_remote_prefill</dt><dd>Per-request flags: "decode happens elsewhere" (this is P) and "prefill happened elsewhere" (this is D).</dd>
+<dt>NIXL</dt><dd>NVIDIA's Inference Xfer Library: one-sided READ/WRITE between registered memory over UCX and other backends, plus small notifications.</dd>
+<dt>one-sided READ</dt><dd>D's NIC fetches bytes from P's registered GPU memory; P's GPU runs no kernel.</dd>
+<dt>notification</dt><dd>A short NIXL message delivered after a transfer; <code>"&lt;id&gt;:N"</code> tells P a reader is done and how many readers to expect.</dd>
+<dt>side channel</dt><dd>The ZMQ socket in P's engine core (port 5600 + DP index) that answers D's handshake with NIXL agent metadata.</dd>
+<dt>lease</dt><dd>How long P keeps a finished request's blocks for D: 30 s at first, extended by heartbeats.</dd>
+<dt>heartbeat</dt><dd>A <code>"HB:"</code> notification from D listing P request ids whose leases to extend by 20 s.</dd>
+<dt>WAITING_FOR_REMOTE_KVS</dt><dd>The request status on D while its blocks are allocated and the READ is in flight.</dd>
+<dt>prefill backoff</dt><dd>Trailing prompt tokens P must not compute (Mamba, bounded replay, MTP lookahead); 0 for Llama.</dd>
+<dt>TTFT / ITL</dt><dd>Time to first token; inter-token latency, the gap between two tokens of one request.</dd>
+<dt>MFU</dt><dd>Model FLOPs utilisation: achieved FLOP/s over the GPU's peak. This page assumes 50 % for prefill.</dd>
+<dt>DP attention + EP</dt><dd>Each DP rank runs attention for its own requests; MoE experts are spread over the ranks, which exchange tokens by all-to-all every layer, so all ranks step together.</dd>
+<dt>prefill hold</dt><dd>The cross-DP policy that defers prefills on all ranks and releases them in the same step.</dd>
+<dt>_RankRow</dt><dd>The 7 floats each rank contributes to the DP sync for the hold.</dd>
+<dt>ski rental (online)</dt><dd>Keep paying a small cost (rent) while its total stays below a one-time cost (buy); here, hold while waiting is cheaper than releasing a wasteful step.</dd>
+<dt>F, a, b, t_dec</dt><dd>The hold's fitted fixed cost, cost per thousand tokens on the busiest rank, cost per thousand tokens in total, and the pure-decode step time.</dd>
+<dt>pipeline parallelism (PP)</dt><dd>The model's layers split into stages on different GPUs; a step's tokens pass through the stages in order.</dd>
+<dt>PP microbatch cap</dt><dd>The per-step budget limit ⌈backlog / pp_size⌉ (at least 4,096) plus decodes, so a light prefill load fills every stage.</dd>
+<dt>batch queue / max_concurrent_batches</dt><dd>The engine's queue of steps in flight: <code>pp_size + async_scheduling_depth − 1</code> with async scheduling.</dd>
+<dt>backlog</dt><dd>Prompt tokens still to compute: running prefills' remainder plus waiting requests' uncached tokens.</dd>
+</dl>
+
+<h2 id="read-code">Read the code</h2>
+<ol class="read-path">
+<li><code>tests/v1/kv_connector/nixl_integration/toy_proxy_server.py:153-258</code> — the whole protocol from the outside: two HTTP calls and one dict.</li>
+<li><code>vllm/distributed/kv_transfer/kv_connector/v1/base.py:213</code> — the connector contract; read the docstrings of <code>get_num_new_matched_tokens</code>, <code>update_state_after_alloc</code> and <code>request_finished</code>.</li>
+<li><code>vllm/v1/core/sched/scheduler.py:1306-1320</code>, <code>1660-1692</code>, <code>1762-1790</code> — D parks a request.</li>
+<li><code>vllm/v1/core/sched/scheduler.py:4203-4335</code> — loads and sends finish; the request moves on.</li>
+<li><code>vllm/distributed/kv_transfer/kv_connector/v1/nixl/pull_scheduler.py:37-291</code> — NIXL's scheduler half, all three hooks.</li>
+<li><code>vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_scheduler.py:632-690</code> — what the worker is told each step, heartbeats included.</li>
+<li><code>vllm/distributed/kv_transfer/kv_connector/v1/nixl/pull_worker.py:46-126</code>, <code>439-549</code>, <code>615-666</code> — post the READ; count notifications.</li>
+<li><code>docs/design/nixl_kv_cache_lease.md</code> — then the lease code in <code>vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_worker.py:2642-2697</code>.</li>
+<li><code>vllm/v1/core/sched/dp_prefill_hold.py:3-15</code>, <code>312-455</code> — the hold's docstring and the whole policy.</li>
+<li><code>vllm/v1/core/sched/pp_utils.py:13-71</code> — the PP microbatch cap, in 60 lines.</li>
+</ol>
+
+<p class="page-nav">← Previous: <a href="06-distributed-vllm.html">6 · Distributed inference in vLLM</a> · Next: <a href="07-speculative-decoding.html">7 · Speculative decoding</a> →</p>
+
+</main>
+</body>
+</html>

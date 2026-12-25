@@ -1,0 +1,749 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="code-base" content="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/">
+<title>KV Cache Offloading, Part F: Performance and Tuning</title>
+<link rel="stylesheet" href="/home/wangh/.claude/skills/html-design/runtime/htmlplan.css">
+<link rel="stylesheet" href="/home/wangh/.claude/skills/html-design/runtime/htmldesign.css">
+<script src="/home/wangh/.claude/skills/html-design/runtime/htmlplan.js" defer></script>
+<script src="/home/wangh/.claude/skills/html-design/runtime/htmldesign.js" defer></script>
+<style>
+:root { --s1: #257de0; --s2: #f47230; --s3: #00b894; --s4: #f2a600; }
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { --s1: #338ced; --s2: #e76624; --s3: #00a888; --s4: #d28e05; } }
+:root[data-theme="dark"] { --s1: #338ced; --s2: #e76624; --s3: #00a888; --s4: #d28e05; }
+.ko-tab td, .ko-tab th { font-size: 14px; }
+.ko-tab td.num { font-family: var(--mono); text-align: right; white-space: nowrap; }
+.ko-tab code { font-size: 13px; }
+.ko-tab td.win { background: color-mix(in srgb, var(--green-soft) 70%, transparent); }
+.ko-tab td.lose { background: color-mix(in srgb, var(--amber-soft) 70%, transparent); }
+.ko-tab tr.grp td { font-weight: 600; background: var(--sunk); }
+.cf { margin: 12px 0 6px; overflow-x: auto; }
+.cf svg { width: 100%; min-width: 560px; height: auto; display: block; }
+.cf text { font: 12px var(--sans, sans-serif); }
+.cf .tick, .cf .leg { fill: var(--ink-3); }
+.cf .lab { fill: var(--ink-2); }
+.cf .grp { fill: var(--ink); font-weight: 600; }
+.cf .val { fill: var(--ink); font-family: var(--mono); }
+.cf .grid { stroke: var(--line-2); stroke-width: 1; }
+.cf .ref { stroke: var(--ink-3); stroke-width: 1.5; stroke-dasharray: 6 4; }
+.cf .reflab { fill: var(--ink-3); font-size: 11px; }
+.cf .hit { fill: transparent; }
+.cf g.bar:hover .hit, .cf g.pt:hover .hit { fill: var(--line-2); }
+.cf .s1 { fill: var(--s1); } .cf .s2 { fill: var(--s2); } .cf .s3 { fill: var(--s3); } .cf .s4 { fill: var(--s4); }
+.cf .ln { fill: none; stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.cf .ln.s1 { stroke: var(--s1); } .cf .ln.s2 { stroke: var(--s2); } .cf .ln.s3 { stroke: var(--s3); } .cf .ln.s4 { stroke: var(--s4); }
+.cf .dot { stroke: var(--card); stroke-width: 2; }
+.cf-leg { font-size: 13px; color: var(--ink-2); display: flex; flex-wrap: wrap; gap: 4px 16px; margin: 4px 0 0; }
+.cf-leg i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 6px; vertical-align: -1px; }
+.cf-leg i.s1 { background: var(--s1); } .cf-leg i.s2 { background: var(--s2); } .cf-leg i.s3 { background: var(--s3); } .cf-leg i.s4 { background: var(--s4); }
+.tl { font-size: 13px; margin: 8px 0; }
+.tl .row { display: flex; align-items: center; gap: 8px; margin: 5px 0; }
+.tl .name { flex: 0 0 11.5em; color: var(--ink-2); }
+.tl .bar { flex: 1 1 auto; display: flex; gap: 2px; min-width: 0; }
+.tl .seg { height: 22px; border-radius: 4px; color: #fff; font: 11px var(--mono); display: flex; align-items: center; padding: 0 4px; overflow: hidden; white-space: nowrap; }
+.tl .seg.w { background: var(--line); color: var(--ink-2); }
+.tl .seg.c { background: var(--s2); } .tl .seg.g { background: var(--s1); } .tl .seg.f { background: var(--s3); color: #0b0b0b; }
+.tl .tot { flex: 0 0 5.5em; font: 12px var(--mono); text-align: right; color: var(--ink); }
+.calc { border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; background: var(--card); }
+.calc .grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 8px 18px; }
+.calc label { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 13px; color: var(--ink-2); }
+.calc input[type=number], .calc select { width: 8.5em; font: 13px var(--mono); padding: 2px 4px; background: var(--paper); color: var(--ink); border: 1px solid var(--line); border-radius: 5px; }
+.calc fieldset { border: 1px solid var(--line-2); border-radius: 8px; margin: 8px 0; padding: 6px 10px 10px; }
+.calc legend { font-size: 12px; color: var(--ink-3); padding: 0 4px; }
+.calc .out { font: 13px var(--mono); line-height: 1.55; white-space: pre-wrap; margin: 8px 0 0; padding: 8px 10px; background: var(--sunk); border-radius: 8px; color: var(--ink); }
+.calc .verdict { font-weight: 600; margin-top: 6px; }
+.lap-badge { display: inline-block; font-size: 12px; padding: 1px 7px; border-radius: 9px; background: color-mix(in srgb, var(--s4) 22%, transparent); color: var(--ink); border: 1px solid var(--s4); }
+.kb-planned { color: var(--ink-3); border-bottom: 1px dashed var(--line); white-space: nowrap; }
+</style>
+<body class="design">
+
+<header>
+  <p class="kicker">vLLM inference · deep dive 11F of 15</p>
+  <h1>KV Cache Offloading, Part F: Performance and Tuning</h1>
+  <p class="dek">Offloading pays when moving a prefix's KV bytes back is faster than recomputing it. This page puts numbers on both sides for the series example: B's 4 GiB prefix loaded from each tier (bytes ÷ bandwidth, plus the engine steps a load waits) against recomputing 32,768 tokens on an H100. It gives the bandwidth of every hop with its source, a break-even table, a calculator, the knobs and the metrics, and a small benchmark run on this laptop with vLLM's own copy paths, labelled as such.</p>
+  <p class="meta">vLLM code as of <code>2cff1686</code> (2026-12-22) · <code>vllm/v1/kv_offload/cpu/platforms/cuda.py</code>, <code>csrc/cache_kernels.cu</code> (<code>swap_blocks_batch</code>), <code>vllm/distributed/kv_transfer/kv_connector/v1/offloading/metrics.py</code>, <code>vllm/v1/kv_offload/cpu/common.py</code>, <code>vllm/v1/kv_offload/tiering/base.py</code> (metric names), the knobs in <code>cpu/spec.py</code>, <code>base.py</code>, <code>offloading/state.py</code> · NVIDIA GPUs (CUDA) only · part of <a href="00-vllm-inference.html">How vLLM Does Inference</a> · vLLM's own docs: <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/features/kv_offloading_usage.md#tuning-tips">Tuning Tips</a>, <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/features/kv_offloading_usage.md#cpu-cache-occupancy-metrics">metrics</a> (<a href="https://docs.vllm.ai/en/latest/features/kv_offloading_usage.html">docs.vllm.ai</a>)</p>
+  <p class="meta">The series: <a href="11a-kv-offloading-simple.html">11A simple CPU connector</a> · <a href="11b-kv-offloading.html">11B architecture</a> · <a href="11c-kv-offload-flow.html">11C one request through the offload path</a> · <a href="11d-kv-offload-worker.html">11D worker and copy engines</a> · <a href="11e-kv-offload-tiers.html">11E tiers beyond the CPU</a> · <b>11F performance and tuning (this page)</b></p>
+</header>
+
+<main>
+
+<div class="overview">
+  <h4>In one screen</h4>
+  <p>Request B needs the KV cache of prefix D: 32,768 tokens × 131,072 B = 4,294,967,296 B = 4 GiB (<a href="11b-kv-offloading.html#example">11B §6</a>). It can recompute D on the GPU, or load the bytes from a tier. Loading wins when <i>bytes ÷ bandwidth of every hop + the engine steps the load waits</i> is shorter than <i>prefill FLOPs ÷ the GPU's real FLOP rate</i>.</p>
+  <ol>
+    <li><b>The example</b> (§1): recomputing D costs 7.39 × 10<sup>14</sup> FLOPs, about 1.5 s on an H100 at an assumed 50 % of its BF16 peak. Loading it from the CPU tier moves 4 GiB over PCIe Gen5 in about 86 ms at the 50 GB/s the vLLM blog measured; with the engine steps around it, B's first token comes after about 180 ms instead of about 1.5 s.</li>
+    <li><b>The ladder</b> (§2): HBM 3,350 GB/s, NVLink-C2C 900 GB/s, PCIe Gen5 x16 63 GB/s per direction (50–55 GB/s measured), a 400 Gb/s NIC 50 GB/s, an NVMe Gen4 x4 link 7.9 GB/s. Every rung behind the CPU tier adds a second hop.</li>
+    <li><b>This laptop</b> (§3): vLLM's batched DMA reaches 28.3 GB/s for the example's 256 KiB pages on a PCIe Gen5 x8 link (31.5 GB/s); one copy call per page drops to 21 GB/s at 256 KiB and 1.4 GB/s at 8 KiB. One copy engine means both directions share 28.7 GB/s.</li>
+    <li><b>Break-even</b> (§4, §5): with 30 ms engine steps a CPU hit beats recompute from about 4,096 tokens; shorter hits lose the steps an asynchronous load waits, which <code>sync_load_budget_bytes</code> removes. The calculator redoes the arithmetic for your model, tier and GPU.</li>
+    <li><b>Tuning</b> (§6–§9): when offloading hurts (no hits, small CPU tier, PCIe or host-memory contention, multi-node), the knobs that change it, the metrics that show it, and what the PRs measured.</li>
+  </ol>
+  <doc-flow id="kf-flow" caption="Two ways to get B's KV for prefix D on one H100 (TP 1). Solid edges move KV bytes, labelled with the rate this page uses; the dashed edge is the recompute path. Hover a box for its numbers; click it for its section." dashed="recompute (no bytes move)">
+<script type="text/plain">
+legend: blue = GPU; accent = host side of this vLLM instance; db = where D's KV bytes rest; muted = outside this instance
+hbm   = GPU KV cache / H100 HBM3, 3,350 GB/s [db href=#bandwidth]
+  note: B needs 512 blocks of 8 MiB here before it can compute Q2.
+sm    = Recompute / 7.39e14 FLOPs [blue href=#example]
+  note: ≈ 1.5 s at 50 % of 989.5 TFLOPS (assumption); 4 steps of 8,192 tokens.
+cpu   = CPU tier / 64 GiB pinned DRAM [db href=#example]
+  note: 16,384 DMA copies of 256 KiB: ≈ 86 ms at 50 GB/s, 152 ms on this laptop.
+nvme  = fs tier or GDS / NVMe [db href=#break-even]
+  note: 512 files of 8 MiB; a Gen4 x4 link caps at 7.88 GB/s (545 ms).
+peer  = p2p tier / another instance [muted href=#bandwidth]
+  note: 400 Gb/s RDMA = 50 GB/s link: 86 ms, then the PCIe hop again.
+calc  = Calculator / your numbers [accent href=#calculator]
+  note: bytes per token, prefix, bandwidths, TFLOPS, MFU, step time.
+| peer | nvme | calc |
+| cpu  | hbm  | sm   |
+cpu -> hbm : PCIe 50 GB/s
+nvme -> cpu : files
+nvme -> hbm : GDS
+peer -> cpu : RDMA
+sm --> hbm : recompute
+</script>
+  </doc-flow>
+</div>
+
+<!-- ═════════════════════ example ═════════════════════ -->
+<h2 id="example">The series example: load B's 4 GiB or recompute it</h2>
+<p class="lead">Recomputing prefix D costs about 7.39 × 10<sup>14</sup> FLOPs, roughly 1.5 s on one H100. Loading its 4 GiB from the CPU tier takes about 86 ms of copying, and B's first token then waits about 180 ms. Every rung behind the CPU tier adds a hop, but even a file tier on an NVMe Gen4 link stays well under the recompute time for this 32,768-token prefix.</p>
+<div class="example" data-label="The setup, from 11B §6 (unchanged)" id="ex-setup">
+<table class="ko-tab">
+  <tr><th>item</th><th>value</th><th>where it comes from</th></tr>
+  <tr><td>model</td><td><code>meta-llama/Llama-3.1-8B-Instruct</code>, BF16 weights and KV cache: 32 layers, hidden 4,096, 8 KV heads × 128, MLP 14,336</td><td>config.json (<a href="11b-kv-offloading.html#ex-setup">11B</a>)</td></tr>
+  <tr><td>GPU, link</td><td>one NVIDIA H100 80GB, TP 1; host link PCIe Gen5 x16</td><td>series setup</td></tr>
+  <tr><td>KV per token</td><td class="num">131,072 B = 128 KiB</td><td>2 (K, V) × 8 heads × 128 × 2 B × 32 layers</td></tr>
+  <tr><td>prefix D</td><td class="num">32,768 tokens = 512 blocks of 64</td><td><code>vllm/config/cache.py:201</code> (block 64)</td></tr>
+  <tr><td>B's bytes to load</td><td class="num">4,294,967,296 B = 4 GiB = 4.295 GB</td><td>512 chunks × 8,388,608 B</td></tr>
+  <tr><td>copies for the CPU → GPU hop</td><td class="num">16,384 × 256 KiB, DMA</td><td>512 chunks × 32 layer pages (<a href="11d-kv-offload-worker.html#example">11D §2</a>)</td></tr>
+  <tr><td>engine step</td><td class="num">30 ms (assumption)</td><td>the same illustration value as <a href="11c-kv-offload-flow.html#ex-timeline">11C §10</a></td></tr>
+</table>
+</div>
+
+<h3 id="ex-recompute">Side 1: recompute D on the GPU</h3>
+<p>A prefill does about <b>2 FLOPs per weight per token</b> in the matrix multiplies (one multiply, one add), plus attention, which grows with the square of the length. For Llama-3.1-8B the weights every token passes through are the per-layer projections and the MLP; the embedding is a lookup, and vLLM computes the LM head only for the last token, so both are left out (<span class="tip">why 6.98 × 10<sup>9</sup><template><h5>Weights each token multiplies</h5><p>Per layer: q 4,096 × 4,096 + k 4,096 × 1,024 + v 4,096 × 1,024 + o 4,096 × 4,096 + MLP 3 × 4,096 × 14,336 = 218,103,808. × 32 layers = 6,979,321,856. The full model has 8,030,261,248 parameters: the rest is the 128,256 × 4,096 embedding and LM head and the norms.</p></template></span>).</p>
+<table class="ko-tab">
+  <tr><th>term</th><th>formula</th><th>value for n = 32,768</th></tr>
+  <tr><td>linear layers</td><td>2 × 6,979,321,856 × n</td><td class="num">4.574 × 10<sup>14</sup> FLOPs</td></tr>
+  <tr><td>causal attention (QKᵀ and PV)</td><td>2 matmuls × 2 FLOPs × 32 layers × 4,096 (32 heads × 128) × n²/2 = 2 × 32 × 4,096 × n²</td><td class="num">2.815 × 10<sup>14</sup> FLOPs</td></tr>
+  <tr><td><b>prefill total</b></td><td></td><td class="num"><b>7.389 × 10<sup>14</sup> FLOPs</b></td></tr>
+  <tr><td>H100 SXM BF16 peak</td><td>NVIDIA lists 1,979 TFLOPS "with sparsity"; dense is half</td><td class="num">989.5 TFLOPS</td></tr>
+  <tr><td>time at 40 % / <b>50 %</b> / 60 % of peak (MFU, assumed)</td><td>7.389 × 10<sup>14</sup> ÷ (989.5 × 10<sup>12</sup> × MFU)</td><td class="num">1,867 / <b>1,493</b> / 1,245 ms</td></tr>
+</table>
+<doc-note tone="warn">The MFU (model FLOPs utilization) is an assumption, not a measurement: no source this page cites gives a prefill MFU for this model and GPU. 50 % is the default here; the calculator (§5) takes your own value. The FLOP count itself is arithmetic from config.json and is exact up to the small terms (norms, RoPE, softmax) it leaves out.</doc-note>
+
+<h3 id="ex-load">Side 2: load D from a tier</h3>
+<p>A load is bytes ÷ bandwidth for each hop the bytes take. The GPU only computes from HBM, so every rung ends with a hop into HBM: the CPU tier's PCIe copy, or for GDS the file read itself. Rungs behind the CPU tier add their own hop first (<a href="11e-kv-offload-tiers.html#ex-ladder">11E §12</a> counts the operations).</p>
+<table class="ko-tab">
+  <tr><th>variant</th><th>hop 1 (rate used, source)</th><th>hop 2 into HBM</th><th class="num">copy time</th></tr>
+  <tr class="grp"><td colspan="4">H100 server (cited rates)</td></tr>
+  <tr><td>T1 CPU</td><td>—</td><td>PCIe Gen5, 50 GB/s (vLLM blog, H100, 2 MB copies)</td><td class="num">85.9 ms</td></tr>
+  <tr><td>T1 CPU, best case</td><td>—</td><td>55 GB/s (PR #42212, H100, ≥ 64 KiB pages) · 63.0 GB/s (Gen5 x16 link, one direction)</td><td class="num">78.1 · 68.2 ms</td></tr>
+  <tr><td>T2 fs on NVMe</td><td>512 files, at most 7.88 GB/s (NVMe Gen4 x4 link) → 545 ms</td><td>PCIe 50 GB/s</td><td class="num">545 + 86 ms</td></tr>
+  <tr><td>T3 GDS</td><td>—</td><td>16,384 <code>cuFileRead</code>, at most 7.88 GB/s (same link)</td><td class="num">545 ms</td></tr>
+  <tr><td>T4 object store</td><td>one NIXL READ of 512 objects: your store's throughput + request latency (not measured here)</td><td>PCIe 50 GB/s</td><td class="num">? + 86 ms</td></tr>
+  <tr><td>T5 peer, 400 / 100 Gb/s</td><td>one NIXL WRITE of 512 rows: 50 / 12.5 GB/s link rate → 86 / 344 ms</td><td>PCIe 50 GB/s</td><td class="num">172 / 430 ms</td></tr>
+  <tr class="grp"><td colspan="4"><span class="lap-badge">RTX 5070 Ti Laptop, WSL2, PCIe Gen5 x8 as reported by nvidia-smi -q</span> measured rates (§3)</td></tr>
+  <tr><td>T1 at the laptop's rate</td><td>—</td><td>28.26 GB/s (2,048 × 256 KiB batch)</td><td class="num">152.0 ms</td></tr>
+  <tr><td>T2 at the laptop's rates</td><td>4.24 GB/s, one thread, O_DIRECT</td><td>28.26 GB/s</td><td class="num">1,013 + 152 ms</td></tr>
+</table>
+<p>Units: 4 GiB = 4,294,967,296 B, and a GB/s is 10<sup>9</sup> B/s, so 4 GiB ÷ 50 GB/s = 85.9 ms, not 80 ms (§10).</p>
+
+<h3 id="ex-ttft">From copy time to B's first token</h3>
+<p>A load does not start the moment B arrives. 11C §10 gives the rule for this connector with async scheduling: the copy waits for the compute of step k (the step that admits B), the finished job is seen at the next output read after the copy ends, and B computes two engine steps later. With step time <i>s</i>, copy time <i>t</i> (all hops) and <i>e</i> extra steps for an asynchronous secondary-tier lookup:</p>
+<pre><code>TTFT_hit  ≈ (e + ⌈t / s⌉ + 3) × s          T1: (0 + ⌈85.9 / 30⌉ + 3) × 30 ms = 6 × 30 = 180 ms
+TTFT_miss ≈ max(recompute(n), ⌈n / 8,192⌉ × s)   T0: max(1,493, 5 × 30) ms = 1,493 ms</code></pre>
+<p>A load that is already done when step k's output is read lands one step earlier (11C's k + 2 case); with <code>sync_load_budget_bytes</code> a small load runs before step k's forward and B computes in step k itself (§4). Both formulas are a model: they leave out queueing behind other requests, and the new tokens of B (40 here) fit in its first step.</p>
+<doc-anim id="kf-anim" caption="Press play: where B's time goes on each rung, on one scale (1,500 ms = full width). Grey = waiting for engine steps, aqua = the hop behind the CPU tier, blue = the hop into HBM, orange = recompute. Hover a segment for its milliseconds.">
+  <div data-step="Frame 1, T0: no offload. B recomputes all 32,808 tokens: four engine steps of 8,192 tokens and one of 40. At 50 % of 989.5 TFLOPS that is about 1,493 ms of GPU time.">
+    <div class="tl"><div class="row"><span class="name">T0 · recompute (H100)</span><span class="bar"><span class="seg c" style="width:99.53%" title="1,493 ms">compute 1,493 ms</span></span><span class="tot">1,493 ms</span></div></div>
+  </div>
+  <div data-step="Frame 2, T1: a CPU-tier hit. The load waits for step k's compute (30 ms), copies 4 GiB in about 86 ms at 50 GB/s, is reported at the next output read, and B computes Q2 two steps later: about 180 ms, 8.3× faster.">
+    <div class="tl"><div class="row"><span class="name">T0 · recompute (H100)</span><span class="bar"><span class="seg c" style="width:99.53%" title="1,493 ms">compute 1,493 ms</span></span><span class="tot">1,493 ms</span></div><div class="row"><span class="name">T1 · CPU tier</span><span class="bar"><span class="seg w" style="width:2.00%" title="30 ms">step k</span><span class="seg g" style="width:5.73%" title="86 ms">PCIe 86</span><span class="seg w" style="width:4.27%" title="64 ms">report + B</span></span><span class="tot">180 ms</span></div></div>
+  </div>
+  <div data-step="Frame 3, T5 over a 400 Gb/s NIC: the peer writes 512 rows of 8 MiB into our CPU tier at the 50 GB/s link rate (86 ms), then the same PCIe copy runs. About 270 ms.">
+    <div class="tl"><div class="row"><span class="name">T0 · recompute (H100)</span><span class="bar"><span class="seg c" style="width:99.53%" title="1,493 ms">compute 1,493 ms</span></span><span class="tot">1,493 ms</span></div><div class="row"><span class="name">T1 · CPU tier</span><span class="bar"><span class="seg w" style="width:2.00%" title="30 ms">step k</span><span class="seg g" style="width:5.73%" title="86 ms">PCIe 86</span><span class="seg w" style="width:4.27%" title="64 ms">report + B</span></span><span class="tot">180 ms</span></div><div class="row"><span class="name">T5 · peer, 400 Gb/s</span><span class="bar"><span class="seg w" style="width:2.00%" title="30 ms"></span><span class="seg f" style="width:5.73%" title="86 ms">RDMA 86</span><span class="seg g" style="width:5.73%" title="86 ms">PCIe 86</span><span class="seg w" style="width:4.53%" title="68 ms"></span></span><span class="tot">270 ms</span></div></div>
+  </div>
+  <div data-step="Frame 4, T5 over a 100 Gb/s NIC: the RDMA hop alone takes 344 ms at 12.5 GB/s. Still about 3× faster than recompute.">
+    <div class="tl"><div class="row"><span class="name">T0 · recompute (H100)</span><span class="bar"><span class="seg c" style="width:99.53%" title="1,493 ms">compute 1,493 ms</span></span><span class="tot">1,493 ms</span></div><div class="row"><span class="name">T1 · CPU tier</span><span class="bar"><span class="seg w" style="width:2.00%" title="30 ms">step k</span><span class="seg g" style="width:5.73%" title="86 ms">PCIe 86</span><span class="seg w" style="width:4.27%" title="64 ms">report + B</span></span><span class="tot">180 ms</span></div><div class="row"><span class="name">T5 · peer, 400 Gb/s</span><span class="bar"><span class="seg w" style="width:2.00%" title="30 ms"></span><span class="seg f" style="width:5.73%" title="86 ms">RDMA 86</span><span class="seg g" style="width:5.73%" title="86 ms">PCIe 86</span><span class="seg w" style="width:4.53%" title="68 ms"></span></span><span class="tot">270 ms</span></div><div class="row"><span class="name">T5 · peer, 100 Gb/s</span><span class="bar"><span class="seg w" style="width:2.00%" title="30 ms"></span><span class="seg f" style="width:22.93%" title="344 ms">RDMA 344</span><span class="seg g" style="width:5.73%" title="86 ms">86</span><span class="seg w" style="width:5.33%" title="80 ms"></span></span><span class="tot">540 ms</span></div></div>
+  </div>
+  <div data-step="Frame 5, T3 GDS: cuFileRead moves the files straight into GPU memory, one hop. Capped by an NVMe Gen4 x4 link at 7.88 GB/s: 545 ms, about 660 ms in all.">
+    <div class="tl"><div class="row"><span class="name">T0 · recompute (H100)</span><span class="bar"><span class="seg c" style="width:99.53%" title="1,493 ms">compute 1,493 ms</span></span><span class="tot">1,493 ms</span></div><div class="row"><span class="name">T1 · CPU tier</span><span class="bar"><span class="seg w" style="width:2.00%" title="30 ms">step k</span><span class="seg g" style="width:5.73%" title="86 ms">PCIe 86</span><span class="seg w" style="width:4.27%" title="64 ms">report + B</span></span><span class="tot">180 ms</span></div><div class="row"><span class="name">T5 · peer, 400 Gb/s</span><span class="bar"><span class="seg w" style="width:2.00%" title="30 ms"></span><span class="seg f" style="width:5.73%" title="86 ms">RDMA 86</span><span class="seg g" style="width:5.73%" title="86 ms">PCIe 86</span><span class="seg w" style="width:4.53%" title="68 ms"></span></span><span class="tot">270 ms</span></div><div class="row"><span class="name">T5 · peer, 100 Gb/s</span><span class="bar"><span class="seg w" style="width:2.00%" title="30 ms"></span><span class="seg f" style="width:22.93%" title="344 ms">RDMA 344</span><span class="seg g" style="width:5.73%" title="86 ms">86</span><span class="seg w" style="width:5.33%" title="80 ms"></span></span><span class="tot">540 ms</span></div><div class="row"><span class="name">T3 · GDS, NVMe Gen4 x4 link</span><span class="bar"><span class="seg w" style="width:2.00%" title="30 ms"></span><span class="seg g" style="width:36.33%" title="545 ms">file → GPU 545</span><span class="seg w" style="width:5.67%" title="85 ms"></span></span><span class="tot">660 ms</span></div></div>
+  </div>
+  <div data-step="Frame 6, T2 fs: one extra step for the asynchronous lookup, 512 files read into CPU rows (545 ms at the same link cap), then the PCIe copy. About 780 ms: the slowest rung here, and still about half the recompute time.">
+    <div class="tl"><div class="row"><span class="name">T0 · recompute (H100)</span><span class="bar"><span class="seg c" style="width:99.53%" title="1,493 ms">compute 1,493 ms</span></span><span class="tot">1,493 ms</span></div><div class="row"><span class="name">T1 · CPU tier</span><span class="bar"><span class="seg w" style="width:2.00%" title="30 ms">step k</span><span class="seg g" style="width:5.73%" title="86 ms">PCIe 86</span><span class="seg w" style="width:4.27%" title="64 ms">report + B</span></span><span class="tot">180 ms</span></div><div class="row"><span class="name">T5 · peer, 400 Gb/s</span><span class="bar"><span class="seg w" style="width:2.00%" title="30 ms"></span><span class="seg f" style="width:5.73%" title="86 ms">RDMA 86</span><span class="seg g" style="width:5.73%" title="86 ms">PCIe 86</span><span class="seg w" style="width:4.53%" title="68 ms"></span></span><span class="tot">270 ms</span></div><div class="row"><span class="name">T5 · peer, 100 Gb/s</span><span class="bar"><span class="seg w" style="width:2.00%" title="30 ms"></span><span class="seg f" style="width:22.93%" title="344 ms">RDMA 344</span><span class="seg g" style="width:5.73%" title="86 ms">86</span><span class="seg w" style="width:5.33%" title="80 ms"></span></span><span class="tot">540 ms</span></div><div class="row"><span class="name">T3 · GDS, NVMe Gen4 x4 link</span><span class="bar"><span class="seg w" style="width:2.00%" title="30 ms"></span><span class="seg g" style="width:36.33%" title="545 ms">file → GPU 545</span><span class="seg w" style="width:5.67%" title="85 ms"></span></span><span class="tot">660 ms</span></div><div class="row"><span class="name">T2 · fs, NVMe Gen4 x4 link</span><span class="bar"><span class="seg w" style="width:4.00%" title="60 ms"></span><span class="seg f" style="width:36.33%" title="545 ms">files → CPU 545</span><span class="seg g" style="width:5.73%" title="86 ms">86</span><span class="seg w" style="width:5.93%" title="89 ms"></span></span><span class="tot">780 ms</span></div></div>
+  </div>
+  <div data-step="Frame 7, this laptop's measured rates applied to the same 4 GiB (labelled, not an H100): DMA at 28.3 GB/s gives 152 ms of copying; a one-thread O_DIRECT file read at 4.24 GB/s gives 1,013 ms. The laptop cannot run the 8B model in BF16, so there is no laptop recompute bar.">
+    <div class="tl"><div class="row"><span class="name">T0 · recompute (H100)</span><span class="bar"><span class="seg c" style="width:99.53%" title="1,493 ms">compute 1,493 ms</span></span><span class="tot">1,493 ms</span></div><div class="row"><span class="name">T1 · CPU tier</span><span class="bar"><span class="seg w" style="width:2.00%" title="30 ms">step k</span><span class="seg g" style="width:5.73%" title="86 ms">PCIe 86</span><span class="seg w" style="width:4.27%" title="64 ms">report + B</span></span><span class="tot">180 ms</span></div><div class="row"><span class="name">T5 · peer, 400 Gb/s</span><span class="bar"><span class="seg w" style="width:2.00%" title="30 ms"></span><span class="seg f" style="width:5.73%" title="86 ms">RDMA 86</span><span class="seg g" style="width:5.73%" title="86 ms">PCIe 86</span><span class="seg w" style="width:4.53%" title="68 ms"></span></span><span class="tot">270 ms</span></div><div class="row"><span class="name">T5 · peer, 100 Gb/s</span><span class="bar"><span class="seg w" style="width:2.00%" title="30 ms"></span><span class="seg f" style="width:22.93%" title="344 ms">RDMA 344</span><span class="seg g" style="width:5.73%" title="86 ms">86</span><span class="seg w" style="width:5.33%" title="80 ms"></span></span><span class="tot">540 ms</span></div><div class="row"><span class="name">T3 · GDS, NVMe Gen4 x4 link</span><span class="bar"><span class="seg w" style="width:2.00%" title="30 ms"></span><span class="seg g" style="width:36.33%" title="545 ms">file → GPU 545</span><span class="seg w" style="width:5.67%" title="85 ms"></span></span><span class="tot">660 ms</span></div><div class="row"><span class="name">T2 · fs, NVMe Gen4 x4 link</span><span class="bar"><span class="seg w" style="width:4.00%" title="60 ms"></span><span class="seg f" style="width:36.33%" title="545 ms">files → CPU 545</span><span class="seg g" style="width:5.73%" title="86 ms">86</span><span class="seg w" style="width:5.93%" title="89 ms"></span></span><span class="tot">780 ms</span></div><div class="row"><span class="name"><span class="lap-badge">RTX 5070 Ti Laptop, WSL2</span></span></div><div class="row"><span class="name">laptop · CPU tier rate</span><span class="bar"><span class="seg w" style="width:2.00%" title="30 ms"></span><span class="seg g" style="width:10.13%" title="152 ms">PCIe 152</span><span class="seg w" style="width:5.87%" title="88 ms"></span></span><span class="tot">270 ms</span></div><div class="row"><span class="name">laptop · fs rate</span><span class="bar"><span class="seg w" style="width:4.00%" title="60 ms"></span><span class="seg f" style="width:67.53%" title="1,013 ms">files → CPU 1,013 (O_DIRECT)</span><span class="seg g" style="width:10.13%" title="152 ms">152</span><span class="seg w" style="width:4.33%" title="65 ms"></span></span><span class="tot">1,290 ms</span></div></div>
+  </div>
+</doc-anim>
+<div class="why"><ul>
+  <li><b>Why does the copy wait for step k's compute?</b> The load writes into GPU blocks that were freed by other requests; the copy stream waits on the compute stream so it cannot overwrite a block that step k still reads (<a href="11d-kv-offload-worker.html#streams">11D §6</a>). That costs at most one step and removes any race.</li>
+  <li><b>Why not wait synchronously for every load?</b> The forward pass of step k would stall for 86 ms with B's 4 GiB, delaying every other request in the batch. Async loads let other requests run while the bytes move; <code>sync_load_budget_bytes</code> makes the exception for small loads, where one step of delay costs more than the copy (<code>vllm/distributed/kv_transfer/kv_connector/v1/offloading/state.py:270</code>).</li>
+</ul></div>
+<details class="quiz"><summary>B's prefix were 8,192 tokens instead of 32,768. Does the CPU-tier hit still pay, with 30 ms steps?</summary><p>Bytes: 8,192 × 131,072 = 1 GiB, 21.5 ms at 50 GB/s, so TTFT_hit = (0 + 1 + 3) × 30 = 120 ms. Recompute: 2 × 6.98 × 10<sup>9</sup> × 8,192 + 2 × 32 × 4,096 × 8,192² = 1.32 × 10<sup>14</sup> FLOPs, 267 ms at 50 % MFU. Yes, about 2.2× faster (§4, row 8,192).</p></details>
+
+<!-- ═════════════════════ bandwidth ═════════════════════ -->
+<h2 id="bandwidth">The bandwidth ladder, hop by hop <span class="eli5-tag">ELI5</span></h2>
+<p class="lead">Each tier is a hop on a ladder whose rungs differ by a factor of about 400, from HBM at 3,350 GB/s to an NVMe link at 7.9 GB/s. For a CPU-tier load the narrow rung is PCIe: 63 GB/s per direction on Gen5 x16, 50–55 GB/s measured on H100. Rungs behind the CPU tier add a narrower hop in front of it.</p>
+<details class="eli5"><summary>ELI5: a chain of pipes</summary><p>Think of the KV bytes as water that must reach a glass (the GPU's HBM). The CPU tier is a tank next to the glass, joined by one pipe (PCIe). A file or a peer is a tank further away: water first runs into the near tank, then through the PCIe pipe. The total time is set by the narrowest pipe on the way, plus the time spent opening taps (per-copy launches, file opens, requests). Recompute is making new water from scratch at the glass: no pipe, but slow per litre.</p><p>Where it stops being true: pipes can run at the same time for different requests, and some pipes carry traffic both ways at once (PCIe is full duplex), while others share one tap (a single copy engine, §3).</p></details>
+<p>The chart and the table list each hop with the number this page uses, what kind of number it is, and its source. Bars are one direction unless the label says otherwise. Laptop numbers have their own group and are not comparable with the H100 rows.</p>
+<figure class="cf" id="kf-ladder">
+<svg viewBox="0 0 760 552" role="img" aria-label="Bandwidth ladder in GB/s on a log scale, from HBM at 3,350 GB/s down to a laptop file read at 4.24 GB/s.">
+<line class="grid" x1="300.0" y1="24" x2="300.0" y2="518"/><text class="tick" x="300.0" y="534" text-anchor="middle">1 GB/s</text>
+<line class="grid" x1="405.4" y1="24" x2="405.4" y2="518"/><text class="tick" x="405.4" y="534" text-anchor="middle">10 GB/s</text>
+<line class="grid" x1="510.9" y1="24" x2="510.9" y2="518"/><text class="tick" x="510.9" y="534" text-anchor="middle">100 GB/s</text>
+<line class="grid" x1="616.3" y1="24" x2="616.3" y2="518"/><text class="tick" x="616.3" y="534" text-anchor="middle">1,000 GB/s</text>
+<text class="grp" x="8" y="48">H100-class servers (cited)</text>
+<g class="bar"><title>H100 SXM HBM3 (GPU memory): 3,350 GB/s (vendor spec (NVIDIA)). NVIDIA H100 product page: GPU memory bandwidth 3.35TB/s (SXM)</title><rect class="hit" x="0" y="58" width="760" height="26"/><text class="lab" x="292" y="75" text-anchor="end">H100 SXM HBM3 (GPU memory)</text><path class="s2" d="M300,63 h367.7 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-367.7 z"/><text class="val" x="677.7" y="75">3,350</text></g>
+<g class="bar"><title>GH200 NVLink-C2C (CPU ↔ GPU): 900 GB/s (vendor spec (NVIDIA)). NVIDIA GH200 page: 900 GB/s coherent interface, "7X faster than PCIe Gen5"; direction not stated</title><rect class="hit" x="0" y="86" width="760" height="26"/><text class="lab" x="292" y="103" text-anchor="end">GH200 NVLink-C2C (CPU ↔ GPU)</text><path class="s2" d="M300,91 h307.5 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-307.5 z"/><text class="val" x="617.5" y="103">900</text></g>
+<g class="bar"><title>Grace LPDDR5X (GB200 superchip): 512 GB/s (vendor spec (NVIDIA)). NVIDIA GB200 NVL72 page: CPU memory up to 512 GB/s per superchip</title><rect class="hit" x="0" y="114" width="760" height="26"/><text class="lab" x="292" y="131" text-anchor="end">Grace LPDDR5X (GB200 superchip)</text><path class="s2" d="M300,119 h281.7 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-281.7 z"/><text class="val" x="591.7" y="131">512</text></g>
+<g class="bar"><title>PCIe Gen5 x16, one direction: 63.0 GB/s (link-rate arithmetic). 32 GT/s x 16 lanes x 128/130 / 8 = 63.0 GB/s; NVIDIA's H100 page says 128GB/s for both directions</title><rect class="hit" x="0" y="142" width="760" height="26"/><text class="lab" x="292" y="159" text-anchor="end">PCIe Gen5 x16, one direction</text><path class="s3" d="M300,147 h185.7 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-185.7 z"/><text class="val" x="495.7" y="159">63.0</text></g>
+<g class="bar"><title>H100 CPU→GPU DMA, 64 KiB+ copies: 55.0 GB/s (measured on H100 (PR, blog)). PR #42212: cuMemcpyBatchAsync onload, N=10,000, back-to-back, H100: 55.0 GB/s at 64 KiB</title><rect class="hit" x="0" y="170" width="760" height="26"/><text class="lab" x="292" y="187" text-anchor="end">H100 CPU→GPU DMA, 64 KiB+ copies</text><path class="s1" d="M300,175 h179.5 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-179.5 z"/><text class="val" x="489.5" y="187">55.0</text></g>
+<g class="bar"><title>H100 GPU↔CPU, 2 MB blocks, one way: 50.0 GB/s (measured on H100 (PR, blog)). vLLM blog 2026-01-08 (Ozeri, Harnik): "up to about 50GB/s" single direction, DMA and kernel</title><rect class="hit" x="0" y="198" width="760" height="26"/><text class="lab" x="292" y="215" text-anchor="end">H100 GPU↔CPU, 2 MB blocks, one way</text><path class="s1" d="M300,203 h175.1 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-175.1 z"/><text class="val" x="485.1" y="215">50.0</text></g>
+<g class="bar"><title>400 Gb/s NIC (ConnectX-7 port): 50.0 GB/s (link-rate arithmetic). 400 Gb/s / 8 = 50 GB/s link rate, one direction; ConnectX-7 user manual lists 400 Gb/s models</title><rect class="hit" x="0" y="226" width="760" height="26"/><text class="lab" x="292" y="243" text-anchor="end">400 Gb/s NIC (ConnectX-7 port)</text><path class="s3" d="M300,231 h175.1 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-175.1 z"/><text class="val" x="485.1" y="243">50.0</text></g>
+<g class="bar"><title>PCIe Gen4 x16, one direction: 31.5 GB/s (link-rate arithmetic). 16 GT/s x 16 x 128/130 / 8 = 31.5 GB/s</title><rect class="hit" x="0" y="254" width="760" height="26"/><text class="lab" x="292" y="271" text-anchor="end">PCIe Gen4 x16, one direction</text><path class="s3" d="M300,259 h154.0 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-154.0 z"/><text class="val" x="464.0" y="271">31.5</text></g>
+<g class="bar"><title>NVMe on PCIe Gen5 x4 (link): 15.8 GB/s (link-rate arithmetic). 32 GT/s x 4 x 128/130 / 8 = 15.75 GB/s; a drive delivers less</title><rect class="hit" x="0" y="282" width="760" height="26"/><text class="lab" x="292" y="299" text-anchor="end">NVMe on PCIe Gen5 x4 (link)</text><path class="s3" d="M300,287 h122.2 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-122.2 z"/><text class="val" x="432.2" y="299">15.8</text></g>
+<g class="bar"><title>100 Gb/s NIC: 12.5 GB/s (link-rate arithmetic). 100 Gb/s / 8 = 12.5 GB/s link rate</title><rect class="hit" x="0" y="310" width="760" height="26"/><text class="lab" x="292" y="327" text-anchor="end">100 Gb/s NIC</text><path class="s3" d="M300,315 h111.7 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-111.7 z"/><text class="val" x="421.7" y="327">12.5</text></g>
+<g class="bar"><title>NVMe on PCIe Gen4 x4 (link): 7.88 GB/s (link-rate arithmetic). 16 GT/s x 4 x 128/130 / 8 = 7.88 GB/s; a drive delivers less</title><rect class="hit" x="0" y="338" width="760" height="26"/><text class="lab" x="292" y="355" text-anchor="end">NVMe on PCIe Gen4 x4 (link)</text><path class="s3" d="M300,343 h90.5 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-90.5 z"/><text class="val" x="400.5" y="355">7.88</text></g>
+<text class="grp" x="8" y="382">RTX 5070 Ti Laptop, WSL2 (measured here; not comparable with the rows above)</text>
+<g class="bar"><title>Laptop PCIe Gen5 x8, one direction (link): 31.5 GB/s (link-rate arithmetic). nvidia-smi -q: Gen5, width x8 (max x16): 32 GT/s x 8 x 128/130 / 8 = 31.5 GB/s</title><rect class="hit" x="0" y="392" width="760" height="26"/><text class="lab" x="292" y="409" text-anchor="end">Laptop PCIe Gen5 x8, one direction (link)</text><path class="s3" d="M300,397 h154.0 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-154.0 z"/><text class="val" x="464.0" y="409">31.5</text></g>
+<g class="bar"><title>Laptop CPU→GPU DMA, 256 KiB pages: 28.2 GB/s (measured on this laptop). W/U7 bench: vLLM swap_blocks_batch, 1,024 x 256 KiB, median</title><rect class="hit" x="0" y="420" width="760" height="26"/><text class="lab" x="292" y="437" text-anchor="end">Laptop CPU→GPU DMA, 256 KiB pages</text><path class="s4" d="M300,425 h148.9 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-148.9 z"/><text class="val" x="458.9" y="437">28.2</text></g>
+<g class="bar"><title>Laptop DMA both directions at once (total): 28.4 GB/s (measured on this laptop). H2D and D2H batches on two streams; one copy engine (asyncEngineCount 1)</title><rect class="hit" x="0" y="448" width="760" height="26"/><text class="lab" x="292" y="465" text-anchor="end">Laptop DMA both directions at once (total)</text><path class="s4" d="M300,453 h149.3 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-149.3 z"/><text class="val" x="459.3" y="465">28.4</text></g>
+<g class="bar"><title>Laptop file read, 8 MiB O_DIRECT, 1 thread: 4.24 GB/s (measured on this laptop). vLLM fs_io_C batch_load_block, 64 files of 8 MiB, ext4 on the WSL2 virtual disk</title><rect class="hit" x="0" y="476" width="760" height="26"/><text class="lab" x="292" y="493" text-anchor="end">Laptop file read, 8 MiB O_DIRECT, 1 thread</text><path class="s4" d="M300,481 h62.1 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-62.1 z"/><text class="val" x="372.1" y="493">4.24</text></g>
+<rect class="s1" x="8" y="540" width="10" height="10" rx="2"/><text class="leg" x="22" y="549">measured on H100 (PR, blog)</text>
+<rect class="s2" x="224.4" y="540" width="10" height="10" rx="2"/><text class="leg" x="238.4" y="549">vendor spec (NVIDIA)</text>
+<rect class="s3" x="390.4" y="540" width="10" height="10" rx="2"/><text class="leg" x="404.4" y="549">link-rate arithmetic</text>
+<rect class="s4" x="556.4" y="540" width="10" height="10" rx="2"/><text class="leg" x="570.4" y="549">measured on this laptop</text>
+</svg>
+<figcaption>Bandwidth per hop in GB/s (10<sup>9</sup> B/s), log scale. Blue: measured on H100 (PR #42212, vLLM blog). Orange: NVIDIA's published specs. Aqua: link-rate arithmetic (lanes × transfer rate × 128/130 encoding ÷ 8). Yellow: measured on this laptop (§3). Hover a bar for its source.</figcaption>
+</figure>
+<table class="ko-tab" id="kf-ladder-table">
+  <tr><th>hop</th><th class="num">GB/s</th><th>kind</th><th>source, and what to watch</th></tr>
+  <tr><td>H100 SXM HBM3</td><td class="num">3,350</td><td>vendor spec</td><td>NVIDIA H100 page, "GPU Memory Bandwidth 3.35TB/s" (SXM). The GPU reads the loaded KV from here; never the bottleneck of a load.</td></tr>
+  <tr><td>GH200 NVLink-C2C, CPU ↔ GPU</td><td class="num">900</td><td>vendor spec</td><td>NVIDIA GH200 page: "900 gigabytes per second (GB/s) of coherent interface, … 7X faster than PCIe Gen5". The page does not say per direction or both. On Grace systems the CPU tier sits behind this link instead of PCIe; PR #73113 pins P2P host memory on Grace.</td></tr>
+  <tr><td>Grace LPDDR5X (GB200 superchip)</td><td class="num">512</td><td>vendor spec</td><td>NVIDIA GB200 NVL72 page: "Up to 480 GB LPDDR5X | Up to 512 GB/s" per superchip (one Grace CPU, two GPUs). The CPU tier lives in this memory.</td></tr>
+  <tr><td>PCIe Gen5 x16</td><td class="num">63.0</td><td>link arithmetic</td><td>32 GT/s × 16 lanes × 128/130 ÷ 8 bits = 63.0 GB/s per direction; NVIDIA's H100 page lists "PCIe Gen5: 128GB/s", both directions together. The transfer rate and width are from NVIDIA's ConnectX-7 manual ("Gen 4.0/5.0: SERDES @ 16/32GT/s, x16 lanes").</td></tr>
+  <tr><td>H100 CPU → GPU DMA, ≥ 64 KiB copies</td><td class="num">55.0</td><td>measured</td><td>PR #42212 (2026-06-03), <code>cuMemcpyBatchAsync</code> back to back, N = 10,000, H100: 52.3 at 28 KiB, 55.0 at 64 KiB. The series' 256 KiB pages are in this range.</td></tr>
+  <tr><td>H100 GPU ↔ CPU, 2 MB blocks</td><td class="num">50</td><td>measured</td><td>vLLM blog (Or Ozeri, Danny Harnik, IBM Research, 2026-01-08): "for single-direction both can get up to about 50GB/s"; both directions at once "DMA achieves 83.4 GB/s", the custom kernel 68.5 GB/s. Older vLLM (2a1776b7); the blog does not state the PCIe generation.</td></tr>
+  <tr><td>400 Gb/s NIC (one ConnectX-7 port)</td><td class="num">50</td><td>link arithmetic</td><td>400 Gb/s ÷ 8 = 50 GB/s per direction (ConnectX-7 manual lists 400 Gb/s models). The p2p tier moves rows over NIXL RDMA on such a link; an object store usually delivers far less per client.</td></tr>
+  <tr><td>PCIe Gen4 x16</td><td class="num">31.5</td><td>link arithmetic</td><td>16 GT/s × 16 × 128/130 ÷ 8. A100-class hosts.</td></tr>
+  <tr><td>NVMe Gen5 x4 · Gen4 x4 link</td><td class="num">15.75 · 7.88</td><td>link arithmetic</td><td>An upper bound for one drive; real drives deliver less, and one fs read thread reads files one after another (<a href="11e-kv-offload-tiers.html#fs">11E §6</a>). No server NVMe measurement was available for this page.</td></tr>
+  <tr><td>100 Gb/s NIC</td><td class="num">12.5</td><td>link arithmetic</td><td>100 Gb/s ÷ 8.</td></tr>
+  <tr class="grp"><td colspan="4"><span class="lap-badge">RTX 5070 Ti Laptop, WSL2</span> measured here (§3)</td></tr>
+  <tr><td>laptop PCIe link (Gen5 x8)</td><td class="num">31.5</td><td>link arithmetic</td><td><code>nvidia-smi -q</code>: PCIe generation 5, link width 8x (max 16x), idle and under load.</td></tr>
+  <tr><td>laptop DMA, 256 KiB pages</td><td class="num">28.21</td><td>measured</td><td>vLLM's <code>swap_blocks_batch</code>, 1,024 copies; 90 % of the link.</td></tr>
+  <tr><td>laptop file read, 8 MiB, O_DIRECT</td><td class="num">4.24</td><td>measured</td><td>vLLM's <code>batch_load_block</code>, one thread, ext4 on the WSL2 virtual disk.</td></tr>
+</table>
+<div class="why"><ul>
+  <li><b>Why the PCIe hop matters most.</b> It is the only hop every CPU-staged load takes, and it is about 60× narrower than HBM. That is why vLLM spends so much care on it: one batched call per job (#38460), a Triton kernel for small pages (#42212), contiguous all-layer blocks (#27743, which the blog says raised offload throughput "by an order of magnitude").</li>
+  <li><b>Why rungs behind the CPU are usually slower.</b> They add a hop that is narrower than PCIe (NVMe, a NIC) and their transfer runs before the PCIe copy, not beside it (<a href="11e-kv-offload-tiers.html#promotion">11E §5</a>): the times add.</li>
+</ul></div>
+
+<!-- ═════════════════════ laptop ═════════════════════ -->
+<h2 id="laptop">Measured on this laptop: copies and file reads</h2>
+<p class="lead">On this laptop's PCIe Gen5 x8 link (31.5 GB/s per direction), vLLM's batched DMA moves the example's 256 KiB pages at 28.3 GB/s, so B's 4 GiB would take 152 ms. One copy call per page, pageable memory, or small pages cost far more. These are laptop numbers: they show the shape of each effect next to the H100 numbers of §2, not a replacement for them.</p>
+<div class="example" data-label="Benchmark setup (all numbers in this section are from this machine)" id="lap-setup">
+<table class="ko-tab">
+  <tr><th>item</th><th>value</th></tr>
+  <tr><td>GPU</td><td>NVIDIA GeForce RTX 5070 Ti Laptop GPU, SM 12.0, 12 GB, driver 596.13, under WSL2 on Windows</td></tr>
+  <tr><td>PCIe link, from <code>nvidia-smi -q</code></td><td>generation 5 (max 5), width <b>8x</b> (max 16x), the same when sampled every 0.2 s during the copies → 31.5 GB/s per direction</td></tr>
+  <tr><td>copy engines</td><td><code>cudaDevAttrAsyncEngineCount</code> = 1 (<span class="tip">one copy engine<template><h5>Copy engines</h5><p>Dedicated DMA units on the GPU that move bytes over PCIe while the SMs compute. With one engine, a GPU → CPU store and a CPU → GPU load take turns; datacenter GPUs such as H100 have several, so the two directions can overlap (the blog measured 83.4 GB/s for both together).</p></template></span>: one copy at a time, in either direction)</td></tr>
+  <tr><td>host</td><td>AMD Ryzen 9 9955HX, 15 GB RAM visible to WSL2</td></tr>
+  <tr><td>software</td><td>repo <code>.venv</code>: Python 3.14, torch 2.14.0+cu132 (CUDA 13.2), vLLM built from source at the pin's code (<code>vllm._C_stable_libtorch</code>, <code>vllm.fs_io_C</code>)</td></tr>
+  <tr><td>what ran</td><td>plain torch pinned-memory copies; vLLM's own copy paths called in isolation: <code>ops.swap_blocks_batch</code> (<code>cuMemcpyBatchAsync</code>, <code>csrc/cache_kernels.cu:110</code>), the Triton <code>swap_blocks_batch</code> (<code>vllm/v1/kv_offload/cpu/platforms/cuda.py:67</code>), and the fs tier's <code>batch_store_block</code> / <code>batch_load_block</code>. No vLLM engine, server or model was started.</td></tr>
+  <tr><td>limits and method</td><td>768 MiB pinned host, 768 MiB GPU; 3 warm-up runs, median of 7 timed runs with CUDA events, 3 rounds; an 8 × 8 MiB probe copy before every measurement (see "slow phases" below)</td></tr>
+  <tr><td>not measured</td><td>GPUDirect Storage (no GDS on this laptop), NIXL (not installed), any network tier</td></tr>
+</table>
+</div>
+<figure class="cf" id="kf-laptop">
+<svg viewBox="0 0 760 330" role="img" aria-label="Laptop copy bandwidth versus page size for four copy methods.">
+<line class="grid" x1="60" y1="290.0" x2="600" y2="290.0"/><text class="tick" x="52" y="294.0" text-anchor="end">0</text>
+<line class="grid" x1="60" y1="230.0" x2="600" y2="230.0"/><text class="tick" x="52" y="234.0" text-anchor="end">10</text>
+<line class="grid" x1="60" y1="170.0" x2="600" y2="170.0"/><text class="tick" x="52" y="174.0" text-anchor="end">20</text>
+<line class="grid" x1="60" y1="110.0" x2="600" y2="110.0"/><text class="tick" x="52" y="114.0" text-anchor="end">30</text>
+<line class="grid" x1="60" y1="50.0" x2="600" y2="50.0"/><text class="tick" x="52" y="54.0" text-anchor="end">40</text>
+<text class="tick" x="52" y="12" text-anchor="end">GB/s</text>
+<text class="tick" x="60.0" y="308" text-anchor="middle">8 KiB</text>
+<text class="tick" x="195.0" y="308" text-anchor="middle">28 KiB</text>
+<text class="tick" x="330.0" y="308" text-anchor="middle">256 KiB</text>
+<text class="tick" x="465.0" y="308" text-anchor="middle">2 MiB</text>
+<text class="tick" x="600.0" y="308" text-anchor="middle">8 MiB</text>
+<line class="ref" x1="195.0" y1="20" x2="195.0" y2="290"/><text class="reflab" x="199.0" y="30">THRESHOLD_BYTES = 28 KiB (Triton below, DMA at and above)</text>
+<line class="ref" x1="60" y1="101.0" x2="600" y2="101.0"/><text class="reflab" x="604" y="105.0">Gen5 x8 link 31.5</text>
+<polyline class="ln s1" points="60.0,158.5 195.0,145.1 330.0,120.7 465.0,117.7 600.0,117.5"/>
+<g class="pt"><title>one batched DMA call (cuMemcpyBatchAsync), CPU→GPU at 8 KiB: 21.9 GB/s</title><circle class="hit" cx="60.0" cy="158.5" r="10"/><circle class="dot s1" cx="60.0" cy="158.5" r="4.5"/></g>
+<g class="pt"><title>one batched DMA call (cuMemcpyBatchAsync), CPU→GPU at 28 KiB: 24.1 GB/s</title><circle class="hit" cx="195.0" cy="145.1" r="10"/><circle class="dot s1" cx="195.0" cy="145.1" r="4.5"/></g>
+<g class="pt"><title>one batched DMA call (cuMemcpyBatchAsync), CPU→GPU at 256 KiB: 28.2 GB/s</title><circle class="hit" cx="330.0" cy="120.7" r="10"/><circle class="dot s1" cx="330.0" cy="120.7" r="4.5"/></g>
+<g class="pt"><title>one batched DMA call (cuMemcpyBatchAsync), CPU→GPU at 2 MiB: 28.7 GB/s</title><circle class="hit" cx="465.0" cy="117.7" r="10"/><circle class="dot s1" cx="465.0" cy="117.7" r="4.5"/></g>
+<g class="pt"><title>one batched DMA call (cuMemcpyBatchAsync), CPU→GPU at 8 MiB: 28.8 GB/s</title><circle class="hit" cx="600.0" cy="117.5" r="10"/><circle class="dot s1" cx="600.0" cy="117.5" r="4.5"/></g>
+<polyline class="ln s2" points="60.0,131.8 195.0,131.0 330.0,131.3 465.0,131.3 600.0,131.3"/>
+<g class="pt"><title>vLLM's Triton kernel, CPU→GPU at 8 KiB: 26.4 GB/s</title><circle class="hit" cx="60.0" cy="131.8" r="10"/><circle class="dot s2" cx="60.0" cy="131.8" r="4.5"/></g>
+<g class="pt"><title>vLLM's Triton kernel, CPU→GPU at 28 KiB: 26.5 GB/s</title><circle class="hit" cx="195.0" cy="131.0" r="10"/><circle class="dot s2" cx="195.0" cy="131.0" r="4.5"/></g>
+<g class="pt"><title>vLLM's Triton kernel, CPU→GPU at 256 KiB: 26.4 GB/s</title><circle class="hit" cx="330.0" cy="131.3" r="10"/><circle class="dot s2" cx="330.0" cy="131.3" r="4.5"/></g>
+<g class="pt"><title>vLLM's Triton kernel, CPU→GPU at 2 MiB: 26.4 GB/s</title><circle class="hit" cx="465.0" cy="131.3" r="10"/><circle class="dot s2" cx="465.0" cy="131.3" r="4.5"/></g>
+<g class="pt"><title>vLLM's Triton kernel, CPU→GPU at 8 MiB: 26.4 GB/s</title><circle class="hit" cx="600.0" cy="131.3" r="10"/><circle class="dot s2" cx="600.0" cy="131.3" r="4.5"/></g>
+<polyline class="ln s3" points="60.0,281.4 195.0,263.8 330.0,164.0 465.0,120.9 600.0,117.9"/>
+<g class="pt"><title>one cudaMemcpyAsync per page (copy_ loop), CPU→GPU at 8 KiB: 1.4 GB/s</title><circle class="hit" cx="60.0" cy="281.4" r="10"/><circle class="dot s3" cx="60.0" cy="281.4" r="4.5"/></g>
+<g class="pt"><title>one cudaMemcpyAsync per page (copy_ loop), CPU→GPU at 28 KiB: 4.4 GB/s</title><circle class="hit" cx="195.0" cy="263.8" r="10"/><circle class="dot s3" cx="195.0" cy="263.8" r="4.5"/></g>
+<g class="pt"><title>one cudaMemcpyAsync per page (copy_ loop), CPU→GPU at 256 KiB: 21.0 GB/s</title><circle class="hit" cx="330.0" cy="164.0" r="10"/><circle class="dot s3" cx="330.0" cy="164.0" r="4.5"/></g>
+<g class="pt"><title>one cudaMemcpyAsync per page (copy_ loop), CPU→GPU at 2 MiB: 28.2 GB/s</title><circle class="hit" cx="465.0" cy="120.9" r="10"/><circle class="dot s3" cx="465.0" cy="120.9" r="4.5"/></g>
+<g class="pt"><title>one cudaMemcpyAsync per page (copy_ loop), CPU→GPU at 8 MiB: 28.7 GB/s</title><circle class="hit" cx="600.0" cy="117.9" r="10"/><circle class="dot s3" cx="600.0" cy="117.9" r="4.5"/></g>
+<polyline class="ln s4" points="60.0,70.1 195.0,69.6 330.0,53.6 465.0,53.2 600.0,54.9"/>
+<g class="pt"><title>Triton CPU→GPU + DMA GPU→CPU at once (total) at 8 KiB: 36.6 GB/s</title><circle class="hit" cx="60.0" cy="70.1" r="10"/><circle class="dot s4" cx="60.0" cy="70.1" r="4.5"/></g>
+<g class="pt"><title>Triton CPU→GPU + DMA GPU→CPU at once (total) at 28 KiB: 36.7 GB/s</title><circle class="hit" cx="195.0" cy="69.6" r="10"/><circle class="dot s4" cx="195.0" cy="69.6" r="4.5"/></g>
+<g class="pt"><title>Triton CPU→GPU + DMA GPU→CPU at once (total) at 256 KiB: 39.4 GB/s</title><circle class="hit" cx="330.0" cy="53.6" r="10"/><circle class="dot s4" cx="330.0" cy="53.6" r="4.5"/></g>
+<g class="pt"><title>Triton CPU→GPU + DMA GPU→CPU at once (total) at 2 MiB: 39.5 GB/s</title><circle class="hit" cx="465.0" cy="53.2" r="10"/><circle class="dot s4" cx="465.0" cy="53.2" r="4.5"/></g>
+<g class="pt"><title>Triton CPU→GPU + DMA GPU→CPU at once (total) at 8 MiB: 39.2 GB/s</title><circle class="hit" cx="600.0" cy="54.9" r="10"/><circle class="dot s4" cx="600.0" cy="54.9" r="4.5"/></g>
+<text class="val" x="608.0" y="58.9">39.2</text>
+<text class="val" x="608.0" y="121.5">28.7–28.8</text>
+<text class="val" x="608.0" y="135.3">26.4</text>
+</svg>
+<p class="cf-leg"><span><i class="s1"></i>one batched DMA call (cuMemcpyBatchAsync), CPU→GPU</span> <span><i class="s2"></i>vLLM's Triton kernel, CPU→GPU</span> <span><i class="s3"></i>one cudaMemcpyAsync per page (copy_ loop), CPU→GPU</span> <span><i class="s4"></i>Triton CPU→GPU + DMA GPU→CPU at once (total)</span></p>
+<figcaption><span class="lap-badge">RTX 5070 Ti Laptop, WSL2, PCIe Gen5 x8 as reported by nvidia-smi -q</span> Copy bandwidth vs page size, 256 MiB per measurement (32,768 pages of 8 KiB down to 32 of 8 MiB). Hover a point for its value. The dashed vertical line is vLLM's <code>THRESHOLD_BYTES</code>; the dashed horizontal line is the link rate.</figcaption>
+</figure>
+<table class="ko-tab" id="lap-table">
+  <tr><th>page</th><th class="num">8 KiB</th><th class="num">28 KiB</th><th class="num">256 KiB</th><th class="num">2 MiB</th><th class="num">8 MiB</th></tr>
+  <tr class="grp"><td colspan="6">one batched call per 256 MiB (GB/s)</td></tr>
+  <tr><td>DMA, CPU → GPU (<code>cuMemcpyBatchAsync</code>)</td><td class="num">21.91</td><td class="num">24.15</td><td class="num">28.21</td><td class="num">28.72</td><td class="num">28.75</td></tr>
+  <tr><td>DMA, GPU → CPU</td><td class="num">21.60</td><td class="num">24.56</td><td class="num">28.08</td><td class="num">28.43</td><td class="num">28.55</td></tr>
+  <tr><td>Triton kernel, CPU → GPU (12 programs)</td><td class="num win">26.36</td><td class="num win">26.50</td><td class="num">26.45</td><td class="num">26.45</td><td class="num">26.45</td></tr>
+  <tr><td>DMA both directions at once, total</td><td class="num">23.02</td><td class="num">26.23</td><td class="num">28.43</td><td class="num">28.70</td><td class="num">28.67</td></tr>
+  <tr><td>Triton CPU → GPU + DMA GPU → CPU at once, total</td><td class="num">36.65</td><td class="num">36.74</td><td class="num">39.40</td><td class="num">39.46</td><td class="num">39.18</td></tr>
+  <tr><td>vLLM's choice for a CPU → GPU job (<code>_select_copy_fn</code>)</td><td>Triton</td><td>DMA</td><td>DMA</td><td>DMA</td><td>DMA</td></tr>
+  <tr class="grp"><td colspan="6">one <code>cudaMemcpyAsync</code> per page (<code>tensor.copy_</code> in a loop)</td></tr>
+  <tr><td>CPU → GPU, GB/s (µs per copy)</td><td class="num lose">1.44 (5.7)</td><td class="num lose">4.36 (6.6)</td><td class="num">21.0 (12.5)</td><td class="num">28.18</td><td class="num">28.68</td></tr>
+  <tr><td>GPU → CPU, GB/s</td><td class="num lose">1.19</td><td class="num lose">3.78</td><td class="num">18.03</td><td class="num">27.72</td><td class="num">28.41</td></tr>
+  <tr><td>CPU → GPU from <b>pageable</b> memory, GB/s</td><td class="num">1.16</td><td class="num">2.62</td><td class="num">6.67</td><td class="num">13.02</td><td class="num lose">12.41</td></tr>
+</table>
+<div class="example" data-label="The series layout, scaled to 1/8 of B's load" id="lap-series">
+<p>64 chunks × 32 layers = 2,048 copies of 256 KiB (512 MiB), with the real address pattern: host row <code>R + c × 8 MiB + l × 256 KiB</code>, GPU page <code>G_l + b × 256 KiB</code> in 32 per-layer tensors (<a href="11d-kv-offload-worker.html#example">11D §2</a>).</p>
+<table class="ko-tab">
+  <tr><th>path</th><th class="num">time for 512 MiB</th><th class="num">GB/s</th></tr>
+  <tr><td>one <code>ops.swap_blocks_batch</code> call (what vLLM does)</td><td class="num">19.0 ms</td><td class="num">28.26</td></tr>
+  <tr><td>2,048 <code>copy_</code> calls</td><td class="num">22.5 ms</td><td class="num">23.82</td></tr>
+  <tr><td>host time to submit the batch</td><td class="num">0.43 ms</td><td>for 2,048 descriptors; then the CPU is free</td></tr>
+</table>
+<p>Scaled up: B's 16,384 copies (4 GiB) would take 4,294,967,296 B ÷ 28.26 GB/s = 152 ms on this laptop, against 86 ms at the blog's H100 rate. All 9 spot-checked pages matched byte for byte.</p>
+</div>
+<p>What the measurements show:</p>
+<ul>
+  <li><b>Per-copy overhead dominates small copies.</b> One copy call costs 5.7–7 µs of submission whatever its size, so 8 KiB pages one by one reach 1.4 GB/s, 5 % of the link. One batched call for the same 32,768 pages reaches 21.9 GB/s. This is why vLLM submits a whole job in one <code>cuMemcpyBatchAsync</code> (PR #38460) and stores each block of all layers contiguously on the CPU side (PR #27743).</li>
+  <li><b>Triton beats DMA only below about 28 KiB.</b> At 8 KiB the Triton kernel gives 26.4 GB/s against 21.9 for DMA; at 256 KiB DMA wins, 28.2 against 26.5. The gap on this GPU is much smaller than PR #42212 measured on H100 (DMA 14.9, Triton 40.9 GB/s at 8 KiB), and here Triton is still slightly ahead at 28 KiB. vLLM's constants were "tuned empirically on H100 (PCIe Gen5)" (<code>vllm/v1/kv_offload/cpu/platforms/cuda.py:30-39</code>), and the series' 256 KiB pages take the DMA path on both machines.</li>
+  <li><b>Both directions at once do not add up here.</b> With one copy engine, a load and a store running together share 28.7 GB/s. The Triton kernel reads host memory with SMs, not the copy engine, so a Triton load beside a DMA store reaches 39.4 GB/s in total. The blog measured 83.4 GB/s for DMA in both directions on H100, a GPU with more copy engines: "one-way" and "both ways" rates are different numbers (§10).</li>
+  <li><b>Pinned memory matters.</b> From pageable memory an 8 MiB copy reaches 12.4 GB/s, 43 % of pinned, because the driver stages it through its own pinned buffer. vLLM pins the CPU tier; if <code>cudaHostRegister</code> fails it warns "transfers will still work but may be slower (unpinned DMA)" (<code>vllm/v1/kv_offload/cpu/platforms/cuda.py:136-152</code>) and also gives up the Triton path, which needs pinned memory (<code>cuda.py:181-185</code>).</li>
+  <li><b>Slow phases.</b> In 35 of 135 probes the link delivered only 7.2 GB/s, about a quarter of its rate, usually after a stretch of light, small-copy traffic, for tens of seconds; <code>nvidia-smi</code> still reported Gen5 x8. The tables use only measurements whose probe ran at ≥ 25 GB/s (raw rounds are kept with the scripts). On a laptop, check the link with a large timed copy, not only with <code>nvidia-smi</code>.</li>
+</ul>
+<h3 id="lap-fs">The fs tier's file path, one thread</h3>
+<p>The fs tier reads a promoted chunk with one <code>open</code>, one <code>read</code> of the whole 8 MiB file and one <code>close</code>, one file after another on one thread per job, with <code>O_DIRECT</code> when a probe write succeeds (<code>vllm/v1/kv_offload/tiering/fs/manager.py:163-168</code>, <a href="11e-kv-offload-tiers.html#fs">11E §6</a>). The benchmark called the same functions on 64 files of 8 MiB (512 MiB, 1/8 of B's 512 files) on this laptop's ext4 virtual disk, then deleted them.</p>
+<table class="ko-tab">
+  <tr><th>run (64 files × 8 MiB, one thread)</th><th class="num">GB/s</th><th class="num">ms per file</th><th>B's 512 files at this rate</th></tr>
+  <tr><td>store, <code>O_DIRECT</code> (write tmp, rename)</td><td class="num">3.03</td><td class="num">2.8</td><td class="num">1.4 s</td></tr>
+  <tr><td>load, <code>O_DIRECT</code> (what vLLM uses here)</td><td class="num">4.24</td><td class="num">1.98</td><td class="num">1.01 s</td></tr>
+  <tr><td>load, buffered, page cache dropped first</td><td class="num">2.14</td><td class="num">3.92</td><td class="num">2.0 s</td></tr>
+  <tr><td>load, buffered, files still in the page cache</td><td class="num">14.6</td><td class="num">0.58</td><td class="num">0.29 s</td></tr>
+</table>
+<doc-note tone="warn">These file numbers are a WSL2 virtual disk on a laptop SSD: the Windows host may cache the disk image, so even <code>O_DIRECT</code> may not reach the drive. They show the shape (a single thread, one file at a time, <code>O_DIRECT</code> faster than a cold buffered read, the page cache much faster), not a server NVMe rate. A buffered fs tier on a machine with free RAM can look fast in a benchmark that reads what it just wrote.</doc-note>
+<h3 id="lap-wsl">A WSL2 fault: registered memory and the batched copy</h3>
+<p>The CPU tier pins its <code>/dev/shm</code> region with <code>cudaHostRegister</code> (<a href="11d-kv-offload-worker.html#region-pin">11D §3</a>), not with <code>cudaHostAlloc</code>. To copy the same way, the benchmark registered a 64 MiB <code>mmap</code> with vLLM's own <code>_host_register()</code>. Registration returned success, and a plain <code>copy_</code> from it worked, but <code>ops.swap_blocks_batch</code> from it stopped with "CUDA error: an illegal memory access was encountered". The same batch from <code>torch.pin_memory()</code> buffers (<code>cudaHostAlloc</code>) worked, so all the measurements above use those buffers.</p>
+<doc-code src="vllm/v1/kv_offload/cpu/platforms/cuda.py" lines="136-152" caption="_host_register(): how the CPU tier pins its /dev/shm region.">
+  <doc-pin line="143" tone="info" title="Returned 0 under WSL2">The call succeeded on this laptop for a 64 MiB mmap, so vLLM would treat the region as pinned and pick DMA or Triton as on any machine.</doc-pin>
+  <doc-pin line="146" tone="warn" title="The only failure vLLM sees">A non-zero code logs this warning and the region stays pageable (12.4 GB/s here instead of 28.7). A registration that succeeds but cannot be used by a batched copy produces no warning.</doc-pin>
+</doc-code>
+<p>On this setup the device attribute <code>cudaDevAttrCanUseHostPointerForRegisteredMem</code> reads 0: the GPU cannot use a registered range at its host address. A batched copy then appears to reach an address that is not mapped for the GPU. This was found with the isolated op only; vLLM itself was not started, and the fault was not checked on native Linux or on a datacenter GPU. If you try offloading under WSL2 and see this error, this is the first thing to check.</p>
+<div class="why"><ul>
+  <li><b>Why measure on a laptop at all?</b> To show the shape of each effect with vLLM's real copy functions: per-copy overhead, the Triton-vs-DMA crossover, one-way vs both-ways, pinned vs pageable, and a file tier's single thread. The absolute numbers belong to this machine; for H100 use §2's rows.</li>
+</ul></div>
+<details><summary>The core of the measurement (trimmed; runnable with the repo's <code>.venv</code>)</summary>
+<pre><code>import torch
+from vllm import _custom_ops as ops            # cuMemcpyBatchAsync wrapper
+MiB, page, n = 2**20, 256 * 1024, 1024
+A = torch.empty(256 * MiB, dtype=torch.uint8).pin_memory()      # host rows
+X = torch.empty(256 * MiB, dtype=torch.uint8, device="cuda")    # GPU pages
+src = torch.arange(n, dtype=torch.int64) * page + A.data_ptr()
+dst = torch.arange(n, dtype=torch.int64) * page + X.data_ptr()
+sizes = torch.full((n,), page, dtype=torch.int64)
+s = torch.cuda.Stream()                       # not the legacy default stream
+def job():
+    with torch.cuda.stream(s):                # True = source order ANY, as vLLM's loads
+        ops.swap_blocks_batch(src, dst, sizes, True)
+for _ in range(3): job()                      # warm-up
+a, b = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+a.record(s); job(); b.record(s); b.synchronize()
+print(n * page / (a.elapsed_time(b) / 1e3) / 1e9, "GB/s")   # ≈ 28.2 here</code></pre>
+</details>
+
+<!-- ═════════════════════ break-even ═════════════════════ -->
+<h2 id="break-even">When a hit beats recompute: the break-even table</h2>
+<p class="lead">Loading wins by a wide margin for long prefixes: 8.3× for B's 32,768 tokens on the CPU tier, about 28× at 131,072. For short prefixes the fixed cost of an asynchronous load, a few engine steps, can exceed the recompute time; with 30 ms steps that happens below about 4,096 tokens, and a synchronous load budget removes it.</p>
+<figure class="cf" id="kf-breakeven">
+<svg viewBox="0 0 760 320" role="img" aria-label="Modelled time to first token versus prefix length: recompute against hits on three tiers, H100, log scale.">
+<line class="grid" x1="70" y1="264.7" x2="640" y2="264.7"/><text class="tick" x="62" y="268.7" text-anchor="end">30 ms</text>
+<line class="grid" x1="70" y1="219.4" x2="640" y2="219.4"/><text class="tick" x="62" y="223.4" text-anchor="end">100 ms</text>
+<line class="grid" x1="70" y1="178.1" x2="640" y2="178.1"/><text class="tick" x="62" y="182.1" text-anchor="end">300 ms</text>
+<line class="grid" x1="70" y1="132.8" x2="640" y2="132.8"/><text class="tick" x="62" y="136.8" text-anchor="end">1 s</text>
+<line class="grid" x1="70" y1="91.4" x2="640" y2="91.4"/><text class="tick" x="62" y="95.4" text-anchor="end">3 s</text>
+<line class="grid" x1="70" y1="46.1" x2="640" y2="46.1"/><text class="tick" x="62" y="50.1" text-anchor="end">10 s</text>
+<text class="tick" x="70.0" y="298" text-anchor="middle">512</text>
+<text class="tick" x="141.2" y="298" text-anchor="middle">1K</text>
+<text class="tick" x="212.5" y="298" text-anchor="middle">2K</text>
+<text class="tick" x="283.8" y="298" text-anchor="middle">4K</text>
+<text class="tick" x="355.0" y="298" text-anchor="middle">8K</text>
+<text class="tick" x="426.2" y="298" text-anchor="middle">16K</text>
+<text class="tick" x="497.5" y="298" text-anchor="middle">32K</text>
+<text class="tick" x="568.8" y="298" text-anchor="middle">64K</text>
+<text class="tick" x="640.0" y="298" text-anchor="middle">128K</text>
+<text class="tick" x="355.0" y="316" text-anchor="middle">shared prefix, tokens (D = 32K)</text>
+<line class="ref" x1="497.5" y1="20" x2="497.5" y2="280"/><text class="reflab" x="493.5" y="30" text-anchor="end">series example: B, 32,768 tokens</text>
+<polyline class="ln s1" points="70.0,264.7 141.2,264.7 212.5,238.6 283.8,211.2 355.0,182.5 426.2,151.7 497.5,117.7 568.8,79.4 640.0,36.8"/>
+<g class="pt"><title>miss: recompute the prefix (50% of 989.5 TFLOPS), 512 tokens: 30 ms</title><circle class="hit" cx="70.0" cy="264.7" r="10"/><circle class="dot s1" cx="70.0" cy="264.7" r="4"/></g>
+<g class="pt"><title>miss: recompute the prefix (50% of 989.5 TFLOPS), 1,024 tokens: 30 ms</title><circle class="hit" cx="141.2" cy="264.7" r="10"/><circle class="dot s1" cx="141.2" cy="264.7" r="4"/></g>
+<g class="pt"><title>miss: recompute the prefix (50% of 989.5 TFLOPS), 2,048 tokens: 60 ms</title><circle class="hit" cx="212.5" cy="238.6" r="10"/><circle class="dot s1" cx="212.5" cy="238.6" r="4"/></g>
+<g class="pt"><title>miss: recompute the prefix (50% of 989.5 TFLOPS), 4,096 tokens: 124 ms</title><circle class="hit" cx="283.8" cy="211.2" r="10"/><circle class="dot s1" cx="283.8" cy="211.2" r="4"/></g>
+<g class="pt"><title>miss: recompute the prefix (50% of 989.5 TFLOPS), 8,192 tokens: 267 ms</title><circle class="hit" cx="355.0" cy="182.5" r="10"/><circle class="dot s1" cx="355.0" cy="182.5" r="4"/></g>
+<g class="pt"><title>miss: recompute the prefix (50% of 989.5 TFLOPS), 16,384 tokens: 604 ms</title><circle class="hit" cx="426.2" cy="151.7" r="10"/><circle class="dot s1" cx="426.2" cy="151.7" r="4"/></g>
+<g class="pt"><title>miss: recompute the prefix (50% of 989.5 TFLOPS), 32,768 tokens: 1,493 ms</title><circle class="hit" cx="497.5" cy="117.7" r="10"/><circle class="dot s1" cx="497.5" cy="117.7" r="4"/></g>
+<g class="pt"><title>miss: recompute the prefix (50% of 989.5 TFLOPS), 65,536 tokens: 4,125 ms</title><circle class="hit" cx="568.8" cy="79.4" r="10"/><circle class="dot s1" cx="568.8" cy="79.4" r="4"/></g>
+<g class="pt"><title>miss: recompute the prefix (50% of 989.5 TFLOPS), 131,072 tokens: 12,801 ms</title><circle class="hit" cx="640.0" cy="36.8" r="10"/><circle class="dot s1" cx="640.0" cy="36.8" r="4"/></g>
+<text class="val" x="648.0" y="40.8">12.8 s</text>
+<polyline class="ln s2" points="70.0,212.6 141.2,212.6 212.5,212.6 283.8,212.6 355.0,212.6 426.2,204.2 497.5,197.3 568.8,182.0 640.0,162.8"/>
+<g class="pt"><title>T1 CPU hit (50 GB/s), 512 tokens: 120 ms</title><circle class="hit" cx="70.0" cy="212.6" r="10"/><circle class="dot s2" cx="70.0" cy="212.6" r="4"/></g>
+<g class="pt"><title>T1 CPU hit (50 GB/s), 1,024 tokens: 120 ms</title><circle class="hit" cx="141.2" cy="212.6" r="10"/><circle class="dot s2" cx="141.2" cy="212.6" r="4"/></g>
+<g class="pt"><title>T1 CPU hit (50 GB/s), 2,048 tokens: 120 ms</title><circle class="hit" cx="212.5" cy="212.6" r="10"/><circle class="dot s2" cx="212.5" cy="212.6" r="4"/></g>
+<g class="pt"><title>T1 CPU hit (50 GB/s), 4,096 tokens: 120 ms</title><circle class="hit" cx="283.8" cy="212.6" r="10"/><circle class="dot s2" cx="283.8" cy="212.6" r="4"/></g>
+<g class="pt"><title>T1 CPU hit (50 GB/s), 8,192 tokens: 120 ms</title><circle class="hit" cx="355.0" cy="212.6" r="10"/><circle class="dot s2" cx="355.0" cy="212.6" r="4"/></g>
+<g class="pt"><title>T1 CPU hit (50 GB/s), 16,384 tokens: 150 ms</title><circle class="hit" cx="426.2" cy="204.2" r="10"/><circle class="dot s2" cx="426.2" cy="204.2" r="4"/></g>
+<g class="pt"><title>T1 CPU hit (50 GB/s), 32,768 tokens: 180 ms</title><circle class="hit" cx="497.5" cy="197.3" r="10"/><circle class="dot s2" cx="497.5" cy="197.3" r="4"/></g>
+<g class="pt"><title>T1 CPU hit (50 GB/s), 65,536 tokens: 270 ms</title><circle class="hit" cx="568.8" cy="182.0" r="10"/><circle class="dot s2" cx="568.8" cy="182.0" r="4"/></g>
+<g class="pt"><title>T1 CPU hit (50 GB/s), 131,072 tokens: 450 ms</title><circle class="hit" cx="640.0" cy="162.8" r="10"/><circle class="dot s2" cx="640.0" cy="162.8" r="4"/></g>
+<text class="val" x="648.0" y="166.8">450 ms</text>
+<polyline class="ln s3" points="70.0,212.6 141.2,212.6 212.5,212.6 283.8,204.2 355.0,191.5 426.2,174.5 497.5,155.9 568.8,134.3 640.0,110.0"/>
+<g class="pt"><title>T5 peer hit (100 Gb/s NIC, then CPU→GPU), 512 tokens: 120 ms</title><circle class="hit" cx="70.0" cy="212.6" r="10"/><circle class="dot s3" cx="70.0" cy="212.6" r="4"/></g>
+<g class="pt"><title>T5 peer hit (100 Gb/s NIC, then CPU→GPU), 1,024 tokens: 120 ms</title><circle class="hit" cx="141.2" cy="212.6" r="10"/><circle class="dot s3" cx="141.2" cy="212.6" r="4"/></g>
+<g class="pt"><title>T5 peer hit (100 Gb/s NIC, then CPU→GPU), 2,048 tokens: 120 ms</title><circle class="hit" cx="212.5" cy="212.6" r="10"/><circle class="dot s3" cx="212.5" cy="212.6" r="4"/></g>
+<g class="pt"><title>T5 peer hit (100 Gb/s NIC, then CPU→GPU), 4,096 tokens: 150 ms</title><circle class="hit" cx="283.8" cy="204.2" r="10"/><circle class="dot s3" cx="283.8" cy="204.2" r="4"/></g>
+<g class="pt"><title>T5 peer hit (100 Gb/s NIC, then CPU→GPU), 8,192 tokens: 210 ms</title><circle class="hit" cx="355.0" cy="191.5" r="10"/><circle class="dot s3" cx="355.0" cy="191.5" r="4"/></g>
+<g class="pt"><title>T5 peer hit (100 Gb/s NIC, then CPU→GPU), 16,384 tokens: 330 ms</title><circle class="hit" cx="426.2" cy="174.5" r="10"/><circle class="dot s3" cx="426.2" cy="174.5" r="4"/></g>
+<g class="pt"><title>T5 peer hit (100 Gb/s NIC, then CPU→GPU), 32,768 tokens: 540 ms</title><circle class="hit" cx="497.5" cy="155.9" r="10"/><circle class="dot s3" cx="497.5" cy="155.9" r="4"/></g>
+<g class="pt"><title>T5 peer hit (100 Gb/s NIC, then CPU→GPU), 65,536 tokens: 960 ms</title><circle class="hit" cx="568.8" cy="134.3" r="10"/><circle class="dot s3" cx="568.8" cy="134.3" r="4"/></g>
+<g class="pt"><title>T5 peer hit (100 Gb/s NIC, then CPU→GPU), 131,072 tokens: 1,830 ms</title><circle class="hit" cx="640.0" cy="110.0" r="10"/><circle class="dot s3" cx="640.0" cy="110.0" r="4"/></g>
+<text class="val" x="648.0" y="114.0">1.8 s</text>
+<polyline class="ln s4" points="70.0,204.2 141.2,204.2 212.5,197.3 283.8,191.5 355.0,178.1 426.2,162.8 497.5,142.1 568.8,119.8 640.0,95.8"/>
+<g class="pt"><title>T2 file hit (NVMe Gen4 x4 link, then CPU→GPU), 512 tokens: 150 ms</title><circle class="hit" cx="70.0" cy="204.2" r="10"/><circle class="dot s4" cx="70.0" cy="204.2" r="4"/></g>
+<g class="pt"><title>T2 file hit (NVMe Gen4 x4 link, then CPU→GPU), 1,024 tokens: 150 ms</title><circle class="hit" cx="141.2" cy="204.2" r="10"/><circle class="dot s4" cx="141.2" cy="204.2" r="4"/></g>
+<g class="pt"><title>T2 file hit (NVMe Gen4 x4 link, then CPU→GPU), 2,048 tokens: 180 ms</title><circle class="hit" cx="212.5" cy="197.3" r="10"/><circle class="dot s4" cx="212.5" cy="197.3" r="4"/></g>
+<g class="pt"><title>T2 file hit (NVMe Gen4 x4 link, then CPU→GPU), 4,096 tokens: 210 ms</title><circle class="hit" cx="283.8" cy="191.5" r="10"/><circle class="dot s4" cx="283.8" cy="191.5" r="4"/></g>
+<g class="pt"><title>T2 file hit (NVMe Gen4 x4 link, then CPU→GPU), 8,192 tokens: 300 ms</title><circle class="hit" cx="355.0" cy="178.1" r="10"/><circle class="dot s4" cx="355.0" cy="178.1" r="4"/></g>
+<g class="pt"><title>T2 file hit (NVMe Gen4 x4 link, then CPU→GPU), 16,384 tokens: 450 ms</title><circle class="hit" cx="426.2" cy="162.8" r="10"/><circle class="dot s4" cx="426.2" cy="162.8" r="4"/></g>
+<g class="pt"><title>T2 file hit (NVMe Gen4 x4 link, then CPU→GPU), 32,768 tokens: 780 ms</title><circle class="hit" cx="497.5" cy="142.1" r="10"/><circle class="dot s4" cx="497.5" cy="142.1" r="4"/></g>
+<g class="pt"><title>T2 file hit (NVMe Gen4 x4 link, then CPU→GPU), 65,536 tokens: 1,410 ms</title><circle class="hit" cx="568.8" cy="119.8" r="10"/><circle class="dot s4" cx="568.8" cy="119.8" r="4"/></g>
+<g class="pt"><title>T2 file hit (NVMe Gen4 x4 link, then CPU→GPU), 131,072 tokens: 2,670 ms</title><circle class="hit" cx="640.0" cy="95.8" r="10"/><circle class="dot s4" cx="640.0" cy="95.8" r="4"/></g>
+<text class="val" x="648.0" y="99.8">2.7 s</text>
+</svg>
+<p class="cf-leg"><span><i class="s1"></i>miss: recompute the prefix (50% of 989.5 TFLOPS)</span> <span><i class="s2"></i>T1 CPU hit (50 GB/s)</span> <span><i class="s3"></i>T5 peer hit (100 Gb/s NIC, then CPU→GPU)</span> <span><i class="s4"></i>T2 file hit (NVMe Gen4 x4 link, then CPU→GPU)</span></p>
+<figcaption>Modelled time to B's first token vs the length of its shared prefix, H100, Llama-3.1-8B, 30 ms engine steps, log scale. Miss = recompute at 50 % of 989.5 TFLOPS (assumption). Hits use §1's TTFT model with the rates of §2 (T1 50 GB/s measured; the NIC and NVMe rates are link ceilings). Hover a point for its value.</figcaption>
+</figure>
+<table class="ko-tab" id="be-table">
+  <tr><th class="num">prefix tokens</th><th class="num">KV bytes</th><th class="num">miss: recompute (ms)</th><th class="num">T1 CPU hit, async</th><th class="num">T1 CPU hit, sync load (budget ≥ the hit's bytes)</th><th class="num">T5 peer, 100 Gb/s</th><th class="num">T3 GDS, Gen4 x4</th><th class="num">T2 fs, Gen4 x4</th></tr>
+  <tr><td class="num">512</td><td class="num">64 MiB</td><td class="num">30</td><td class="num lose">120</td><td class="num">31</td><td class="num lose">120</td><td class="num lose">120</td><td class="num lose">150</td></tr>
+  <tr><td class="num">1,024</td><td class="num">128 MiB</td><td class="num">30</td><td class="num lose">120</td><td class="num">33</td><td class="num lose">120</td><td class="num lose">120</td><td class="num lose">150</td></tr>
+  <tr><td class="num">2,048</td><td class="num">256 MiB</td><td class="num">60</td><td class="num lose">120</td><td class="num win">35</td><td class="num lose">120</td><td class="num lose">150</td><td class="num lose">180</td></tr>
+  <tr><td class="num">4,096</td><td class="num">512 MiB</td><td class="num">124</td><td class="num">120</td><td class="num win">41</td><td class="num lose">150</td><td class="num lose">180</td><td class="num lose">210</td></tr>
+  <tr><td class="num">8,192</td><td class="num">1 GiB</td><td class="num">267</td><td class="num win">120</td><td class="num win">51</td><td class="num win">210</td><td class="num">240</td><td class="num lose">300</td></tr>
+  <tr><td class="num">16,384</td><td class="num">2 GiB</td><td class="num">604</td><td class="num win">150</td><td class="num win">73</td><td class="num win">330</td><td class="num win">390</td><td class="num win">450</td></tr>
+  <tr><td class="num">32,768</td><td class="num">4 GiB</td><td class="num">1,493</td><td class="num win">180</td><td class="num win">116</td><td class="num win">540</td><td class="num win">660</td><td class="num win">780</td></tr>
+  <tr><td class="num">65,536</td><td class="num">8 GiB</td><td class="num">4,125</td><td class="num win">270</td><td class="num win">202</td><td class="num win">960</td><td class="num win">1,200</td><td class="num win">1,410</td></tr>
+  <tr><td class="num">131,072</td><td class="num">16 GiB</td><td class="num">12,801</td><td class="num win">450</td><td class="num win">374</td><td class="num win">1,830</td><td class="num win">2,280</td><td class="num win">2,670</td></tr>
+</table>
+<p>Green: the hit is faster than recompute; amber: slower; plain: within about 12 %. All times in ms, from the formulas of §1, which the calculator below repeats.</p>
+<ul>
+  <li><b>Long prefixes always pay.</b> Load time grows linearly with tokens (2.6 µs per token at 50 GB/s); recompute grows faster than linearly because attention is quadratic, from 28 µs per token at short lengths to 98 µs per token at 131,072. At 131,072 tokens a CPU hit is about 28× faster.</li>
+  <li><b>Short prefixes can lose, because of the steps, not the bytes.</b> 1,024 tokens are 128 MiB, 2.7 ms of copying; but an asynchronous load costs at least four engine steps (step k, the report, B's step), 120 ms with 30 ms steps, against 30 ms to recompute. Below about 4,096 tokens a CPU hit is slower with these assumptions.</li>
+  <li><b>A synchronous load removes that penalty.</b> With <code>sync_load_budget_bytes</code> set above the hit's bytes, the copy runs before step k's forward and B computes in step k: 2.7 + 30 ms. Tiers behind the CPU cannot do this; their hop and the extra lookup step stay.</li>
+  <li><b>The break-even moves with the step time.</b> With 5 ms steps (a lightly loaded server), a CPU hit wins from about 1,024 tokens (20 ms against 29 ms), and B's 32,768 tokens come in 105 ms instead of 1,493. A busy server with long steps moves it up. The calculator takes your step time.</li>
+</ul>
+<doc-note tone="info">Time to first token is not the only gain. A miss also spends 1.5 s of GPU compute that other requests could have used; a hit spends PCIe and copy-engine time instead. The vLLM blog's throughput test (10,000 requests of 512 tokens, H100) gained "up to X9" in throughput although the TTFT of that prompt size "only decreased by X2".</doc-note>
+
+<!-- ═════════════════════ calculator ═════════════════════ -->
+<h2 id="calculator">Calculator: load vs recompute for your setup</h2>
+<p class="lead">Change the model, the prefix, the tier's rates and the GPU, and the calculator redoes §1's arithmetic: bytes, the time of each hop, the recompute FLOPs and time, and the modelled first-token time both ways. The defaults are the series example on one H100 with the CPU tier.</p>
+<div class="calc" id="kf-calc">
+  <fieldset><legend>model and request</legend><div class="grid2">
+    <label>preset <select id="kc-model">
+      <option value="l8">Llama-3.1-8B, BF16 KV</option>
+      <option value="l8f">Llama-3.1-8B, FP8 KV</option>
+      <option value="custom">custom (edit below)</option></select></label>
+    <label>KV bytes per token <input type="number" id="kc-bpt" value="131072" min="1"></label>
+    <label>weights per token (P) <input type="number" id="kc-p" value="6979321856" min="0"></label>
+    <label>layers × query width <span><input type="number" id="kc-l" value="32" min="0" style="width:4em"> × <input type="number" id="kc-w" value="4096" min="0" style="width:5em"></span></label>
+    <label>shared prefix, tokens <input type="number" id="kc-n" value="32768" min="0" step="64"></label>
+    <label>new tokens after it <input type="number" id="kc-new" value="40" min="0"></label>
+    <label>block size (tokens) <input type="number" id="kc-blk" value="64" min="1"></label>
+  </div></fieldset>
+  <fieldset><legend>tier (rates in GB/s = 10<sup>9</sup> B/s; 0 = no such hop)</legend><div class="grid2">
+    <label>preset <select id="kc-tier">
+      <option value="t1">T1 CPU tier, H100 (50, blog)</option>
+      <option value="t1l">T1 CPU tier, this laptop (28.26)</option>
+      <option value="t2">T2 fs, NVMe Gen4 x4 link (7.88) + CPU</option>
+      <option value="t2l">T2 fs, this laptop (4.24 + 28.26)</option>
+      <option value="t3">T3 GDS, NVMe Gen4 x4 link (7.88)</option>
+      <option value="t4">T4 object store (enter your rates)</option>
+      <option value="t5">T5 peer, 400 Gb/s (50) + CPU</option>
+      <option value="t5s">T5 peer, 100 Gb/s (12.5) + CPU</option></select></label>
+    <label>hop behind the CPU tier <input type="number" id="kc-h1" value="0" min="0" step="0.1"></label>
+    <label>hop into HBM <input type="number" id="kc-h2" value="50" min="0.01" step="0.1"></label>
+    <label>fixed latency, ms <input type="number" id="kc-lat" value="0" min="0"></label>
+    <label>extra lookup steps <input type="number" id="kc-e" value="0" min="0"></label>
+    <label>synchronous CPU load <input type="checkbox" id="kc-sync" title="the hit fits sync_load_budget_bytes"></label>
+  </div></fieldset>
+  <fieldset><legend>GPU and engine</legend><div class="grid2">
+    <label>peak dense TFLOPS <input type="number" id="kc-peak" value="989.5" min="1" step="0.1"></label>
+    <label>MFU, % (assumption) <input type="number" id="kc-mfu" value="50" min="1" max="100"></label>
+    <label>engine step, ms <input type="number" id="kc-s" value="30" min="0.1" step="0.1"></label>
+    <label>max-num-batched-tokens <input type="number" id="kc-bud" value="8192" min="1"></label>
+  </div></fieldset>
+  <div class="out" id="kc-out" aria-live="polite">(enable JavaScript to compute)</div>
+  <div class="verdict" id="kc-verdict"></div>
+</div>
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const num = (id) => parseFloat($(id).value) || 0;
+  const MODELS = { l8: [131072, 6979321856, 32, 4096], l8f: [65536, 6979321856, 32, 4096] };
+  const TIERS = { t1: [0, 50, 0, 0], t1l: [0, 28.26, 0, 0], t2: [7.88, 50, 0, 1], t2l: [4.24, 28.26, 0, 1],
+                  t3: [0, 7.88, 0, 0], t4: [5, 50, 20, 1], t5: [50, 50, 0, 0], t5s: [12.5, 50, 0, 0] };
+  const f = (x, d = 1) => x.toLocaleString('en-US', { maximumFractionDigits: d, minimumFractionDigits: d });
+  const ms = (t) => (t >= 0.1 ? f(t * 1e3, 0) : f(t * 1e3, 1)) + ' ms';
+  function setModel() {
+    const m = MODELS[$('kc-model').value]; if (!m) return;
+    ['kc-bpt', 'kc-p', 'kc-l', 'kc-w'].forEach((id, i) => { $(id).value = m[i]; });
+  }
+  function setTier() {
+    const t = TIERS[$('kc-tier').value];
+    ['kc-h1', 'kc-h2', 'kc-lat', 'kc-e'].forEach((id, i) => { $(id).value = t[i]; });
+  }
+  function run() {
+    const bpt = num('kc-bpt'), P = num('kc-p'), L = num('kc-l'), Wd = num('kc-w');
+    const n = Math.max(0, Math.floor(num('kc-n'))), nw = Math.max(0, Math.floor(num('kc-new')));
+    const blk = Math.max(1, Math.floor(num('kc-blk')));
+    const h1 = num('kc-h1'), h2 = Math.max(0.01, num('kc-h2')), lat = num('kc-lat') / 1e3, e = Math.floor(num('kc-e'));
+    const peak = num('kc-peak') * 1e12, mfu = num('kc-mfu') / 100, s = Math.max(1e-4, num('kc-s') / 1e3);
+    const bud = Math.max(1, num('kc-bud'));
+    const hitTok = Math.floor(n / blk) * blk, bytes = hitTok * bpt;
+    const t1 = h1 > 0 ? bytes / (h1 * 1e9) : 0, t2 = bytes / (h2 * 1e9);
+    const N = n + nw, lin = 2 * P * n, att = 2 * L * Wd * n * n, rate = peak * mfu;
+    const tre = (lin + att) / rate;
+    const miss = Math.max(tre, Math.ceil(N / bud) * s);
+    const sync = $('kc-sync').checked && h1 === 0 && e === 0;
+    const hit = sync ? lat + t2 + s : (e + Math.ceil((lat + t1 + t2) / s - 1e-9) + 3) * s;
+    $('kc-out').textContent =
+      `bytes to load   = ${hitTok.toLocaleString()} tokens × ${bpt.toLocaleString()} B = ${bytes.toLocaleString()} B` +
+      ` = ${f(bytes / 2 ** 30, 3)} GiB = ${f(bytes / 1e9, 3)} GB\n` +
+      (h1 > 0 ? `hop 1           = ${f(bytes / 1e9, 3)} GB ÷ ${h1} GB/s = ${ms(t1)}\n` : '') +
+      `hop into HBM    = ${f(bytes / 1e9, 3)} GB ÷ ${h2} GB/s = ${ms(t2)}` + (lat ? `   + latency ${ms(lat)}` : '') + '\n' +
+      `recompute FLOPs = 2 × ${P.toLocaleString()} × ${n.toLocaleString()} + 2 × ${L} × ${Wd} × ${n.toLocaleString()}²` +
+      ` = ${lin.toExponential(3)} + ${att.toExponential(3)} = ${(lin + att).toExponential(3)}\n` +
+      `recompute time  = ${(lin + att).toExponential(3)} ÷ (${f(peak / 1e12, 1)} TFLOPS × ${f(mfu * 100, 0)} %) = ${ms(tre)}\n` +
+      `TTFT miss       = max(${ms(tre)}, ⌈${N.toLocaleString()} / ${bud}⌉ × ${ms(s)}) = ${ms(miss)}\n` +
+      (sync ? `TTFT hit (sync) = latency + hop into HBM + one step = ${ms(hit)}`
+            : `TTFT hit        = (${e} + ⌈${ms(lat + t1 + t2)} / ${ms(s)}⌉ + 3) × ${ms(s)} = ${ms(hit)}`);
+    const r = miss / hit;
+    $('kc-verdict').textContent = r >= 1.12 ? `Offloading wins: first token ${f(r, 1)}× sooner (${ms(hit)} vs ${ms(miss)}).`
+      : r <= 0.89 ? `Offloading hurts here: the hit is ${f(1 / r, 1)}× slower than recompute (${ms(hit)} vs ${ms(miss)}).`
+      : `About even (${ms(hit)} vs ${ms(miss)}): within ~12 %.`;
+  }
+  $('kc-model').addEventListener('change', () => { setModel(); run(); });
+  $('kc-tier').addEventListener('change', () => { setTier(); run(); });
+  document.querySelectorAll('#kf-calc input').forEach((el) => el.addEventListener('input', () => {
+    if (['kc-bpt', 'kc-p', 'kc-l', 'kc-w'].includes(el.id)) $('kc-model').value = 'custom';
+    run();
+  }));
+  run();
+})();
+</script>
+<p>The formulas are §1's: bytes = whole blocks of the prefix × KV bytes per token; hit = (extra steps + ⌈(latency + hops) ÷ step⌉ + 3) × step, or latency + the HBM hop + one step for a synchronous CPU load; miss = the larger of the prefix's recompute FLOPs ÷ (peak × MFU) and one step per <code>max-num-batched-tokens</code> chunk of prefix + new tokens. The new tokens are computed in both cases, so they count only in the step count. The T4 preset's 5 GB/s and 20 ms are placeholders to overwrite with your object store's measured throughput and request latency, not values from any source. For TP or PP, enter the bytes one GPU loads and the FLOP rate of the whole group.</p>
+<details class="quiz"><summary>With the default T1 preset, what prefix length makes the hit and the miss about even? And with the synchronous load ticked?</summary><p>About 4,096 tokens (120 ms either way). Ticked, the hit is 2.7 + 30 ms at 1,024 tokens against 30 ms recompute: even from the shortest prefixes, because the load no longer waits for the report and two more steps.</p></details>
+
+<!-- ═════════════════════ helps / hurts ═════════════════════ -->
+<h2 id="helps-hurts">When offloading helps, and when it hurts</h2>
+<p class="lead">Offloading turns spare PCIe bandwidth and host memory into fewer prefills. It pays when long prefixes come back and the CPU tier is big enough to keep them; it costs when nothing is reused, when host memory or the PCIe link is short, when pages are small, or when the bytes must first cross a slower rung.</p>
+<p>It helps when the same long prefix comes back after the GPU prefix cache has dropped it:</p>
+<ul>
+  <li><b>Long shared context:</b> a system prompt, a document, a code base, an agent's tool history, used by many requests over minutes or hours. Each hit saves a prefill whose cost grows faster than linearly (§4).</li>
+  <li><b>Multi-turn chat:</b> turn 2 resends turn 1's tokens; if the GPU cache evicted them between turns, the CPU tier still has them.</li>
+  <li><b>Preemption under memory pressure:</b> a preempted request reloads its KV instead of recomputing it; with <code>store_trigger="on_preemption"</code> only preempted requests are stored at all (<a href="11c-kv-offload-flow.html#store-preemption">11C §5</a>).</li>
+  <li><b>A busy GPU:</b> every avoided prefill frees compute for other requests, which shows up as throughput (the blog's "up to X9") even where TTFT gains are small.</li>
+</ul>
+<p>It hurts, or helps less, in these cases:</p>
+<table class="ko-tab" id="hurts">
+  <tr><th>situation</th><th>what happens</th><th>numbers (hardware)</th><th>what to do</th></tr>
+  <tr><td>no prefix reuse (0 % hit rate)</td><td>the default <code>on_compute</code> trigger copies every prompt block GPU → CPU for nothing</td><td>#74021, A100-SXM4-40GB, Qwen2.5-14B, no preemption: 3,264 MiB of GPU → CPU copies, 250.3 vs 252.0 tok/s without offloading (−0.7 %). The blog's older kernel path: "6% worse throughput" at 0 % hits (Llama-3.2-1B, H100).</td><td>turn offloading off for such traffic, or <code>store_trigger="on_preemption"</code> (0 MiB copied in the same run), or <code>store_threshold</code>, or per request <code>max_offload_tokens: 0</code></td></tr>
+  <tr><td>CPU tier not larger than the GPU KV cache</td><td>stores are immediate, so a small CPU tier holds what the GPU holds anyway</td><td>usage guide, Tuning Tips: "a smaller CPU tier just mirrors what the GPU already holds and adds no hit rate"</td><td>size <code>--kv-offloading-size</code> above the GPU KV cache; it is the total for all workers</td></tr>
+  <tr><td>host memory runs out</td><td>the CPU tier lives in <code>/dev/shm</code>, shared with every process that uses it; a full tmpfs fails the pre-fault with an <code>EFAULT</code> message that names <code>/dev/shm</code> (<code>vllm/v1/kv_offload/cpu/shared_offload_region.py:85-110</code>)</td><td>series: 64 GiB of DRAM per engine, pinned; containers often limit <code>/dev/shm</code></td><td>raise the <code>/dev/shm</code> capacity (and the container's), or reduce the tier; leave headroom for the rest of the host</td></tr>
+  <tr><td>strict NUMA binding</td><td>explicit <code>--numa-bind</code> uses <code>--membind</code>, so a large CPU tier cannot spill to the other socket's memory</td><td><code>docs/configuration/optimization.md:328</code>: "for host-memory-heavy setups (e.g. large CPU KV offload), avoid explicit strict binding"</td><td>keep the automatic binding (preferred node, can fall back)</td></tr>
+  <tr><td>host memory not pinned</td><td><code>cudaHostRegister</code> failed: copies still work but are staged by the driver, and the Triton path is off</td><td>this laptop: pageable 12.4 vs pinned 28.7 GB/s at 8 MiB (§3)</td><td>read the start-up warning (<code>vllm/v1/kv_offload/cpu/platforms/cuda.py:143-151</code>); check memory limits of the container</td></tr>
+  <tr><td>PCIe shared with other traffic</td><td>the CPU-tier hop uses the GPU's PCIe link and its copy engines; stores and loads, P/D transfers staged in host memory, and on GPUs without NVLink the TP/PP traffic share them</td><td>H100: ~50 GB/s one way, 83.4 GB/s both ways (blog). This laptop: one copy engine, so loads and stores together share 28.7 GB/s (§3). The TP/PP point is reasoning from the topology, not a measurement.</td><td>budget the link: bytes per second of stores + loads + other traffic vs §2's rate; prefer NVLink systems for TP</td></tr>
+  <tr><td>many GPUs, one host</td><td>each GPU has its own x16 link, but all CPU tiers sit in the same DRAM</td><td>8 GPUs loading at once ask for 8 × 50 = 400 GB/s of host memory bandwidth; compare with your platform</td><td>watch <code>vllm:kv_offload_load_bytes</code> per engine (§8)</td></tr>
+  <tr><td>small pages</td><td>below 28 KiB (TP 8 or small blocks), DMA collapses on H100; vLLM switches CPU → GPU copies to the Triton kernel, which takes 12 SMs from compute</td><td>#42212, H100: DMA 5–7 GB/s for 4–24 KiB pages at N ≥ 50,000, Triton 23–41 GB/s on 12 SMs; the blog: the kernel "creates greater interference with the main tasks of the GPU cores"</td><td>keep pages ≥ 28 KiB: a larger <code>--block-size</code> (Llama-3.1-8B page = 4,096 B × block at TP 1, ÷ TP size) (<a href="11d-kv-offload-worker.html#triton">11D §5</a>)</td></tr>
+  <tr><td>preemption spills</td><td>with <code>on_preemption</code>, a spill whose blocks are reused at once used to make the forward pass wait for the whole job</td><td>#76091, A800 80GB PCIe, Qwen2.5-7B: flushing 260–283 blocks cost ~10–11 ms of exposed GPU time; now only reused blocks are urgent: ITL p99.9 36.36 → 29.15 ms</td><td>nothing to set at the pin: the split is automatic (<a href="11d-kv-offload-worker.html#fences">11D §8</a>)</td></tr>
+  <tr><td>rungs behind the CPU tier</td><td>one extra engine step for the asynchronous lookup, a hop in front of PCIe, all-or-nothing promotion, one fs thread per job</td><td>#60128, 2× H100, gpt-oss-120b, 25 GB CPU tier: lazy allocation cut mean TTFT 14.6 → 11.2 s, best with 4 read/write threads</td><td>tune <code>n_read_threads</code>; enable <code>backpressure</code> for slow tiers; use <code>kv_load_tiers</code> per request</td></tr>
+  <tr><td>engines across nodes</td><td>secondary tiers are refused when the workers of one engine span nodes</td><td>usage guide, Secondary Tiers (<a href="11e-kv-offload-tiers.html#multinode">11E §2</a>)</td><td>CPU tier only, or one node per engine</td></tr>
+  <tr><td>hybrid (Mamba, GDN) models</td><td>fewer options: no synchronous loads, <code>on_preemption</code> needs <code>blocks_per_chunk=1</code> and retention interval 0</td><td>the blog: hybrid models are "currently not optimized"</td><td>see the usage guide's Hybrid section</td></tr>
+</table>
+<div class="why"><ul>
+  <li><b>Why is eager storing still the default?</b> A store costs copy-engine time that runs beside compute (<a href="11d-kv-offload-worker.html#streams">11D §6</a>), and it is the only way a request that finished normally leaves its prefix behind for the next one. #74021 kept <code>on_compute</code> as the default and made <code>on_preemption</code> opt-in: in its runs, <code>on_preemption</code> cut GPU → CPU traffic by 75.2–100 % "with throughput within 0.75% of eager offloading", but it stores nothing for prefix reuse unless a request is preempted.</li>
+</ul></div>
+
+<!-- ═════════════════════ knobs ═════════════════════ -->
+<h2 id="knobs">The knobs: what each one changes</h2>
+<p class="lead">Three knobs decide most of the outcome: the CPU tier's size (hit rate), the GPU block size (page size, and so DMA or Triton), and the store trigger (how much is copied for nothing). The rest tune loads, start-up and the tiers behind the CPU.</p>
+<p>The list follows the usage guide's <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/features/kv_offloading_usage.md#kv_connector_extra_config-reference"><code>kv_connector_extra_config</code> reference</a> and <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/features/kv_offloading_usage.md#tuning-tips">Tuning Tips</a>; 11B §9 lists the same keys by what they configure (<a href="11b-kv-offloading.html#config">11B §9</a>). Here each row says what it does to performance and when to turn it.</p>
+<table class="ko-tab" id="knob-table">
+  <tr><th>knob</th><th>default</th><th>effect on performance</th><th>change it when</th><th>where</th></tr>
+  <tr class="grp"><td colspan="5">size and shape</td></tr>
+  <tr><td><code>--kv-offloading-size</code> N → <code>cpu_bytes_to_use</code></td><td>off; N × 2<sup>30</sup> B</td><td>hit rate: how much evicted KV survives. Series: 64 → 8,192 chunks of 8 MiB, 524,288 tokens</td><td>hits are evicted before reuse (watch eviction metrics, §8); keep it above the GPU KV cache, below what <code>/dev/shm</code> and the host can spare. Total for all workers, not per worker</td><td><code>vllm/config/cache.py:447</code>, <code>vllm/config/vllm.py:1340-1347</code></td></tr>
+  <tr><td><code>--block-size</code> (GPU)</td><td>64 on CUDA</td><td>sets the page size of every GPU ↔ CPU copy: 256 KiB per layer for the series; ÷ 4 at block 16, ÷ TP size</td><td>pages fall below 28 KiB (TP 8, small blocks): DMA is slow there and the Triton path takes SMs</td><td><code>vllm/config/cache.py:201</code></td></tr>
+  <tr><td><code>block_size</code> / <code>blocks_per_chunk</code></td><td>1 block per chunk</td><td>chunk size behind the CPU tier: file and object size, operations per GiB; coarser hits</td><td>a file or object tier spends its time on per-file or per-request overhead (§3: ~2 ms per 8 MiB file on the laptop)</td><td><code>vllm/distributed/kv_transfer/kv_connector/v1/offloading/config.py:150</code></td></tr>
+  <tr><td><code>canonical_layout</code></td><td>false</td><td>stores replicated KV heads once (TP larger than the KV head count) and shares files across TP sizes</td><td>several TP sizes share a tier, or TP &gt; KV heads (Tiering spec only)</td><td><code>vllm/distributed/kv_transfer/kv_connector/v1/offloading/config.py:226</code></td></tr>
+  <tr class="grp"><td colspan="5">what gets stored</td></tr>
+  <tr><td><code>store_trigger</code></td><td><code>on_compute</code></td><td><code>on_preemption</code> copies only preempted requests: −75 to −100 % GPU → CPU traffic in #74021's runs, but no prefix reuse from finished requests</td><td>reuse is rare and preemption is the problem; CPU spec only</td><td><code>vllm/v1/kv_offload/base.py:977</code></td></tr>
+  <tr><td><code>offload_prompt_only</code></td><td>true</td><td>skips decode blocks: fewer stores</td><td>outputs are reused as prompts (multi-turn with long answers)</td><td><code>vllm/v1/kv_offload/base.py:1004</code></td></tr>
+  <tr><td><code>store_threshold</code></td><td>0 (store all)</td><td>stores a chunk only after this many lookups offered it: one-off prompts cost no copies</td><td>much one-off traffic, CPU spec (Tiering rejects ≥ 2)</td><td><code>vllm/v1/kv_offload/cpu/spec.py:304</code></td></tr>
+  <tr><td>per request <code>max_offload_tokens</code></td><td>no cap</td><td>stores only the first N tokens (a known shared prefix)</td><td>the client knows which part is shared</td><td><code>vllm/distributed/kv_transfer/kv_connector/v1/offloading/state.py:539</code></td></tr>
+  <tr><td><code>eviction_policy</code></td><td><code>lru</code></td><td><code>arc</code> keeps chunks that were reused over ones seen once</td><td>scans of one-off prompts push out the reused prefixes</td><td><code>vllm/v1/kv_offload/cpu/spec.py:285</code></td></tr>
+  <tr class="grp"><td colspan="5">how loads run</td></tr>
+  <tr><td><code>sync_load_budget_bytes</code></td><td>0 (off)</td><td>loads that fit run before this step's forward, so the request computes in the same step (§4); the forward waits for those bytes</td><td>many short hits: set it to a few hundred MiB per GPU (the series' 4 GiB stays async at that size). Not for Mamba models</td><td><code>vllm/distributed/kv_transfer/kv_connector/v1/offloading/state.py:270</code></td></tr>
+  <tr><td>per request <code>max_load_tokens</code>, <code>kv_load_tiers</code></td><td>no cap, all tiers</td><td>caps a request's load, or chooses which secondary tiers it may read</td><td>a slow tier should not serve latency-critical requests</td><td><code>vllm/distributed/kv_transfer/kv_connector/v1/offloading/state.py:534</code></td></tr>
+  <tr><td><code>VLLM_KV_OFFLOAD_MAX_BATCH_DESCRIPTORS</code></td><td>0 (one call per job)</td><td>splits a job's <code>cuMemcpyBatchAsync</code> into chunks of this many descriptors</td><td>rarely on CUDA; 0 is uncapped (<code>csrc/cache_kernels.cu:176-178</code>)</td><td><code>vllm/envs.py:354</code></td></tr>
+  <tr class="grp"><td colspan="5">start-up and tiers</td></tr>
+  <tr><td><code>async_init</code>, <code>async_init_pin_pace</code></td><td>false, 2.0</td><td>pins the 64 GiB region in the background, pausing 2 × each pin call's time; until ready, lookups miss</td><td>start-up time matters more than hits in the first minutes</td><td><code>vllm/v1/kv_offload/cpu/spec.py:202</code>, <code>vllm/v1/kv_offload/cpu/spec.py:211</code></td></tr>
+  <tr><td>fs <code>n_read_threads</code>, <code>n_write_threads</code></td><td>16, 16</td><td>parallel jobs on the file tier; one promotion job uses one thread</td><td>match the storage's parallelism; #60128's best was 4 with a 25 GB CPU tier</td><td><code>vllm/v1/kv_offload/tiering/fs/manager.py:100-102</code></td></tr>
+  <tr><td><code>gds_max_io_threads</code></td><td>32</td><td>parallel <code>cuFileRead</code>/<code>cuFileWrite</code> per GPU worker (T3)</td><td>the storage needs more or fewer outstanding I/Os</td><td><code>vllm/v1/kv_offload/fs/gds/worker.py:59</code></td></tr>
+  <tr><td><code>backpressure</code> (per tier)</td><td>off; high/low water 0.010/0.002 s per MiB local, 0.050/0.010 network</td><td>drops stores to a tier whose store latency is too high, instead of queueing them</td><td>a slow or remote tier falls behind the store rate</td><td><code>vllm/v1/kv_offload/tiering/backpressure.py:250-254</code></td></tr>
+  <tr><td><code>tier_poll_interval_s</code></td><td>0.001</td><td>how often the tier-poll thread services peer-driven tiers (p2p)</td><td>0 runs it once per engine step instead</td><td><code>vllm/v1/kv_offload/tiering/manager.py:78</code></td></tr>
+  <tr><td><code>--numa-bind</code></td><td>automatic, soft</td><td>strict binding confines the CPU tier to one node's memory</td><td>see §6: avoid explicit strict binding for large CPU tiers</td><td><code>docs/configuration/optimization.md:328</code></td></tr>
+</table>
+<doc-note tone="info">vLLM's general <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/configuration/optimization.md">Optimization and Tuning</a> guide (the page at <a href="https://docs.vllm.ai/en/stable/configuration/optimization/">docs.vllm.ai</a>) has no section on KV offloading: its only mention is the NUMA note above. Its Preemption section still applies: vLLM recomputes preempted requests by default, and offloading with <code>on_preemption</code> is the way to reload them instead. The offload knobs are documented in the usage guide.</doc-note>
+
+<!-- ═════════════════════ metrics ═════════════════════ -->
+<h2 id="metrics">Metrics to watch, and how to read them</h2>
+<p class="lead">The connector exports enough to answer the three questions of this page from a running server: how fast the copies really are (bytes ÷ time), whether the CPU tier is big enough (occupancy and evictions), and what a secondary tier adds (its hit rate, bandwidth and promotion latency).</p>
+<p>Names are as defined in the code; Prometheus adds <code>_total</code> to counters when it exports them (the usage guide writes <code>vllm:kv_offload_cpu_chunk_evictions_total</code>). The usage guide explains the CPU gauges, hint, readiness and eviction metrics in detail (<a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/features/kv_offloading_usage.md#cpu-cache-occupancy-metrics">CPU cache occupancy metrics</a> and the sections after it); vLLM's metric conventions are in <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/design/metrics.md">docs/design/metrics.md</a>.</p>
+<table class="ko-tab" id="metric-table">
+  <tr><th>metric</th><th>type</th><th>read it as</th><th>series example value</th><th>defined at</th></tr>
+  <tr class="grp"><td colspan="5">transfers between the GPU and the CPU tier (per engine)</td></tr>
+  <tr><td><code>vllm:kv_offload_load_bytes</code>, <code>…_load_time</code></td><td>counters</td><td><b>effective load bandwidth</b> = rate(bytes) ÷ rate(time). The time is the copy stream's CUDA-event time per job (<code>vllm/v1/kv_offload/cpu/engines/torch.py:89-90</code>), so it excludes the wait for compute. Compare with §2: ~50 GB/s on H100 Gen5; far less means small pages, pageable memory or contention</td><td>B: 4,294,967,296 B in ≈ 0.086 s → 50 GB/s</td><td rowspan="2"><code>vllm/distributed/kv_transfer/kv_connector/v1/offloading/metrics.py:42-47</code></td></tr>
+  <tr><td><code>…_store_bytes</code>, <code>…_store_time</code>, <code>…_load_size</code>, <code>…_store_size</code></td><td>counters, histograms (1–200 MB buckets)</td><td>store bandwidth and job sizes. Stores that nobody loads later are the cost of <code>on_compute</code>: compare store bytes with load bytes</td><td>A: 4 jobs of 1 GiB (all above the top 200 MB bucket)</td></tr>
+  <tr class="grp"><td colspan="5">the connector on the scheduler side</td></tr>
+  <tr><td><code>vllm:kv_offload_lookup_sync_delay_seconds</code></td><td>histogram</td><td>scheduler time per lookup call; it is on the scheduling path of every step</td><td>not measured here; #74307 cut a waiting request's per-step cost from 11.0 to 2.30 ms at 4,096 chunks (CPU-only micro-benchmark)</td><td><code>vllm/distributed/kv_transfer/kv_connector/v1/offloading/metrics.py:53</code></td></tr>
+  <tr><td><code>vllm:kv_offload_lookup_async_delay_seconds</code></td><td>histogram</td><td>how long requests wait for a deferred (secondary-tier) lookup: the extra engine steps of §1's <i>e</i></td><td>T2: about one 30 ms step</td><td><code>vllm/distributed/kv_transfer/kv_connector/v1/offloading/metrics.py:54</code></td></tr>
+  <tr><td><code>vllm:kv_offload_allocation_failure</code>, <code>vllm:kv_offload_dropped_chunks</code></td><td>counters</td><td>stores that found no room, chunks lost because the GPU block was reused before the store: the CPU tier is too small or too busy</td><td>0</td><td><code>vllm/distributed/kv_transfer/kv_connector/v1/offloading/metrics.py:55-56</code></td></tr>
+  <tr><td><code>vllm:kv_offload_ready</code>, <code>vllm:kv_offload_config_info</code></td><td>gauges</td><td>0 until every worker is ready (<code>async_init</code>); the resolved sizes as labels (<code>cpu_num_chunks</code>, <code>cpu_kv_cache_size_bytes</code>, …)</td><td>ready 1; <code>cpu_num_chunks="8192"</code></td><td><code>vllm/distributed/kv_transfer/kv_connector/v1/offloading/metrics.py:57</code>, <code>vllm/distributed/kv_transfer/kv_connector/v1/offloading/metrics.py:27</code></td></tr>
+  <tr class="grp"><td colspan="5">the CPU tier</td></tr>
+  <tr><td><code>vllm:kv_offload_cpu_cache_usage_perc</code> (+ <code>_write_</code>, <code>_read_</code>)</td><td>gauges</td><td>chunks pinned by unfinished transfers: <b>transfer pressure</b>. Near 1.0 for long means stores or promotions may be dropped</td><td>during B's load: 512 / 8,192 = 0.0625</td><td rowspan="2"><code>vllm/v1/kv_offload/cpu/common.py:15-20</code></td></tr>
+  <tr><td><code>vllm:kv_offload_cpu_cache_resident_perc</code>, <code>…_retained_perc</code></td><td>gauges</td><td>how full the tier is, and the share leases keep. Resident near 1.0 plus evictions of used chunks = the tier is too small for the reuse pattern</td><td>after A: 0.0625</td></tr>
+  <tr><td><code>vllm:kv_offload_cpu_chunk_evictions</code> (label <code>ever_used</code>)</td><td>counter</td><td><code>ever_used="false"</code>: chunks stored and never loaded, wasted copies; <code>"true"</code> growing: useful KV lost to capacity</td><td>0 (the tier holds 16× D)</td><td rowspan="2"><code>vllm/v1/kv_offload/cpu/common.py:23-27</code></td></tr>
+  <tr><td><code>…_cpu_chunk_idle_before_evict_seconds</code>, <code>…_lifetime_seconds</code>, <code>…_time_to_first_demand_seconds</code></td><td>histograms</td><td>how long KV stays useful: if reused chunks are evicted soon after their last use, more capacity (or <code>arc</code>) would turn them into hits</td><td>B's chunks: first demand when B arrives</td></tr>
+  <tr><td><code>vllm:kv_offload_stores_skipped</code></td><td>counter</td><td>stores held back by <code>store_threshold</code></td><td>0 (threshold 0)</td><td><code>vllm/v1/kv_offload/cpu/common.py:14</code></td></tr>
+  <tr class="grp"><td colspan="5">secondary tiers (label <code>tier</code>, e.g. <code>1:fs</code>)</td></tr>
+  <tr><td><code>vllm:kv_offload_tiering_chunk_queries</code>, <code>…_chunk_hits</code></td><td>counters</td><td>per-tier hit rate = hits ÷ queries</td><td>T2 after CPU eviction: 512 / 512</td><td rowspan="3"><code>vllm/v1/kv_offload/tiering/base.py:56-83</code></td></tr>
+  <tr><td><code>…_tiering_read_bytes</code>, <code>…_read_time</code>, <code>…_write_bytes</code>, <code>…_write_time</code>, <code>…_promotion_latency_seconds</code></td><td>counters, histogram</td><td>the tier's real bandwidth (the first hop of §1) and the time a promotion takes</td><td>T2: 4 GiB per promotion of B</td></tr>
+  <tr><td><code>…_tiering_backpressure_stores_dropped</code>, <code>…_promotion_allocation_failures</code>, <code>…_tier_ready</code></td><td>counters, gauge</td><td>stores dropped because the tier is slow; promotions that found no CPU rows; tier not yet usable</td><td>0; ready 1</td></tr>
+</table>
+<doc-code src="vllm/v1/kv_offload/cpu/engines/torch.py" lines="57-90" collapsed caption="Where load_time comes from: CUDA events around each job on the copy stream.">
+  <doc-pin line="60" tone="info" title="Start event">Recorded on the copy stream right before the batch; any wait enqueued on the stream earlier (for compute or a previous job) runs before it and is not timed.</doc-pin>
+  <doc-pin line="90" tone="info" title="GPU time, not wall time">The time between the two events on the copy stream: the copy itself. Queueing behind compute and the polling delay of §1 are not in it.</doc-pin>
+</doc-code>
+<div class="example" data-label="Reading the metrics: three questions">
+<ol>
+  <li><b>Are my copies as fast as the link?</b> rate(<code>load_bytes</code>) ÷ rate(<code>load_time</code>) per engine against §2's rate for your link. On the series' H100 expect about 50 GB/s; on this laptop's link the same arithmetic gave 28.3 GB/s.</li>
+  <li><b>Is the CPU tier big enough?</b> Resident near 1.0 and evictions with <code>ever_used="true"</code> growing: raise <code>--kv-offloading-size</code>. Mostly <code>ever_used="false"</code>: the stores are not reused; consider <code>on_preemption</code> or <code>store_threshold</code>.</li>
+  <li><b>Is a secondary tier worth it?</b> Its hit rate (hits ÷ queries), its read bandwidth (read bytes ÷ read time) and <code>promotion_latency</code> go into the calculator's first hop; if the result is near the recompute time, restrict it with <code>kv_load_tiers</code>.</li>
+</ol>
+</div>
+
+<!-- ═════════════════════ pr numbers ═════════════════════ -->
+<h2 id="pr-numbers">What the PRs measured</h2>
+<p class="lead">Each performance claim on this page that is not arithmetic or a laptop measurement comes from one of these sources, with its own hardware and model. They measure different things (copy bandwidth, admission time, TTFT, throughput) and are not interchangeable.</p>
+<table class="ko-tab" id="pr-table">
+  <tr><th>PR or source (merged)</th><th>what changed</th><th>what it measured</th><th>hardware, model</th></tr>
+  <tr><td>vLLM blog (2026-01-08)</td><td>the connector on vLLM 0.11–0.12</td><td>~50 GB/s one way at 2 MB blocks; both ways DMA 83.4, kernel 68.5 GB/s; TTFT "X2-X22" lower with CPU loads; throughput "up to X9"; DMA "up to 32% more throughput over the custom kernel"; kernel 6 % worse than no offload at 0 % hits</td><td>H100 80GB, Sapphire Rapids, CUDA 12.9; Llama-3.1-8B, Llama-3.2-1B</td></tr>
+  <tr><td>#27743 (via the blog)</td><td>one contiguous CPU block of all layers</td><td>block 32 KB → 2 MB for Llama-3.1-8B; offload throughput up "by an order of magnitude"</td><td>H100</td></tr>
+  <tr><td>#38460 (2026-04-03)</td><td>one <code>swap_blocks_batch</code> call per job (<code>cuMemcpyBatchAsync</code>)</td><td>handler 3.6–7.4× faster; served KV bandwidth +3 to +23 % (Llama-3.1-8B 44.0 → 47.0 GB/s)</td><td>8× H100</td></tr>
+  <tr><td>#42212 (2026-06-03)</td><td>Triton kernel for CPU → GPU pages &lt; 28 KiB, ≥ 16 descriptors, 12 SMs</td><td>DMA 5–7 GB/s for small pages at large N, Triton 23–41; gpt-oss-120b TP 2: +105 to +154 % req/s, onload 4.8 → 37 GB/s</td><td>H100</td></tr>
+  <tr><td>#60128 (2026-12-06)</td><td>lazy CPU rows for file-tier promotions</td><td>mean TTFT 14.6 → 11.2 s, 138K → 181K tokens/s at 4 threads</td><td>2× H100, gpt-oss-120b</td></tr>
+  <tr><td>#66805 (2026-11-26)</td><td>GDS spec: files ↔ GPU with cuFile</td><td>"more than x2 throughput improvement when loading the kv cache from fs using GDS"</td><td>8× H100, Llama-3.1-8B, shared file system</td></tr>
+  <tr><td>#68845 (2026-12-03)</td><td>coalesce adjacent hit ranges</td><td>admission 22.81 → 15.19 ms for 4 × 16,384-token hits; <code>LLM.generate</code> 240.89 → 236.50 ms</td><td>H100, Qwen3-0.6B</td></tr>
+  <tr><td>#74021 (2026-12-14)</td><td><code>store_trigger="on_preemption"</code></td><td>GPU → CPU traffic −100 / −93.9 / −75.2 % (no / low / high preemption), throughput within 0.75 %</td><td>A100-SXM4-40GB, Qwen2.5-14B</td></tr>
+  <tr><td>#74307 (2026-12-22)</td><td>re-commit a waiting plan instead of re-walking</td><td>a waiting request's per-step cost 11.0 → 2.30 ms at 4,096 chunks</td><td>CPU-only micro-benchmark on an H100 node</td></tr>
+  <tr><td>#74689 (2026-12-20)</td><td>P2P: pin peer chunks only at fetch</td><td>consumer 2.94 → 26.74 req/s at batch 8 (16 GiB cache); median TTFT −42 to −48 %</td><td>2× H200, Qwen3-0.6B</td></tr>
+  <tr><td>#73611 (2026-12-17)</td><td>ARC eviction index</td><td><code>evict(16)</code> 30–35 → 0.03 ms; 868.3 → 7,655.4 tok/s at 150K chunks</td><td>RTX 5090 (consumer NVIDIA GPU), Qwen2.5-0.5B</td></tr>
+  <tr><td>#76091 (2026-12-22)</td><td>overlap preemption spills with the forward pass</td><td>~10–11 ms exposed per 260–283-block spill before; ITL p99.9 36.36 → 29.15 ms</td><td>A800 80GB PCIe, Qwen2.5-7B</td></tr>
+</table>
+<p>All of these were measured on NVIDIA GPUs. The vLLM blog and #27743, #38460, #42212 predate the page's old pin (6d779a4f); they explain why the copy path looks the way it does. Numbers measured on AMD GPUs in other offload-adjacent PRs are not used on this page.</p>
+
+<!-- ═════════════════════ pitfalls ═════════════════════ -->
+<h2 id="pitfalls">Easy to get wrong</h2>
+<p class="lead">Most wrong offload estimates come from units and directions, from forgetting the fixed costs, or from benchmarking a different path than the server uses.</p>
+<ol>
+  <li><b>GB vs GiB.</b> Bandwidths are in GB/s (10<sup>9</sup> B/s); KV sizes come in GiB (2<sup>30</sup> B). B's prefix is 4 GiB = 4.295 GB. Wrong: 4 ÷ 50 = 80 ms. Right: 4.295 ÷ 50 = 85.9 ms. The error is 7.4 % at GiB and grows to 10 % at TiB.</li>
+  <li><b>Gb vs GB.</b> NICs are rated in gigabits: 400 Gb/s = 50 GB/s, not 400 GB/s.</li>
+  <li><b>One direction vs both.</b> NVIDIA's "PCIe Gen5: 128GB/s" is both directions together; one direction is 63 GB/s on the wire. The blog's 83.4 GB/s is both directions at once; a single load runs at ~50. On a GPU with one copy engine (this laptop) both directions together get no more than one.</li>
+  <li><b>Pinned vs pageable.</b> Measured here at 8 MiB: 28.7 GB/s pinned, 12.4 GB/s pageable. A benchmark that forgets <code>pin_memory()</code> measures the driver's staging copy, and the Triton path needs pinned memory.</li>
+  <li><b>Per-copy overhead.</b> One copy call costs ~6 µs before any byte moves. Wrong: "8 KiB pages at 28 GB/s"; one call per page gives 1.4 GB/s. Right: batch them (21.9 GB/s with <code>cuMemcpyBatchAsync</code>, 26.4 with the Triton kernel).</li>
+  <li><b>Link rate is not a measurement.</b> 63 GB/s is the Gen5 x16 wire; H100 DMA delivers 50–55. An NVMe link rate is an upper bound a drive rarely reaches with one thread.</li>
+  <li><b>Check the link width.</b> This laptop's GPU runs at x8 (max x16), half of what "PCIe Gen5" suggests, and sometimes delivered only 7.2 GB/s while <code>nvidia-smi</code> still said Gen5 x8. Time a large copy.</li>
+  <li><b>Copy time is not TTFT.</b> B's 86 ms copy becomes ~180 ms to the first token with 30 ms steps: the load waits for step k, the report and two more steps (§1).</li>
+  <li><b>Peak FLOPs "with sparsity".</b> NVIDIA's 1,979 BF16 TFLOPS for H100 SXM assumes 2:4 sparsity; dense prefill gets half, 989.5, and only a fraction of that in practice. The MFU on this page is an assumption.</li>
+  <li><b>Forgetting attention.</b> At 32,768 tokens attention is 38 % of the prefill FLOPs; at 131,072 it is 71 %. "2 × params × tokens" alone underestimates long-prefix recompute, and so the value of offloading.</li>
+  <li><b>A warm page cache flatters a file tier.</b> Reading files just written gave 14.6 GB/s here; with the cache dropped, 2.1 (buffered) or 4.2 (<code>O_DIRECT</code>).</li>
+  <li><b>Small CPU tier.</b> A CPU tier no larger than the GPU KV cache adds copies but almost no hits (usage guide, Tuning Tips).</li>
+</ol>
+
+<!-- ═════════════════════ refs ═════════════════════ -->
+<h2 id="references">References</h2>
+<p class="lead">vLLM's own docs first, then the measurements and the vendor specs. NVIDIA numbers only; the laptop numbers are this page's own.</p>
+<ul>
+  <li>vLLM, <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/features/kv_offloading_usage.md">docs/features/kv_offloading_usage.md</a> at the pin (<a href="https://docs.vllm.ai/en/latest/features/kv_offloading_usage.html">docs.vllm.ai</a>): config reference, Tuning Tips, the metric sections. It says GPU ↔ CPU transfers "use DMA (<code>cudaMemcpyAsync</code>)"; at the pin the code submits one <code>cuMemcpyBatchAsync</code> per job and uses a Triton kernel for small CPU → GPU pages (§3), so this page follows the code.</li>
+  <li>vLLM, <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/configuration/optimization.md">docs/configuration/optimization.md</a> (<a href="https://docs.vllm.ai/en/stable/configuration/optimization/">docs.vllm.ai</a>): no KV-offload section; the NUMA note (line 328) and the Preemption section apply.</li>
+  <li>vLLM, <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/design/metrics.md">docs/design/metrics.md</a> (<a href="https://docs.vllm.ai/en/latest/design/metrics.html">docs.vllm.ai</a>): metric conventions.</li>
+  <li>vLLM, <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/v1/kv_offload/ARCHITECTURE.md">vllm/v1/kv_offload/ARCHITECTURE.md</a>: the layer map behind 11B–11E.</li>
+  <li>Or Ozeri and Danny Harnik (IBM Research), <a href="https://vllm.ai/blog/2026-01-08-kv-offloading-connector">KV Offloading Connector</a>, vLLM blog, 2026-01-08: the H100 bandwidth, TTFT and throughput measurements quoted in §2 and §9 (older vLLM; no figures copied).</li>
+  <li>NVIDIA, <a href="https://www.nvidia.com/en-us/data-center/h100/">H100 product page</a> (memory bandwidth, BF16 "with sparsity", PCIe Gen5 128GB/s); <a href="https://www.nvidia.com/en-us/data-center/grace-hopper-superchip/">GH200 Grace Hopper Superchip</a> (900 GB/s NVLink-C2C); <a href="https://www.nvidia.com/en-us/data-center/gb200-nvl72/">GB200 NVL72</a> (LPDDR5X up to 512 GB/s; dense = half of sparse); <a href="https://networking-docs.nvidia.com/connectx7hw/specifications">ConnectX-7 adapter cards user manual, Specifications</a> (PCIe Gen 4.0/5.0 at 16/32 GT/s x16; 400 Gb/s models); <a href="https://docs.nvidia.com/gpudirect-storage/overview-guide/index.html">GPUDirect Storage overview</a> ("avoids a bounce buffer through the CPU").</li>
+  <li>PR bodies (vllm-project/vllm): #27743, #38460, #42212, #60128, #66805, #68845, #73611, #74021, #74307, #74689, #76091 (§9).</li>
+  <li>This site: <a href="11b-kv-offloading.html#example">11B §6</a> (the series example), <a href="11c-kv-offload-flow.html#polled">11C §10</a> (when B learns the load is done), <a href="11d-kv-offload-worker.html#copy-path">11D §5</a> (DMA vs Triton), <a href="11e-kv-offload-tiers.html#ex-ladder">11E §12</a> (operations per tier), <a href="02-kv-cache-manager.html">deep dive 2</a> (the GPU prefix cache).</li>
+</ul>
+
+<!-- ═════════════════════ glossary ═════════════════════ -->
+<h2 id="glossary">Glossary</h2>
+<dl class="glossary">
+  <dt>GB/s, GiB</dt><dd>10<sup>9</sup> bytes per second; 2<sup>30</sup> bytes. B's prefix: 4 GiB = 4.295 GB.</dd>
+  <dt>hop</dt><dd>One transfer between two places the KV bytes rest: file → CPU rows, CPU rows → HBM. A load's copy time is the sum of its hops.</dd>
+  <dt>link rate</dt><dd>What the wire carries: lanes × transfer rate × 128/130 ÷ 8 for PCIe, bits ÷ 8 for a NIC. An upper bound, not a measurement.</dd>
+  <dt>pinned (page-locked) memory</dt><dd>Host memory the GPU's DMA engines can read and write directly (<code>cudaHostAlloc</code> or <code>cudaHostRegister</code>). Pageable memory is staged by the driver.</dd>
+  <dt>copy engine, DMA</dt><dd>Hardware on the GPU that moves bytes over PCIe without SMs. <code>cuMemcpyBatchAsync</code> hands it a whole list of copies in one call.</dd>
+  <dt>Triton copy kernel</dt><dd>vLLM's <code>_swap_blocks_kernel</code>: SMs load from pinned host memory and store to GPU memory; used for CPU → GPU pages below 28 KiB.</dd>
+  <dt>FLOPs, MFU</dt><dd>Floating-point operations; model FLOPs utilization, the share of the GPU's peak that a workload achieves. The page assumes 50 %.</dd>
+  <dt>prefill, recompute</dt><dd>Running the model over prompt tokens to build their KV cache; doing it again for a prefix whose KV was dropped.</dd>
+  <dt>TTFT</dt><dd>Time to first token. On this page: from the engine step that admits B to the end of the step that samples B's first token.</dd>
+  <dt>engine step, step time</dt><dd>One scheduler + forward iteration; 30 ms is this series' illustration value.</dd>
+  <dt>synchronous load</dt><dd>A load that runs before the current step's forward, enabled for small loads by <code>sync_load_budget_bytes</code>.</dd>
+  <dt>break-even</dt><dd>The prefix length where a hit's first-token time equals recompute's.</dd>
+  <dt>O_DIRECT</dt><dd>A Linux open flag that bypasses the page cache; the fs tier uses it when a probe write succeeds.</dd>
+</dl>
+
+<!-- ═════════════════════ read the code ═════════════════════ -->
+<h2 id="read-code">Read the code</h2>
+<ol class="read-path">
+  <li><code>vllm/v1/kv_offload/cpu/platforms/cuda.py:30</code> — the Triton constants and why (tuned on H100 Gen5); <code>cuda.py:175</code> picks DMA or Triton per job.</li>
+  <li><code>csrc/cache_kernels.cu:110</code> — <code>swap_blocks_batch</code>: one <code>cuMemcpyBatchAsync</code> for a whole job.</li>
+  <li><code>vllm/v1/kv_offload/cpu/engines/torch.py:57</code> — where a job is submitted and timed with CUDA events (the source of <code>load_time</code>).</li>
+  <li><code>vllm/distributed/kv_transfer/kv_connector/v1/offloading/metrics.py:39</code> — the transfer and connector metric names.</li>
+  <li><code>vllm/v1/kv_offload/cpu/common.py:13</code> and <code>vllm/v1/kv_offload/tiering/base.py:53</code> — CPU-tier and tiering metric names.</li>
+  <li><code>vllm/distributed/kv_transfer/kv_connector/v1/offloading/state.py:269</code> — <code>sync_load_budget_bytes</code>.</li>
+  <li><code>vllm/v1/kv_offload/tiering/fs/io.py:216</code> — <code>batch_load_block</code>, the fs tier's read path measured in §3.</li>
+</ol>
+<p class="page-nav">← Previous: <a href="11e-kv-offload-tiers.html">11E · KV cache offloading, Part E: tiers beyond the CPU</a> · Next: <a href="12-pooling.html">12 · Pooling and embedding models</a> → · Start of the series: <a href="11a-kv-offloading-simple.html">11A</a> · <a href="11b-kv-offloading.html">11B</a></p>
+
+</main>
+</body>
+</html>

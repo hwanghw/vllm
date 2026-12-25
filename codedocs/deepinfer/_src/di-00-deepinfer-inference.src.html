@@ -1,0 +1,352 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="code-base" content="https://github.com/deepseek-ai/DeepInfer/blob/cdd32f0ce5827ccdb817745d961d27c5353ec61e/">
+<title>How DeepInfer does inference</title>
+<link rel="stylesheet" href="runtime/htmlplan.css">
+<link rel="stylesheet" href="runtime/htmldesign.css">
+<script src="runtime/htmlplan.js" defer></script>
+<script src="runtime/htmldesign.js" defer></script>
+<!-- gen:dt-css:start (shared toy-widget styles; keep in sync across pages) -->
+<style>
+.dt-w { border: 1px solid var(--line); border-radius: var(--r); background: var(--card); padding: 12px 14px; margin: 14px 0 18px; font: 14px/1.45 var(--sans); }
+.dt-w code { font: 12.5px var(--mono); }
+.dt-toy { display: inline-block; font: 600 11px var(--mono); text-transform: uppercase; letter-spacing: .04em; color: var(--amber); border: 1px solid var(--amber); border-radius: 4px; padding: 0 5px; margin-right: 6px; }
+.dt-real { display: inline-block; font: 600 11px var(--mono); text-transform: uppercase; letter-spacing: .04em; color: var(--blue); border: 1px solid var(--blue); border-radius: 4px; padding: 0 5px; margin-right: 6px; }
+.dt-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; margin: 6px 0 10px; }
+.dt-bar label { display: inline-flex; align-items: center; gap: 6px; font-size: 13.5px; }
+.dt-bar select, .dt-bar input[type=number], .dt-bar input[type=text] { font: 13px var(--mono); padding: 2px 4px; border: 1px solid var(--line-2); border-radius: 6px; background: var(--paper); color: var(--ink); }
+.dt-bar input[type=number] { width: 6.5em; }
+.dt-bar input[type=range] { width: 150px; accent-color: var(--accent); }
+.dt-bar output { font: 600 13px var(--mono); min-width: 3.2em; }
+.dt-btn { font: 12.5px var(--mono); padding: 3px 10px; border: 1px solid var(--line-2); border-radius: 6px; background: var(--paper); color: var(--ink); cursor: pointer; }
+.dt-btn:hover { border-color: var(--accent); }
+.dt-btn.go { background: var(--accent-soft); border-color: var(--accent); font-weight: 600; }
+.dt-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px; margin: 8px 0; }
+.dt-box { border: 1px solid var(--line); border-radius: var(--r-sm); padding: 6px 8px; background: var(--paper); min-height: 56px; }
+.dt-box h6 { margin: 0 0 4px; font: 600 11.5px var(--mono); text-transform: uppercase; letter-spacing: .03em; color: var(--ink-3); }
+.dt-req { display: inline-flex; gap: 4px; align-items: baseline; font: 12.5px var(--mono); padding: 1px 6px; margin: 2px 3px 2px 0; border-radius: 6px; border: 1px solid var(--line-2); background: var(--card); }
+.dt-req.A { border-color: var(--blue); } .dt-req.B { border-color: var(--purple); } .dt-req.C { border-color: var(--green); }
+.dt-req small { color: var(--ink-3); font-size: 10.5px; }
+.dt-blocks { display: flex; flex-wrap: wrap; gap: 3px; margin-top: 4px; }
+.dt-blk { width: 34px; height: 22px; border-radius: 4px; border: 1px solid var(--line-2); font: 10.5px/20px var(--mono); text-align: center; background: var(--sunk); color: var(--ink-3); }
+.dt-blk.A { background: var(--blue-soft); border-color: var(--blue); color: var(--ink); }
+.dt-blk.B { background: var(--purple-soft); border-color: var(--purple); color: var(--ink); }
+.dt-blk.C { background: var(--green-soft); border-color: var(--green); color: var(--ink); }
+.dt-log { font: 12.5px/1.5 var(--mono); max-height: 220px; overflow: auto; border-top: 1px solid var(--line); margin-top: 8px; padding-top: 6px; }
+.dt-log div { padding: 1px 0; }
+.dt-log .p { color: var(--amber); } .dt-log .d { color: var(--blue); } .dt-log .x { color: var(--red); } .dt-log .f { color: var(--green); }
+.dt-out { font: 12.5px/1.55 var(--mono); white-space: pre-wrap; background: var(--sunk); border-radius: var(--r-sm); padding: 8px 10px; margin-top: 8px; }
+.dt-ok { color: var(--green); font-weight: 600; } .dt-bad { color: var(--red); font-weight: 600; } .dt-warn { color: var(--amber); font-weight: 600; }
+.dt-note { font-size: 13.5px; color: var(--ink-2); margin-top: 8px; }
+table.dt-tab td, table.dt-tab th { vertical-align: top; }
+.dt-bars { display: grid; grid-template-columns: 9em 1fr 4.5em; gap: 3px 8px; align-items: center; font: 12.5px var(--mono); }
+.dt-bars .bar { height: 14px; border-radius: 3px; background: var(--accent); min-width: 1px; }
+.dt-bars .bar.off { background: var(--line-2); }
+.dt-bars .bar.pick { background: var(--green); }
+.page-nav { margin-top: 28px; padding-top: 10px; border-top: 1px solid var(--line); }
+</style>
+<!-- gen:dt-css:end -->
+<body class="design">
+
+<header>
+  <p class="kicker">DeepInfer architecture · page 00 of 08</p>
+  <h1>How DeepInfer Does Inference</h1>
+  <p class="dek">One request, from <code>LLM.generate()</code> to its last token, through every part of the engine. Each section is short and links to the deep dive that explains its part in full. A simulator at the end replays the request step by step with the real formulas.</p>
+  <p class="meta">Code as of <code>cdd32f0</code>; links go to that commit on <code>deepseek-ai/DeepInfer</code>. NVIDIA GPUs and CUDA only. Before this page: <a href="../arch-overview-tutorial/arch-overview-tutorial.html">the architecture tour</a>. The model itself: <a href="../deepseek-from-zero/01-v41-flash-at-a-glance.html">DeepSeek-V4.1-Flash from zero</a>. Next: <a href="01-processes-and-parallelism.html">processes and parallelism</a></p>
+</header>
+
+<main>
+
+<div class="overview" id="in-one-screen">
+  <h4>In one screen</h4>
+  <p>DeepInfer serves DeepSeek-V4.1-Flash, a <span class="tip">mixture-of-experts<template><h5>MoE (mixture of experts)</h5><p>The MLP is replaced by many small MLPs (experts), and a router picks a few per token. DeepSeek-V4.1-Flash has 384 routed experts per layer, picks 6 per token, and adds 1 shared expert.</p><p class="tip-more"><a href="../deepseek-from-zero/07-moe.html#why">More ›</a></p></template></span> model, with <span class="tip">data parallelism<template><h5>DP (data parallelism)</h5><p>Several engine replicas, each with its own requests and scheduler. In DeepInfer the attention part runs data-parallel while the MoE experts are shared through expert parallelism; DP ranks vote on the step type every vote point.</p><p class="tip-more"><a href="01-processes-and-parallelism.html#attention-dp-moe-ep">More ›</a></p></template></span> for attention and <span class="tip">expert parallelism<template><h5>EP (expert parallelism)</h5><p>A mixture-of-experts layer's experts are spread over GPUs, and tokens travel to their experts' GPUs by all-to-all (DeepEP). The default example uses <code>--ep 8</code>.</p><p class="tip-more"><a href="01-processes-and-parallelism.html#attention-dp-moe-ep">More ›</a></p></template></span> for the experts. Inside each DP rank one Python process holds the engine, a C++ scheduler and the first GPU worker.</p>
+  <ol>
+    <li><b>Processes</b>: one process per DP rank, plus one per extra <span class="tip">context-parallel<template><h5>CP (context parallelism)</h5><p>One prompt's prefill is split across several GPUs of the same DP rank. DeepInfer splits it in mirrored halves for balance ("balanced CP"); each extra CP GPU gets its own worker process.</p><p class="tip-more"><a href="../deepinfer-features/05-balanced-cp.html#why-mirror">More ›</a></p></template></span> GPU (<a href="01-processes-and-parallelism.html">page 01</a>).</li>
+    <li><b>Add</b>: the prompt becomes a C++ <code>Sequence</code> in the scheduler's <code>waiting</code> deque (§2).</li>
+    <li><b>Schedule</b>: each step is all <span class="tip">prefill<template><h5>Prefill</h5><p>Computing the keys and values for a prompt's tokens, many in one step. In DeepInfer a step is either all prefill or all decode (<code>prompt_run</code>).</p><p class="tip-more"><a href="#step-type">More ›</a></p></template></span> or all <span class="tip">decode<template><h5>Decode</h5><p>Producing new tokens for running requests. A DeepInfer decode step reads 1 + (number of drafts) positions per request: 6 with the default five drafts.</p><p class="tip-more"><a href="#step-type">More ›</a></p></template></span>, agreed by every DP rank (<a href="02-engine-and-scheduler.html">page 02</a>).</li>
+    <li><b>Cache</b>: <span class="tip">KV blocks<template><h5>KV block</h5><p>One row of the KV pool: 128 tokens of compressed keys and index keys for the four layers that own a cache. 113,920 bytes of data, padded to 114,048.</p><p class="tip-more"><a href="03-kv-and-state-cache.html#block-layout">More ›</a></p></template></span> for the compressed keys, one <span class="tip">state slot<template><h5>State slot</h5><p>One fixed-size row of the state pool per running request: the 144-token window ring of each of 43 layers plus the C2 compressor state, 3,478,464 bytes after padding. There are int(max_num_seqs × 1.2) + 1 slots; slot 0 is reserved.</p><p class="tip-more"><a href="03-kv-and-state-cache.html#state-slots">More ›</a></p></template></span> for the windows (<a href="03-kv-and-state-cache.html">page 03</a>).</li>
+    <li><b>Run</b>: the worker launches the forward pass, finishes the last step, samples (<a href="04-worker-and-model-runner.html">page 04</a>).</li>
+    <li><b>Return</b>: tokens go back through <code>process_outputs()</code> until a stop condition (§5).</li>
+  </ol>
+  <doc-flow id="hub-map" stack="llm engine sched cache worker model out" caption="The parts one request passes through. Hover a box for what it does; click it to jump to its section here.">
+<script type="text/plain">
+legend: accent = Python API and engine; amber = C++ scheduler; blue = GPU worker; muted = model internals (DeepSeek series)
+llm    = LLM.generate() / llm.py [accent href=#add-request]
+  note: Tokenizes, adds requests, loops on step().
+engine = LLMEngine.step() / llm_engine.py [accent href=#engine-step]
+  note: One call per step: schedule, run, return outputs.
+sched  = Scheduler / scheduler.hpp [amber href=#step-type]
+  note: Queues, the DP vote, prefill or decode batches.
+cache  = BlockManager × 2 / blocks + state slots [amber href=#cache-and-run]
+  note: Which GPU rows a request may write.
+worker = Worker / worker.py [blue href=#cache-and-run]
+  note: Forward, post-process the previous step, sample.
+model  = DeepSeek-V4.1-Flash / 43 attention layers [muted href=#cache-and-run]
+  note: Compressed sparse attention, MoE, drafter.
+out    = RequestOutput / tokens [accent href=#outputs]
+  note: Accepted drafts + 1 new token per decode step.
+| llm    | .     |
+| engine | .     |
+| sched  | cache |
+| worker | model |
+| out    | .     |
+llm -> engine : add_request, step
+engine -> sched : schedule()
+sched -> cache : blocks, slot
+engine -> worker : execute_model_step
+worker -> model : forward
+worker -> out : after post-process
+</script>
+  </doc-flow>
+  <p><b>Running example.</b> <code>examples/offline_inference.py</code>, DP rank 0: five prompts become requests <code>"0"</code>–<code>"4"</code>, with <code>max_num_seqs=4</code>, <code>max_num_batched_tokens=32768</code>, <code>max_model_len=32768</code> and <span class="tip">chunked prefill<template><h5>Chunked prefill</h5><p>Splitting a long prompt over several prefill steps to fit <code>max_num_batched_tokens</code>. The examples turn it on (<code>chunked_prefill=True</code>); <code>EngineArgs</code> defaults it to off.</p><p class="tip-more"><a href="02-engine-and-scheduler.html#prefill-pass">More ›</a></p></template></span>. We follow request <code>"1"</code>: 41 tokens ending in "Question: Who wrote Romeo and Juliet?⏎Answer:". The expected answer starts " William Shakespeare". Sampling: temperature 0.4, <code>max_tokens=128</code>, 4 top log-probs.</p>
+</div>
+
+<!-- ═════════════════════ 1 ═════════════════════ -->
+<h2 id="request-life">The whole trip in one animation <span class="eli5-tag">ELI5</span></h2>
+<p class="lead">Request <code>"1"</code> spends one prefill step getting its 41 prompt tokens into the cache, then 22 to 127 decode steps producing 128 tokens, 1 to 6 per step. Everything else is bookkeeping around those steps.</p>
+
+<details class="eli5"><summary>Like a restaurant kitchen with numbered tickets</summary>
+  <p>The order (prompt) gets a ticket and joins the queue. When the kitchen next starts a batch of new orders, it reserves a shelf (KV blocks) and a tray (state slot) for it and cooks the starter (prefill). After that, every round serves each table one more course (decode step). A table leaves when it says "enough" (<span class="tip">EOS<template><h5>EOS</h5><p>The end-of-sequence token, <code>&lt;｜end▁of▁sentence｜&gt;</code> (id 1 in the model's <code>config.json</code>). Sampling it stops the request with reason <code>"stop"</code>, unless <code>ignore_eos</code> is set.</p></template></span>) or reaches its course limit (<code>max_tokens</code>).</p>
+  <p>Where it stops being true: every round, the waiter guesses five courses ahead (<span class="tip">drafts<template><h5>Draft tokens</h5><p>Tokens guessed ahead by the DFlash draft layers and verified on the next decode step. <code>DEEPINFER_USE_NEXTN_DECODE</code> sets how many (default 5; 0 turns drafting off).</p><p class="tip-more"><a href="../deepseek-from-zero/08-head-and-dspark-drafter.html#block">More ›</a></p></template></span>) and the kitchen checks them all at once, keeping the ones that were right. That is why one round can serve up to six courses.</p>
+</details>
+
+<doc-anim id="request-life-anim" caption="Press play: request &quot;1&quot; from generate() to its last token. Boxes light up as the request passes them.">
+<doc-flow>
+<script type="text/plain">
+llm    = LLM.generate() / tokenize [accent]
+add    = add_request() / Sequence [accent]
+wait   = waiting deque / schedulable? [amber]
+pre    = prefill step / 41 tokens [amber]
+run    = running vector / decode steps [amber]
+gpu    = worker / forward + sample [blue]
+done   = finished / "length" or "stop" [muted]
+| llm  | add  |
+| wait | pre  |
+| run  | gpu  |
+| done | .    |
+llm -> add : 41 ids
+add -> wait : add_sequence
+wait -> pre : vote passes
+pre -> run : first token
+run -> gpu : q = 6
+gpu -> run : 1–6 tokens
+run -> done : stop check
+</script>
+</doc-flow>
+<script type="text/plain">
+step LLM._add_request() tokenizes the prompt into 41 ids and gives it request id "1".
+  go llm -> add : 41 ids
+step LLMEngine.add_request() builds a C++ Sequence and adds it to the scheduler's waiting deque; the image worker gets an empty image list.
+  go add -> wait : add_sequence
+step When the image worker answers, the request becomes schedulable. At decode_step 0 every DP rank votes for prefill.
+  go wait -> pre : vote passes
+step The prefill step gives "1" one KV block and one state slot and runs all 41 tokens. The sampler picks the first output token.
+  go pre -> run : first token
+step Each decode step runs 6 query tokens for "1": the last token and 5 drafts.
+  go run -> gpu : q = 6
+step The sampler keeps the accepted drafts plus one new token: 1 to 6 tokens per step.
+  go gpu -> run : 1–6 tokens
+step After 128 output tokens (or EOS), process_outputs() marks it finished; its block and slot are freed.
+  go run -> done : stop check
+</script>
+</doc-anim>
+
+<doc-note id="vllm-life" tone="info"><b>How vLLM does this.</b> vLLM's request also goes waiting → running → finished. But its scheduler can mix a prefill chunk with other requests' decodes in one step, and it may <span class="tip">preempt<template><h5>Preemption</h5><p>When no KV block is free at a decode step, the scheduler stops the running request with the longest output. In DeepInfer the request finishes with reason <code>"insufficient_system_resource"</code>; it is not recomputed.</p><p class="tip-more"><a href="02-engine-and-scheduler.html#preemption">More ›</a></p></template></span> and recompute a request (<a href="../../vllm-inference/00-vllm-inference.html#life">the request lifecycle</a>). The DeepInfer states are on <a href="02-engine-and-scheduler.html#seq-state-machine">page 02</a>.</doc-note>
+
+<!-- ═════════════════════ 2 ═════════════════════ -->
+<h2 id="add-request">Adding the request</h2>
+<p class="lead"><code>LLM.generate()</code> tokenizes each prompt, calls <code>LLMEngine.add_request()</code> once per prompt, then loops on <code>step()</code> until nothing is unfinished. The request lives in C++ from here on.</p>
+
+<doc-code id="add-request-code" src="deepinfer/entrypoints/llm.py" lines="153-168" caption="LLM._add_request(): a request id from a counter, token ids, and an empty image list when the model has an image processor.">
+  <doc-pin line="154" title="Request id">"0", "1", … in order.</doc-pin>
+  <doc-pin line="158" title="Tokenize">The engine's tokenizer; BOS included.</doc-pin>
+  <doc-pin line="160" tone="info" title="Image list">Every request gets one, so every request waits for the image worker.</doc-pin>
+</doc-code>
+
+<p><code>LLMEngine.add_request()</code> checks the token ids, builds the compressed (<span class="tip">Engram<template><h5>Engram</h5><p>N-gram lookup tables (up to 4-grams) whose embeddings are gated into chosen layers: layers 1 and 14 in DeepSeek-V4.1-Flash. The tables are huge (<code>engram_num_embeddings</code> ≈ 384 million rows per Engram layer), so on GPUs they live in host memory.</p><p class="tip-more"><a href="../deepseek-from-zero/02-embedding-and-engram.html#engram">More ›</a></p></template></span>) token ids, makes the <code>Sequence</code> and calls <code>scheduler.add_sequence()</code> (<code>deepinfer/engine/llm_engine.py:618-656</code>). It then hands the image list to the multimodal worker process. Page 01 shows <a href="01-processes-and-parallelism.html#inside-a-rank">where those processes live</a>.</p>
+
+<!-- ═════════════════════ 3 ═════════════════════ -->
+<h2 id="engine-step">One engine step</h2>
+<p class="lead">Every call to <code>LLMEngine.step()</code> does the same three things: ask the C++ scheduler for a batch, run it on the workers, and return whatever outputs are ready. With <span class="tip">asynchronous scheduling<template><h5>Asynchronous scheduling (ZOS)</h5><p>While the GPU runs step N, the CPU post-processes step N−1 and schedules step N+1. Set by <code>DEEPINFER_ZERO_OVERHEAD_SCHEDULING</code>; <code>EngineArgs</code> turns it on by default for the NORMAL and COMPLETION engines.</p><p class="tip-more"><a href="../deepinfer-features/03-async-scheduling.html#order">More ›</a></p></template></span> those are the previous step's outputs.</p>
+
+<doc-code id="run-engine-code" src="deepinfer/entrypoints/llm.py" lines="178-189" caption="LLM._run_engine(): step until nothing is unfinished, then flush the step still in flight.">
+  <doc-pin line="180" title="Step or flush">The last call collects the outputs still on the GPU.</doc-pin>
+  <doc-pin line="183" title="Clone">Outputs are pooled and reused next step.</doc-pin>
+</doc-code>
+
+<table class="dt-tab" id="engine-step-table">
+  <tr><th>Part of <code>step()</code></th><th>What it does</th><th>Deep dive</th></tr>
+  <tr><td><code>scheduler.schedule()</code></td><td>Vote, pick requests, reserve blocks, build <span class="tip"><code>SequenceMetadata</code><template><h5>SequenceMetadata</h5><p>A pooled C++ object the scheduler builds for each scheduled request every step: token ids, <code>seqlen_q</code>, <code>seqlen_k</code>, block table, state slot, drafts. The worker turns the list into input tensors; it is released one step later.</p><p class="tip-more"><a href="02-engine-and-scheduler.html#schedule-output">More ›</a></p></template></span></td><td><a href="02-engine-and-scheduler.html#dp-vote">page 02 §3–§6</a></td></tr>
+  <tr><td>clone state and blocks</td><td>Only for forked requests</td><td><a href="03-kv-and-state-cache.html#fork-clone">page 03 §7</a></td></tr>
+  <tr><td><code>execute_model_step()</code></td><td>Forward, post-process the previous step, sample</td><td><a href="04-worker-and-model-runner.html#worker-round">page 04 §1</a></td></tr>
+  <tr><td>CP broadcast</td><td>The second GPU of a rank gets the same call</td><td><a href="01-processes-and-parallelism.html#cp-broadcast">page 01</a></td></tr>
+</table>
+
+<doc-note id="vllm-engine-step" tone="info"><b>How vLLM does this.</b> vLLM splits this loop over processes: the API server, an engine-core process with the scheduler, and worker processes (<a href="../../vllm-inference/00-vllm-inference.html#procs">the process split</a>, <a href="../../vllm-inference/01-continuous-batching.html#one-engine-step">one engine step</a>). DeepInfer runs the engine, the scheduler and the <span class="tip">driver worker<template><h5>Driver worker</h5><p>CP rank 0's <code>Worker</code>, built inside the engine process. Other CP ranks run in spawned processes and execute whatever method the driver broadcasts.</p><p class="tip-more"><a href="01-processes-and-parallelism.html#cp-broadcast">More ›</a></p></template></span> in one process per DP rank.</doc-note>
+
+<!-- ═════════════════════ 4 ═════════════════════ -->
+<h2 id="step-type">Prefill steps and decode steps</h2>
+<p class="lead">A DeepInfer step is either a prefill step or a decode step, never both. All DP ranks run the same kind, because every MoE layer is a collective across them. They vote at fixed decode-step counts; a rank with nothing to do runs a <span class="tip">placeholder step<template><h5>Placeholder step</h5><p>A step a DP rank runs with no real request, one dummy token on block 0, so that its MoE all-to-all matches the other ranks.</p><p class="tip-more"><a href="02-engine-and-scheduler.html#dp-vote">More ›</a></p></template></span>.</p>
+
+<table class="dt-tab" id="step-type-table">
+  <tr><th></th><th>Prefill step</th><th>Decode step</th></tr>
+  <tr><td>Who</td><td>Requests from the front of <code>waiting</code></td><td>Every running request, up to <span class="tip"><code>max_num_seqs</code><template><h5>max_num_seqs</h5><p>The most requests that may run at once. <code>EngineArgs</code> defaults it to 256; <code>offline_inference.py</code> passes 4.</p><p class="tip-more"><a href="../getting-started/02-offline-api.html#llm">More ›</a></p></template></span></td></tr>
+  <tr><td>Query tokens</td><td>The prompt (or one chunk of it)</td><td>1 + 5 drafts = 6 per request</td></tr>
+  <tr><td>Blocks</td><td>All the prompt needs, plus one state slot</td><td>At most one more</td></tr>
+  <tr><td>Runs as</td><td>Eager PyTorch</td><td>A captured <span class="tip">CUDA graph<template><h5>CUDA graph</h5><p>A recording of a fixed sequence of GPU kernel launches with fixed shapes and memory addresses. Replaying it costs one launch instead of hundreds. DeepInfer captures graphs for decode steps, target sampling and the DFlash draft layers.</p><p class="tip-more"><a href="04-worker-and-model-runner.html#cuda-graphs">More ›</a></p></template></span></td></tr>
+  <tr><td>When</td><td>At a <span class="tip">vote point<template><h5>Vote point</h5><p>A decode-step count at which the DP ranks all-reduce whether to prefill: ALL points every <code>DEEPINFER_PREFILL_ATTEMPT_INTERVAL</code> = 70 decode steps, ANY points every <code>DEEPINFER_PREFILL_ANY_ATTEMPT_INTERVAL</code> = 100.</p><p class="tip-more"><a href="02-engine-and-scheduler.html#dp-vote">More ›</a></p></template></span> (every 70 or 100 decode steps) that passes</td><td>Otherwise</td></tr>
+  <tr><td>Running example</td><td>Step 0: <code>"0"</code>–<code>"3"</code>, 41 tokens for <code>"1"</code></td><td>24 query tokens → graph 24</td></tr>
+</table>
+
+<p>The vote and its second round are on <a href="02-engine-and-scheduler.html#dp-vote">page 02 §3</a>. Request <code>"4"</code> waits at step 0 because only four requests may run at once. It gets in at the first vote point after one of the four finishes; that timing is our reading of the code, not a measurement.</p>
+
+<doc-note id="vllm-step-type" tone="info"><b>How vLLM does this.</b> vLLM fills each step under one token budget, mixing decodes and prefill chunks (<a href="../../vllm-inference/00-vllm-inference.html#budget">the token budget</a>, <a href="../../vllm-inference/01-continuous-batching.html#prefill-decode">prefill and decode in one batch</a>).</doc-note>
+
+<!-- ═════════════════════ 5 ═════════════════════ -->
+<h2 id="cache-and-run">The cache and the forward pass</h2>
+<p class="lead">Before a request runs, the scheduler gives it KV blocks and a state slot. The worker turns block ids into row numbers, launches the forward pass of 43 attention layers, and samples.</p>
+
+<div class="example" data-label="Running example · what request &quot;1&quot; holds" id="example-holds">
+  <ul>
+    <li><b>KV blocks</b>: 1 block of 114,048 bytes from prefill, a second one around output token 83 (<a href="03-kv-and-state-cache.html#example-blocks">page 03 §5</a>).</li>
+    <li><b>State slot</b>: one of 4 usable slots, 3,478,464 bytes (<a href="03-kv-and-state-cache.html#state-slots">page 03 §2</a>).</li>
+    <li><b>Per decode step</b>: positions like 41–46, a compressed-key row every second position for the <span class="tip">C2<template><h5>C1 / C2 compression</h5><p>The code's names for compress ratio 1 and 2. C2 merges two tokens with a per-channel softmax gate over their scores; C1 keeps one compressed key per token, so it needs no gate (<code>SoftmaxAPEGatedColumnParallelLora</code>).</p><p class="tip-more"><a href="../deepseek-from-zero/05-compressed-sparse-attention.html#compressor">More ›</a></p></template></span> layers (<a href="03-kv-and-state-cache.html#slot-mapping-anim">page 03 §6</a>).</li>
+    <li><b>Graph</b>: 4 requests × 6 = 24 query tokens replay the size-24 graph (<a href="04-worker-and-model-runner.html#graph-bucket-toy">page 04 toy</a>).</li>
+  </ul>
+</div>
+
+<p>What the layers compute is the subject of the DeepSeek series: <a href="../deepseek-from-zero/05-compressed-sparse-attention.html#compressor">compressed sparse attention</a>, <a href="../deepseek-from-zero/07-moe.html#why">the experts</a> and <a href="../deepseek-from-zero/08-head-and-dspark-drafter.html#why">the drafter that proposes the five drafts</a>.</p>
+
+<doc-note id="vllm-cache-run" tone="info"><b>How vLLM does this.</b> vLLM's <span class="tip">KV cache<template><h5>KV cache</h5><p>Saved attention keys and values of earlier tokens, so each step computes only new ones. DeepInfer hands it out in blocks of 128 tokens; DeepSeek-V4.1-Flash stores compressed KV in FP4 and window KV in MXFP8.</p><p class="tip-more"><a href="03-kv-and-state-cache.html#block-layout">More ›</a></p></template></span> manager hands out blocks per KV cache group, and its model runner pads to a captured CUDA graph size (<a href="../../vllm-inference/00-vllm-inference.html#kv-classes">the KV classes</a>, <a href="../../vllm-inference/00-vllm-inference.html#exec-classes">the execution classes</a>).</doc-note>
+
+<!-- ═════════════════════ 6 ═════════════════════ -->
+<h2 id="outputs">Tokens back, and the stop</h2>
+<p class="lead">After each step, <code>process_outputs()</code> appends the accepted drafts and the new token to each request and checks EOS, <span class="tip"><code>max_model_len</code><template><h5>max_model_len</h5><p>The longest request (prompt plus output) the engine accepts. Defaults to 4,096 when not given; <code>offline_inference.py</code> passes 32,768.</p><p class="tip-more"><a href="../getting-started/02-offline-api.html#llm">More ›</a></p></template></span> and <code>max_tokens</code>. A finished request is freed in a later <code>pre_sampler_sync()</code>, and <code>step()</code> returns its output.</p>
+
+<doc-code id="check-stop-code" src="csrc/engine/scheduler.hpp" lines="1129-1146" caption="_check_stop(): three conditions.">
+  <doc-pin line="1132" title="EOS">"stop" unless ignore_eos.</doc-pin>
+  <doc-pin line="1142" title="max_tokens">128 for the running example: "length".</doc-pin>
+</doc-code>
+
+<p>With temperature 0.4 and 128 tokens, request <code>"1"</code> most likely ends by length, unless the model emits EOS after its answer. If no block is free, the scheduler stops the running request with the longest output instead (<a href="02-engine-and-scheduler.html#preemption">page 02 §5</a>).</p>
+
+<!-- ═════════════════════ 7 ═════════════════════ -->
+<h2 id="hub-toy">Try it: request &quot;1&quot; step by step <span class="dt-toy">toy</span></h2>
+<p class="lead">The simulator replays request <code>"1"</code> from prefill to its stop with the real formulas: <code>get_num_blocks()</code>, <code>seqlen_q</code> and <code>seqlen_k</code>, the graph bucket, and the stop check. You choose how many drafts the sampler accepts.</p>
+
+<div class="dt-w" id="hub-toy-widget">
+  <div class="dt-bar">
+    <span class="dt-toy">toy</span>
+    <label>prompt tokens <input id="ht-prompt" type="number" min="1" max="32000" value="41" style="width:70px"></label>
+    <label>max_tokens <input id="ht-max" type="number" min="1" max="4096" value="128" style="width:64px"></label>
+    <label>accepted drafts <select id="ht-acc"><option value="0">0 every step</option><option value="2">2 every step</option><option value="5">5 every step</option><option value="mix" selected>mix 2,5,1,3,0,4</option></select></label>
+    <label>running requests <select id="ht-n"><option>1</option><option>2</option><option>3</option><option selected>4</option></select></label>
+  </div>
+  <div class="dt-out" id="ht-summary"></div>
+  <div class="dt-log" id="ht-table"></div>
+  <p class="dt-note">Real: block size 128, five drafts, the block formula, the graph sizes for <code>max_num_seqs=4</code>, the stop check. Toy: the accepted-draft pattern, and the other running requests stay for the whole run. In-flight tokens under asynchronous scheduling are left out, so the block column can be one step early.</p>
+</div>
+
+<details class="quiz"><summary>With 5 drafts accepted every step, how many decode steps does request "1" need for 128 tokens?</summary><p>The first token comes from prefill; each decode step then adds 6. 1 + 6 × 21 = 127, so 22 decode steps, the last one capped at 1 token. With 0 accepted it takes 127 decode steps.</p></details>
+
+<!-- ═════════════════════ 8 ═════════════════════ -->
+<h2 id="deep-dives">The deep dives</h2>
+<p class="lead">Each part of the trip has its own page. Read them in order, or jump to the one you need.</p>
+
+<table class="dt-tab" id="deep-dives-table">
+  <tr><th>Page</th><th>What it explains</th><th>Its toy</th></tr>
+  <tr><td><a href="01-processes-and-parallelism.html">01 Processes and parallelism</a></td><td>DP ranks, CP workers, the shared-memory broadcast, <span class="tip">process groups<template><h5>Process group</h5><p>A set of ranks that run collectives together (<code>torch.distributed</code>). DeepInfer builds groups for the world, DP, EP and CP, with NCCL for GPU tensors and gloo for CPU objects.</p><p class="tip-more"><a href="01-processes-and-parallelism.html#process-groups">More ›</a></p></template></span>, CPU binding</td><td><a href="01-processes-and-parallelism.html#rank-layout-toy">rank layout</a></td></tr>
+  <tr><td><a href="02-engine-and-scheduler.html">02 The engine and the C++ scheduler</a></td><td>Queues, the DP vote, prefill and decode passes, preemption, outputs</td><td><a href="02-engine-and-scheduler.html#scheduler-toy">two-rank scheduler</a></td></tr>
+  <tr><td><a href="03-kv-and-state-cache.html">03 The KV cache and the state cache</a></td><td>Block and slot layout, allocators, <span class="tip">slot mapping<template><h5>Slot mapping</h5><p>For each query token, the row a store kernel writes in a cache, or −1 for none. One mapping per compression ratio, plus one for the window rings.</p><p class="tip-more"><a href="03-kv-and-state-cache.html#slot-mapping">More ›</a></p></template></span>, forks, KV sizing</td><td><a href="03-kv-and-state-cache.html#block-allocator-toy">allocators</a></td></tr>
+  <tr><td><a href="04-worker-and-model-runner.html">04 The worker and the model runner</a></td><td>The worker round, asynchronous scheduling, input metadata, CUDA graphs</td><td><a href="04-worker-and-model-runner.html#graph-bucket-toy">graph buckets</a></td></tr>
+  <tr><td><a href="05-startup.html">05 Start-up</a></td><td>Config, weight loading, memory profiling, graph capture, the <span class="tip">decode curve<template><h5>Decode curve</h5><p>Measured time per captured decode graph size, timed at start-up when <code>DEEPINFER_ENABLE_MTP_VARLEN</code> is on. The C++ scheduler uses it to choose how many draft tokens to verify per step. Empty when off.</p><p class="tip-more"><a href="05-startup.html#decode-perf-curve">More ›</a></p></template></span></td><td><a href="05-startup.html#startup-planner">start-up planner</a></td></tr>
+  <tr><td><a href="06-vision-encoder.html">06 The vision encoder</a></td><td>Image preprocessing, the <span class="tip">ViT<template><h5>ViT (vision transformer)</h5><p>A transformer over image patches. DeepSeek-V4.1-Flash's has 32 layers of width 1,024 over 14 × 14-pixel patches; a projector maps merged 3 × 3 patch groups to the language model's width of 5,120.</p><p class="tip-more"><a href="06-vision-encoder.html#parts">More ›</a></p></template></span>, image tokens</td><td><a href="06-vision-encoder.html#image-layout-toy">image size to tokens</a></td></tr>
+  <tr><td><a href="07-production-system.html">07 The production system around DeepInfer</a></td><td>Disaggregation, load balancing, KV storage: what ships and what is only described</td><td><a href="07-production-system.html#hit-policy-toy">hit policy</a>, <a href="07-production-system.html#eplb-slots-toy">expert slots</a></td></tr>
+  <tr><td><a href="08-deepinfer-vs-vllm.html">08 DeepInfer vs vLLM</a></td><td>The two engines side by side, with trade-offs and links to both sides</td><td><a href="08-deepinfer-vs-vllm.html#vs-walk">one request in both</a></td></tr>
+</table>
+
+<!-- ═════════════════════ 9 ═════════════════════ -->
+<h2 id="vs-vllm">DeepInfer and vLLM at a glance</h2>
+<p class="lead">If you know vLLM, these are the differences that matter most. Each row links to the section that explains it on both sides; <a href="08-deepinfer-vs-vllm.html#comparison">page 08</a> compares them in full.</p>
+
+<table class="dt-tab" id="vs-vllm-table">
+  <tr><th>Topic</th><th>DeepInfer</th><th>vLLM</th></tr>
+  <tr><td>Processes</td><td>Engine + scheduler + driver worker in one process per DP rank (<a href="01-processes-and-parallelism.html#inside-a-rank">01</a>)</td><td>API server, engine core, workers (<a href="../../vllm-inference/00-vllm-inference.html#procs">procs</a>)</td></tr>
+  <tr><td>Scheduler</td><td>C++, all-prefill or all-decode steps, DP vote (<a href="02-engine-and-scheduler.html#dp-vote">02</a>)</td><td>Python, mixed steps under a budget (<a href="../../vllm-inference/00-vllm-inference.html#budget">budget</a>)</td></tr>
+  <tr><td>Preemption</td><td>Stop the longest output (<a href="02-engine-and-scheduler.html#preemption">02</a>)</td><td>Recompute the newest (<a href="../../vllm-inference/01-continuous-batching.html#preemption-when-the-blocks-run-out">preemption</a>)</td></tr>
+  <tr><td>KV cache</td><td>All layers in one block row + per-request state slot (<a href="03-kv-and-state-cache.html#block-layout">03</a>)</td><td>Per-group tensors, prefix caching (<a href="../../vllm-inference/00-vllm-inference.html#kv-classes">KV classes</a>)</td></tr>
+  <tr><td>Execution</td><td>Full decode graphs, C++ input build (<a href="04-worker-and-model-runner.html#cuda-graphs">04</a>)</td><td>Piecewise + full graphs (<a href="../../vllm-inference/00-vllm-inference.html#exec-classes">execution</a>)</td></tr>
+  <tr><td>Drafts</td><td>Always on: 5 drafts every decode step (<a href="#step-type">§4</a>)</td><td>Optional <span class="tip">speculative decoding<template><h5>Speculative decoding</h5><p>A cheap drafter guesses the next few tokens; the model checks them all in one step and keeps the ones it agrees with. DeepInfer's version is DSpark, with DFlash draft layers and a confidence head.</p><p class="tip-more"><a href="../deepseek-from-zero/08-head-and-dspark-drafter.html#why">More ›</a></p></template></span> (<a href="../../vllm-inference/00-vllm-inference.html#spec">spec</a>)</td></tr>
+</table>
+
+<!-- ═════════════════════ glossary ═════════════════════ -->
+<h2>Glossary</h2>
+<dl class="glossary">
+  <dt>DP rank</dt><dd>One copy of the attention weights with its own engine, scheduler and requests.</dd>
+  <dt>prefill step</dt><dd>A step that runs prompt tokens only.</dd>
+  <dt>decode step</dt><dd>A step that runs 1 + 5 draft tokens for every running request.</dd>
+  <dt>vote point</dt><dd>A decode-step count at which the DP ranks agree on the next step's type.</dd>
+  <dt>KV block</dt><dd>128 tokens of compressed keys for every owning layer.</dd>
+  <dt>state slot</dt><dd>One request's window rings and compressor state.</dd>
+  <dt>ZOS</dt><dd>Asynchronous scheduling: the CPU prepares step N+1 while the GPU runs step N.</dd>
+</dl>
+
+<!-- ═════════════════════ read the code ═════════════════════ -->
+<h2>Read the code</h2>
+<ol class="read-path">
+  <li><code>examples/offline_inference.py:32</code> — the running example.</li>
+  <li><code>deepinfer/entrypoints/llm.py:90</code> — <code>generate()</code>, <code>_add_request()</code>, <code>_run_engine()</code>.</li>
+  <li><code>deepinfer/engine/llm_engine.py:889</code> — <code>step()</code>.</li>
+  <li><code>csrc/engine/scheduler.hpp:715</code> — <code>schedule()</code>.</li>
+  <li><code>deepinfer/worker/worker.py:90</code> — <code>execute_model_step()</code>.</li>
+</ol>
+
+<!-- ═════════════════════ refs ═════════════════════ -->
+<h2>References</h2>
+<p class="lead">Sources for the facts on this page.</p>
+<ul>
+  <li>DeepInfer at <code>cdd32f0</code>: the files cited above and on the deep-dive pages. Nothing was run on GPUs; per-step values are derived from the code.</li>
+  <li>On this site: <a href="../arch-overview-tutorial/arch-overview-tutorial.html#trip">the architecture tour's trip</a> and <a href="../../vllm-inference/00-vllm-inference.html#deep-dives">vLLM's deep dives</a>.</li>
+</ul>
+
+<p class="page-nav">← Previous: <a href="../getting-started/03-benchmark-eval-tests.html">Benchmarks, evaluation and tests</a> · <a href="../README.html">README</a> · Next: <a href="01-processes-and-parallelism.html">Processes and parallelism</a> →</p>
+
+</main>
+
+<script>
+// Request-trip simulator: Sequence::get_num_blocks (csrc/engine/sequence.hpp:292-297), seqlen_k in schedule()
+// (csrc/engine/scheduler.hpp:749), graph sizes (deepinfer/worker/cuda_graph_runner.py:42-52, 144-149), _check_stop (1129-1146).
+(() => {
+  const BS = 128, NEXTN = 5, MAXSEQS = 4, MIX = [2, 5, 1, 3, 0, 4];
+  const $ = (id) => document.getElementById(id);
+  const sizes = (() => { const max = MAXSEQS * (1 + NEXTN), iv = 8, o = []; let s = 1; while (s < iv) { o.push(s); s *= 2; } for (let x = iv; x < max; x += iv) o.push(x); o.push(max); return o; })();
+  const bucket = (q) => sizes.find((s) => s >= q);
+  function render() {
+    const P = Math.max(1, +$('ht-prompt').value || 1), M = Math.max(1, +$('ht-max').value || 1), acc = $('ht-acc').value, n = +$('ht-n').value;
+    const rows = [];
+    let out = 1, step = 0, blocks = Math.ceil(P / BS), peak = blocks;
+    rows.push(`prefill: q = ${P}, k = ${P}, positions 0–${P - 1}, blocks = ⌈${P}/128⌉ = ${blocks}, eager → first token (out = 1)`);
+    while (out < M) {
+      step++;
+      const cached = P + out - 1, q = 1 + NEXTN, k = cached + q;
+      const need = Math.ceil((Math.max(P + out, cached + 1) + NEXTN) / BS);
+      const grew = need > blocks; blocks = need; peak = Math.max(peak, blocks);
+      const a = acc === 'mix' ? MIX[(step - 1) % MIX.length] : +acc;
+      const gain = Math.min(a + 1, M - out); out += gain;
+      if (step <= 12 || grew || out >= M) rows.push(`decode ${step}: q = ${q}, k = ${k}, positions ${cached}–${cached + q - 1}, blocks ${blocks}${grew ? ' (+1)' : ''}, graph ${bucket(n * q)} for ${n} × ${q}, +${gain} → out ${out}${out >= M ? ' → FINISHED_LENGTH_CAPPED "length"' : ''}`);
+      else if (step === 13) rows.push('…');
+    }
+    $('ht-summary').innerHTML = `${step} decode steps after 1 prefill step · peak ${peak} block(s) = ${(peak * 114048).toLocaleString('en-US')} B + 1 state slot (3,478,464 B) · ${M} output tokens`;
+    $('ht-table').innerHTML = rows.map((r) => `<div>${r}</div>`).join('');
+  }
+  function init() {
+    if (!$('hub-toy-widget')) return;
+    for (const id of ['ht-prompt', 'ht-max', 'ht-acc', 'ht-n']) { $(id).oninput = render; $(id).onchange = render; }
+    render();
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init); else init();
+})();
+</script>
+</body>
+</html>

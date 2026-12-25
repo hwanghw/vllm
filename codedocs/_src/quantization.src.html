@@ -1,7 +1,7 @@
 <!doctype html>
 <html lang="en">
 <meta charset="utf-8">
-<meta name="code-base" content="https://github.com/vllm-project/vllm/blob/6d779a4ff1f8d1e5dd4c7990bb8c314f40b9cba5/">
+<meta name="code-base" content="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/">
 <title>Quantization in vLLM</title>
 <link rel="stylesheet" href="/home/wangh/.claude/skills/html-design/runtime/htmlplan.css">
 <link rel="stylesheet" href="/home/wangh/.claude/skills/html-design/runtime/htmldesign.css">
@@ -26,7 +26,7 @@
   <p class="kicker">vLLM inference · deep dive 15 of 15</p>
   <h1>Quantization in vLLM</h1>
   <p class="dek">Quantization stores weights, activations or the KV cache in 8 or 4 bits plus a few scale factors. vLLM reads the checkpoint's quantization config, gives every layer a quantization method, repacks the weights once at load time, and then runs the same forward pass with a different matrix-multiply kernel.</p>
-  <p class="meta">Code as of <code>b2c69fecae</code> · <code>vllm/model_executor/layers/quantization/</code>, <code>vllm/model_executor/kernels/linear/</code>, <code>csrc/quantization/</code> · part of <a href="00-vllm-inference.html">How vLLM Does Inference</a></p>
+  <p class="meta">Code as of <code>2cff16864d</code> (2026-12-22) · <code>vllm/model_executor/layers/quantization/</code>, <code>vllm/model_executor/kernels/linear/</code> (<code>fp8/</code>, <code>int8/</code>, <code>mixed_precision/</code>, <code>cute_dsl/</code>), <code>csrc/quantization/</code> · changes: <a href="#whats-new">§10</a> · part of <a href="00-vllm-inference.html">How vLLM Does Inference</a></p>
 </header>
 
 <main>
@@ -38,8 +38,8 @@
     <li><b>Formats and scales</b>: INT8, INT4, <span class="tip">FP8<template><h5>FP8</h5><p>8-bit floating point, 1 byte per number. Weights, activations or the key/value (KV) cache can be stored in it, with a scale factor that keeps values in range.</p><p class="tip-more"><a href="#fmt-fp8">More ›</a></p></template></span> (<span class="tip">E4M3<template><h5>E4M3</h5><p>The FP8 (8-bit floating point) layout vLLM uses for weights, activations and the key/value (KV) cache: 1 sign, 4 exponent and 3 mantissa bits. Largest value 448; between 1 and 2 the steps are 1/8, so 0.33 is stored as 0.34375.</p><p class="tip-more"><a href="#fmt-fp8">More ›</a></p></template></span>), FP4 (<span class="tip">NVFP4<template><h5>NVFP4</h5><p>NVIDIA's 4-bit float: E2M1 values (2 exponent bits, 1 mantissa bit: 0, 0.5, 1, 1.5, 2, 3, 4, 6) in blocks of 16, each block with an E4M3 scale (8-bit float: 4 exponent, 3 mantissa bits), plus one FP32 (32-bit float) scale per tensor. About 4.5 bits per value; FP4 (4-bit floating point) tensor cores on Blackwell.</p><p class="tip-more"><a href="#fmt-fp4">More ›</a></p></template></span>, <span class="tip">MXFP4<template><h5>MXFP4</h5><p>The Open Compute Project (OCP) Microscaling 4-bit float: E2M1 values (2 exponent bits, 1 mantissa bit) in blocks of 32, each with a power-of-two scale (E8M0: 8 exponent bits, no mantissa). gpt-oss ships in it.</p><p class="tip-more"><a href="#fmt-fp4">More ›</a></p></template></span>), with one scale per tensor, channel, token, group or block (§2, §3).</li>
     <li><b>Config and registry</b>: the checkpoint's <code>quantization_config</code> or <code>--quantization</code> picks a <code>QuantizationConfig</code> class (§4).</li>
     <li><b>Quantization method per layer</b>: every linear, <span class="tip">MoE<template><h5>MoE (mixture of experts)</h5><p>The MLP (multilayer perceptron) is replaced by many small MLPs (experts), and a router picks a few per token. Qwen3-30B-A3B has 128 experts per layer and uses 8 per token.</p><p class="tip-more"><a href="04-moe-vs-dense.html#dense-and-moe-in-one-layer">More ›</a></p></template></span> and attention layer gets a <span class="tip"><code>QuantizeMethodBase</code><template><h5>QuantizeMethodBase</h5><p>The per-layer quantization method: <code>create_weights()</code>, <code>process_weights_after_loading()</code> and <code>apply()</code>. Linear layers get a <code>LinearMethodBase</code>, mixture-of-experts (MoE) layers a <code>FusedMoEMethodBase</code>.</p><p class="tip-more"><a href="#loading">More ›</a></p></template></span> that creates its weights, post-processes them after loading and runs <code>apply()</code> (§4).</li>
-    <li><b>Kernel choice</b>: at load time each method walks a per-GPU priority list: <span class="tip">CUTLASS<template><h5>CUTLASS</h5><p>NVIDIA's C++ template library for GEMM and attention kernels.</p></template></span>, <span class="tip">FlashInfer<template><h5>FlashInfer</h5><p>A library of attention and sampling kernels, and one of vLLM's attention backends (<code>--attention-backend FLASHINFER</code>).</p></template></span>, <span class="tip">Machete<template><h5>Machete</h5><p>A mixed-input GEMM kernel for Hopper (SM90) built on CUTLASS: 4- or 8-bit weights, 16-bit activations. vLLM picks it before Marlin on an H100.</p><p class="tip-more"><a href="#int4-kernels">More ›</a></p></template></span>, <span class="tip">Marlin<template><h5>Marlin</h5><p>A mixed-input GEMM kernel: 4- or 8-bit weights expanded to bf16 or fp16 on the fly. Built for Ampere, runs from SM75 (compute capability 7.5, Turing); vLLM's default W4A16 (4-bit weights, 16-bit activations) kernel on GPUs other than Hopper, and its W8A16 (8-bit weights, 16-bit activations) path for FP8 (8-bit floating point) on an A100.</p><p class="tip-more"><a href="#int4-kernels">More ›</a></p></template></span>, <span class="tip">Triton<template><h5>Triton</h5><p>A Python-like language for writing GPU kernels. Many of vLLM's small kernels are written in it: input preparation, sampling, the <code>TRITON_ATTN</code> attention backend.</p></template></span> and others (§5, §6).</li>
-    <li><b>Beyond linear layers</b>: MoE experts and the FP8 KV cache reuse the same scales idea (§7).</li>
+    <li><b>Kernel choice</b>: at load time each method walks a per-GPU priority list: <span class="tip">CUTLASS<template><h5>CUTLASS</h5><p>NVIDIA's C++ template library for GEMM and attention kernels.</p></template></span>, <span class="tip">FlashInfer<template><h5>FlashInfer</h5><p>A library of attention and sampling kernels, and one of vLLM's attention backends (<code>--attention-backend FLASHINFER</code>).</p></template></span>, <span class="tip">Machete<template><h5>Machete</h5><p>A mixed-input GEMM kernel for Hopper (SM90) built on CUTLASS: 4- or 8-bit weights, 16-bit activations. vLLM picks it before Marlin on an H100.</p><p class="tip-more"><a href="#int4-kernels">More ›</a></p></template></span>, <span class="tip">Marlin<template><h5>Marlin</h5><p>A mixed-input GEMM kernel: 4- or 8-bit weights expanded to bf16 or fp16 on the fly. Built for Ampere, runs from SM75 (compute capability 7.5, Turing); vLLM's default W4A16 (4-bit weights, 16-bit activations) kernel on GPUs other than Hopper, and its W8A16 (8-bit weights, 16-bit activations) path for FP8 (8-bit floating point) on an A100.</p><p class="tip-more"><a href="#int4-kernels">More ›</a></p></template></span>, <span class="tip">Triton<template><h5>Triton</h5><p>A Python-like language for writing GPU kernels. Many of vLLM's small kernels are written in it: input preparation, sampling, the <code>TRITON_ATTN</code> attention backend.</p></template></span> and others. Each layer states its weight and activation quant keys, and the first kernel whose <code>is_supported_config()</code> accepts them wins (§5, §6).</li>
+    <li><b>Beyond linear layers</b>: MoE experts and the FP8 and NVFP4 KV caches reuse the same scales idea (§7).</li>
   </ol>
   <doc-flow id="qz-flow" caption="One FP8 linear layer at run time. The weight was quantized once, offline or at load; the activation is quantized every step; the scales are multiplied back inside the GEMM." dashed="once, at load time">
 <script type="text/plain">
@@ -188,7 +188,7 @@ gemm -> y : bf16
 <h2 id="loading">How vLLM loads a quantized model</h2>
 <p class="lead">Quantization is decided before the model is built. vLLM reads the checkpoint's <code>quantization_config</code>, picks a <code>QuantizationConfig</code> class from a registry, and every layer asks that config for its own quantization method. The method creates the layer's parameters, the loader fills them, and <code>process_weights_after_loading()</code> turns them into the chosen kernel's layout.</p>
 <p>The running example for §4–§5 is a Llama-3-8B FP8 checkpoint whose <code>config.json</code> says <code>{"quant_method": "fp8", "activation_scheme": "dynamic"}</code>. Each linear layer stores FP8 weights with one scale per tensor; activations are quantized per token at run time.</p>
-<doc-class id="qz-classes" caption="The interfaces. A config makes methods; a method owns a kernel object chosen at load time. MoE layers use FusedMoEMethodBase, a sibling of LinearMethodBase.">
+<doc-class id="qz-classes" caption="The interfaces. A config makes methods; a method owns a kernel object chosen at load time. Every quantized linear kernel derives from LinearKernel, which carries the --linear-backend name and the one support check (§5). MoE layers use FusedMoEMethodBase, a sibling of LinearMethodBase.">
 <script type="text/plain">
 abstract QuantizationConfig @ vllm/model_executor/layers/quantization/base_config.py:121  # one per checkpoint
   from_config(config)
@@ -205,13 +205,17 @@ abstract LinearMethodBase @ vllm/model_executor/layers/linear.py:127
   create_weights(layer, in, out_sizes, …)
 class BaseKVCacheMethod @ vllm/model_executor/layers/quantization/kv_cache.py:45  # attention layers
   create_weights(layer)
-class Fp8LinearMethod @ vllm/model_executor/layers/quantization/fp8.py:235 [accent]
+class Fp8LinearMethod @ vllm/model_executor/layers/quantization/fp8.py:249 [accent]
   fp8_linear: kernel object
   activation_quant_key
-abstract FP8ScaledMMLinearKernel @ vllm/model_executor/kernels/linear/scaled_mm/ScaledMMLinearKernel.py:76
+abstract LinearKernel @ vllm/model_executor/kernels/linear/base.py:126  # every quantized linear kernel
+  backend: ClassVar
+  !is_supported_config(…)
+abstract Fp8LinearKernel @ vllm/model_executor/kernels/linear/fp8/base.py:42
   !apply_weights(layer, x)
   apply_scaled_mm(A, B, As, Bs)
-class CutlassFP8ScaledMMLinearKernel @ vllm/model_executor/kernels/linear/scaled_mm/cutlass.py:154 [green]
+class CutlassFp8LinearKernel @ vllm/model_executor/kernels/linear/fp8/cutlass.py:32 [green]
+  backend = "cutlass"
   apply_scaled_mm(...)
 
 QuantizationConfig <|-- Fp8Config
@@ -219,14 +223,15 @@ QuantizeMethodBase <|-- LinearMethodBase
 QuantizeMethodBase <|-- BaseKVCacheMethod
 LinearMethodBase <|-- Fp8LinearMethod
 Fp8Config ..> Fp8LinearMethod : get_quant_method
-Fp8LinearMethod *-- FP8ScaledMMLinearKernel : fp8_linear
-FP8ScaledMMLinearKernel <|-- CutlassFP8ScaledMMLinearKernel
+Fp8LinearMethod *-- Fp8LinearKernel : fp8_linear
+LinearKernel <|-- Fp8LinearKernel
+Fp8LinearKernel <|-- CutlassFp8LinearKernel
 
 | QuantizationConfig | QuantizeMethodBase      | .                 |
 | Fp8Config          | LinearMethodBase        | BaseKVCacheMethod |
 | .                  | Fp8LinearMethod         | .                 |
-| .                  | FP8ScaledMMLinearKernel | .                 |
-| .                  | CutlassFP8ScaledMMLinearKernel | .          |
+| LinearKernel       | Fp8LinearKernel         | .                 |
+| .                  | CutlassFp8LinearKernel  | .                 |
 </script>
 </doc-class>
 <doc-anim id="qz-load" caption="Press play: loading the FP8 checkpoint, for one qkv_proj layer of the running example.">
@@ -276,14 +281,14 @@ step The fused kernel needs one weight scale, so q, k and v are requantized to t
   <tr><td><code>mxfp4</code> (gpt-oss)</td><td>–</td><td><code>Mxfp4Config</code>, <code>GptOssMxfp4Config</code></td><td>MXFP4 methods (mostly MoE)</td></tr>
   <tr><td>none (bf16 model)</td><td><code>--quantization fp8_per_tensor</code></td><td><code>OnlineQuantizationConfig</code></td><td><code>Fp8PerTensorOnlineLinearMethod</code></td></tr>
 </table>
-<p>The registry is the <code>method_to_config</code> map in <code>get_quantization_config()</code> (<code>vllm/model_executor/layers/quantization/__init__.py:163</code>). Plug-ins add their own with <code>@register_quantization_config</code> (line 65). The linear layer's hook is three lines in <code>LinearBase.__init__()</code>:</p>
+<p>The registry is the <code>method_to_config</code> map in <code>get_quantization_config()</code> (<code>vllm/model_executor/layers/quantization/__init__.py:165</code>). Plug-ins add their own with <code>@register_quantization_config</code> (line 66). The linear layer's hook is three lines in <code>LinearBase.__init__()</code>:</p>
 <doc-code src="vllm/model_executor/layers/linear.py" lines="300-307" caption="LinearBase.__init__(): every linear layer gets a quantization method, unquantized or not.">
-  <doc-pin line="304" tone="info" title="The only entry point">Checkpoint method, online method, or both: <code>resolve_quant_method()</code> decides (<code>base_config.py:311</code>).</doc-pin>
+  <doc-pin line="304" tone="info" title="The only entry point">Checkpoint method, online method, or both: <code>resolve_quant_method()</code> decides (<code>vllm/model_executor/layers/quantization/base_config.py:317</code>).</doc-pin>
 </doc-code>
-<doc-note tone="warn"><b>Older docs, and this series before this page, show <code>--quantization fp8</code> for load-time quantization.</b> At <code>b2c69fecae</code>, <code>Fp8Config</code> refuses a non-FP8 checkpoint (<code>vllm/model_executor/layers/quantization/fp8.py:106</code>). <code>get_quant_config()</code> rewrites the old flag to <code>fp8_per_tensor</code> with a deprecation warning (<code>vllm/model_executor/model_loader/weight_utils.py:347</code>). The vLLM docs' hardware matrix (2026-11-23) still lists bitsandbytes and GGUF. Both moved out of tree, to <code>vllm-bnb-plugin</code> (#43529) and <code>vllm-gguf-plugin</code> (#39612).</doc-note>
+<doc-note tone="warn"><b>Older docs, and this series before this page, show <code>--quantization fp8</code> for load-time quantization.</b> At <code>2cff16864d</code>, <code>Fp8Config</code> refuses a non-FP8 checkpoint (<code>vllm/model_executor/layers/quantization/fp8.py:107</code>). <code>get_quant_config()</code> rewrites the old flag to <code>fp8_per_tensor</code> with a deprecation warning (<code>vllm/model_executor/model_loader/weight_utils.py:352</code>). The vLLM docs' hardware matrix (<code>docs/features/quantization/README.md</code> at the same commit) still lists bitsandbytes and GGUF. Both moved out of tree, to <code>vllm-bnb-plugin</code> (<a href="https://github.com/vllm-project/vllm/pull/43529">#43529</a>) and <code>vllm-gguf-plugin</code> (<a href="https://github.com/vllm-project/vllm/pull/39612">#39612</a>).</doc-note>
 <div class="why"><ul>
   <li><b>Why choose the kernel in <code>create_weights()</code>, not per step?</b> The kernel decides the weight layout: CUTLASS wants a transposed, 16-aligned matrix, Marlin and Machete want their own tile order. Choosing once lets <code>process_weights_after_loading()</code> repack to that layout, and the forward pass stays free of checks.</li>
-  <li><b>Online quantization</b> (<code>--quantization fp8_per_tensor</code>) creates the bf16 weight on the <code>meta</code> device and quantizes layer by layer as weights arrive (<code>uses_meta_device</code>, <code>base_config.py:32</code>). Peak memory then stays near the FP8 size, not the bf16 size.</li>
+  <li><b>Online quantization</b> (<code>--quantization fp8_per_tensor</code>) creates the bf16 weight on the <code>meta</code> device and quantizes layer by layer as weights arrive (<code>uses_meta_device</code>, <code>vllm/model_executor/layers/quantization/base_config.py:32</code>). Peak memory then stays near the FP8 size, not the bf16 size.</li>
 </ul></div>
 <p><b>Code walks:</b> <a href="#qw-detect">Appendix Q1</a> detects the method, <a href="#qw-create">Q2</a> creates the weights, <a href="#qw-post">Q3</a> post-processes them. <a href="13-startup.html#weights">Deep dive 13, §2</a> shows where this sits in start-up.</p>
 
@@ -345,19 +350,181 @@ step The output is bf16 [8, 6144], exactly what the unquantized layer returns. T
     <p class="frame-note">The errors come only from rounding 0.8 to 352; the scales themselves are exact.</p>
   </div>
 </doc-anim>
+<h3 id="fwd-dataflow">Worked example: one FP8 linear layer, from checkpoint to output</h3>
+<p>The toy above shows the arithmetic. This table follows the real tensors of <code>qkv_proj</code> in layer 0 through every stage, with their shapes and dtypes. The stages marked “once” run at load time; the others run in every engine step. The toy's token 1 is carried along as the last column.</p>
+<div class="example" data-label="Worked example · layer 0 qkv_proj, Llama-3-8B FP8 (per-tensor weight, dynamic per-token activation), H100, engine step 3">
+<table class="qz-tab">
+  <tr><th>stage</th><th>code</th><th>input</th><th>output</th><th>toy token 1</th></tr>
+  <tr><td>1 · load (once)</td><td><code>Fp8LinearMethod.create_weights()</code> (<a href="#qw-create">Q2</a>)</td><td>checkpoint: q, k, v weights fp8 [4096, 4096], [1024, 4096], [1024, 4096]; 3 fp32 scales</td><td><code>weight</code> fp8 [6144, 4096]; <code>weight_scale</code> fp32 [3]</td><td>—</td></tr>
+  <tr><td>2 · one weight scale (once)</td><td><code>process_weights_after_loading()</code> (<a href="#qw-post">Q3</a>)</td><td>scales [0.0021, 0.0034, 0.0012]</td><td>q and v requantized with the largest, s_w = 0.0034 (fp32 scalar); <code>weight</code> fp8 [4096, 6144], column-major</td><td>s_w = 1/448 = 0.002232</td></tr>
+  <tr><td>3 · choose the GEMM (once)</td><td><code>init_fp8_linear_kernel()</code> (<a href="#dispatch">below</a>, <a href="#qw-choose">Q7</a>)</td><td>keys: W static per-tensor, A dynamic per-token; cc 90</td><td><code>CutlassFp8LinearKernel</code> object in <code>layer.quant_method.fp8_linear</code></td><td>—</td></tr>
+  <tr><td>4 · activation scale</td><td><code>QuantFP8</code> (<a href="#qw-quant">Q5</a>)</td><td>x bf16 [8, 4096]</td><td>x_s fp32 [8, 1] = amax(|x[t]|) / 448</td><td>1.2 / 448 = 0.002679</td></tr>
+  <tr><td>5 · activation codes</td><td><code>QuantFP8</code></td><td>x bf16 [8, 4096], x_s</td><td>x_q fp8 e4m3 [8, 4096] = round(x / x_s)</td><td>[112, 224, −56, 448]</td></tr>
+  <tr><td>6 · GEMM main loop</td><td><code>cutlass_scaled_mm</code> (<a href="#qw-mm">Q6</a>)</td><td>x_q [8, 4096], W [4096, 6144], both fp8</td><td>acc fp32 [8, 6144] = Σ_k x_q · W_q (on-chip, never written to memory)</td><td>[179,200, 232,064, −170,240]</td></tr>
+  <tr><td>7 · epilogue (dequantize)</td><td>same kernel</td><td>acc, x_s [8, 1], s_w scalar</td><td>y bf16 [8, 6144] = acc[t, :] × x_s[t] × s_w</td><td>[1.0714, 1.3875, −1.0179]</td></tr>
+</table>
+<p>Bytes read from GPU memory per step for this layer: W 24 MiB (once), x 64 KiB and x_q 32 KiB, 8 scales; written: x_q 32 KiB, y 96 KiB. The 25,165,824 weight bytes dominate, which is why FP8 halves the time of a decode step's linear layers. Stages 4 and 5 are one kernel; with the norm + quant fusion (below) they move into the RMSNorm kernel and x is never written in bf16.</p>
+</div>
+<doc-note tone="warn" title="Easy to get wrong: where the dequantization happens"><b>No FP8 tensor is ever turned back into a bf16 tensor in memory.</b> The scales are applied once per output element, after the K-sum. If each scale is constant along K, then (x_s · x_q) · (s_w · W_q) = x_s · s_w · (x_q · W_q). Hence per-<i>token</i> activation scales and per-tensor or per-output-<i>channel</i> weight scales. Block scales (§3) split K into 128-wide pieces instead.</doc-note>
 <h3 id="fwd-kernel">Which GEMM kernel runs, per GPU</h3>
-<p>At load time <code>init_fp8_linear_kernel()</code> walks <code>_POSSIBLE_FP8_KERNELS</code> for the platform (<code>vllm/model_executor/kernels/linear/__init__.py:483</code>). The first kernel whose <code>is_supported()</code> and <code>can_implement()</code> both say yes wins. <code>--linear-backend</code> filters the list, and <code>VLLM_DISABLED_KERNELS</code> removes entries.</p>
+<p>At load time <code>init_fp8_linear_kernel()</code> walks <code>_POSSIBLE_FP8_KERNELS</code> for the platform (<code>vllm/model_executor/kernels/linear/__init__.py:386</code>). On CUDA the order is FlashInfer, CUTLASS, b12x, two torch kernels, Marlin, Humming. The first kernel that passes <code>is_supported_config()</code> wins; <code>--linear-backend</code> filters the list, and <code>VLLM_DISABLED_KERNELS</code> removes entries (<a href="#dispatch">next section</a>).</p>
 <table class="qz-tab">
   <tr><th>GPU</th><th><span class="tip">SM<template><h5>SM (streaming multiprocessor)</h5><p>One of the GPU's compute units: an H100 has 132. Each SM runs several thread blocks at once and has its own shared memory (on-chip static RAM, SRAM).</p><p class="tip-more"><a href="../attention-tutorial/03-flash-attention-in-vllm.html#the-gpu-words-you-need">More ›</a></p></template></span></th><th>activation key</th><th>kernel chosen (per-tensor weight)</th><th>why</th></tr>
-  <tr><td>A100</td><td>80</td><td>dynamic per-tensor</td><td><code>MarlinFP8ScaledMMLinearKernel</code>: W8A16</td><td>no FP8 tensor cores: <code>cutlass_fp8_supported()</code> is false and torch's FP8 GEMM is missing, so the FP8 weight is expanded inside Marlin</td></tr>
+  <tr><td>A100</td><td>80</td><td>dynamic per-tensor</td><td><code>MarlinFp8LinearKernel</code>: W8A16</td><td>no FP8 tensor cores: <code>cutlass_fp8_supported()</code> is false and torch's FP8 GEMM is missing, so the FP8 weight is expanded inside Marlin</td></tr>
   <tr><td>L40S</td><td>89</td><td>dynamic per-token</td><td>CUTLASS → <code>cutlass_scaled_mm_sm89</code></td><td>FlashInfer needs SM100; CUTLASS FP8 needs CUDA 12.4 on SM89</td></tr>
   <tr><td class="hi">H100</td><td class="hi">90</td><td class="hi">dynamic per-token</td><td class="hi">CUTLASS → <code>cutlass_scaled_mm_sm90</code></td><td class="hi">the running example</td></tr>
   <tr><td>B200</td><td>100</td><td>dynamic per-token</td><td>CUTLASS → <code>cutlass_scaled_mm_sm100</code></td><td>FlashInfer's FP8 GEMM takes only per-tensor activation scales</td></tr>
-  <tr><td>B200, static scales</td><td>100</td><td>static per-tensor</td><td><code>FlashInferFP8ScaledMMLinearKernel</code></td><td>first in the CUDA list once it can implement the config</td></tr>
+  <tr><td>B200, static scales</td><td>100</td><td>static per-tensor</td><td><code>FlashInferFp8LinearKernel</code></td><td>first in the CUDA list once it can implement the config</td></tr>
   <tr><td>RTX 50xx</td><td>120</td><td>dynamic per-token</td><td>CUTLASS → <code>cutlass_scaled_mm_sm120</code></td><td>the b12x kernels need static per-tensor scales</td></tr>
 </table>
-<p>The SM-specific CUTLASS kernels are chosen inside the C++ op, by compute capability (<code>csrc/quantization/w8a8/cutlass/scaled_mm_entry.cu:220</code>). The activation key itself depends on the GPU: <code>Fp8LinearMethod.__init__()</code> asks for per-token scales only when CUTLASS FP8 is available (<code>fp8.py:286</code>).</p>
-<p><b>Fusion.</b> When the norm + quant fusion pass is on (<a href="10-fusion-passes.html#patterns">deep dive 10</a> lists when), the <span class="tip">RMSNorm<template><h5>RMSNorm</h5><p>Root-mean-square normalisation: divide a vector by its root mean square, then multiply by learned weights. It keeps the hidden state's scale stable; Llama applies it before attention and before the MLP (multilayer perceptron).</p></template></span> before <code>qkv_proj</code> and the per-token quantization can become one kernel (<code>RMSNormDynamicQuantPattern</code>, <code>vllm/compilation/passes/fusion/rms_quant_fusion.py:557</code>). The fused kernel hands a <code>QuantizedActivation</code> (x_q and x_s) to <code>apply_weights()</code>, which then skips its own quantization. <a href="10-fusion-passes.html#fw-pat">Walk F2</a> registers the static-scale twin of that pattern.</p>
+<p>The SM-specific CUTLASS kernels are chosen inside the C++ op, by compute capability (<code>csrc/quantization/w8a8/cutlass/scaled_mm_entry.cu:233</code>). The activation key itself depends on the GPU: <code>Fp8LinearMethod.__init__()</code> asks for per-token scales only when CUTLASS FP8 is available (<code>vllm/model_executor/layers/quantization/fp8.py:300</code>).</p>
+<p><b>Fusion.</b> When the norm + quant fusion pass is on (<a href="10-fusion-passes.html#patterns">deep dive 10</a> lists when), the <span class="tip">RMSNorm<template><h5>RMSNorm</h5><p>Root-mean-square normalisation: divide a vector by its root mean square, then multiply by learned weights. It keeps the hidden state's scale stable; Llama applies it before attention and before the MLP (multilayer perceptron).</p></template></span> before <code>qkv_proj</code> and the per-token quantization can become one kernel (<code>RMSNormDynamicQuantPattern</code>, <code>vllm/compilation/passes/fusion/rms_quant_fusion.py:553</code>). The fused kernel hands a <code>QuantizedActivation</code> (x_q and x_s) to <code>apply_weights()</code>, which then skips its own quantization. <a href="10-fusion-passes.html#fw-pat">Walk F2</a> registers the static-scale twin of that pattern.</p>
+<h3 id="dispatch">Key-based dispatch: how the kernel is chosen</h3>
+<p>Every quantized linear layer describes what it needs as two <span class="tip">quant keys<template><h5>QuantKey</h5><p>A small value that says how one tensor is quantized: dtype (FP8, INT8, FP4…), scale granularity (tensor, token, group, block), static or dynamic, symmetric or not. <code>kFp8StaticTensorSym</code> is an FP8 weight with one fixed scale; <code>kFp8DynamicTokenSym</code> is an FP8 activation with one scale per token, measured every step.</p><p class="tip-more"><a href="#dispatch">More ›</a></p></template></span>, one for the weight and one for the activation, plus a small config (shapes, dtypes).</p>
+<p>For the running example on an H100 they are <code>kFp8StaticTensorSym</code> and <code>kFp8DynamicTokenSym</code> (set in <code>Fp8LinearMethod.__init__()</code>, <code>vllm/model_executor/layers/quantization/fp8.py:300</code>). A family selector takes the platform's priority list, applies the <span class="tip">linear backend<template><h5>Linear backend</h5><p>The value of <code>--linear-backend</code> (default <code>auto</code>): a kernel library such as <code>cutlass</code>, <code>flashinfer_cutlass</code>, <code>marlin</code>, <code>humming</code> or <code>torch</code>. Each kernel class declares the one it belongs to in its <code>backend</code> attribute. <code>linear_backend_per_quant</code> in <code>--kernel-config</code> sets it for one quantization type only.</p><p class="tip-more"><a href="#dispatch">More ›</a></p></template></span> filter, and asks each kernel in turn one question, <code>is_supported_config()</code>. The first kernel that says yes is built once and kept for the life of the engine.</p>
+<doc-anim id="qz-dispatch" caption="Press play: choosing the GEMM kernel for qkv_proj on an H100. Hover a box for its role; click it for its walk.">
+<doc-flow stack="key fam list res loop chk pick err" dashed="no: try the next kernel">
+<script type="text/plain">
+legend: accent = the per-kernel check (base.py); green = result kept for the engine's life; red = start-up error; diamond = decision
+key  = Layer's keys / W static tensor · A dynamic token [href=#qw-create]
+  note: kFp8StaticTensorSym × kFp8DynamicTokenSym, plus shapes and dtypes
+fam  = Family selector / init_fp8_linear_kernel() [href=#fwd-dataflow]
+  note: FP8 non-block → 7-kernel CUDA list, quantization key fp8_w8a8
+list = Priority list / _POSSIBLE_FP8_KERNELS [href=#fwd-kernel]
+  note: FlashInfer, Cutlass, B12xTensor, Torch ×2, Marlin, Humming
+res  = Device order + filter / prioritize_humming · backend [href=#qw-choose]
+  note: _resolve_backend_kernels(): SM90 Humming before Marlin; flag filter
+loop = _first_usable_kernel() / next kernel, in order [href=#qw-choose]
+  note: VLLM_DISABLED_KERNELS skips a name; collects “kernel: reason”
+chk  = is_supported_config() / 4 checks [diamond accent href=#qw-choose]
+  note: device → scheme → can_implement(config) → activation fallback
+pick = Kernel chosen / CutlassFp8LinearKernel [green href=#qw-mm]
+  note: built once; apply_weights() runs it every step
+err  = ValueError / every kernel's reason [red href=#qw-choose]
+  note: “Failed to find a kernel that can implement the FP8 or INT8 linear layer”
+| key  | fam  | list |
+| err  | loop | res  |
+| .    | chk  | pick |
+key -> fam : keys + config
+fam -> list : CUDA
+list -> res : 7 kernels
+res -> loop : ordered list
+loop -> chk : kernel k
+chk --> loop : no + reason
+chk => pick : yes
+loop -> err : list exhausted
+</script>
+</doc-flow>
+<script type="text/plain">
+step The layer asks for an FP8 weight with one scale and FP8 activations with one scale per token, measured every step.
+  lit key
+step Not block-quantized, so `init_fp8_linear_kernel()` uses the non-block FP8 list for CUDA, under the quantization key `fp8_w8a8`.
+  go key -> fam : W·A keys
+  go fam -> list : CUDA
+step On compute capability 90 Humming moves just ahead of Marlin. `--linear-backend` is `auto`, so no kernel is filtered out.
+  go list -> res : 7 kernels
+step First candidate: `FlashInferFp8LinearKernel`. Its device check answers “requires compute capability 100 and above.”
+  go res -> loop : FlashInfer
+  go loop -> chk : FlashInfer
+  go chk -> loop : ✗ cc 90
+step Next: `CutlassFp8LinearKernel`. CUTLASS FP8 kernels exist for SM90, its `can_implement()` accepts any FP8 scales, and no activation fallback is needed.
+  go loop -> chk : Cutlass
+  go chk -> pick : ✓
+step Had every kernel failed, start-up would stop here and print one line per kernel with its reason.
+  lit err
+</script>
+</doc-anim>
+<p>The same call as a sequence. Only the classes are asked; the chosen class is instantiated once, at the end.</p>
+<doc-seq caption="Fp8LinearMethod.create_weights() runs init_fp8_linear_kernel() for qkv_proj on an H100. is_supported_config() is a class method: no kernel object exists until one passes.">
+<script type="text/plain">
+participants: meth "Method" fi "FlashInfer" cu "Cutlass"
+meth -> meth : init_fp8_linear_kernel(): 7 kernels
+meth -> fi : is_supported_config(cfg, A key, 90)
+fi --> meth : False, "requires cc 100 and above."
+meth -> cu : is_supported_config(cfg, A key, 90)
+cu --> meth : True, None
+meth -> cu : CutlassFp8LinearKernel(cfg, names)
+--- every engine step ---
+meth -> cu : apply_weights(layer, x)
+</script>
+</doc-seq>
+<p><b>The four checks</b>, in the order <code>LinearKernel.is_supported_config()</code> runs them (<code>vllm/model_executor/kernels/linear/base.py:176</code>):</p>
+<ol>
+  <li><code>is_supported(cc)</code>: can this device and its libraries run the kernel at all?</li>
+  <li><code>_supports_quant_scheme(w, a)</code>: does it compute this weight × activation scheme? The default says yes; FP8, INT8 and mixed-precision kernels check the scheme in <code>can_implement()</code>.</li>
+  <li><code>can_implement(config)</code>: does it take these shapes, dtypes and scale granularities?</li>
+  <li>The activation-fallback check: would a weight-only kernel run a layer that asked for quantized activations? Then it warns, or refuses under <code>VLLM_STRICT_QUANT_SCHEME</code>.</li>
+</ol>
+<p>The selectors call it through <code>_first_usable_kernel()</code> (<code>vllm/model_executor/kernels/linear/__init__.py:590</code>), which also skips names listed in <code>VLLM_DISABLED_KERNELS</code>.</p>
+<doc-code src="vllm/model_executor/kernels/linear/base.py" lines="176-202" caption="LinearKernel.is_supported_config(): one support check shared by every linear kernel family (PR #76558).">
+  <doc-pin line="188" tone="info" title="1 · device">The class method <code>is_supported()</code>: CUDA, compute capability, libraries installed.</doc-pin>
+  <doc-pin line="191" tone="info" title="2 · scheme">Weight × activation key. FP8 kernels leave this to <code>can_implement()</code>.</doc-pin>
+  <doc-pin line="195" tone="info" title="3 · config">Shapes, dtypes and scale granularity of this layer.</doc-pin>
+  <doc-pin line="199" tone="warn" title="4 · fallback">Last, because when a fallback is allowed it logs a warning.</doc-pin>
+</doc-code>
+<p><b>Try it: <code>--linear-backend torch</code></b> on the same H100. After the device order, <code>_resolve_backend_kernels()</code> keeps only the classes whose <code>backend</code> is <code>"torch"</code>: <code>PerTensorTorchFp8LinearKernel</code> and <code>ChannelWiseTorchFp8LinearKernel</code>. The first passes the device check (H100 has FP8 <code>torch._scaled_mm</code>) but its <code>can_implement()</code> answers “requires per tensor activation and weight scales.”, because the activation is per token. The second accepts any mix that is not per-tensor on both sides, so it is chosen.</p>
+<p>Now say the backend has no kernel for this layer type at all: <code>--linear-backend machete</code>, a mixed-precision library, asked of this FP8 layer. Then the selector warns and falls back to the unfiltered list. One flag cannot stop a model whose layers use several schemes from starting.</p>
+<p><b>Why the selection changed in December 2026, and why it still picks the same kernels.</b> All three changes are steps of one plan, <a href="https://github.com/vllm-project/vllm/issues/76456">issue #76456</a> (“one key-based linear kernel dispatch”), after <a href="https://github.com/vllm-project/vllm/issues/65978">RFC #65978</a>. The MoE side already worked this way: its oracle asks each expert backend <code>is_supported_config()</code> (<a href="04-moe-vs-dense.html#kernel-choice">deep dive 4, §6</a>).</p>
+<div class="why"><ul>
+  <li><b>The backend name moved onto the kernel class</b> (<a href="https://github.com/vllm-project/vllm/pull/76479">PR #76479</a>). Before, a separate 120-line dict, <code>_LINEAR_BACKEND_KERNEL_MAP</code>, listed the classes for each <code>--linear-backend</code> value (<a href="https://github.com/vllm-project/vllm/blob/6d779a4ff1f8d1e5dd4c7990bb8c314f40b9cba5/vllm/model_executor/kernels/linear/__init__.py#L310">old pin, line 310</a>). An explicit backend silently skipped any kernel missing from the dict. The still-open <a href="https://github.com/vllm-project/vllm/pull/72178">PR #72178</a> found six such omissions (AITER and XPU kernels, not NVIDIA). The PR compared all 116 kernel classes: same mapping as before.</li>
+  <li><b>One support check for every family</b> (<a href="https://github.com/vllm-project/vllm/pull/76558">PR #76558</a>). FP8/INT8, mixed-precision and MXFP/NVFP4 selection had three loops, each with its own checks and error format. Now all use <code>_first_usable_kernel()</code> and <code>is_supported_config()</code>. A script compared every selector over 30,732 combinations of scheme, simulated device and settings. It found 0 selection differences; only messages changed, to <code>&lt;kernel&gt;: &lt;reason&gt;</code>. Net −44 lines.</li>
+  <li><b>NVFP4 layers are selected by activation key too</b> (<a href="https://github.com/vllm-project/vllm/pull/74257">PR #74257</a>). <code>init_nvfp4_linear_kernel()</code> took a boolean <code>use_a16</code>, so the linear activation override in <code>--quantization-config</code> was silently ignored for NVFP4. Now <code>{"activation": null}</code> runs an NVFP4 W4A4 checkpoint weight-only; on the PR's RTX 5090 that selected <code>MarlinNvFp4LinearKernel</code>. A key no NVFP4 kernel computes, such as MXFP8, is refused at start-up with the reason.</li>
+</ul></div>
+<doc-note tone="warn" title="Easy to get wrong: the log shows the class, not the backend"><b><code>--linear-backend cutlass</code> does not mean “anything built on CUTLASS”.</b> The filter matches the <code>backend</code> attribute of each class exactly. <code>FlashInferTrtllmFp8BlockLinearKernel</code> subclasses the CUTLASS block kernel but declares <code>"flashinfer_trtllm"</code>, so <code>cutlass</code> excludes it (<a href="#skinny">below</a>). The generated table in vLLM's <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/features/quantization/kernels.md">kernels doc</a> (<a href="https://docs.vllm.ai/en/latest/features/quantization/kernels/">docs.vllm.ai</a>) is built from these class attributes, so it lists which backends have a kernel for each quantization type.</doc-note>
+<h3 id="renames">Kernel names: old → new</h3>
+<p>Older posts, issues and the previous version of this page use the <code>ScaledMM</code> class names. <a href="https://github.com/vllm-project/vllm/pull/68505">PR #68505</a> (2026-12-08) split <code>kernels/linear/scaled_mm/</code> into <code>fp8/</code> and <code>int8/</code>. It renamed all 45 classes by one rule: drop <code>ScaledMM</code>, write <code>FP8</code> as <code>Fp8</code>, and give block kernels the <code>…LinearKernel</code> suffix. Kernel selection did not change. No aliases were kept, so an import of an old name fails.</p>
+<table class="qz-tab">
+  <tr><th>before (vLLM ≤ 6d779a4f)</th><th>now</th><th>where now</th></tr>
+  <tr><td><code>FP8ScaledMMLinearKernel</code></td><td><code>Fp8LinearKernel</code></td><td><a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/model_executor/kernels/linear/fp8/base.py#L42"><code>fp8/base.py:42</code></a></td></tr>
+  <tr><td><code>FP8ScaledMMLinearLayerConfig</code></td><td><code>Fp8LinearLayerConfig</code></td><td><a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/model_executor/kernels/linear/fp8/base.py#L24"><code>fp8/base.py:24</code></a></td></tr>
+  <tr><td class="hi"><code>CutlassFP8ScaledMMLinearKernel</code></td><td class="hi"><code>CutlassFp8LinearKernel</code></td><td class="hi"><a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/model_executor/kernels/linear/fp8/cutlass.py#L32"><code>fp8/cutlass.py:32</code></a> (the running example)</td></tr>
+  <tr><td><code>FlashInferFP8ScaledMMLinearKernel</code></td><td><code>FlashInferFp8LinearKernel</code></td><td><a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/model_executor/kernels/linear/fp8/flashinfer.py#L42"><code>fp8/flashinfer.py:42</code></a></td></tr>
+  <tr><td><code>B12xTensorFP8ScaledMMLinearKernel</code></td><td><code>B12xTensorFp8LinearKernel</code></td><td><a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/model_executor/kernels/linear/fp8/b12x.py#L203"><code>fp8/b12x.py:203</code></a></td></tr>
+  <tr><td><code>PerTensorTorchFP8ScaledMMLinearKernel</code>, <code>ChannelWiseTorchFP8…</code></td><td><code>PerTensorTorchFp8LinearKernel</code>, <code>ChannelWiseTorchFp8LinearKernel</code></td><td><a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/model_executor/kernels/linear/fp8/pytorch.py#L91"><code>fp8/pytorch.py:91</code></a>, <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/model_executor/kernels/linear/fp8/pytorch.py#L217"><code>:217</code></a></td></tr>
+  <tr><td><code>MarlinFP8ScaledMMLinearKernel</code></td><td><code>MarlinFp8LinearKernel</code></td><td><a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/model_executor/kernels/linear/fp8/marlin.py#L30"><code>fp8/marlin.py:30</code></a></td></tr>
+  <tr><td><code>HummingFP8ScaledMMLinearKernel</code></td><td><code>HummingFp8LinearKernel</code></td><td><a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/model_executor/kernels/linear/fp8/humming.py#L20"><code>fp8/humming.py:20</code></a></td></tr>
+  <tr><td><code>Fp8BlockScaledMMLinearKernel</code></td><td><code>Fp8BlockLinearKernel</code></td><td><a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/model_executor/kernels/linear/fp8/block_base.py#L61"><code>fp8/block_base.py:61</code></a></td></tr>
+  <tr><td><code>CutlassFp8BlockScaledMMKernel</code>, <code>DeepGemmFp8BlockScaledMMKernel</code></td><td><code>CutlassFp8BlockLinearKernel</code>, <code>DeepGemmFp8BlockLinearKernel</code></td><td><a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/model_executor/kernels/linear/fp8/cutlass.py#L146"><code>fp8/cutlass.py:146</code></a>, <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/model_executor/kernels/linear/fp8/deep_gemm.py#L33"><code>fp8/deep_gemm.py:33</code></a></td></tr>
+  <tr><td><code>Int8ScaledMMLinearKernel</code>, <code>CutlassInt8ScaledMMLinearKernel</code></td><td><code>Int8LinearKernel</code>, <code>CutlassInt8LinearKernel</code></td><td><a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/model_executor/kernels/linear/int8/base.py#L34"><code>int8/base.py:34</code></a>, <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/model_executor/kernels/linear/int8/cutlass.py#L26"><code>int8/cutlass.py:26</code></a></td></tr>
+  <tr><td>modules <code>scaled_mm/ScaledMMLinearKernel.py</code>, <code>scaled_mm/BlockScaledMMLinearKernel.py</code></td><td><code>fp8/base.py</code> + <code>int8/base.py</code>, <code>fp8/block_base.py</code></td><td>all paths under <code>vllm/model_executor/kernels/linear/</code></td></tr>
+  <tr><td>shared base <code>ScaledMMLinearKernel</code></td><td>removed: <code>Fp8LinearKernel</code> and <code>Int8LinearKernel</code> derive from <code>LinearKernel</code></td><td><a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/model_executor/kernels/linear/base.py#L126"><code>base.py:126</code></a></td></tr>
+  <tr><td><code>_LINEAR_BACKEND_KERNEL_MAP</code>, <code>is_supported_and_can_implement_kernel()</code></td><td><code>backend</code> on each class; <code>is_supported_config()</code></td><td><a href="#dispatch">above</a> (PRs <a href="https://github.com/vllm-project/vllm/pull/76479">#76479</a>, <a href="https://github.com/vllm-project/vllm/pull/76558">#76558</a>)</td></tr>
+  <tr><td><code>ExllamaLinearKernel</code>, op <code>gptq_gemm</code>, <code>--linear-backend exllama</code></td><td>removed; those layers run Humming</td><td><a href="#humming">§6</a> (PR <a href="https://github.com/vllm-project/vllm/pull/73517">#73517</a>)</td></tr>
+  <tr><td>error “…implement the ScaledMM linear layer”</td><td>“…implement the FP8 or INT8 linear layer”</td><td><a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/vllm/model_executor/kernels/linear/__init__.py#L694"><code>__init__.py:694</code></a></td></tr>
+</table>
+<p><b>Why.</b> The PR is the second step toward one linear kernel oracle (<a href="https://github.com/vllm-project/vllm/issues/65978">RFC #65978</a>): FP8 and INT8 become two independent families laid out like <code>mxfp4/</code>, <code>mxfp8/</code> and <code>nvfp4/</code>. The shared base held only a constructor and an abstract getter, and no code used FP8 and INT8 kernels through it. INT8 weight preparation, which the Triton kernel had copied in about 70 lines, is now one function, <code>prepare_int8_scaled_mm_weights()</code>.</p>
+<p>Names of the GEMM ops themselves (<code>cutlass_scaled_mm</code>, <code>apply_scaled_mm()</code>) and of the selector functions (<code>choose_scaled_mm_linear_kernel()</code>) keep “scaled_mm”, because they name the operation, not a class.</p>
+<h3 id="skinny">Skinny GEMMs: block FP8 at decode sizes on Blackwell</h3>
+<p>A GEMM is <span class="tip">skinny<template><h5>Skinny GEMM</h5><p>A matrix multiply whose M (the number of tokens) is tiny, 1 to a few, while N and K are thousands. It does 2·M multiply-adds per weight byte read, so it is limited by memory bandwidth, not by the tensor cores.</p><p class="tip-more"><a href="#skinny">More ›</a></p></template></span> when M, the number of token rows, is tiny and N × K, the weight, is large.</p>
+<p>With FP8 weights it does 2·M floating-point operations per weight byte: 2 at batch 1, 16 at batch 8, 128 at batch 64. A tensor-core GEMM computes its output in tiles of many rows, so at 1 to 4 rows most of each tile is wasted, and the time goes to reading the weight anyway. A kernel that only streams every weight byte once, at full bandwidth, can then beat it, even on plain <span class="tip">CUDA cores<template><h5>CUDA cores</h5><p>The GPU's ordinary scalar floating-point units, as opposed to the tensor cores, which multiply small matrix tiles in one instruction. They are much slower at big matrix multiplies but need no tile shape.</p></template></span>.</p>
+<p>This path is for <b>block FP8</b> checkpoints (128 × 128 weight blocks, 1 × 128 activation groups, §3), not the per-tensor running example. On Blackwell the CUDA block-FP8 list is: <code>FlashInferFp8DeepGemmDynamicBlockLinearKernel</code>, <code>DeepGemmFp8BlockLinearKernel</code>, <code>FlashInferTrtllmFp8BlockLinearKernel</code>, <code>CutlassFp8BlockLinearKernel</code>, … (<code>vllm/model_executor/kernels/linear/__init__.py:424</code>).</p>
+<p>DeepGEMM comes first, so the third kernel runs only where DeepGEMM is not used. That happens when DeepGEMM is not installed, no nvcc 12.9+ is found, or <code>VLLM_USE_DEEP_GEMM=0</code>. It also happens when the model type is on DeepGEMM's Blackwell exclusion list (<code>vllm/utils/deep_gemm.py:34</code>). The list holds the <code>qwen3_5_text</code> types on the SM10x and SM12x families, for accuracy; PR <a href="https://github.com/vllm-project/vllm/pull/69949">#69949</a> says they cover Qwen3.5 and Qwen3.6.</p>
+<p><code>FlashInferTrtllmFp8BlockLinearKernel</code> (<code>vllm/model_executor/kernels/linear/fp8/flashinfer.py:353</code>) needs SM100 or SM103, FlashInfer, bf16 output and 128 × 128 weight blocks. It is a CUTLASS block kernel whose GEMM is one <span class="tip">custom op<template><h5>Custom op</h5><p>A function registered with PyTorch as one opaque operation. torch.compile does not look inside, so vLLM wraps attention, the key/value (KV) cache write and the mixture-of-experts (MoE) layers as custom ops and cuts graphs there.</p><p class="tip-more"><a href="03-model-execution.html#ew-ops">More ›</a></p></template></span> that decides <i>per call</i>, so every CUDA-graph size gets its own kernel:</p>
+<ol>
+  <li><b>Planned skinny GEMM</b>: if this GPU has a plan for (N, K) at this M, run the <span class="tip">CuTe DSL<template><h5>CuTe DSL</h5><p>CUTLASS's Python front end for writing kernels. FlashAttention-4 is written in it.</p></template></span> skinny kernel. Plans exist only on SM103 (B300), only for Qwen3.6-35B-A3B's shapes at <span class="tip">TP<template><h5>TP (tensor parallelism)</h5><p>Every layer's weights are split across GPUs; each GPU computes a slice, and an all-reduce adds the partial results. It needs fast links such as NVLink.</p><p class="tip-more"><a href="05-distributed.html#tensor-parallelism-slicing-every-layer">More ›</a></p></template></span> 1 and 2, and only for M = 1, 2 or 4: 15 entries in all (<code>vllm/model_executor/kernels/linear/cute_dsl/skinny_fp8_block_gemm.py:291</code>). <code>VLLM_BATCH_INVARIANT</code> turns the plans off, because the kernel sums in a different order.</li>
+  <li><b>TRT-LLM</b>: else, if M × N ≤ 2<sup>18</sup> = 262,144 and K is a multiple of 256, run FlashInfer's <code>gemm_fp8_nt_groupwise(…, backend="trtllm")</code>. One range is excluded: K ≥ 7168 with 6144 ≤ N ≤ 8192.</li>
+  <li><b>CUTLASS</b>: else <code>cutlass_scaled_mm</code>, the same as <code>CutlassFp8BlockLinearKernel</code>.</li>
+</ol>
+<div class="example" data-label="Example · a block-FP8 Llama-3.1-8B on one B300 without DeepGEMM: which GEMM each layer runs (same shapes as Llama-3-8B)">
+<table class="qz-tab">
+  <tr><th>layer (N, K)</th><th>FP8 weight</th><th>M = 1 (2 FLOP/B)</th><th>M = 8 (16 FLOP/B)</th><th>M = 64 (128 FLOP/B)</th></tr>
+  <tr><td><code>qkv_proj</code> (6144, 4096)</td><td class="num">24 MiB</td><td>TRT-LLM (M·N 6,144)</td><td>TRT-LLM (49,152)</td><td class="hi">CUTLASS (393,216 &gt; 262,144)</td></tr>
+  <tr><td><code>o_proj</code> (4096, 4096)</td><td class="num">16 MiB</td><td>TRT-LLM (4,096)</td><td>TRT-LLM (32,768)</td><td>TRT-LLM (262,144, the limit)</td></tr>
+  <tr><td><code>gate_up_proj</code> (28672, 4096)</td><td class="num">112 MiB</td><td>TRT-LLM (28,672)</td><td>TRT-LLM (229,376)</td><td class="hi">CUTLASS (1,835,008)</td></tr>
+  <tr><td><code>down_proj</code> (4096, 14336)</td><td class="num">56 MiB</td><td>TRT-LLM (4,096)</td><td>TRT-LLM (32,768)</td><td>TRT-LLM (262,144; K = 56 × 256; N outside 6144–8192)</td></tr>
+</table>
+<p>No Llama shape has a skinny plan, so a Llama never runs the skinny kernel. Qwen3.6-35B-A3B at TP 1 does: its attention <code>o_proj</code> is (N, K) = (2048, 4096), planned for M = 1, 2 and 4.</p>
+<p>At M = 1 the plan is <code>_C(1, 64, 1, 4096)</code>: 2,048 thread blocks of 64 threads, one output column each. Every thread loads 16 FP8 weights (16 bytes) at a time, so a block covers K in 4 tiles of 1,024. Each 128-wide K group multiplies its partial dot product by its activation scale × weight-block scale. A <span class="tip">warp<template><h5>Warp</h5><p>32 GPU threads that execute the same instruction together. Kernels often hand out work per warp, for example one warp per key/value (KV) head.</p></template></span> reduction then adds the lanes in FP32.</p>
+<p>At M = 8 the same layer takes TRT-LLM again (8 × 2048 = 16,384 ≤ 2<sup>18</sup>). The weight scales are tiny next to the weights: (6144 / 128) × (4096 / 128) = 1,536 FP32 values, 6 KiB, for <code>qkv_proj</code>'s 24 MiB.</p>
+</div>
+<p><b>Why: decode-sized block-FP8 GEMMs were far from the memory roofline.</b></p>
+<div class="why"><ul>
+  <li><a href="https://github.com/vllm-project/vllm/pull/69949">PR #69949</a> (2026-12-09) added the TRT-LLM step. On SM100 the CUTLASS block kernel reached 2–33% of the memory roofline at decode sizes. FlashInfer's TRT-LLM GEMM takes the same operands and returns the same output bit for bit. It was 1.03–1.54× faster at small M. Median TPOT fell 14.3% at concurrency 1 and 3.2% at 64 on a B200, and 10.0% at concurrency 1 on a B300.</li>
+  <li>The two limits come from the same PR. TRT-LLM has no config unless K is a multiple of 256 (“unsupported tactic”). The range K ≥ 7168 with N 6144–8192 measured 1–4% slower, so it stays on CUTLASS.</li>
+  <li><a href="https://github.com/vllm-project/vllm/pull/70205">PR #70205</a> (2026-12-14) added the skinny step on SM103. The TRT-LLM/CUTLASS op took 3.1–8.1 µs per call at Qwen3.6's decode shapes on a B300. The skinny kernel was 1.18–3.40× faster than it on all 15 plan entries, and 1.68–4.89× faster than CUTLASS alone. Its maximum relative error against CUTLASS was 1.8e-4.</li>
+  <li>End to end, Qwen3.6-35B-A3B-FP8 at TP 1 (random 512/512, B300) had 4.3% lower median TPOT at concurrency 1, 8.5% at 2 and 3.1% at 4. GSM8K stayed at 0.964–0.965.</li>
+</ul></div>
+<doc-note tone="warn" title="Easy to get wrong: --linear-backend cutlass turns both steps off"><b>Both steps live inside one kernel class with its own backend name, <code>flashinfer_trtllm</code>.</b> <code>--linear-backend cutlass</code> (or <code>linear_backend_per_quant</code> <code>{"fp8_block_w8a8": "cutlass"}</code>) selects plain <code>CutlassFp8BlockLinearKernel</code>, so neither TRT-LLM nor the skinny kernel runs. And the skinny kernel's output is not bit-identical to CUTLASS (a different FP32 summation order), while the TRT-LLM step is.</doc-note>
 <p><b>Code walks:</b> <a href="#qw-apply">Appendix Q4</a> runs <code>apply_weights()</code>, <a href="#qw-quant">Q5</a> the per-token scale, <a href="#qw-mm">Q6</a> the CUTLASS call, <a href="#qw-choose">Q7</a> the kernel choice.</p>
 
 <!-- ═════════════════════ 6 ═════════════════════ -->
@@ -373,7 +540,7 @@ step The output is bf16 [8, 6144], exactly what the unquantized layer returns. T
 <p>Reading 12.4 MiB takes 3.9 µs instead of 15.0 µs for bf16. A weight code 14 in group g of column n decodes to (14 − 8) × <code>scales[g, n]</code>.</p>
 </div>
 <h3 id="int4-kernels">Machete on Hopper, Marlin elsewhere</h3>
-<p><code>AutoGPTQLinearMethod.create_weights()</code> builds an <code>MPLinearLayerConfig</code> and calls <code>choose_mp_linear_kernel()</code>. It walks <code>_POSSIBLE_KERNELS</code> in order (<code>vllm/model_executor/kernels/linear/__init__.py:565</code>): CUTLASS W4A8, Machete, Marlin, Conch, Exllama, Triton, Humming.</p>
+<p><code>AutoGPTQLinearMethod.create_weights()</code> builds an <code>MPLinearLayerConfig</code> and calls <code>choose_mp_linear_kernel()</code>. It walks <code>_POSSIBLE_KERNELS</code> in order (<code>vllm/model_executor/kernels/linear/__init__.py:473</code>): CUTLASS W4A8, Machete, Marlin, Conch, Humming, Triton W4A16, through the same <code>_first_usable_kernel()</code> loop as FP8 (<a href="#dispatch">§5</a>).</p>
 <table class="qz-tab">
   <tr><th>GPU</th><th>kernel</th><th>why</th></tr>
   <tr><td>H100 (SM90)</td><td class="hi"><code>MacheteLinearKernel</code></td><td>CUTLASS W4A8 wants FP8 activations; Machete accepts <code>uint4b8</code> and <code>uint4</code>, groups −1, 64, 128, and K % 64 = N % 128 = 0 (4096 and 6144 pass)</td></tr>
@@ -392,23 +559,72 @@ step The output is bf16 [8, 6144], exactly what the unquantized layer returns. T
   <li><b>Why group scales and not per-channel?</b> 4 bits give only 15 levels. One scale per 4,096 inputs leaves too much error; the toy in §2 shows it at small scale. A scale per 128 inputs costs 2/128 bytes per weight, 3% of the INT4 size.</li>
   <li><b>Why not quantize activations to 4 bits too?</b> Activation outliers make INT4 activations lose too much accuracy. FP4 with 16-value blocks (NVFP4) on Blackwell tensor cores is the format that does W4A4 today.</li>
 </ul></div>
+<h3 id="humming">Humming replaces gptq_gemm</h3>
+<p><span class="tip">Humming<template><h5>Humming</h5><p>A GPU GEMM library for quantized weights from the vLLM project (<code>vllm-project/humming</code>, pip package <code>humming-kernels</code>). It compiles its kernels at run time for the exact format: INT4/INT8 or FP4/FP8 weights, 16- or 8-bit activations, any group size. Runs from SM75. Its kernels give the same result whatever the batch size.</p><p class="tip-more"><a href="#humming">More ›</a></p></template></span> is a GEMM library for quantized weights from the vLLM project, a CUDA dependency since before this page's previous pin (<code>humming-kernels[cu13]==0.1.21.post1</code>, <code>requirements/cuda.txt:34</code>). <code>HummingLinearKernel</code> (<code>vllm/model_executor/kernels/linear/mixed_precision/humming.py:24</code>) runs from SM75 with fp16, bf16, INT8 or FP8 activations, and takes any group size. In the mixed-precision list it now comes before Triton:</p>
+<table class="qz-tab">
+  <tr><th>layer</th><th>GPU</th><th>kernel now</th><th>before</th></tr>
+  <tr><td>GPTQ 4-bit g128, the example</td><td>H100</td><td>Machete</td><td>Machete</td></tr>
+  <tr><td>GPTQ 4-bit g128</td><td>A100, L40S, B200</td><td>Marlin</td><td>Marlin</td></tr>
+  <tr><td>INT4 symmetric g128, bf16 activations</td><td>RTX 50xx, RTX PRO 6000, DGX Spark (SM120/121)</td><td class="hi">Humming, moved ahead of Marlin (<a href="https://github.com/vllm-project/vllm/pull/65676">#65676</a>)</td><td>Marlin</td></tr>
+  <tr><td>fp16 compressed-tensors W4A16/W8A16 with a group size Marlin lacks (16, 256, 512, 1024)</td><td>any CUDA GPU</td><td class="hi">Humming (<a href="https://github.com/vllm-project/vllm/pull/73517">#73517</a>)</td><td>Exllama (<code>gptq_gemm</code>)</td></tr>
+  <tr><td>any W4A16 with <code>VLLM_BATCH_INVARIANT=1</code></td><td>any CUDA GPU</td><td class="hi">Humming, the only batch-invariant kernel in the list (<a href="https://github.com/vllm-project/vllm/pull/69020">#69020</a>)</td><td>dequantize every forward + batch-invariant matmul</td></tr>
+</table>
+<p>On compute capability 90, <code>prioritize_humming()</code> (<code>vllm/model_executor/layers/quantization/utils/humming/priority.py:26</code>) also moves Humming just ahead of Marlin, for every kernel list. Machete still comes first on an H100, so for the running GPTQ example nothing changes.</p>
+<p><b>Why: more accurate, as fast or faster, and batch invariant.</b></p>
+<div class="why"><ul>
+  <li><b>Removing <code>gptq_gemm</code></b> (<a href="https://github.com/vllm-project/vllm/pull/73517">PR #73517</a>, 2026-12-12). <code>gptq_gemm</code> served only <code>ExllamaLinearKernel</code>. By then that kernel was picked only for fp16 compressed-tensors checkpoints with group sizes Marlin lacks, or by <code>--linear-backend exllama</code>. The op, its CUDA sources and the <code>exllama</code> value are gone; a 4-bit <code>gptq_shuffle</code> stays for ROCm.</li>
+  <li>The PR measured on an H200 with fp16, 4 and 8 bits, groups 128, 256 and 1024, and M = 1 to 4,096. Humming's relative error was 3e-4 to 5e-4, Exllama's 1e-3 to 4e-3. Humming was faster at M ≤ 1,024 in all but one case and within about 5% at M = 4,096. A sweep over SM75–SM120 × fp16/bf16 × INT4/INT8 × group sizes still found a kernel for every case.</li>
+  <li><b>Batch invariance</b> (<a href="https://github.com/vllm-project/vllm/pull/69020">PR #69020</a>, 2026-12-02). With <code>VLLM_BATCH_INVARIANT=1</code>, compressed-tensors W4A16 layers unpacked the whole weight to bf16 on every forward. Humming works on the packed weight and is already batch invariant, so the selector sorts batch-invariant kernels first.</li>
+  <li>Qwen3-8B W4A16 on an H100 kept the same tokens, <span class="tip">logprobs<template><h5>Logprobs</h5><p>Log-probabilities of the sampled token, and optionally of the top alternatives, returned to the client on request.</p><p class="tip-more"><a href="08-sampling.html#logprobs">More ›</a></p></template></span> and GSM8K score (0.8635). Decode at concurrency 1 went from 43.33 to 145.35 output tok/s (3.35×). A mixed load at concurrency 32 gained 2.44×, 2,048-token prefills 1.13×.</li>
+  <li><b>SM12x</b> (<a href="https://github.com/vllm-project/vllm/pull/65676">PR #65676</a>, 2026-12-20). On an RTX PRO 6000 (SM120), Humming took 11–17% less time than Marlin for prefill. It took 1.6–3.5% less per decoded token on Qwen3.5-4B and Qwen3.8-27B INT4. On GB10 (SM121) prefill gained 13–15% and decode was within 1%.</li>
+</ul></div>
+<doc-note tone="warn" title="Easy to get wrong: Humming on SM12x is not bit-reproducible"><b>PR <a href="https://github.com/vllm-project/vllm/pull/65676">#65676</a> notes that Humming's outputs are not bit-identical from run to run, while Marlin's are.</b> On four repeated passes Humming matched bit for bit on 0 of 4, Marlin on 4 of 4. The PR gives the cause: Humming's default Stream-K split adds partial sums across thread blocks in arrival order. <code>--linear-backend marlin</code> keeps Marlin. This is a different property from batch invariance, which is about one request getting the same answer whatever else is in the batch.</doc-note>
 <p><b>Code walk:</b> <a href="#qw-gptq">Appendix Q8</a> creates the GPTQ parameters and picks the kernel.</p>
 
 <!-- ═════════════════════ 7 ═════════════════════ -->
 <h2 id="moe-kv">Quantized MoE and the FP8 KV cache</h2>
 <p class="lead">MoE experts and the KV cache use the same scales idea through their own methods. A routed-experts layer gets a <code>FusedMoEMethodBase</code> from the same config. An attention layer gets a <code>BaseKVCacheMethod</code> that holds its <code>k_scale</code> and <code>v_scale</code>.</p>
 <h3 id="moe">MoE experts</h3>
-<p><code>Fp8Config.get_quant_method()</code> returns <code>Fp8MoEMethod</code> for <code>RoutedExperts</code> (<code>vllm/model_executor/layers/quantization/fp8.py:470</code>). It stores every expert's weights in FP8 with their scales, and an oracle picks a <span class="tip">grouped GEMM<template><h5>Grouped GEMM</h5><p>Many small matrix multiplies, one per expert, launched as one kernel. Each block of rows carries the id of the expert whose weights it uses.</p><p class="tip-more"><a href="04-moe-vs-dense.html#mw-experts">More ›</a></p></template></span> backend at load time: FlashInfer, DeepGEMM, CUTLASS, Triton or Marlin. The activation quantization happens in the kernel's <b>prepare</b> step. <a href="04-moe-vs-dense.html#kernel-choice">Deep dive 4, §6</a> explains the oracle, and its <a href="04-moe-vs-dense.html#mw-select">walk M6</a> selects an FP8 backend. MoE models gain most from quantization: experts are most of the bytes, and each token reads only a few.</p>
+<p><code>Fp8Config.get_quant_method()</code> returns <code>Fp8MoEMethod</code> for <code>RoutedExperts</code> (<code>vllm/model_executor/layers/quantization/fp8.py:487</code>). It stores every expert's weights in FP8 with their scales, and an oracle picks a <span class="tip">grouped GEMM<template><h5>Grouped GEMM</h5><p>Many small matrix multiplies, one per expert, launched as one kernel. Each block of rows carries the id of the expert whose weights it uses.</p><p class="tip-more"><a href="04-moe-vs-dense.html#mw-experts">More ›</a></p></template></span> backend at load time: FlashInfer, DeepGEMM, CUTLASS, Triton or Marlin. The activation quantization happens in the kernel's <b>prepare</b> step. <a href="04-moe-vs-dense.html#kernel-choice">Deep dive 4, §6</a> explains the oracle, and its <a href="04-moe-vs-dense.html#mw-select">walk M6</a> selects an FP8 backend. MoE models gain most from quantization: experts are most of the bytes, and each token reads only a few.</p>
 <h3 id="kv-fp8">The FP8 KV cache</h3>
-<p><code>--kv-cache-dtype fp8</code> stores K and V as E4M3 with one scale per layer (per KV head with llm-compressor's per-head scheme). The cache-write kernel divides by <code>_k_scale</code>; FlashAttention-3 gets <code>k_descale</code> and <code>v_descale</code> and multiplies them back. The conversion saturates, so values beyond ±448 × scale clamp (<code>csrc/quantization/w8a8/fp8/nvidia/quant_utils.cuh:238</code>). With <span class="tip">FA3<template><h5>FA3 (FlashAttention-3)</h5><p>The Hopper version of FlashAttention, the default on an H100. vLLM calls it through <code>flash_attn_varlen_func</code>.</p><p class="tip-more"><a href="../attention-tutorial/07-flashattention-3-explained.html#fa3-problem">More ›</a></p></template></span> the query is quantized to FP8 too.</p>
+<p><code>--kv-cache-dtype fp8</code> stores K and V as E4M3 with one scale per layer (per KV head with llm-compressor's per-head scheme). The cache-write kernel divides by <code>_k_scale</code>; the attention kernel gets <code>k_descale</code> and <code>v_descale</code> and multiplies them back. The conversion saturates, so values beyond ±448 × scale clamp (<code>csrc/quantization/w8a8/fp8/nvidia/quant_utils.cuh:238</code>).</p>
+<p>On an H100, <code>--kv-cache-dtype fp8</code> moves the FLASH_ATTN backend from <span class="tip">FA3<template><h5>FA3 (FlashAttention-3)</h5><p>The Hopper version of FlashAttention, the default on an H100. vLLM calls it through <code>flash_attn_varlen_func</code>.</p><p class="tip-more"><a href="../attention-tutorial/07-flashattention-3-explained.html#fa3-problem">More ›</a></p></template></span> to <span class="tip">FA4<template><h5>FA4 (FlashAttention-4)</h5><p>The newest FlashAttention, written in CuTe DSL. Built for Blackwell (SM100), it also has an SM90 path that computes attention directly on FP8 query, key and value with Hopper's FP8 tensor-core instructions.</p><p class="tip-more"><a href="../attention-tutorial/08-flashattention-4-explained.html#fa4-vllm-sm90fp8">More ›</a></p></template></span> for head sizes 64, 96, 128, 192 and 256 (<code>vllm/v1/attention/backends/fa_utils.py:161-172</code>, <a href="https://github.com/vllm-project/vllm/pull/63139">PR #63139</a>, 2026-12-04). It does not when <code>flash_attn_version</code> is set, the model uses softcapping, or <code>VLLM_BATCH_INVARIANT</code> is on. Llama-3-8B's head size is 128, so the running example runs FA4.</p>
+<p>The query is quantized to FP8 too: FA4 computes on E4M3 Q, K and V. Only the head-size-512 path (Gemma 4's full-attention layers) keeps a bf16 query (<code>vllm/v1/attention/backends/flash_attn.py:1328-1338</code>).</p>
+<p>The PR measured 1.20× output throughput on gemma-4-31B-it-FP8 on one H200 (8K in, 1K out), with GPQA, AIME 2025, MMLU-Pro and GSM8K unchanged within noise. <a href="../attention-tutorial/08-flashattention-4-explained.html#fa4-vllm-sm90fp8">The FA4 page</a> walks this path; <a href="../attention-tutorial/07-flashattention-3-explained.html#fa3-vllm-fp8">the FA3 page</a> shows the FP8 tile that FA3 still runs when FA4 does not apply.</p>
 <div class="example" data-label="Example · request A's block #2 in layer 0, FP8 KV cache">
 <p>Block #2 holds A's position 12 (block_size 4): 4 slots × 8 KV heads × 128 numbers for K and again for V. In bf16 one block costs 512 KiB across 32 layers; in FP8, 256 KiB. With no scales in the checkpoint, <code>k_scale</code> = <code>v_scale</code> = 1.0 and vLLM logs a warning. A key value 3.3 is then stored as E4M3 3.25. A value above 448 would clamp, which is why calibrated scales matter.</p>
 </div>
-<doc-code src="vllm/v1/attention/backends/flash_attn.py" lines="1390-1397" caption="FlashAttentionImpl.forward(): the per-layer scales become FA3's descale factors, one per (sequence, KV head).">
-  <doc-pin line="1396" tone="info" title="Back to real units">k_descale multiplies every FP8 key the kernel reads; the cache itself never stores bf16.</doc-pin>
+<doc-code src="vllm/v1/attention/backends/flash_attn.py" lines="1489-1496" caption="FlashAttentionImpl.forward(): the per-layer scales become the kernel's descale factors, one per (sequence, KV head). FA3 and FA4 take the same arguments.">
+  <doc-pin line="1495" tone="info" title="Back to real units">k_descale multiplies every FP8 key the kernel reads; the cache itself never stores bf16.</doc-pin>
 </doc-code>
+<doc-note tone="warn" title="Easy to get wrong: the docs still say FA3">vLLM's <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/features/quantization/quantized_kvcache.md">quantized KV cache doc</a> (<a href="https://docs.vllm.ai/en/latest/features/quantization/quantized_kvcache/">docs.vllm.ai</a>) says that “the Flash Attention 3 backend with FP8 KV cache” quantizes the query too. At this commit that is FA4 on an H100 for the common head sizes; the code wins. Before PR <a href="https://github.com/vllm-project/vllm/pull/63139">#63139</a> (vLLM ≤ 6d779a4f) it was FA3, as <a href="../attention-tutorial/07-flashattention-3-explained_legacy.html">the FA3 legacy page</a> describes.</doc-note>
 <p>Where the scales come from is decided in <code>BaseKVCacheMethod.process_weights_after_loading()</code>: the checkpoint's <code>k_scale</code>/<code>v_scale</code>, a single legacy <code>kv_scale</code> copied to both, or 1.0. <a href="../attention-tutorial/03-flash-attention-in-vllm.html#fa-kv-write">The FlashAttention page</a> shows the cache write and read; <a href="02-kv-cache-manager.html">deep dive 2</a> counts the blocks, which become half as big. <code>--kv-cache-dtype-skip-layers</code> keeps chosen layers, such as sliding-window layers, in bf16.</p>
 <p><b>Code walk:</b> <a href="#qw-kv">Appendix Q9</a> resolves the KV scales.</p>
+<h3 id="kv-nvfp4">The NVFP4 KV cache</h3>
+<p><code>--kv-cache-dtype nvfp4</code> stores K and V in <a href="#fmt-fp4">NVFP4</a>. Each block of 16 numbers becomes 16 E2M1 codes (4 bits each, 8 bytes) plus one E4M3 scale (1 byte). The layer's <code>k_scale</code> or <code>v_scale</code> from the checkpoint (1.0 if it has none) is the FP32 global scale.</p>
+<p>One head of 128 numbers therefore takes 128 / 2 + 128 / 16 = 72 bytes, against 128 in FP8 and 256 in bf16 (<code>nvfp4_kv_cache_full_dim()</code>, <code>vllm/utils/torch_utils.py:566</code>). Each page is laid out as [K data | K scales | V data | V scales], so the attention kernel loads data and scales as two contiguous regions.</p>
+<div class="example" data-label="Example · Llama-3.1-8B (32 layers × 8 KV heads × 128, the same as Llama-3-8B), KV bytes per token">
+<table class="qz-tab">
+  <tr><th>KV dtype</th><th>per head, K or V</th><th>per token (× 32 layers × 8 heads × 2)</th><th>vs bf16</th><th>tokens in the 51.54 GiB of §1 (FP8 weights)</th><th>requests of 4,096</th></tr>
+  <tr><td>bf16</td><td class="num">256 B</td><td class="num">131,072 B = 128 KiB</td><td class="num">1×</td><td class="num">422,235</td><td class="num">103</td></tr>
+  <tr><td>FP8</td><td class="num">128 B</td><td class="num">65,536 B = 64 KiB</td><td class="num">2×</td><td class="num">844,471</td><td class="num">206</td></tr>
+  <tr><td class="hi">NVFP4</td><td class="num">64 + 8 = 72 B</td><td class="num hi">36,864 B = 36 KiB (32 data + 4 scales)</td><td class="num">3.56×</td><td class="num">1,501,281</td><td class="num">366</td></tr>
+</table>
+<p>The scales are 4 KiB of the 36 KiB: 11.1% of the NVFP4 bytes, or 12.5% on top of the 4-bit data. So NVFP4 holds 1.78× the tokens of FP8, not 2×. A toy block of 4 tokens across 32 layers drops from 512 KiB (bf16) and 256 KiB (FP8) to 144 KiB.</p>
+</div>
+<p>What runs it, at this commit:</p>
+<ul>
+  <li><b>Standard attention</b> goes through the FlashInfer backend (<code>FlashInferBackend.supports_kv_cache_dtype()</code>, <code>vllm/v1/attention/backends/flashinfer.py:832</code>). On SM100 it needs FlashInfer's TRT-LLM attention for prefill and decode, and it also accepts <code>nvfp4_4over6</code>.</li>
+  <li><b>On SM80, SM90 and SM120</b> FlashInfer's slot-mapping writer stores the cache and its FA2 kernels read it, dequantizing the FP4 codes in software. Only plain <code>nvfp4</code> is accepted there, because that writer has no scale search. Head size 64 and attention sinks are refused. <a href="https://github.com/vllm-project/vllm/pull/46963">PR #46963</a> added SM8x and SM12x; on its SM80 host, KV capacity went from 1,446,932 to 4,805,405 tokens (3.32×). <a href="https://github.com/vllm-project/vllm/pull/60620">PR #60620</a> added SM90, checked against FlashInfer's source but not run on SM90 hardware.</li>
+  <li><b><code>nvfp4_4over6</code></b> (<a href="https://github.com/vllm-project/vllm/pull/45187">PR #45187</a>) keeps the layout but searches the scale per 16-value block. It quantizes the block twice, mapping its largest value to E2M1's 6 and to 4. It keeps whichever reconstructs the block with less squared error (<code>cvt_warp_fp16_to_fp4_4over6()</code>, <code>csrc/nvfp4_kv_cache_kernels.cu:118</code>).</li>
+  <li><b>Recipes for hybrid models</b> (<a href="https://github.com/vllm-project/vllm/pull/69031">PR #69031</a>, 2026-12-15): <code>nvfp4_swa_fp8</code> and <code>nvfp4_4over6_swa_fp8</code> store full-attention layers in NVFP4 and sliding-window layers in FP8 (<code>KV_CACHE_DTYPE_RECIPES</code>, <code>vllm/config/cache.py:183</code>). All groups share one page size in bytes, so each FP8 sliding-window page is padded up to the NVFP4 page.</li>
+  <li>The PR's model was North-Mini-Code-1.0-fp8 on a B200: 13 full and 36 sliding-window layers, 4 KV heads × 128. <code>nvfp4_swa_fp8</code> fit 1.44× the KV tokens of <code>fp8</code> at <span class="tip"><code>max_model_len</code><template><h5>max_model_len</h5><p>The longest a request may grow, prompt plus output, in tokens.</p></template></span> 200,000. It gave 1.58× the bf16 KV throughput on a 24K/4K workload. AIME25 avg@8: bf16 82.1, all-layer <code>nvfp4</code> 77.9, <code>nvfp4_swa_fp8</code> 81.2, <code>nvfp4_4over6_swa_fp8</code> 82.1.</li>
+  <li><b>Dense MLA</b> (DeepSeek-V3.x, Kimi-K3; <a href="https://github.com/vllm-project/vllm/pull/63203">PR #63203</a>, 2026-12-17) keeps the 512 latent dims in NVFP4 and the 64 <span class="tip">RoPE<template><h5>RoPE (rotary position embedding)</h5><p>q and k are rotated by an angle that grows with the token's position. Then q·k depends on how far apart two tokens are, not on where they sit.</p><p class="tip-more"><a href="../attention-tutorial/01-attention-tutorial.html#rope">More ›</a></p></template></span> dims in FP8. That is 352 bytes per token per layer instead of 576 in FP8. It needs <code>FLASHINFER_MLA</code> on SM100/SM103, FlashInfer 0.7.4+ and a CUDA 13.4+ toolkit.</li>
+  <li>For dense MLA the PR measured 1.58× the KV tokens of FP8 (Kimi-K3, TP8). Output tok/s was 1.52× at 8K/8K × 256 users (DeepSeek-V3.1, GB300 TP4), but 0.98× at 1K/1K × 64. On long-context retrieval DeepSeek-V3.1 lost 2–3.3 points.</li>
+  <li><b>Qwen4 QSA on SM11x–12x</b> (<a href="https://github.com/vllm-project/vllm/pull/72087">PR #72087</a>, 2026-12-06): a Triton kernel reads the NVFP4 cache for Qwen4's sparse attention. On RTX 50xx, RTX PRO 6000 and DGX Spark it holds 1.32× the KV tokens of FP8 with the same GSM8K accuracy.</li>
+</ul>
+<doc-note tone="warn" title="Easy to get wrong: NVFP4 KV is not the same as NVFP4 weights"><b>The KV format is the NVFP4 block format, but nothing else is shared.</b> NVFP4 weights do not turn on an NVFP4 cache, and the cache works with any weights. On SM80/90/120 the attention math stays in bf16 (the query is not quantized), so the saving is memory and bandwidth only. And vLLM's <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/features/quantization/quantized_kvcache.md">quantized KV cache doc</a> (<a href="https://docs.vllm.ai/en/latest/features/quantization/quantized_kvcache/">docs.vllm.ai</a>) documents NVFP4 only for dense MLA and the two recipes; plain <code>nvfp4</code> for standard attention is in the code above.</doc-note>
+
 
 <!-- ═════════════════════ 8 ═════════════════════ -->
 <h2 id="making">Making a quantized model, and serving it</h2>
@@ -446,7 +662,7 @@ vllm serve meta-llama/Meta-Llama-3-8B-Instruct --quantization fp8_per_tensor --k
 vllm serve ./Meta-Llama-3-8B-Instruct-W4A16-G128 --linear-backend marlin
 </script>
 </doc-code>
-<p>All four flags exist at this commit: <code>--quantization</code> and <code>--quantization-config</code> (<code>vllm/engine/arg_utils.py:988</code>), <code>--kv-cache-dtype</code> (line 1406) and <code>--linear-backend</code> (line 1876). A checkpoint's own format needs no flag: vLLM detects it. Passing a different <code>--quantization</code> than the checkpoint declares is an error.</p>
+<p>All four flags exist at this commit: <code>--quantization</code> and <code>--quantization-config</code> (<code>vllm/engine/arg_utils.py:1024</code>), <code>--kv-cache-dtype</code> (line 1456) and <code>--linear-backend</code> (line 1953). A checkpoint's own format needs no flag: vLLM detects it. Passing a different <code>--quantization</code> than the checkpoint declares is an error.</p>
 <table class="qz-tab">
   <tr><th>online scheme</th><th>weights</th><th>activations</th></tr>
   <tr><td><code>fp8_per_tensor</code></td><td>FP8, one scale per tensor</td><td>FP8, per-token where CUTLASS runs</td></tr>
@@ -467,7 +683,7 @@ vllm serve ./Meta-Llama-3-8B-Instruct-W4A16-G128 --linear-backend marlin
   <tr><td>5</td><td>GPTQ output depended on the batch size</td><td><a href="https://github.com/vllm-project/vllm/pull/60479">#60479</a> · <a href="https://github.com/vllm-project/vllm/commit/57371c4e283c65b348303829b7f515ea74a94fb2">57371c4e28</a></td></tr>
 </table>
 <h3>1 · CUTLASS FP8 picked on an A100, then failed</h3>
-<p><b>Symptom.</b> An FP8 model on an A100 failed at the first GEMM. <b>Cause.</b> <code>CutlassFP8ScaledMMLinearKernel.is_supported()</code> only checked "is this CUDA?", so the chooser (§5) took CUTLASS on SM80, which has no FP8 kernel. <b>Fix</b> (<a href="https://github.com/vllm-project/vllm/pull/55884">#55884</a>, <a href="https://github.com/vllm-project/vllm/commit/2bdbbc80804b2199cbf39b75e78cf7269d0383a4">2bdbbc8080</a>): ask <code>cutlass_fp8_supported()</code>, which checks the capability and CUDA version. The A100 now falls through to Marlin's W8A16 path.</p>
+<p><b>Symptom.</b> An FP8 model on an A100 failed at the first GEMM. <b>Cause.</b> <code>CutlassFP8ScaledMMLinearKernel.is_supported()</code> (since <a href="https://github.com/vllm-project/vllm/pull/68505">PR #68505</a> named <code>CutlassFp8LinearKernel</code>) only checked "is this CUDA?", so the chooser (§5) took CUTLASS on SM80, which has no FP8 kernel. <b>Fix</b> (<a href="https://github.com/vllm-project/vllm/pull/55884">#55884</a>, <a href="https://github.com/vllm-project/vllm/commit/2bdbbc80804b2199cbf39b75e78cf7269d0383a4">2bdbbc8080</a>): ask <code>cutlass_fp8_supported()</code>, which checks the capability and CUDA version. The A100 now falls through to Marlin's W8A16 path.</p>
 <h3>2 · A zero group got a scale that was not a power of two</h3>
 <p><b>Symptom.</b> With DeepGEMM's UE8M0 scales (powers of two only), an all-zero 128-group of activations got a scale with mantissa bits set. <b>Cause.</b> <code>QuantFP8</code> rounded the scale up to a power of two, then clamped it to the minimum 1 / (448 × 512), which is not a power of two. <b>Fix</b> (<a href="https://github.com/vllm-project/vllm/pull/58032">#58032</a>, <a href="https://github.com/vllm-project/vllm/commit/b4b7eca0ef35cfcbec85170f894bb4ef1537e3bc">b4b7eca0ef</a>): clamp first, round second, so every scale stays exactly representable.</p>
 <h3>3 · FP8 KV scales were not doubled for MI300's FP8</h3>
@@ -477,98 +693,121 @@ vllm serve ./Meta-Llama-3-8B-Instruct-W4A16-G128 --linear-backend marlin
 <h3>5 · GPTQ output depended on the batch size</h3>
 <p><b>Symptom.</b> With <code>VLLM_BATCH_INVARIANT=1</code>, a GPTQ model still gave different tokens for the same prompt in different batches. <b>Cause.</b> Marlin picks its tiling and K-split from the number of tokens, so the FP32 sums are added in a different order. <b>Fix</b> (<a href="https://github.com/vllm-project/vllm/pull/60479">#60479</a>, <a href="https://github.com/vllm-project/vllm/commit/57371c4e283c65b348303829b7f515ea74a94fb2">57371c4e28</a>): in that mode, skip Marlin, dequantize the weight and use the batch-invariant matmul (<code>auto_gptq.py:374</code>).</p>
 
-<!-- ═════════════════════ 10 (appendix) ═════════════════════ -->
+<!-- ═════════════════════ 10 ═════════════════════ -->
+<h2 id="whats-new">What changed since 2026-11-30</h2>
+<p class="lead">Between <code>6d779a4f</code> (2026-11-30) and <code>2cff16864d</code> (2026-12-22) the layering stayed the same: config → per-layer method → kernel object chosen at load time. The kernel classes were renamed, the selection was unified around quant keys, and several kernels and KV formats were added. Each row gives the reason in the pull request's own numbers; nothing explained before was replaced, so there is no legacy page, only “before” notes where the old code differed.</p>
+<table class="qz-tab">
+  <tr><th>topic</th><th>before</th><th>now</th><th>why (from the pull request)</th><th>read</th></tr>
+  <tr><td>kernel names and folders</td><td><code>scaled_mm/</code>, <code>…FP8ScaledMMLinearKernel</code></td><td><code>fp8/</code>, <code>int8/</code>, <code>…Fp8LinearKernel</code></td><td><a href="https://github.com/vllm-project/vllm/pull/68505">#68505</a> (12-08): FP8 and INT8 as two families like MXFP4/NVFP4; 45 classes renamed, selection unchanged</td><td><a href="#renames">§5</a></td></tr>
+  <tr><td><code>--linear-backend</code> mapping</td><td>a separate 120-line dict</td><td><code>backend</code> on each kernel class</td><td><a href="https://github.com/vllm-project/vllm/pull/76479">#76479</a> (12-21): kernels missing from the dict were silently skipped; same mapping for all 116 classes</td><td><a href="#dispatch">§5</a></td></tr>
+  <tr><td>support check</td><td>three loops with their own checks</td><td><code>is_supported_config()</code> for every family</td><td><a href="https://github.com/vllm-project/vllm/pull/76558">#76558</a> (12-22): 30,732 combinations, 0 selection differences</td><td><a href="#dispatch">§5</a>, <a href="#qw-choose">Q7</a></td></tr>
+  <tr><td>NVFP4 linear selection</td><td><code>use_a16</code> boolean</td><td>activation key</td><td><a href="https://github.com/vllm-project/vllm/pull/74257">#74257</a> (12-21): the linear activation override was silently ignored for NVFP4</td><td><a href="#dispatch">§5</a></td></tr>
+  <tr><td>small-M block FP8 on SM100/103</td><td>CUTLASS</td><td>TRT-LLM per call; skinny CuTe DSL kernel on SM103</td><td><a href="https://github.com/vllm-project/vllm/pull/69949">#69949</a> (12-09): TPOT −14.3% at c1 on B200; <a href="https://github.com/vllm-project/vllm/pull/70205">#70205</a> (12-14): 1.18–3.40× per call, TPOT −8.5% at c2 on B300</td><td><a href="#skinny">§5</a></td></tr>
+  <tr><td>dynamic per-tensor FP8 scale</td><td>max over all rows, CUDA-graph padding included</td><td>padding rows masked</td><td><a href="https://github.com/vllm-project/vllm/pull/65820">#65820</a> (12-22): GSM8K 0.138 → 0.699 with per-tensor scales forced (H200)</td><td><a href="#qw-quant">Q5</a></td></tr>
+  <tr><td>W4A16 fallbacks</td><td>Exllama (<code>gptq_gemm</code>); dequantize per forward when batch invariant</td><td>Humming</td><td><a href="https://github.com/vllm-project/vllm/pull/73517">#73517</a> (12-12): 3e-4 vs 1e-3–4e-3 relative error; <a href="https://github.com/vllm-project/vllm/pull/69020">#69020</a> (12-02): 3.35× decode; <a href="https://github.com/vllm-project/vllm/pull/65676">#65676</a> (12-20): Humming before Marlin on SM12x</td><td><a href="#humming">§6</a></td></tr>
+  <tr><td>FP8 KV cache on H100</td><td>FA3</td><td>FA4 for head sizes 64–256</td><td><a href="https://github.com/vllm-project/vllm/pull/63139">#63139</a> (12-04): 1.20× output throughput, gemma-4-31B-it-FP8 on H200</td><td><a href="#kv-fp8">§7</a></td></tr>
+  <tr><td>NVFP4 KV recipes and MLA</td><td><code>nvfp4</code>, <code>nvfp4_4over6</code> for standard attention</td><td>+ <code>nvfp4_swa_fp8</code> recipes, dense MLA, Qwen4 QSA on SM12x</td><td><a href="https://github.com/vllm-project/vllm/pull/69031">#69031</a> (12-15): 1.44× KV tokens of FP8; <a href="https://github.com/vllm-project/vllm/pull/63203">#63203</a> (12-17): 352 vs 576 B/token/layer; <a href="https://github.com/vllm-project/vllm/pull/72087">#72087</a> (12-06)</td><td><a href="#kv-nvfp4">§7</a></td></tr>
+</table>
+
+<!-- ═════════════════════ appendix ═════════════════════ -->
 <h2 id="appendix">Appendix: code walks, line by line</h2>
 <p class="lead">The walks use the running example: Llama-3-8B with an FP8 checkpoint (<code>quant_method: fp8</code>, dynamic activations) on an H100, layer 0's <code>qkv_proj</code>, engine step 3's 8 tokens. Q8 uses a GPTQ 4-bit, group-128 checkpoint instead.</p>
 <doc-calls title="Quantization: detect, create, load, run" caption="Tap a row to see its code.">
 <script type="text/plain">
-  ModelConfig._verify_quantization()             @ vllm/config/model.py:1468  -- Q1
-  VllmConfig._get_quantization_config()          @ vllm/config/vllm.py:989
-    get_quant_config()                           @ vllm/model_executor/model_loader/weight_utils.py:171
+  ModelConfig._verify_quantization()             @ vllm/config/model.py:1494  -- Q1
+  VllmConfig._get_quantization_config()          @ vllm/config/vllm.py:1057
+    get_quant_config()                           @ vllm/model_executor/model_loader/weight_utils.py:174
   LinearBase.__init__(): resolve_quant_method()  @ vllm/model_executor/layers/linear.py:304
-    Fp8LinearMethod.create_weights()             @ vllm/model_executor/layers/quantization/fp8.py:291  -- Q2
-      init_fp8_linear_kernel()                   @ vllm/model_executor/kernels/linear/__init__.py:851  -- Q7
-  process_weights_after_loading()                @ vllm/model_executor/model_loader/utils.py:148
-    Fp8LinearMethod.process_weights_after_loading() @ vllm/model_executor/layers/quantization/fp8.py:370  -- Q3
-  Fp8LinearMethod.apply()                        @ vllm/model_executor/layers/quantization/fp8.py:424
-    FP8ScaledMMLinearKernel.apply_weights()      @ vllm/model_executor/kernels/linear/scaled_mm/ScaledMMLinearKernel.py:103  -- Q4
-      QuantFP8.forward_native()                  @ vllm/model_executor/layers/quantization/input_quant_fp8.py:184  -- Q5
-      CutlassFP8ScaledMMLinearKernel.apply_scaled_mm() @ vllm/model_executor/kernels/linear/scaled_mm/cutlass.py:234  -- Q6
+    Fp8LinearMethod.create_weights()             @ vllm/model_executor/layers/quantization/fp8.py:305  -- Q2
+      init_fp8_linear_kernel()                   @ vllm/model_executor/kernels/linear/__init__.py:700
+        choose_scaled_mm_linear_kernel()         @ vllm/model_executor/kernels/linear/__init__.py:619  -- Q7
+          _first_usable_kernel()                 @ vllm/model_executor/kernels/linear/__init__.py:590
+            LinearKernel.is_supported_config()   @ vllm/model_executor/kernels/linear/base.py:176
+  process_weights_after_loading()                @ vllm/model_executor/model_loader/utils.py:217
+    Fp8LinearMethod.process_weights_after_loading() @ vllm/model_executor/layers/quantization/fp8.py:387  -- Q3
+  Fp8LinearMethod.apply()                        @ vllm/model_executor/layers/quantization/fp8.py:441
+    Fp8LinearKernel.apply_weights()              @ vllm/model_executor/kernels/linear/fp8/base.py:68  -- Q4
+      QuantFP8.forward_native()                  @ vllm/model_executor/layers/quantization/input_quant_fp8.py:189  -- Q5
+      CutlassFp8LinearKernel.apply_scaled_mm()   @ vllm/model_executor/kernels/linear/fp8/cutlass.py:114  -- Q6
 </script>
 </doc-calls>
 
 <h3 id="qw-detect">Q1 · Which method claims the checkpoint</h3>
 <doc-anim id="qw-detect-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): ModelConfig._verify_quantization() asks every config class.">
-<doc-code src="vllm/config/model.py" lines="1526-1556"></doc-code>
-  <div data-line="1526-1528" data-step="Try every registered method; the override-capable ones (GPTQ, AWQ, ModelOpt, MXFP4 …) come last, in a fixed order."><div class="walk-vars"><span class="tok acc">quant_cfg {quant_method: fp8}</span></div></div>
-  <div data-line="1529-1531" data-step="Each class may claim a checkpoint it can serve better. A gptq checkpoint is claimed by AutoGPTQConfig here."><div class="walk-vars"><span class="tok">fp8: nobody overrides</span></div></div>
-  <div data-line="1546-1548" data-step="A claim replaces the name (for example gptq → auto_gptq) and stops the search."></div>
-  <div data-line="1550-1553" data-step="No --quantization was given, so the checkpoint's own name is used."><div class="walk-vars"><span class="tok acc">self.quantization = "fp8"</span></div></div>
-  <div data-line="1554-1556" data-step="A --quantization flag that disagrees with the checkpoint is an error, not a silent conversion."></div>
+<doc-code src="vllm/config/model.py" lines="1551-1581"></doc-code>
+  <div data-line="1551-1553" data-step="Try every registered method; the override-capable ones (GPTQ, AWQ, ModelOpt, MXFP4 …) come last, in a fixed order."><div class="walk-vars"><span class="tok acc">quant_cfg {quant_method: fp8}</span></div></div>
+  <div data-line="1554-1556" data-step="Each class may claim a checkpoint it can serve better. A gptq checkpoint is claimed by AutoGPTQConfig here."><div class="walk-vars"><span class="tok">fp8: nobody overrides</span></div></div>
+  <div data-line="1571-1573" data-step="A claim replaces the name (for example gptq → auto_gptq) and stops the search."></div>
+  <div data-line="1575-1578" data-step="No --quantization was given, so the checkpoint's own name is used."><div class="walk-vars"><span class="tok acc">self.quantization = "fp8"</span></div></div>
+  <div data-line="1579-1581" data-step="A --quantization flag that disagrees with the checkpoint is an error, not a silent conversion."></div>
 </doc-anim>
 
 <h3 id="qw-create">Q2 · Creating the FP8 parameters</h3>
 <doc-anim id="qw-create-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): Fp8LinearMethod.create_weights() for qkv_proj.">
-<doc-code src="vllm/model_executor/layers/quantization/fp8.py" lines="301-368"></doc-code>
-  <div data-line="301-305" data-step="qkv_proj is three logical matrices in one: q, k and v."><div class="walk-vars"><span class="tok acc">logical_widths [4096, 1024, 1024]</span><span class="tok">out 6144</span></div></div>
-  <div data-line="309" data-step="No weight_block_size in the config: this is per-tensor FP8, not block FP8."><div class="walk-vars"><span class="tok">block_quant False</span></div></div>
-  <div data-line="321-324" data-step="An empty FP8 weight in the checkpoint's [out, in] layout, for the loader to fill."><div class="walk-vars"><span class="tok acc">weight [6144, 4096] float8_e4m3fn</span></div></div>
-  <div data-line="327-335" data-step="One scale per logical matrix, because the checkpoint quantized q, k and v separately."><div class="walk-vars"><span class="tok acc">weight_scale [3] fp32</span></div></div>
-  <div data-line="351" data-step="activation_scheme is dynamic, so there is no input_scale to load."></div>
-  <div data-line="356-363" data-step="Choose the GEMM kernel now (Q7): per-tensor weight, per-token activation, on an H100."><div class="walk-vars"><span class="tok acc">fp8_linear = CutlassFP8ScaledMMLinearKernel</span></div></div>
-  <div data-line="365" data-step="Not Marlin, so the weight will run as real W8A8."><div class="walk-vars"><span class="tok">use_marlin False</span></div></div>
+<doc-code src="vllm/model_executor/layers/quantization/fp8.py" lines="315-385"></doc-code>
+  <div data-line="315-319" data-step="qkv_proj is three logical matrices in one: q, k and v."><div class="walk-vars"><span class="tok acc">logical_widths [4096, 1024, 1024]</span><span class="tok">out 6144</span></div></div>
+  <div data-line="323" data-step="No weight_block_size in the config: this is per-tensor FP8, not block FP8."><div class="walk-vars"><span class="tok">block_quant False</span></div></div>
+  <div data-line="335-338" data-step="An empty FP8 weight in the checkpoint's [out, in] layout, for the loader to fill."><div class="walk-vars"><span class="tok acc">weight [6144, 4096] float8_e4m3fn</span></div></div>
+  <div data-line="341-349" data-step="One scale per logical matrix, because the checkpoint quantized q, k and v separately."><div class="walk-vars"><span class="tok acc">weight_scale [3] fp32</span></div></div>
+  <div data-line="365" data-step="activation_scheme is dynamic, so there is no input_scale to load."></div>
+  <div data-line="370-380" data-step="Choose the GEMM kernel now (Q7): per-tensor weight, per-token activation, on an H100."><div class="walk-vars"><span class="tok acc">fp8_linear = CutlassFp8LinearKernel</span></div></div>
+  <div data-line="382" data-step="Not Marlin, so the weight will run as real W8A8."><div class="walk-vars"><span class="tok">use_marlin False</span></div></div>
 </doc-anim>
 
 <h3 id="qw-post">Q3 · Post-processing after loading</h3>
 <doc-anim id="qw-post-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): Fp8LinearMethod.process_weights_after_loading().">
-<doc-code src="vllm/model_executor/layers/quantization/fp8.py" lines="387-422"></doc-code>
-  <div data-line="389-393" data-step="Not block-quantized, so take the per-tensor branch."></div>
-  <div data-line="396-397" data-step="The loader filled the fused weight and the three scales, for example q 0.0021, k 0.0034, v 0.0012."><div class="walk-vars"><span class="tok">weight_scale [0.0021, 0.0034, 0.0012]</span></div></div>
-  <div data-line="401-406" data-step="The kernel takes one weight scale, so q and v are dequantized and requantized with the largest, 0.0034. The weight comes back transposed."><div class="walk-vars"><span class="tok acc">weight_scale 0.0034</span><span class="tok">weight [4096, 6144]</span></div></div>
-  <div data-line="412-415" data-step="Swap in the new tensors; the parameter remembers its checkpoint dims for reloads."></div>
-  <div data-line="417-420" data-step="Dynamic activations: input_scale is None, which tells the kernel to measure scales per token."><div class="walk-vars"><span class="tok acc">input_scale None</span></div></div>
-  <div data-line="422" data-step="Let the kernel finish its layout: CUTLASS pads K and N to multiples of 16. 4096 and 6144 need no padding."></div>
+<doc-code src="vllm/model_executor/layers/quantization/fp8.py" lines="404-439"></doc-code>
+  <div data-line="406-410" data-step="Not block-quantized, so take the per-tensor branch."></div>
+  <div data-line="413-414" data-step="The loader filled the fused weight and the three scales, for example q 0.0021, k 0.0034, v 0.0012."><div class="walk-vars"><span class="tok">weight_scale [0.0021, 0.0034, 0.0012]</span></div></div>
+  <div data-line="418-423" data-step="The kernel takes one weight scale, so q and v are dequantized and requantized with the largest, 0.0034. The weight comes back transposed."><div class="walk-vars"><span class="tok acc">weight_scale 0.0034</span><span class="tok">weight [4096, 6144]</span></div></div>
+  <div data-line="429-432" data-step="Swap in the new tensors; the parameter remembers its checkpoint dims for reloads."></div>
+  <div data-line="434-437" data-step="Dynamic activations: input_scale is None, which tells the kernel to measure scales per token."><div class="walk-vars"><span class="tok acc">input_scale None</span></div></div>
+  <div data-line="439" data-step="Let the kernel finish its layout: CUTLASS pads K and N to multiples of 16. 4096 and 6144 need no padding."></div>
 </doc-anim>
 
 <h3 id="qw-apply">Q4 · apply_weights(): quantize, then GEMM</h3>
-<doc-anim id="qw-apply-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): FP8ScaledMMLinearKernel.apply_weights() for engine step 3.">
-<doc-code src="vllm/model_executor/kernels/linear/scaled_mm/ScaledMMLinearKernel.py" lines="103-138"></doc-code>
-  <div data-line="111" data-step="The weight, its scale, and no input scale (dynamic)."><div class="walk-vars"><span class="tok">w [4096, 6144] fp8</span><span class="tok">w_s scalar</span><span class="tok acc">x_s None</span></div></div>
-  <div data-line="113-117" data-step="If the norm before this layer was fused with quantization, x arrives already quantized with its scales."><div class="walk-vars"><span class="tok">qa: fused path</span></div></div>
-  <div data-line="118-121" data-step="Here x is a plain bf16 tensor: the unfused path."><div class="walk-vars"><span class="tok acc">x [8, 4096] bf16</span></div></div>
-  <div data-line="123-125" data-step="Flatten to 2-D and remember the output shape and dtype."><div class="walk-vars"><span class="tok">output_shape [8, 6144]</span><span class="tok">out bf16</span></div></div>
-  <div data-line="128-129" data-step="Quantize x per token (Q5): 8 scales, one per row."><div class="walk-vars"><span class="tok acc">x_2d_q [8, 4096] fp8</span><span class="tok acc">x_s [8, 1]</span></div></div>
-  <div data-line="130-138" data-step="Hand both operands and both scales to the CUTLASS call (Q6)."></div>
+<doc-anim id="qw-apply-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): Fp8LinearKernel.apply_weights() for engine step 3.">
+<doc-code src="vllm/model_executor/kernels/linear/fp8/base.py" lines="68-103"></doc-code>
+  <div data-line="76" data-step="The weight, its scale, and no input scale (dynamic)."><div class="walk-vars"><span class="tok">w [4096, 6144] fp8</span><span class="tok">w_s scalar</span><span class="tok acc">x_s None</span></div></div>
+  <div data-line="78-82" data-step="If the norm before this layer was fused with quantization, x arrives already quantized with its scales."><div class="walk-vars"><span class="tok">qa: fused path</span></div></div>
+  <div data-line="83-86" data-step="Here x is a plain bf16 tensor: the unfused path."><div class="walk-vars"><span class="tok acc">x [8, 4096] bf16</span></div></div>
+  <div data-line="88-90" data-step="Flatten to 2-D and remember the output shape and dtype."><div class="walk-vars"><span class="tok">output_shape [8, 6144]</span><span class="tok">out bf16</span></div></div>
+  <div data-line="92-94" data-step="Quantize x per token (Q5): 8 scales, one per row."><div class="walk-vars"><span class="tok acc">x_2d_q [8, 4096] fp8</span><span class="tok acc">x_s [8, 1]</span></div></div>
+  <div data-line="95-103" data-step="Hand both operands and both scales to the CUTLASS call (Q6)."></div>
 </doc-anim>
 
 <h3 id="qw-quant">Q5 · The per-token scale</h3>
 <doc-anim id="qw-quant-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): QuantFP8.forward_native(), the PyTorch reference of the CUDA kernel dynamic_per_token_scaled_fp8_quant.">
-<doc-code src="vllm/model_executor/layers/quantization/input_quant_fp8.py" lines="202-221"></doc-code>
-  <div data-line="202-205" data-step="No scale given, per-token group shape: take each row's largest |x|. The toy's token 1: 1.2."><div class="walk-vars"><span class="tok acc">x_max [8, 1]</span><span class="tok">toy: 0.08, 1.2</span></div></div>
-  <div data-line="211" data-step="Scale so the row's maximum maps to 448. The clamp keeps all-zero rows from dividing by 0."><div class="walk-vars"><span class="tok acc">scale = 1.2 / 448 = 0.002679</span></div></div>
-  <div data-line="217-220" data-step="Multiply by the reciprocal in FP32."><div class="walk-vars"><span class="tok">0.6 → 224.0</span></div></div>
-  <div data-line="221" data-step="Clamp to ±448 and cast to E4M3, rounding to the nearest code."><div class="walk-vars"><span class="tok acc">codes 112 224 −56 448</span></div></div>
+<doc-code src="vllm/model_executor/layers/quantization/input_quant_fp8.py" lines="207-228"></doc-code>
+  <div data-line="207-208" data-step="No scale given. The padding-masked scale applies only to per-tensor scales, so for per-token it returns None."><div class="walk-vars"><span class="tok">group_shape PER_TOKEN</span><span class="tok acc">scale None</span></div></div>
+  <div data-line="209-214" data-step="Per-token group shape: take each row's largest |x|. The toy's token 1: 1.2."><div class="walk-vars"><span class="tok acc">x_max [8, 1]</span><span class="tok">toy: 0.08, 1.2</span></div></div>
+  <div data-line="218" data-step="Scale so the row's maximum maps to 448. The clamp keeps all-zero rows from dividing by 0."><div class="walk-vars"><span class="tok acc">scale = 1.2 / 448 = 0.002679</span></div></div>
+  <div data-line="224-227" data-step="Multiply by the reciprocal in FP32."><div class="walk-vars"><span class="tok">0.6 → 224.0</span></div></div>
+  <div data-line="228" data-step="Clamp to ±448 and cast to E4M3, rounding to the nearest code."><div class="walk-vars"><span class="tok acc">codes 112 224 −56 448</span></div></div>
 </doc-anim>
 <p>On CUDA, <code>forward_cuda()</code> calls <code>ops.scaled_fp8_quant()</code>, which runs <code>dynamic_per_token_scaled_fp8_quant</code> (<code>csrc/quantization/w8a8/fp8/common.cu:481</code>): one <span class="tip">thread block<template><h5>Thread block</h5><p>A group of up to 1,024 threads that runs on one streaming multiprocessor (SM) and shares a slice of its shared memory. A kernel launches a grid of them; the cache-write kernel launches one per new token. CUTLASS and the FlashAttention-3/4 papers call it a CTA (cooperative thread array); CUDA code often says just "block". Not a block of the key/value (KV) cache.</p></template></span> per token computes the same thing in one pass.</p>
+<doc-note tone="warn" title="Easy to get wrong: padding rows and a per-tensor scale"><b>A CUDA-graph batch is padded up to a captured size, and the padding rows hold stale memory.</b> Per-token scales never see them. A dynamic <i>per-tensor</i> scale takes one maximum over every row. Say row 7 of a padded batch of 8 holds a stale 1e30. Then s_x = 1e30 / 448, and the 6 real tokens all round to 0. Since <a href="https://github.com/vllm-project/vllm/pull/65820">PR #65820</a> (2026-12-22), <code>_padding_masked_scale()</code> (<code>vllm/model_executor/layers/quantization/input_quant_fp8.py:240</code>) takes the maximum over the non-padding rows only.</doc-note>
+<p>PR <a href="https://github.com/vllm-project/vllm/pull/65820">#65820</a> fixes <a href="https://github.com/vllm-project/vllm/issues/65734">issue #65734</a>, reported on ROCm, where per-tensor is the default. It measured GSM8K (1,319 questions) on Llama-3.1-8B-Instruct on one H200, with per-tensor activation scales forced: 0.138 before, 0.699 after. The old code with <span class="tip">CUDA graphs<template><h5>CUDA graph</h5><p>A recording of a fixed sequence of GPU kernel launches with fixed shapes and memory addresses. Replaying it costs one launch instead of hundreds, which matters for small decode steps.</p><p class="tip-more"><a href="03-model-execution.html#capture-once-replay-every-step">More ›</a></p></template></span> off scored 0.697, so the padding was the cause. CUDA GPUs with CUTLASS FP8 default to per-token scales, so the running example was never affected.</p>
 
 <h3 id="qw-mm">Q6 · The CUTLASS call</h3>
-<doc-anim id="qw-mm-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): CutlassFP8ScaledMMLinearKernel.apply_scaled_mm().">
-<doc-code src="vllm/model_executor/kernels/linear/scaled_mm/cutlass.py" lines="245-263"></doc-code>
-  <div data-line="245-249" data-step="Was the weight padded to multiples of 16 at load? Not for 4096 × 6144."><div class="walk-vars"><span class="tok acc">pad_k 0</span><span class="tok acc">pad_n 0</span></div></div>
-  <div data-line="251-254" data-step="Padding is skipped."></div>
-  <div data-line="256-258" data-step="One C++ op: FP8 × FP8 on the tensor cores, FP32 accumulate; the epilogue multiplies row t by x_s[t] × w_s."><div class="walk-vars"><span class="tok acc">cutlass_scaled_mm_sm90</span></div></div>
-  <div data-line="260-263" data-step="Drop any padded columns and restore the caller's shape."><div class="walk-vars"><span class="tok acc">y [8, 6144] bf16</span></div></div>
+<doc-anim id="qw-mm-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): CutlassFp8LinearKernel.apply_scaled_mm().">
+<doc-code src="vllm/model_executor/kernels/linear/fp8/cutlass.py" lines="125-143"></doc-code>
+  <div data-line="125-129" data-step="Was the weight padded to multiples of 16 at load? Not for 4096 × 6144."><div class="walk-vars"><span class="tok acc">pad_k 0</span><span class="tok acc">pad_n 0</span></div></div>
+  <div data-line="131-134" data-step="Padding is skipped."></div>
+  <div data-line="136-138" data-step="One C++ op: FP8 × FP8 on the tensor cores, FP32 accumulate; the epilogue multiplies row t by x_s[t] × w_s."><div class="walk-vars"><span class="tok acc">cutlass_scaled_mm_sm90</span></div></div>
+  <div data-line="140-143" data-step="Drop any padded columns and restore the caller's shape."><div class="walk-vars"><span class="tok acc">y [8, 6144] bf16</span></div></div>
 </doc-anim>
 
 <h3 id="qw-choose">Q7 · The kernel choice</h3>
-<doc-anim id="qw-choose-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): choose_scaled_mm_linear_kernel() on an H100.">
-<doc-code src="vllm/model_executor/kernels/linear/__init__.py" lines="824-848"></doc-code>
-  <div data-line="824" data-step="The CUDA list, in priority order."><div class="walk-vars"><span class="tok">FlashInfer, CUTLASS, b12x, torch …, Marlin</span></div></div>
-  <div data-line="827-832" data-step="--linear-backend would filter the list here; by default it is 'auto'."></div>
-  <div data-line="834-837" data-step="FlashInfer: is_supported() wants SM100 or newer. No."><div class="walk-vars"><span class="tok gone">FlashInfer: SM90 &lt; 100</span></div></div>
-  <div data-line="838-841" data-step="CUTLASS: FP8 kernels exist for SM90, and it takes per-token scales. Chosen."><div class="walk-vars"><span class="tok acc">CutlassFP8ScaledMMLinearKernel</span></div></div>
-  <div data-line="845-848" data-step="If nothing fits, start-up fails with every kernel's reason, not a slow fallback."></div>
+<doc-anim id="qw-choose-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): choose_scaled_mm_linear_kernel() for qkv_proj on an H100, called from init_fp8_linear_kernel() with the non-block FP8 list.">
+<doc-code src="vllm/model_executor/kernels/linear/__init__.py" lines="675-697"></doc-code>
+  <div data-line="675" data-step="Earlier lines read the compute capability (90 on an H100) and skip the forced-kernel branch. Now take the CUDA list for FP8 W8A8, in priority order."><div class="walk-vars"><span class="tok">FlashInfer, Cutlass, B12xTensor, PerTensorTorch, ChannelWiseTorch, Marlin, Humming</span></div></div>
+  <div data-line="678-683" data-step="On SM90 Humming moves ahead of Marlin. --linear-backend is 'auto', so no kernel is filtered out (§5, “Key-based dispatch”)."><div class="walk-vars"><span class="tok acc">… ChannelWiseTorch, Humming, Marlin</span></div></div>
+  <div data-line="685-690" data-step="Ask each kernel in turn with the layer's keys. FlashInferFp8LinearKernel answers 'requires compute capability 100 and above.'; CutlassFp8LinearKernel passes every check."><div class="walk-vars"><span class="tok gone">FlashInfer: needs SM100</span><span class="tok acc">Cutlass: supported</span></div></div>
+  <div data-line="691-692" data-step="The first kernel that passes wins; the caller instantiates it."><div class="walk-vars"><span class="tok acc">CutlassFp8LinearKernel</span></div></div>
+  <div data-line="694-697" data-step="If none passes, start-up fails and lists every kernel as '&lt;kernel&gt;: &lt;reason&gt;', not a silent slow fallback."></div>
 </doc-anim>
+<doc-note tone="info" title="Before PRs #76479 and #76558 (vLLM ≤ 6d779a4f)">Before <a href="https://github.com/vllm-project/vllm/pull/76479">#76479</a> and <a href="https://github.com/vllm-project/vllm/pull/76558">#76558</a>, this function had its own loop that called <code>is_supported_and_can_implement_kernel()</code> and then a separate activation-fallback check, and <code>--linear-backend</code> was looked up in a hand-kept dict, <code>_LINEAR_BACKEND_KERNEL_MAP</code>. The error said “ScaledMM linear layer”. The old loop is <a href="https://github.com/vllm-project/vllm/blob/6d779a4ff1f8d1e5dd4c7990bb8c314f40b9cba5/vllm/model_executor/kernels/linear/__init__.py#L770-L848">at the old pin, lines 770–848</a>. It picked the same kernel for every layer: <a href="#dispatch">§5, “Key-based dispatch”</a> explains what changed and why.</doc-note>
 
 <h3 id="qw-gptq">Q8 · GPTQ parameters and the mixed-precision kernel</h3>
 <doc-anim id="qw-gptq-w" bubble caption="Click the code or the bubble to step (Shift+click goes back): AutoGPTQLinearMethod.create_weights() for qkv_proj, 4 bits, group 128.">
@@ -586,15 +825,20 @@ vllm serve ./Meta-Llama-3-8B-Instruct-W4A16-G128 --linear-backend marlin
   <div data-line="110-117" data-step="Separate k_scale and v_scale in the checkpoint: use them (doubled on MI300's FNUZ FP8, bug 3)."></div>
   <div data-line="118-122" data-step="Our checkpoint has none: both are still the −1 sentinel, so use 1.0."><div class="walk-vars"><span class="tok acc">k_scale 1.0</span><span class="tok acc">v_scale 1.0</span></div></div>
   <div data-line="123-133" data-step="Older checkpoints have one kv_scale; it was loaded into k_scale and is copied to both."></div>
-  <div data-line="140-147" data-step="No q_scale either: FA3 quantizes queries with k_scale's value."></div>
-  <div data-line="150-153" data-step="These buffers and floats are what the cache write and FA3's descale read."><div class="walk-vars"><span class="tok acc">_k_scale, _v_scale</span></div></div>
+  <div data-line="140-147" data-step="No q_scale either: the FP8 attention kernel (FA4 on this H100) quantizes queries with k_scale's value."></div>
+  <div data-line="150-153" data-step="These buffers and floats are what the cache write and the attention kernel's descale read."><div class="walk-vars"><span class="tok acc">_k_scale, _v_scale</span></div></div>
 </doc-anim>
 
 <!-- ═════════════════════ refs ═════════════════════ -->
 <h2>References</h2>
-<p class="lead">vLLM's docs and blogs for how it is used, the papers for the formats and algorithms. Dates are publication or last-update dates; where a source and the code disagree, the code at <code>b2c69fecae</code> wins (§4, §6).</p>
+<p class="lead">vLLM's docs and blogs for how it is used, the papers for the formats and algorithms. Dates are publication or last-update dates; where a source and the code disagree, the code at <code>2cff16864d</code> wins (§4, §6).</p>
 <ul>
-  <li>vLLM docs, <a href="https://docs.vllm.ai/en/latest/features/quantization/">Quantization</a> (latest, 2026-11-23): methods and the hardware matrix; <a href="https://docs.vllm.ai/en/latest/features/quantization/online/">Online quantization</a>; <a href="https://docs.vllm.ai/en/latest/features/quantization/quantized_kvcache/">Quantized KV cache</a>. In this repo: <code>docs/features/quantization/</code>.</li>
+  <li>vLLM docs: <a href="https://docs.vllm.ai/en/latest/features/quantization/">Quantization</a> (methods, hardware matrix, activation fallbacks and <code>VLLM_STRICT_QUANT_SCHEME</code>; <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/features/quantization/README.md">at the pin</a>).</li>
+  <li>vLLM docs: <a href="https://docs.vllm.ai/en/latest/features/quantization/kernels/">Quantization kernels</a> (the generated <code>--linear-backend</code> table and <code>linear_backend_per_quant</code>; <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/features/quantization/kernels.md">at the pin</a>).</li>
+  <li>vLLM docs: <a href="https://docs.vllm.ai/en/latest/features/quantization/online/">Online quantization</a> (<a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/features/quantization/online.md">at the pin</a>).</li>
+  <li>vLLM docs: <a href="https://docs.vllm.ai/en/latest/features/quantization/quantized_kvcache/">Quantized KV cache</a> (FP8, NVFP4 for dense MLA and the <code>nvfp4_swa_fp8</code> recipes; <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/features/quantization/quantized_kvcache.md">at the pin</a>; it still names FA3 for the FP8 query, see §7). Where these docs and the code differ, the code wins.</li>
+  <li>Ant Group and the vLLM community, <a href="https://vllm.ai/blog/2026-10-21-humming">Announcing Humming: Fast, Flexible Kernels for Quantized Inference</a>, vLLM blog (2026-10-21); the library: <a href="https://github.com/vllm-project/humming">vllm-project/humming</a>, <a href="https://pypi.org/project/humming-kernels/">humming-kernels</a> on PyPI.</li>
+  <li>Pull requests behind §5–§7 and §10. Linear kernels: <a href="https://github.com/vllm-project/vllm/pull/68505">#68505</a>, <a href="https://github.com/vllm-project/vllm/pull/76479">#76479</a>, <a href="https://github.com/vllm-project/vllm/pull/76558">#76558</a>, <a href="https://github.com/vllm-project/vllm/pull/74257">#74257</a>, <a href="https://github.com/vllm-project/vllm/pull/69949">#69949</a>, <a href="https://github.com/vllm-project/vllm/pull/70205">#70205</a>. Quantization fixes and Humming: <a href="https://github.com/vllm-project/vllm/pull/65820">#65820</a>, <a href="https://github.com/vllm-project/vllm/pull/73517">#73517</a>, <a href="https://github.com/vllm-project/vllm/pull/69020">#69020</a>, <a href="https://github.com/vllm-project/vllm/pull/65676">#65676</a>. KV cache: <a href="https://github.com/vllm-project/vllm/pull/63139">#63139</a>, <a href="https://github.com/vllm-project/vllm/pull/46963">#46963</a>, <a href="https://github.com/vllm-project/vllm/pull/60620">#60620</a>, <a href="https://github.com/vllm-project/vllm/pull/45187">#45187</a>, <a href="https://github.com/vllm-project/vllm/pull/69031">#69031</a>, <a href="https://github.com/vllm-project/vllm/pull/63203">#63203</a>, <a href="https://github.com/vllm-project/vllm/pull/72087">#72087</a>. The plan they follow: <a href="https://github.com/vllm-project/vllm/issues/76456">issue #76456</a> and <a href="https://github.com/vllm-project/vllm/issues/65978">RFC #65978</a>.</li>
   <li>llm-compressor docs, <a href="https://docs.vllm.ai/projects/llm-compressor/en/latest/examples/quantization_w8a8_fp8/">FP8 W8A8 example</a> (latest, undated): the <code>FP8_DYNAMIC</code> recipe.</li>
   <li>L. Wilkinson, <a href="https://developers.redhat.com/articles/2024/10/14/introducing-machete-mixed-input-gemm-kernel">Introducing Machete, a mixed-input GEMM kernel optimized for NVIDIA Hopper GPUs</a>, Red Hat Developer (2024-10-14, updated 2025-03-26).</li>
   <li><a href="https://developers.redhat.com/articles/2024/04/17/how-marlin-pushes-boundaries-mixed-precision-llm-inference">How Marlin pushes the boundaries of mixed-precision LLM inference</a>, Red Hat Developer (2024-04-17); Frantar et al., <a href="https://arxiv.org/abs/2408.11743">MARLIN: Mixed-Precision Auto-Regressive Parallel Inference on LLMs</a> (2024).</li>
@@ -622,21 +866,26 @@ vllm serve ./Meta-Llama-3-8B-Instruct-W4A16-G128 --linear-backend marlin
   <dt>quantization method</dt><dd>The per-layer object (<code>QuantizeMethodBase</code>) that creates, post-processes and applies a layer's quantized weights.</dd>
   <dt>Marlin / Machete</dt><dd>Mixed-input GEMM kernels: 4- or 8-bit weights, 16-bit activations. Marlin targets Ampere and runs from SM75; Machete is built on CUTLASS for Hopper (SM90).</dd>
   <dt>compressed-tensors / llm-compressor</dt><dd>llm-compressor is the vLLM project's library that quantizes models; compressed-tensors is the checkpoint format it writes.</dd>
+  <dt>quant key (<code>QuantKey</code>)</dt><dd>How one tensor is quantized: dtype, scale granularity, static or dynamic, symmetric or not. A linear layer passes one for its weight and one for its activation to kernel selection.</dd>
+  <dt>linear backend</dt><dd>The value of <code>--linear-backend</code> (default <code>auto</code>). Each kernel class declares its own in a <code>backend</code> attribute; the selector keeps only matching classes.</dd>
+  <dt>Humming</dt><dd>The vLLM project's JIT-compiled GEMM library for quantized weights, SM75 and newer. It replaced Exllama's <code>gptq_gemm</code> and is the batch-invariant W4A16 kernel.</dd>
+  <dt>skinny GEMM</dt><dd>A GEMM with a tiny M (1 to a few tokens): memory-bound, so a CUDA-core kernel that streams the weight once can beat a tensor-core GEMM. vLLM has one for block FP8 on SM103.</dd>
+  <dt>NVFP4 KV cache</dt><dd><code>--kv-cache-dtype nvfp4</code>: K and V as E2M1 codes with an E4M3 scale per 16 values, 72 bytes per 128-number head (36 KiB per token for Llama-3-8B).</dd>
   <dt>online quantization</dt><dd>Quantizing a bf16 checkpoint while loading it (<code>--quantization fp8_per_tensor</code> and friends), with no calibration.</dd>
 </dl>
 
 <!-- ═════════════════════ read the code ═════════════════════ -->
 <h2>Read the code</h2>
 <ol class="read-path">
-  <li><code>vllm/model_executor/layers/quantization/__init__.py:116</code> — <code>get_quantization_config()</code>: the registry.</li>
-  <li><code>vllm/model_executor/layers/quantization/base_config.py:26</code> — <code>QuantizeMethodBase</code> and <code>QuantizationConfig</code>; then <code>resolve_quant_method()</code> at line 311.</li>
-  <li><code>vllm/config/model.py:1468</code> — <code>_verify_quantization()</code>; then <code>vllm/model_executor/model_loader/weight_utils.py:171</code>, <code>get_quant_config()</code>.</li>
-  <li><code>vllm/model_executor/layers/quantization/fp8.py:235</code> — <code>Fp8LinearMethod</code>: create, post-process, apply.</li>
-  <li><code>vllm/model_executor/kernels/linear/__init__.py:483</code> — the per-platform kernel lists and the choosers.</li>
-  <li><code>vllm/model_executor/kernels/linear/scaled_mm/ScaledMMLinearKernel.py:103</code> — <code>apply_weights()</code>; then <code>cutlass.py:234</code> and <code>csrc/quantization/w8a8/cutlass/scaled_mm_entry.cu:220</code>.</li>
-  <li><code>vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors.py:923</code> — how llm-compressor checkpoints map to schemes.</li>
-  <li><code>vllm/model_executor/layers/quantization/auto_gptq.py:316</code> and <code>vllm/model_executor/kernels/linear/mixed_precision/machete.py:22</code>, <code>marlin.py:29</code> — W4A16.</li>
-  <li><code>vllm/model_executor/layers/quantization/kv_cache.py:45</code> — KV-cache scales; then <code>vllm/config/quantization.py:276</code> for the online shorthands.</li>
+  <li><code>vllm/model_executor/layers/quantization/__init__.py:117</code> — <code>get_quantization_config()</code>: the registry.</li>
+  <li><code>vllm/model_executor/layers/quantization/base_config.py:26</code> — <code>QuantizeMethodBase</code> and <code>QuantizationConfig</code>; then <code>resolve_quant_method()</code> at line 317.</li>
+  <li><code>vllm/config/model.py:1494</code> — <code>_verify_quantization()</code>; then <code>vllm/model_executor/model_loader/weight_utils.py:174</code>, <code>get_quant_config()</code>.</li>
+  <li><code>vllm/model_executor/layers/quantization/fp8.py:249</code> — <code>Fp8LinearMethod</code>: create, post-process, apply.</li>
+  <li><code>vllm/model_executor/kernels/linear/__init__.py:386</code> — the per-platform kernel lists; the choosers from <code>_first_usable_kernel()</code> at line 590. Then <code>vllm/model_executor/kernels/linear/base.py:126</code>, <code>LinearKernel</code> with <code>backend</code> and <code>is_supported_config()</code>.</li>
+  <li><code>vllm/model_executor/kernels/linear/fp8/base.py:68</code> — <code>apply_weights()</code>; then <code>vllm/model_executor/kernels/linear/fp8/cutlass.py:114</code> and <code>csrc/quantization/w8a8/cutlass/scaled_mm_entry.cu:233</code>.</li>
+  <li><code>vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors.py:927</code> — how llm-compressor checkpoints map to schemes.</li>
+  <li><code>vllm/model_executor/layers/quantization/auto_gptq.py:316</code> and <code>vllm/model_executor/kernels/linear/mixed_precision/machete.py:22</code>, <code>vllm/model_executor/kernels/linear/mixed_precision/marlin.py:29</code>, <code>vllm/model_executor/kernels/linear/mixed_precision/humming.py:24</code> — W4A16.</li>
+  <li><code>vllm/model_executor/layers/quantization/kv_cache.py:45</code> — KV-cache scales; then <code>vllm/config/quantization.py:296</code> for the online shorthands.</li>
 </ol>
 <p class="page-nav">← Previous: <a href="14-lora.html">14 · LoRA serving</a> · Back to <a href="00-vllm-inference.html">the overview</a></p>
 

@@ -1,0 +1,755 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="code-base" content="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/">
+<title>Gated DeltaNet State and ReplaySSM</title>
+<link rel="stylesheet" href="/home/wangh/.claude/skills/html-design/runtime/htmlplan.css">
+<link rel="stylesheet" href="/home/wangh/.claude/skills/html-design/runtime/htmldesign.css">
+<script src="/home/wangh/.claude/skills/html-design/runtime/htmlplan.js" defer></script>
+<script src="/home/wangh/.claude/skills/html-design/runtime/htmldesign.js" defer></script>
+<style>
+/* gr: GDN state and ReplaySSM figures */
+.gr-fig { margin: 16px 0 20px; overflow-x: auto; }
+.gr-fig figcaption { font-size: 13.5px; color: var(--ink-3); margin-top: 6px; }
+.gr-svg { width: 100%; min-width: 600px; height: auto; display: block; }
+.gr-svg text { font: 430 13px var(--sans); fill: var(--ink-2); }
+.gr-svg .t-t { font-weight: 650; font-size: 14px; fill: var(--ink); }
+.gr-svg .t-n { font: 650 12.5px var(--mono); fill: var(--ink); text-anchor: middle; }
+.gr-svg .t-s { font-size: 11px; fill: var(--ink-3); text-anchor: middle; }
+.gr-svg .ax { stroke: var(--ink-3); stroke-width: 1.2; fill: none; }
+.gr-svg .grid { stroke: var(--line); stroke-width: 1; }
+.gr-svg rect { stroke-width: 1.3; }
+.gr-svg .st { fill: var(--green-soft); stroke: var(--green); }
+.gr-svg .kv { fill: var(--blue-soft); stroke: var(--blue); }
+.gr-svg .op { fill: var(--card); stroke: var(--ink-3); }
+.gr-svg .ck { fill: var(--purple-soft); stroke: var(--purple); }
+.gr-svg .rg { fill: var(--amber-soft); stroke: var(--amber); }
+.gr-svg .arr { stroke: var(--ink-3); stroke-width: 1.4; fill: none; marker-end: url(#gr-ah); }
+.gr-svg .l-kv { stroke: var(--blue); stroke-width: 2.6; fill: none; }
+.gr-svg .l-st { stroke: var(--green); stroke-width: 2.6; fill: none; }
+.gr-svg .l-all { stroke: var(--red); stroke-width: 2; stroke-dasharray: 6 4; fill: none; }
+.gr-svg g[data-tip]:hover rect, .gr-svg g[data-tip]:hover circle { stroke-width: 2.6; }
+.gr-ring { display: grid; grid-template-columns: repeat(var(--n, 4), minmax(0, 1fr)); gap: 6px; margin: 8px 0; }
+.gr-ring > div { border: 1.3px solid var(--line); border-radius: 6px; padding: 5px 6px; font: 12px var(--mono); min-height: 52px; background: var(--card); }
+.gr-ring > div b { display: block; font: 650 11.5px var(--sans); color: var(--ink-3); }
+.gr-ring > .new { background: var(--amber-soft); border-color: var(--amber); }
+.gr-ring > .old { background: var(--sunk); color: var(--ink-3); }
+.gr-ring > .live { background: var(--green-soft); border-color: var(--green); }
+.gr-ring > .fold { background: var(--purple-soft); border-color: var(--purple); }
+.gr-st { display: flex; flex-wrap: wrap; gap: 14px; align-items: flex-start; font-size: 13.5px; }
+.gr-st table.mx { margin: 0; }
+</style>
+<body class="design">
+<main>
+<header>
+  <p class="kicker">vLLM inference · deep dive 3D of 15 · read after deep dive 3C, before deep dive 3</p>
+  <h1>Gated DeltaNet State and ReplaySSM: Linear Attention in vLLM</h1>
+  <p class="dek">Three of every four layers of Qwen3.8-27B keep one fixed-size state per request instead of a growing KV cache. By the end you can say what that state is and how the decode and prefill kernels update it. You can also say how prefix caching saves it, and how ReplaySSM avoids writing it back on most decode steps.</p>
+  <p class="meta">Code as of <code>2cff16864d</code> (vLLM main, 2026-12-22) · part of <a href="00-vllm-inference.html">How vLLM Does Inference</a>. Before this: <a href="03c-qwen-architectures.html#gdn">3C</a> (the GDN layer in the model) and <a href="02a-hybrid-kv-cache.html#mamba">2A §8</a> (state blocks in the pool) · after it: <a href="03-model-execution.html">deep dive 3</a>. Model: Qwen3.8-27B, TP1, fp32 SSM state, bf16 activations · NVIDIA GPUs (PR numbers from H100, H200, H20, B200, B300, GB300).</p>
+  <nav class="pt-series">Models: <a href="03a-model-architecture.html">3A · Llama as a network</a> · <a href="03b-hf-transformers-llama.html">3B · Llama in transformers</a> · <a href="03c-qwen-architectures.html">3C · the Qwen family</a> · <b>3D · GDN state and ReplaySSM</b> · next: <a href="03-model-execution.html">3 · one forward pass</a></nav>
+</header>
+
+<div class="overview">
+  <h4>In one screen</h4>
+  <p><b>What it does.</b> A <b>Gated DeltaNet (GDN)</b> layer is a linear-attention layer. Instead of attending over all past tokens, it keeps a running summary of them, the <b>recurrent state</b>, and updates it once per token. vLLM stores that state in the KV cache as a Mamba-style state. It updates it with <span class="tip">Triton<template><h5>Triton</h5><p>A Python-like language for writing GPU kernels. Many of vLLM's small kernels are written in it: input preparation, sampling, the <code>TRITON_ATTN</code> attention backend.</p></template></span> kernels, saves copies at block boundaries for <span class="tip">prefix caching<template><h5>Prefix caching</h5><p>Reusing the key/value (KV) blocks of an identical earlier prefix instead of recomputing them. Blocks are found by a hash that covers every token up to the end of the block. vLLM's docs call it automatic prefix caching (APC).</p><p class="tip-more"><a href="02-kv-cache-manager.html#prefix-caching-finding-blocks-by-hash">More ›</a></p></template></span>, and can skip most of the state writes with ReplaySSM.</p>
+  <ol>
+    <li><b>The recurrence</b>: per value head, a 128 × 128 fp32 matrix <code>S</code>. Each token decays it, corrects it toward the new key/value pair (the delta rule) and reads it with the query (<a href="#recurrence">§2</a>). A 4-tap convolution in front needs the last 3 inputs (<a href="#conv">§3</a>).</li>
+    <li><b>Two kernels for one recurrence</b>: <span class="tip">decode<template><h5>Decode</h5><p>Generating one new token per request per step, attending to all the request's cached keys and values (K/V).</p><p class="tip-more"><a href="01-continuous-batching.html#prefill-decode">More ›</a></p></template></span> updates <code>S</code> once per token; <span class="tip">prefill<template><h5>Prefill</h5><p>Computing the keys and values (K/V) for the prompt's tokens, many in one step. Decode then adds one token per step. vLLM runs both in one batch.</p><p class="tip-more"><a href="01-continuous-batching.html#prefill-decode">More ›</a></p></template></span> works in 64-token chunks with matrix multiplies (<a href="#prefill">§4</a>).</li>
+    <li><b>The state in the cache</b>: one page per layer per block, sized like an 832-token attention block (<a href="#cache">§5</a>). Prefill stores a checkpoint at a block boundary so a later request can resume there (<a href="#checkpoints">§6</a>).</li>
+    <li><b>ReplaySSM</b>: keep the state at a checkpoint and append a small row of inputs per step; rebuild and store the state once every 16 steps (<a href="#replayssm">§7</a>–<a href="#planner">§9</a>).</li>
+    <li><b>Speculative decoding</b>: without ReplaySSM, one full state per <span class="tip">draft token<template><h5>Draft tokens</h5><p>Tokens guessed by the speculator. The target model verifies them in the next step.</p></template></span> (<a href="#fused-mtp">§13</a>); with it, the verify kernel replays the whole window from one checkpoint (<a href="#spec">§12</a>).</li>
+  </ol>
+  <doc-flow id="ov-map" stack="tok conv rec pre dec spec ckpt page ring" caption="One GDN layer of Qwen3.8-27B in vLLM. Hover or tap a box; click it for its section.">
+<script type="text/plain">
+legend: muted = the layer's input; plain = what the layer computes; accent = the kernels; db = cache memory kept between steps; amber = ReplaySSM only
+tok  = one token / hidden [5120] bf16 [muted href=#recurrence]
+  note: in_proj → mixed_qkv [10240], gate z [6144], b and a [48]
+conv = causal conv1d / 4 taps [href=#conv]
+  note: mixes each of the 10,240 channels with its last 3 inputs
+rec  = delta rule / 48 value heads [href=#recurrence]
+  note: S ← αS; d = β(v − Sk); S ← S + d kᵀ; o = S q
+pre  = chunked prefill / 64-token chunks [accent href=#prefill]
+  note: chunk_gated_delta_rule(): matrix multiplies inside a chunk
+dec  = recurrent decode / 1 token per request [accent href=#replay-kernel]
+  note: packed decode kernel, or the ReplaySSM kernel
+spec = speculative verify / draft window [accent href=#spec]
+  note: fused CUDA MTP kernel, or the ReplaySSM verify kernel
+ckpt = checkpoint block / state at a boundary [db href=#checkpoints]
+  note: what a later prefix hit resumes from
+page = cache page / per layer per block [db href=#cache]
+  note: conv 61,440 B + S 3,145,728 B, padded to 3,407,872 B
+ring = replay rings / d, k, g rows [db amber href=#replayssm]
+  note: 32,960 B per step instead of a 3 MiB state store
+| tok  | conv | rec  |
+| pre  | dec  | spec |
+| ckpt | page | ring |
+tok -> conv
+conv -> rec
+rec -> pre : prompt
+rec -> dec : 1 token
+rec -> spec : drafts
+pre -> ckpt : boundary state
+pre -> page : final state
+dec -> page : state
+dec -> ring : append
+spec -> ring : window rows
+</script>
+  </doc-flow>
+  <p><b>The example.</b> Qwen3.8-27B (text config: hidden 5,120, 64 layers, every 4th layer full attention, so 48 GDN layers). Each GDN layer has 16 key heads and 48 value heads of dimension 128, a 4-tap convolution and an fp32 state (<a href="../qwen3-from-zero/07-qwen3.8-27b-vs-8b.html#config">Qwen3 page 7</a>). One request has a 3,000-token prompt, then decodes. Prefix caching is on, as by default; the ReplaySSM sections use its default ring of 16 rows.</p>
+  <p>Small 2 × 2 toys make the math checkable by hand. Every Qwen number is recomputed from the code, and the scripts are named where the numbers appear.</p>
+</div>
+
+<h2 id="why">Why a fixed-size state <span class="eli5-tag">ELI5</span></h2>
+<p class="lead">A full-attention layer stores K and V for every token, so its memory grows with the sequence. A Gated DeltaNet layer folds every token into one matrix per head, so its memory per request is fixed. Qwen3.8-27B uses 48 such layers and keeps 16 full-attention layers for exact recall.</p>
+<details class="eli5"><summary>Like taking notes in a long meeting</summary><p>Full attention is a stenographer: it writes down every word, so the notebook grows all meeting long, and any word can be looked up exactly. A GDN layer is a whiteboard of fixed size: after each sentence it fades the old writing a little and rewrites the part that the new sentence corrects. The whiteboard never grows, but old details blur. Qwen keeps one stenographer for every three whiteboards.</p><p>Where the analogy stops: the whiteboard is not erased by time alone. The fade factor α depends on the token, and the "correction" is exact linear algebra (§2).</p></details>
+<p>Qwen3.8-27B's full attention stores K and V for 4 <span class="tip">KV heads<template><h5>KV head</h5><p>A key/value head. With grouped-query attention (GQA) there are fewer KV heads than query heads: Llama-3-8B stores 8 KV heads of 128 numbers per token per layer.</p></template></span> of size 256 in <span class="tip">bf16<template><h5>bf16</h5><p>16-bit floating point with float32's exponent range: 2 bytes per number. Most models are served in it.</p></template></span>. That is <b>4,096 B</b> per token and layer (4 × 256 × 2 × 2 B). A GDN layer stores, per request, a conv window of 61,440 B and a recurrent state of 3,145,728 B, so <b>3,207,168 B</b> whatever the length (§5 derives both).</p>
+<p>One attention layer passes one GDN layer at 3,207,168 / 4,096 ≈ 783 tokens.</p>
+<figure class="gr-fig" id="growth">
+<svg class="gr-svg" viewBox="0 0 640 270" role="img" aria-label="Memory per request of one full-attention layer grows linearly; one GDN layer stays at 3.06 MiB">
+  <defs><marker id="gr-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="var(--ink-3)"/></marker></defs>
+  <line class="grid" x1="60" y1="172.5" x2="600" y2="172.5"/><line class="grid" x1="60" y1="125" x2="600" y2="125"/><line class="grid" x1="60" y1="77.5" x2="600" y2="77.5"/><line class="grid" x1="60" y1="30" x2="600" y2="30"/>
+  <path class="ax" d="M60,22 L60,220 L608,220"/>
+  <text x="54" y="224" text-anchor="end">0</text><text x="54" y="176.5" text-anchor="end">8</text><text x="54" y="129" text-anchor="end">16</text><text x="54" y="81.5" text-anchor="end">24</text><text x="54" y="34" text-anchor="end">32 MiB</text>
+  <text x="60" y="238" text-anchor="middle">0</text><text x="195" y="238" text-anchor="middle">2,048</text><text x="330" y="238" text-anchor="middle">4,096</text><text x="465" y="238" text-anchor="middle">6,144</text><text x="600" y="238" text-anchor="middle">8,192</text>
+  <text x="330" y="260" text-anchor="middle">tokens in the request</text>
+  <path class="l-kv" d="M60,220 L600,30"/>
+  <path class="l-st" d="M60,201.8 L600,201.8"/>
+  <text class="t-t" x="110" y="78" fill="var(--blue)">full attention: 4,096 B per token</text>
+  <text class="t-t" x="420" y="196">GDN: 3,207,168 B, flat</text>
+  <g data-tip="crossover&#10;3,207,168 / 4,096 = 783 tokens&#10;below it the GDN state is larger" tabindex="0"><circle cx="111.6" cy="201.8" r="5" fill="var(--card)" stroke="var(--ink)" stroke-width="1.6"/><text x="116" y="190" class="t-s" text-anchor="start">783</text></g>
+  <g data-tip="one full-attention layer at 8,192 tokens&#10;8,192 × 4,096 B = 32 MiB" tabindex="0"><circle cx="600" cy="30" r="5" fill="var(--blue-soft)" stroke="var(--blue)" stroke-width="1.6"/></g>
+</svg>
+<figcaption>One layer, one request, Qwen3.8-27B. Hover the dots for the arithmetic. The cache allocates a padded page (3,407,872 B), not the bare state: §5.</figcaption>
+</figure>
+<table>
+  <tr><th>tokens in one request</th><th>16 full-attention layers</th><th>48 GDN layers</th><th>if all 64 layers were full attention</th></tr>
+  <tr><td>1,000</td><td>62.5 MiB</td><td>146.8 MiB</td><td>250 MiB</td></tr>
+  <tr><td>8,192</td><td>512 MiB</td><td>146.8 MiB</td><td>2,048 MiB</td></tr>
+  <tr><td>32,768</td><td>2,048 MiB</td><td>146.8 MiB</td><td>8,192 MiB</td></tr>
+  <tr><td>262,144</td><td>16,384 MiB</td><td>146.8 MiB</td><td>65,536 MiB</td></tr>
+</table>
+<p>The arithmetic: 16 × 4,096 B = 64 KiB per token, 64 × 4,096 B = 256 KiB per token, and 48 × 3,207,168 B = 146.8 MiB per request.</p>
+<div class="why"><ul>
+  <li><b>Why not only GDN layers.</b> 48 × 128 × 128 numbers per layer cannot hold thousands of tokens exactly; the state is a lossy summary. The full-attention layers keep exact recall of any earlier token. <a href="03c-qwen-architectures.html#gdn">3C</a> shows the layer pattern and the model code.</li>
+  <li><b>Why vLLM treats the state as a "Mamba" state.</b> GDN and Mamba both keep a fixed state per request. So they share one cache manager (<code>MambaManager</code>), one page type (<code>MambaSpec</code>) and one block layout (<a href="02a-hybrid-kv-cache.html#mamba">2A §8</a>). Only the kernels differ.</li>
+</ul></div>
+
+<h2 id="recurrence">The GDN recurrence, from zero <span class="eli5-tag">ELI5</span></h2>
+<p class="lead">For each token and value head, the layer decays its 128 × 128 state and measures how wrong the state is about the new key. Then it writes back part of the correction. The output is the corrected state times the query.</p>
+<details class="eli5"><summary>Like correcting a recipe card</summary><p>The state is a card that says "for this kind of question, answer this". A new example arrives: question <i>k</i>, answer <i>v</i>. You first let all old entries fade a little (α). Then you read what the card already answers for <i>k</i>, and you write back only a share β of the difference. If the card was already right, nothing changes.</p><p>Where it stops: the card has a fixed number of cells, and every write touches all of them a little, so nearby questions interfere.</p></details>
+<p><b>The inputs of one token.</b> The layer's input projection turns the <span class="tip">hidden state<template><h5>Hidden state</h5><p>The vector that carries one token through the layers: 4,096 numbers for Llama-3-8B. Each layer reads it and adds its result back.</p><p class="tip-more"><a href="03-model-execution.html#hidden-states-and-the-kv-cache-across-the-layers">More ›</a></p></template></span> into these tensors; the shapes are for one token of Qwen3.8-27B at TP1.</p>
+<table>
+  <tr><th>name</th><th>shape</th><th>what it is</th></tr>
+  <tr><td><code>mixed_qkv</code></td><td><code>Tensor[bf16, (10240,)]</code></td><td>q (16 key heads × 128), k (16 × 128) and v (48 value heads × 128), packed; it goes through the convolution first (§3)</td></tr>
+  <tr><td><code>a</code>, <code>b</code></td><td><code>Tensor[bf16, (48,)]</code> each</td><td>one decay input and one write-strength input per value head</td></tr>
+  <tr><td><code>A_log</code>, <code>dt_bias</code></td><td><code>Tensor[(48,)]</code> each</td><td>learned per-head parameters</td></tr>
+  <tr><td><code>z</code></td><td><code>Tensor[bf16, (48, 128)]</code></td><td>the output gate, used after the recurrence</td></tr>
+  <tr><td><code>S</code></td><td><code>Tensor[float32, (48, 128, 128)]</code></td><td>the recurrent state of this layer for this request: one matrix per value head, rows = value dimension, columns = key dimension</td></tr>
+</table>
+<p>Value head <i>j</i> uses key head <i>j</i> // 3, because 48 value heads share 16 key heads (like grouped-query attention, where query heads share KV heads).</p>
+<p><b>The four steps,</b> per value head, for one token:</p>
+<ol>
+  <li><b>Gates.</b> <i>g</i> = −exp(<code>A_log</code>) · softplus(<i>a</i> + <code>dt_bias</code>) ≤ 0, so the decay α = e<sup><i>g</i></sup> lies in (0, 1]. β = sigmoid(<i>b</i>) lies in (0, 1). q and k are scaled to length 1 (<span class="tip">L2-normalised<template><h5>L2 normalisation</h5><p>Divide a vector by its length. k = [3, 4] has length 5, so it becomes [0.6, 0.8]. The kernel adds 1e-6 under the square root so a zero vector does not divide by zero.</p></template></span>), and q is multiplied by 1/√128.</li>
+  <li><b>Decay.</b> S ← α · S.</li>
+  <li><b>Delta rule.</b> S k is what the state currently "answers" for key k. The correction is <b>d</b> = β (v − S k), a vector of 128 values. The state takes it along k: S ← S + d kᵀ. Afterwards S k has moved a share β of the way from the old answer to v.</li>
+  <li><b>Read.</b> o = S q, a vector of 128 values per head. The 48 × 128 outputs go through an <span class="tip">RMSNorm<template><h5>RMSNorm</h5><p>Root-mean-square normalisation: divide a vector by its root mean square, then multiply by learned weights. It keeps the hidden state's scale stable; Llama applies it before attention and before the MLP (multilayer perceptron).</p></template></span> gated by <span class="tip">SiLU<template><h5>SiLU</h5><p>The activation x · sigmoid(x). Llama's MLP (multilayer perceptron) computes SiLU(gate) × up before its down projection.</p></template></span>(z) and the output projection back to 5,120.</li>
+</ol>
+<figure class="gr-fig" id="dataflow">
+<svg class="gr-svg" viewBox="0 0 640 200" role="img" aria-label="Dataflow of one GDN token update">
+  <g data-tip="S from the previous token&#10;Tensor[float32, (48, 128, 128)]" tabindex="0"><rect class="st" x="8" y="80" width="88" height="46" rx="6"/><text class="t-n" x="52" y="100">S</text><text class="t-s" x="52" y="117">previous</text></g>
+  <g data-tip="decay&#10;S ← α S, one α per value head" tabindex="0"><rect class="op" x="114" y="80" width="88" height="46" rx="6"/><text class="t-n" x="158" y="100">α · S</text><text class="t-s" x="158" y="117">decay</text></g>
+  <g data-tip="read with the key&#10;S k: 128 values per head" tabindex="0"><rect class="op" x="220" y="80" width="88" height="46" rx="6"/><text class="t-n" x="264" y="100">S k</text><text class="t-s" x="264" y="117">current answer</text></g>
+  <g data-tip="correction&#10;d = β (v − S k)" tabindex="0"><rect class="op" x="326" y="80" width="88" height="46" rx="6"/><text class="t-n" x="370" y="100">d</text><text class="t-s" x="370" y="117">β(v − Sk)</text></g>
+  <g data-tip="write along k&#10;S ← S + d kᵀ (outer product)" tabindex="0"><rect class="st" x="432" y="80" width="88" height="46" rx="6"/><text class="t-n" x="476" y="100">S + d kᵀ</text><text class="t-s" x="476" y="117">new state</text></g>
+  <g data-tip="read with the query&#10;o = S q, then gated RMSNorm" tabindex="0"><rect class="kv" x="538" y="80" width="94" height="46" rx="6"/><text class="t-n" x="585" y="100">o = S q</text><text class="t-s" x="585" y="117">output</text></g>
+  <path class="arr" d="M96,103 L112,103"/><path class="arr" d="M202,103 L218,103"/><path class="arr" d="M308,103 L324,103"/><path class="arr" d="M414,103 L430,103"/><path class="arr" d="M520,103 L536,103"/>
+  <text x="158" y="58" class="t-s">α = e^g</text><path class="arr" d="M158,62 L158,78"/>
+  <text x="264" y="58" class="t-s">k</text><path class="arr" d="M264,62 L264,78"/>
+  <text x="370" y="58" class="t-s">v, β</text><path class="arr" d="M370,62 L370,78"/>
+  <text x="476" y="58" class="t-s">k</text><path class="arr" d="M476,62 L476,78"/>
+  <text x="585" y="58" class="t-s">q</text><path class="arr" d="M585,62 L585,78"/>
+  <path class="arr" d="M476,126 L476,160 L52,160 L52,128"/><text x="264" y="178" class="t-s">the new S is the next token's previous S, kept in the cache page</text>
+</svg>
+<figcaption>One token, one value head. Every box is a few vector operations on a 128 × 128 matrix; nothing depends on the sequence length.</figcaption>
+</figure>
+<doc-anim id="gdn-walk" bubble caption="The plain decode kernel on a 2 × 2 toy: S = 0.2 · I, k = [1, 0], v = [1, 0.5], q = [1, 0], α = 0.9 (g = −0.1054), β = 0.5, scale 1. Click the code or the bubble to step.">
+<doc-code src="vllm/third_party/flash_linear_attention/ops/fused_recurrent.py" lines="306-341"></doc-code>
+  <div data-line="306-308" data-step="Load this head's state from the slot the block table gives.">
+    <p><code>b_h</code> = S = [[0.2, 0], [0, 0.2]] as fp32. In Qwen it is one <code>[BV, 128]</code> tile of one head's <code>[128, 128]</code>.</p>
+  </div>
+  <div data-line="314-316" data-step="Read q, k and v for this token from the packed conv output.">
+    <div class="walk-vars"><span class="tok">q [1, 0]</span><span class="tok">k [1, 0]</span><span class="tok">v [1, 0.5]</span></div>
+  </div>
+  <div data-line="318-321" data-step="Normalise q and k to length 1 and scale q.">
+    <p>The toy vectors already have length 1 and the toy uses scale 1, so nothing changes. In Qwen, scale = 128<sup>−0.5</sup> ≈ 0.0884.</p>
+  </div>
+  <div data-line="327-330" data-step="Compute the log-decay g and the write strength β from a, b and the two parameters.">
+    <div class="walk-vars"><span class="tok acc">g −0.1054</span><span class="tok acc">β 0.5</span></div>
+  </div>
+  <div data-line="332" data-step="Decay the state.">
+    <p>S = 0.9 × 0.2 · I = [[0.18, 0], [0, 0.18]].</p>
+  </div>
+  <div data-line="333" data-step="Subtract the current answer S k from v.">
+    <p>S k = [0.18, 0], so <code>b_v</code> = [1 − 0.18, 0.5 − 0] = [0.82, 0.5].</p>
+  </div>
+  <div data-line="334" data-step="Keep a share β of the error: this is d.">
+    <div class="walk-vars"><span class="tok acc">d [0.41, 0.25]</span></div>
+  </div>
+  <div data-line="335" data-step="Write the correction along k: an outer product.">
+    <p>d kᵀ = [[0.41, 0], [0.25, 0]], so S = [[0.59, 0], [0.25, 0.18]]. Check: S k = [0.59, 0.25], halfway from [0.18, 0] to [1, 0.5].</p>
+  </div>
+  <div data-line="336-337" data-step="Read the new state with q and store the output.">
+    <div class="walk-vars"><span class="tok acc">o [0.59, 0.25]</span></div>
+  </div>
+  <div data-line="340-341" data-step="Store the state tile back to its slot; in Qwen the tiles of one head add up to 128 × 128 × 4 B = 64 KiB.">
+    <p>This store, on every token, is what ReplaySSM avoids (§7).</p>
+  </div>
+</doc-anim>
+<p><b>How Triton runs this.</b> A <span class="tip">Triton kernel<template><h5>Triton in one card</h5><p>A Python function compiled for the GPU. It runs as many <b>programs</b> at once; <code>tl.program_id(axis)</code> says which one this is. Inside, <code>tl.arange(0, BV)</code> is a vector of BV lane indices, <code>tl.load</code>/<code>tl.store</code> move whole vectors or tiles, and a <code>mask</code> switches off lanes past the end. <code>tl.sum(x, 1)</code> adds along axis 1. Arguments marked <code>tl.constexpr</code> are compile-time constants, so each value compiles its own kernel.</p></template></span> starts one program per (value tile, request, value head). The tile height <code>BV</code> is 32 by default and tuned smaller on some GPUs: 4 on H200 with an fp32 state, 4 or 8 on B200/GB300 (<code>vllm/third_party/flash_linear_attention/ops/fused_recurrent.py:460</code>). With <code>BV</code> = 4, one Qwen3.8-27B layer runs 32 × <i>B</i> × 48 programs for <i>B</i> decoding requests.</p>
+<p>Each program holds a <code>[BV, 128]</code> fp32 tile of S in registers, so S is read once and written once.</p>
+<doc-note tone="warn"><strong>Easy to get wrong: the state layout is transposed between codebases.</strong> vLLM's kernels store S as <code>[value, key]</code> (<code>o_v[:, None] * K + o_k[None, :]</code>, line 307), so the read is S q. Hugging Face's reference code and <a href="../qwen3-from-zero/04-qwen3-next-and-flash-next.html#gdn">Qwen3 page 4</a> store <code>[key, value]</code> and write qᵀ S. The numbers are the same; the formulas look transposed.</doc-note>
+
+<h2 id="conv">The conv1d state</h2>
+<p class="lead">Before the recurrence, a short causal convolution mixes each channel with its 3 previous inputs. So a decode step needs those 3 inputs: they are the second, small part of the state.</p>
+<p>The convolution is <b>depthwise</b>: each of the 10,240 channels of <code>mixed_qkv</code> has its own 4 weights and sees only its own past. For channel <i>c</i> and token <i>t</i>: y<sub>t</sub>[c] = SiLU(w[c,0] x<sub>t−3</sub>[c] + w[c,1] x<sub>t−2</sub>[c] + w[c,2] x<sub>t−1</sub>[c] + w[c,3] x<sub>t</sub>[c] + bias[c]). </p>
+<p>So decode needs x<sub>t−3</sub>, x<sub>t−2</sub>, x<sub>t−1</sub>: the <b>conv state</b>, 10,240 × 3 bf16 values = 61,440 B per layer per request.</p>
+<div class="example" data-label="Worked example · one channel, one decode step">
+  <p>Weights [0.1, 0.2, 0.3, 0.4], no bias, conv state [1, 2, 3], new input x<sub>t</sub> = 4.</p>
+  <p>Sum = 0.1·1 + 0.2·2 + 0.3·3 + 0.4·4 = 3.0, output SiLU(3.0) = 3.0 / (1 + e<sup>−3</sup>) = 2.857. The state becomes [2, 3, 4]: the oldest input drops out.</p>
+</div>
+<doc-code src="vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py" lines="3362-3388" caption="_forward_core_decode_non_spec(): the conv update reads and shifts each request's window in place, then the recurrence runs on its output.">
+  <doc-pin line="3364" tone="info" title="Two layouts">The page may store the window as (dim, 3) or (3, dim); the kernels want (dim, 3).</doc-pin>
+  <doc-pin line="3369" tone="info" title="Page part 1"><code>kv_cache[1]</code> is S: <code>[blocks, 48, 128, 128]</code> fp32.</doc-pin>
+  <doc-pin line="3380" tone="ok" title="In place">Writes the shifted window back into the same block.</doc-pin>
+  <doc-pin line="3386" tone="info" title="Which block">One state slot per request, from the block table.</doc-pin>
+</doc-code>
+<p><b>With speculative decoding</b> the window is longer: 3 + <i>T</i> columns for <i>T</i> draft tokens (<code>vllm/model_executor/layers/mamba/mamba_utils.py:312</code>). A verify step appends all <i>T</i> + 1 inputs; the next step starts its window at the last accepted one (<code>num_accepted_tokens</code>), so rejected drafts drop out without a copy. For <span class="tip">MTP<template><h5>MTP (multi-token prediction)</h5><p>Extra layers trained with the model to predict tokens further ahead (DeepSeek-V3, Qwen3-Next, GLM). vLLM uses them as a built-in speculator.</p><p class="tip-more"><a href="07-speculative-decoding.html#proposing">More ›</a></p></template></span> with <i>T</i> = 3 that is 10,240 × 6 × 2 B = 122,880 B.</p>
+<doc-note tone="info"><strong>Prefill needs the window too.</strong> A prefill chunk that continues a request starts from the stored window; one that starts a request starts from zeros (<code>has_initial_state</code> is false). A checkpoint must save the window with the state, or the first 3 tokens after a prefix hit would use the wrong inputs (§6).</doc-note>
+
+<h2 id="prefill">Chunked prefill against the one-token decode step</h2>
+<p class="lead">Decode updates the state once per token. Prefill has thousands of tokens, so it cuts them into 64-token chunks, does the work inside a chunk as matrix multiplies, and passes the state from chunk to chunk.</p>
+<p><b>Why not run the decode kernel 3,000 times?</b> Each token's update needs the previous token's S, so the plain recurrence is 3,000 dependent steps per layer. Each step is a few vector operations on a 64 KiB matrix per head: no matrix multiply for the <span class="tip">tensor cores<template><h5>Tensor cores</h5><p>Matrix-multiply units inside each streaming multiprocessor (SM). They do most of the math in linear layers and attention; Triton's <code>tl.dot</code> runs on them. Their instructions are MMAs (matrix multiply-accumulate).</p></template></span>, and the steps cannot overlap.</p>
+<p><b>The chunked form</b> (from the flash-linear-attention project by Songlin Yang and Yu Zhang, vendored under <code>vllm/third_party/flash_linear_attention/</code>) regroups the same arithmetic. Inside a chunk of C = 64 tokens, the 64 delta-rule corrections depend on each other only through k<sub>i</sub> · k<sub>j</sub> and the decays. So they can be solved together as one small triangular system. Between chunks, only the state passes along.</p>
+<p>The result equals the token-by-token recurrence up to rounding; PR <a href="https://github.com/vllm-project/vllm/pull/62004">#62004</a> tests exactly that ("the delta-rule recurrence is path-independent").</p>
+<figure class="gr-fig" id="tiling">
+<svg class="gr-svg" viewBox="0 0 640 230" role="img" aria-label="A 3,000-token prompt split into 47 chunks of 64 tokens; the state passes from chunk to chunk">
+  <defs><marker id="gr-ah2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="var(--ink-3)"/></marker></defs>
+  <text class="t-t" x="10" y="20">3,000 prompt tokens → 47 chunks (46 × 64 + 56)</text>
+  <g data-tip="chunk 0: tokens 0–63&#10;inside: a 64 × 64 triangular solve&#10;and matrix multiplies" tabindex="0"><rect class="kv" x="10" y="40" width="70" height="44" rx="5"/><text class="t-n" x="45" y="60">chunk 0</text><text class="t-s" x="45" y="76">0–63</text></g>
+  <g data-tip="chunk 1: tokens 64–127" tabindex="0"><rect class="kv" x="96" y="40" width="70" height="44" rx="5"/><text class="t-n" x="131" y="60">chunk 1</text><text class="t-s" x="131" y="76">64–127</text></g>
+  <text x="196" y="66" class="t-n">…</text>
+  <g data-tip="chunk 39: tokens 2,496–2,559&#10;2,496 = 3 × 832 = 39 × 64&#10;the state entering it is the checkpoint (§6)" tabindex="0"><rect class="ck" x="226" y="40" width="80" height="44" rx="5"/><text class="t-n" x="266" y="60">chunk 39</text><text class="t-s" x="266" y="76">2,496–2,559</text></g>
+  <text x="336" y="66" class="t-n">…</text>
+  <g data-tip="chunk 45: tokens 2,880–2,943" tabindex="0"><rect class="kv" x="366" y="40" width="80" height="44" rx="5"/><text class="t-n" x="406" y="60">chunk 45</text><text class="t-s" x="406" y="76">2,880–2,943</text></g>
+  <g data-tip="chunk 46: tokens 2,944–2,999&#10;only 56 tokens; masks switch off the rest" tabindex="0"><rect class="kv" x="462" y="40" width="80" height="44" rx="5"/><text class="t-n" x="502" y="60">chunk 46</text><text class="t-s" x="502" y="76">2,944–2,999</text></g>
+  <g data-tip="final state after 3,000 tokens&#10;scattered into the request's state block" tabindex="0"><rect class="st" x="560" y="40" width="72" height="44" rx="5"/><text class="t-n" x="596" y="60">S@3000</text><text class="t-s" x="596" y="76">to the page</text></g>
+  <g data-tip="state S passes chunk to chunk&#10;47 sequential steps instead of 3,000" tabindex="0">
+  <path d="M45,84 C45,120 131,120 131,86" class="ax" marker-end="url(#gr-ah2)"/><path d="M131,84 C131,120 196,120 196,90" class="ax" marker-end="url(#gr-ah2)"/>
+  <path d="M206,90 C206,120 266,120 266,86" class="ax" marker-end="url(#gr-ah2)"/><path d="M266,84 C266,120 336,120 336,90" class="ax" marker-end="url(#gr-ah2)"/>
+  <path d="M346,90 C346,120 406,120 406,86" class="ax" marker-end="url(#gr-ah2)"/><path d="M406,84 C406,120 502,120 502,86" class="ax" marker-end="url(#gr-ah2)"/><path d="M502,84 C502,120 596,120 596,86" class="ax" marker-end="url(#gr-ah2)"/>
+  </g>
+  <text x="320" y="140" class="t-s">sequential: the state S (48 × 128 × 128 fp32) enters each chunk and leaves it updated</text>
+  <path d="M266,150 L266,172" class="ax" marker-end="url(#gr-ah2)"/>
+  <g data-tip="checkpoint_state row&#10;written from the fp32 accumulator&#10;when the loop enters chunk 39" tabindex="0"><rect class="ck" x="196" y="174" width="140" height="40" rx="5"/><text class="t-n" x="266" y="192">S@2496</text><text class="t-s" x="266" y="207">checkpoint buffer</text></g>
+  <text x="350" y="190" text-anchor="start">parallel inside a chunk: 64 tokens at once</text>
+  <text x="350" y="207" text-anchor="start">(one Triton program per value tile and head)</text>
+</svg>
+<figcaption>The 3,000-token example prompt at the 832-token block of §5. Hover a chunk. The purple chunk is where §6's checkpoint comes from.</figcaption>
+</figure>
+<p><b>What each kernel computes</b>, per chunk and value head. G<sub>i</sub> is the sum of the gates g of tokens 0…i of the chunk. This is a sketch of the math; the kernels add masks for short chunks.</p>
+<table>
+  <tr><th>call in <code>chunk_gated_delta_rule_fwd()</code></th><th>output</th><th>what it is</th></tr>
+  <tr><td><code>chunk_local_cumsum</code></td><td>G <code>[T, 48]</code></td><td>the log-decay from the chunk start to each token</td></tr>
+  <tr><td><code>chunk_scaled_dot_kkt_fwd</code></td><td>A <code>[T, 48, 64]</code></td><td>strictly lower-triangular: A<sub>ij</sub> = β<sub>i</sub> (k<sub>i</sub> · k<sub>j</sub>) e<sup>G<sub>i</sub> − G<sub>j</sub></sup> for j &lt; i. How much token j's write changes what token i reads.</td></tr>
+  <tr><td><code>solve_tril</code></td><td>(I + A)<sup>−1</sup></td><td>solves the 64 coupled corrections at once (forward substitution)</td></tr>
+  <tr><td><code>recompute_w_u_fwd</code></td><td>w <code>[T, 48, 128]</code>, u <code>[T, 48, 128]</code></td><td>the <span class="tip">WY form<template><h5>WY representation</h5><p>A product of many rank-1 updates, here the 64 "S ← S + d kᵀ" steps of a chunk, written as one update with two matrices. Then the whole chunk applies to the state with matrix multiplies instead of 64 dependent steps.</p></template></span>: u = (I + A)<sup>−1</sup> (β v) and w = (I + A)<sup>−1</sup> (β e<sup>G</sup> k)</td></tr>
+  <tr><td><code>chunk_gated_delta_rule_fwd_h</code></td><td>h per chunk, <code>v_new</code>, final state</td><td>the only sequential loop: for each chunk, v_new = u − w S<sub>start</sub>ᵀ (the corrections given the state at the chunk start), then S<sub>end</sub> = e<sup>G<sub>last</sub></sup> S<sub>start</sub> + Σ<sub>i</sub> e<sup>G<sub>last</sub> − G<sub>i</sub></sup> v_new<sub>i</sub> k<sub>i</sub>ᵀ</td></tr>
+  <tr><td><code>chunk_fwd_o</code></td><td>o <code>[T, 48, 128]</code></td><td>o<sub>i</sub> = e<sup>G<sub>i</sub></sup> S<sub>start</sub> q<sub>i</sub> + Σ<sub>j ≤ i</sub> (q<sub>i</sub> · k<sub>j</sub>) e<sup>G<sub>i</sub> − G<sub>j</sub></sup> v_new<sub>j</sub>: the state's part plus a small causal attention inside the chunk</td></tr>
+</table>
+<doc-code src="vllm/third_party/flash_linear_attention/ops/chunk.py" lines="39-86" collapsed caption="chunk_gated_delta_rule_fwd(): five parallel steps around one sequential pass over the chunks.">
+  <doc-pin line="39" tone="info" title="Log-decay">Cumulative g inside each 64-token chunk.</doc-pin>
+  <doc-pin line="51" tone="info" title="64 × 64 solve">Turns 64 dependent corrections into one triangular inverse.</doc-pin>
+  <doc-pin line="63" tone="warn" title="The only loop">Walks the chunks in order; it also stores the checkpoint (§6).</doc-pin>
+  <doc-pin line="76" tone="ok" title="Outputs">Uses each chunk's starting state, so all chunks run in parallel.</doc-pin>
+</doc-code>
+<div class="example" data-label="Worked example · the 3,000-token prompt, one layer">
+  <p>Decode-style: 3,000 dependent updates. Chunked: 47 chunks; <code>chunk_gated_delta_rule_fwd_h</code> loops 47 times per (value tile, head), and the other four kernels process all 47 chunks in parallel.</p>
+  <p>The per-chunk states h are kept in the input dtype (bf16 here): 47 × 48 × 128 × 128 × 2 B = 73.9 MB for this layer, freed after the call. The final state and the checkpoint come from the fp32 accumulator instead (<code>vllm/third_party/flash_linear_attention/ops/chunk_delta_h.py:197</code>, "From the fp32 accumulator, unlike h").</p>
+</div>
+<div class="why"><ul>
+  <li><b>Why 64.</b> <code>FLA_CHUNK_SIZE = 64</code> (<code>vllm/third_party/flash_linear_attention/ops/utils.py:33</code>) makes each in-chunk product a 64 × 128 or 64 × 64 matrix multiply, which suits tensor cores. A bigger chunk makes the triangular solve and the in-chunk attention grow as C²; a smaller one makes the sequential loop longer.</li>
+  <li><b>Why checkpoints land on multiples of 64.</b> The loop holds the state only at chunk starts, so it can store a checkpoint only there. That is why the hybrid block size is a multiple of 64 when prefix caching is on (<a href="#cache">§5</a>).</li>
+</ul></div>
+<doc-note tone="warn"><strong>Easy to get wrong: on most NVIDIA GPUs the default prefill kernel is FlashInfer's, not this Triton code.</strong> With the default <code>auto</code> setting, <code>_resolve_gdn_prefill_backend()</code> picks FlashInfer on SM90, on SM100 and SM120 with CUDA 13, and on SM80, when both head dimensions are 128 (<code>vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py:493</code>).</doc-note>
+<doc-note tone="info"><strong>FlashInfer prefill.</strong> It computes the same chunked recurrence. Since PR <a href="https://github.com/vllm-project/vllm/pull/72950">#72950</a> (2026-12-09) it reads and writes the states in the cache in place instead of copying them out and back. The Triton/FLA path above is the fallback and the one this page walks, because its code is in the repo. With <code>VLLM_BATCH_INVARIANT=1</code> only FLA or FlashInfer is allowed (PR <a href="https://github.com/vllm-project/vllm/pull/69488">#69488</a>).</doc-note>
+
+<h2 id="cache">Where the state lives</h2>
+<p class="lead">Each GDN layer keeps its state in one page of the shared KV cache. A page holds the conv window, the recurrent state and, with ReplaySSM, the replay rings. The page sets the attention block size.</p>
+<p>How the pool, the groups and the <span class="tip">block tables<template><h5>Block table</h5><p>Per request, the ids of the blocks that hold its key/value (KV) cache, in order. A's is [1, 3, 4, 2]; key position p sits in block <code>table[p // block_size]</code>. The PagedAttention paper's operating-system analogy calls it a page table, and FlashAttention's code calls it <code>page_table</code>.</p><p class="tip-more"><a href="00-vllm-inference.html#block-table-read">More ›</a></p></template></span> handle these pages is on <a href="02a-hybrid-kv-cache.html#mamba">2A §8</a> and <a href="02a-hybrid-kv-cache.html#page-size">2A §4</a>; this section covers only what is inside one page. <code>MambaStateShapeCalculator.gated_delta_net_state_shape()</code> lists the tensors in page order (<code>vllm/model_executor/layers/mamba/mamba_utils.py:295</code>), and the page size is their plain sum.</p>
+<table>
+  <tr><th>tensor, in page order</th><th>shape (one layer, TP1)</th><th>dtype</th><th>bytes</th><th>only with</th></tr>
+  <tr><td>conv window</td><td>(10240, 3 + <i>T</i>)</td><td>bf16</td><td>61,440 (<i>T</i> = 0)</td><td></td></tr>
+  <tr><td>recurrent state S</td><td>(48, 128, 128)</td><td>fp32</td><td>3,145,728</td><td></td></tr>
+  <tr><td><code>d</code> ring</td><td>(48, <i>R</i>, 128)</td><td>like S</td><td>393,216 (<i>R</i> = 16)</td><td>ReplaySSM</td></tr>
+  <tr><td><code>k</code> ring</td><td>(16, <i>R</i>, 128)</td><td>like S</td><td>131,072</td><td>ReplaySSM</td></tr>
+  <tr><td><code>g</code> ring</td><td>(48, <i>R</i>)</td><td>fp32</td><td>3,072</td><td>ReplaySSM</td></tr>
+  <tr><td>trackers</td><td>(2,)</td><td>int32</td><td>8</td><td>ReplaySSM</td></tr>
+</table>
+<p><i>T</i> is the number of draft tokens, <i>R</i> the ring length: <i>R</i> = <i>L</i> = 16 for standard decode and <i>R</i> = <i>L</i> + 1 + <i>T</i> with speculative decoding (lines 319-321). The rings take the SSM state dtype since PR <a href="https://github.com/vllm-project/vllm/pull/71166">#71166</a> (<code>vllm/model_executor/layers/mamba/mamba_utils.py:138</code>).</p>
+<p><b>The page sets the block.</b> All groups share one page size, so an attention page must hold a GDN page. <code>_align_hybrid_block_size()</code> picks the smallest attention block, in multiples of 64 tokens, whose page is at least the GDN page; then it pads the GDN page to match.</p>
+<doc-code src="vllm/platforms/interface.py" lines="1206-1238" collapsed caption="_align_hybrid_block_size(): with prefix caching the alignment includes the checkpoint alignment, 64 for GDN.">
+  <doc-pin line="1209" tone="info" title="Checkpoint alignment">64: checkpoints are stored at chunk starts (§4).</doc-pin>
+  <doc-pin line="1231" tone="ok" title="The formula">64 × ⌈GDN page / (64 × 4,096 B)⌉ tokens.</doc-pin>
+</doc-code>
+<div class="example" data-label="Worked example · Qwen3.8-27B page sizes (script sizes.py, see References)">
+<table>
+  <tr><th>configuration</th><th>GDN state, bytes</th><th>block (tokens)</th><th>page = block × 4,096 B</th><th>padding</th><th>blocks per request and group, prefix caching on</th></tr>
+  <tr><td>default</td><td>61,440 + 3,145,728 = 3,207,168</td><td>64 × ⌈12.23⌉ = 832</td><td>3,407,872</td><td>6.26 %</td><td>up to 2 + 1 checkpoint = 3</td></tr>
+  <tr><td>ReplaySSM, <i>L</i> = 16</td><td>3,207,168 + 527,368 = 3,734,536</td><td>64 × ⌈14.25⌉ = 960</td><td>3,932,160</td><td>5.29 %</td><td>3</td></tr>
+  <tr><td>MTP, <i>T</i> = 3</td><td>122,880 + 3,145,728 = 3,268,608</td><td>64 × ⌈12.47⌉ = 832</td><td>3,407,872</td><td>4.26 %</td><td>2 + 3 draft + 1 = 6</td></tr>
+  <tr><td>ReplaySSM + MTP, <i>R</i> = 20</td><td>122,880 + 3,145,728 + 659,208 = 3,927,816</td><td>64 × ⌈14.98⌉ = 960</td><td>3,932,160</td><td>0.11 %</td><td>3 (no draft blocks)</td></tr>
+</table>
+<p>The block counts come from <code>MambaManager.max_allocated_blocks_per_request()</code> (<code>vllm/v1/core/single_type_kv_cache_manager.py:2118</code>): 2 states while crossing a boundary, + one per draft token, + one prefill checkpoint block. One block id spans 16 layers per group, so 52 MiB with 832-token blocks and 60 MiB with 960-token blocks.</p>
+</div>
+<doc-note tone="warn"><strong>Easy to get wrong: ReplaySSM changes the block size.</strong> With the default ring the Qwen3.8-27B block grows from 832 to 960 tokens. Prefix hits then come in 960-token steps, and every GDN block id costs 60 MiB instead of 52 MiB. PR <a href="https://github.com/vllm-project/vllm/pull/71166">#71166</a> measured the KV capacity of Qwen3.5-122B-A10B at <code>--max-model-len 16384</code> on one GB300: 9,217,170 tokens without ReplaySSM, 8,004,754 (−13.2 %) with fp32 rings.</doc-note>
+
+<h2 id="checkpoints">Prefix-cache checkpoints</h2>
+<p class="lead">A state summarises its whole prefix, so prefix caching saves it at block boundaries. During prefill the chunk kernel stores the state at one chosen boundary, and a small kernel copies it, with its conv window, into a block of its own.</p>
+<p><b>Two sides.</b> The scheduler decides where a checkpoint goes and gives it a block; the worker's kernels fill that block. A <b>detached</b> checkpoint block sits outside the request's block table. So table slot <i>i</i> keeps meaning "the state after (<i>i</i> + 1) × 832 tokens" (the block-slot invariant of PR <a href="https://github.com/vllm-project/vllm/pull/70994">#70994</a>, <a href="02a-hybrid-kv-cache.html#mamba">2A §8</a>).</p>
+<ol>
+  <li><b>Scheduler: pick at most one position per prefill chunk.</b> <code>MambaManager.prepare_prefill_checkpoint()</code> calls <code>_select_prefill_checkpoint()</code>. The candidate is the longest reusable prefix of the prompt, rounded down to the cache-hit alignment (the 832-token block unless partial hits are on). With dense retention (<code>prefix_cache_retention_interval=None</code>) the end of this chunk, rounded down to a block, is a second candidate. It allocates one block, caches it under the prefix hash and records <code>(offset, block)</code> for the worker.</li>
+  <li><b>Check: can the kernel export it?</b> <code>is_mamba_prefill_checkpoint_valid()</code> checks three things. The chunk starts on a hash block; the position is at least one hash block past the start and inside the chunk; its offset from the start is a multiple of 64.</li>
+  <li><b>Worker: the chunk kernel stores the state.</b> <code>MambaPrefillCheckpointBuilder.build()</code> turns the plan into two device tensors, <code>checkpoint_offsets</code> and <code>state_indices</code>. <code>_forward_triton_prefill_with_checkpoints()</code> passes the offsets to the chunk kernel, which stores the state entering chunk offset / 64 into a per-sequence buffer.</li>
+  <li><b>Worker: the exporter moves it into the block.</b> <code>MambaPrefillCheckpointExporter.export()</code> runs <code>store_cache_checkpoints_kernel</code>: it copies the 3 raw (pre-convolution) inputs before the checkpoint into the block's conv window, and the buffered state into the block's S.</li>
+</ol>
+<doc-code src="vllm/third_party/flash_linear_attention/ops/chunk_delta_h.py" lines="143-148" caption="The chunk kernel: a checkpoint offset becomes a chunk index; offsets not on a chunk start, or at the very end, are ignored.">
+  <doc-pin line="146" tone="info" title="Per sequence">One offset per prefill row; 0 means none.</doc-pin>
+  <doc-pin line="147" tone="warn" title="Only chunk starts">o_c % 64 == 0 and o_c &lt; T, else −1.</doc-pin>
+</doc-code>
+<doc-code src="vllm/model_executor/layers/mamba/checkpoint.py" lines="208-253" collapsed caption="store_cache_checkpoints_kernel: the conv window comes from the raw projected inputs, the state from the kernel's buffer.">
+  <doc-pin line="208" tone="info" title="Skip">No block or offset 0: nothing to store.</doc-pin>
+  <doc-pin line="219" tone="ok" title="Conv window">The 3 tokens just before the checkpoint position.</doc-pin>
+  <doc-pin line="249" tone="ok" title="State">One contiguous copy of the 48 × 128 × 128 state.</doc-pin>
+</doc-code>
+<div class="example" data-label="Worked example · the 3,000-token prompt, 832-token blocks, one prefill step">
+  <ul>
+    <li>Candidate: the reusable prefix of 3,000 tokens keeps at least 1 token for the <span class="tip">logits<template><h5>Logits</h5><p>One raw score per vocabulary entry for the next token: 128,256 numbers for Llama-3. Softmax turns them into probabilities; the sampler picks from them.</p><p class="tip-more"><a href="03-model-execution.html#logits-and-sampling">More ›</a></p></template></span>, so ⌊(3,000 − 1) / 832⌋ × 832 = 2,496 (<code>get_reusable_prefix_length()</code>, <code>vllm/v1/kv_cache_interface.py:713</code>).</li>
+    <li>Valid: start 0 is on a block; 0 + 832 ≤ 2,496 &lt; 3,000; 2,496 = 39 × 64. So offset 2,496 and chunk index 39 (the purple chunk in §4).</li>
+    <li>The exporter writes raw inputs 2,493, 2,494, 2,495 into the conv window and S@2496 into the detached block. The final state S@3000 goes to the request's running slot, table index 3 (tokens 2,497 to 3,328).</li>
+    <li>The states at 832 and 1,664 are not stored: with the default retention of 0 the chunk exports only this one checkpoint.</li>
+  </ul>
+  <p><b>A later hit.</b> A second request shares the first 2,600 tokens. The lookup finds S@2496 (<a href="02a-hybrid-kv-cache.html#mamba">2A §8</a> walks it); the request resumes from that block's conv window and S (<code>has_initial_state</code> is true for its prefill row) and computes tokens 2,496 onward.</p>
+</div>
+<p><b>Retention: which states stay cached.</b> <code>prefix_cache_retention_interval</code> defaults to 0, "semantic checkpoints only": the prompt's last block boundary (above), a shared-prefix junction, and the latest decode boundary (<code>vllm/config/cache.py:309</code>). <code>None</code> keeps a state at every boundary a chunk crosses. Positive intervals are for sliding-window groups only.</p>
+<p>PR <a href="https://github.com/vllm-project/vllm/pull/72081">#72081</a> (2026-12-05) rejects positive intervals for Mamba and GDN models. Mamba prefill exports at most one checkpoint per chunk and does not split chunks at the interval.</p>
+<p><b>The latest decode state.</b> With retention 0, <code>keep_decode_resume_state</code> is on (<code>vllm/v1/core/single_type_kv_cache_manager.py:2191</code>). While the request decodes, <code>remove_skipped_blocks()</code> holds the state block at the latest boundary of the common block grid, and <code>cache_retained_blocks()</code> caches it when the request finishes (PR <a href="https://github.com/vllm-project/vllm/pull/70838">#70838</a>, 2026-12-02). A follow-up turn then reprocesses at most one common block.</p>
+<p>PR <a href="https://github.com/vllm-project/vllm/pull/69873">#69873</a> (2026-12-15) also stores that state to the CPU tier of the offloading connector (<a href="11c-kv-offload-flow.html">11C</a>). In its test, a 52-token prompt with 45 output tokens finished at 96 computed tokens. The follow-up external hit was 96 tokens instead of 48.</p>
+<div class="why"><ul>
+  <li><b>Why one checkpoint per chunk.</b> The Triton path's checkpoint buffer has one row per sequence (<code>_checkpoint_buffer_spec</code>, <span class="tip"><code>max_num_seqs</code><template><h5>max_num_seqs</h5><p>The most requests that may run in one step: 1,024 by default on large GPUs.</p></template></span> rows), and PR <a href="https://github.com/vllm-project/vllm/pull/72081">#72081</a> states that "detached prefill checkpoints export at most one checkpoint per chunk". That is why it dropped periodic intervals for Mamba models instead of splitting chunks at them.</li>
+  <li><b>Why save the conv window too.</b> Without it the first 3 tokens after a hit would convolve with zeros, and the hit would silently change the output.</li>
+</ul></div>
+
+<h2 id="replayssm">ReplaySSM: decode without writing the state <span class="eli5-tag">ELI5</span></h2>
+<p class="lead">At serving batch sizes a decode step spends most of its memory traffic on loading and storing the 3 MiB state. ReplaySSM stores the state only once every 16 steps and appends a 32 KiB row of inputs on the other steps.</p>
+<details class="eli5"><summary>Like a bank account with a monthly statement</summary><p>The bank does not reprint your full statement after every purchase. It prints a balance once a month and keeps the month's transactions in a short list. Your balance today is the last statement plus the list. ReplaySSM does the same: the checkpoint is the statement, the ring is the list of transactions, and every 16 steps it prints a new statement and clears the list.</p><p>Where it stops: the transactions here are not simple additions. Each one is a vector pair (d, k) and older ones fade by the gates since, so the "sum" is weighted (formula below).</p></details>
+<p><b>The problem.</b> A decode step of the plain kernel reads S and writes it back: 2 × 3 MiB per layer per request, while the token's own inputs are a few KiB. PR <a href="https://github.com/vllm-project/vllm/pull/62004">#62004</a> measured the plain kernel <code>fused_recurrent_gated_delta_rule_packed_decode</code> in isolation: it reaches 84.5 % of peak DRAM bandwidth on <span class="tip">H100<template><h5>H100</h5><p>NVIDIA Hopper data-center GPU: 80 GB of high-bandwidth memory (HBM) at 3.35 TB/s and about 990 TFLOPS of dense bf16.</p></template></span> at batch 128 with an fp32 state (78.3 % on B300). </p>
+<p>At that point the per-step state store is the bottleneck. At batch 1–8 the kernel is latency-bound instead (9.0 % on H100), and <span class="tip">MLP<template><h5>MLP (FFN)</h5><p>The feed-forward block of each layer: up-project, activation, down-project. It works on each token alone and holds about two thirds of a dense model's weights.</p></template></span> layers dominate the step; ReplaySSM does not target that case.</p>
+<p><b>The idea.</b> Keep S fixed at a <b>checkpoint</b> S<sub>0</sub>. Append each step's inputs to a <b>ring</b> of <i>L</i> rows: the correction <code>d</code> (48 × 128 values), the key <code>k</code> (16 × 128) and the gate <code>g</code> (48). Unrolling the recurrence over <i>n</i> ring rows gives</p>
+<p style="text-align:center"><b>S<sub>n</sub> = (α<sub>1</sub> ⋯ α<sub>n</sub>) S<sub>0</sub> + Σ<sub>j</sub> (α<sub>j+1</sub> ⋯ α<sub>n</sub>) d<sub>j</sub> k<sub>j</sub>ᵀ</b></p>
+<p>so S q = (Πα) (S<sub>0</sub> q) + Σ<sub>j</sub> (Π<sub>i&gt;j</sub> α<sub>i</sub>) d<sub>j</sub> (k<sub>j</sub> · q). The kernel needs only S q and S k, which are 128 numbers each, so it never builds S on a normal step.</p>
+<p>Every <i>L</i> steps it <b>flushes</b>: rebuilds S, folds in the current token, stores it as the new checkpoint and empties the ring. The design is by Dao AI Lab and NVIDIA; the derivation and figures are in their <a href="https://dao-lab.ai/blog/2026/replayssm/">ReplaySSM blog post</a> (the toy below is this page's own).</p>
+<doc-anim id="ring-anim" caption="ReplaySSM on the 2 × 2 toy with a 4-row ring (L = 4): five tokens, the plain recurrence alongside for comparison. Values from toy.py (References).">
+  <div data-step="Start: the checkpoint S0 = 0.2 · I is in the page; the ring is empty; ring_pos = 0.">
+    <div class="gr-st"><div><b>checkpoint S<sub>0</sub></b><table class="mx"><tr><td>0.2</td><td>0</td></tr><tr><td>0</td><td>0.2</td></tr></table></div><div><b>ring (L = 4)</b><div class="gr-ring" style="--n:4"><div class="old"><b>row 0</b>—</div><div class="old"><b>row 1</b>—</div><div class="old"><b>row 2</b>—</div><div class="old"><b>row 3</b>—</div></div></div></div>
+  </div>
+  <div data-step="Token 1 (α 0.9, β 0.5): write_pos 0, no flush. The kernel replays an empty ring, outputs o, and appends d, k, g to row 0.">
+    <div class="gr-st"><div><b>checkpoint S<sub>0</sub></b> unchanged<table class="mx"><tr><td>0.2</td><td>0</td></tr><tr><td>0</td><td>0.2</td></tr></table></div><div><b>ring</b><div class="gr-ring" style="--n:4"><div class="new"><b>row 0</b>d [0.41, 0.25]<br>k [1, 0]<br>g −0.105</div><div class="old"><b>row 1</b>—</div><div class="old"><b>row 2</b>—</div><div class="old"><b>row 3</b>—</div></div></div><div><b>output</b><br>replay [0.59, 0.25]<br>plain [0.59, 0.25]</div></div>
+  </div>
+  <div data-step="Token 2 (α 0.8): write_pos 1. Replay: S q = 0.9 · (S0 q) + d1 (k1 · q); then α, then the new d. Row 1 is appended.">
+    <div class="gr-st"><div><b>checkpoint S<sub>0</sub></b> unchanged</div><div><b>ring</b><div class="gr-ring" style="--n:4"><div class="live"><b>row 0</b>d [0.41, 0.25]<br>k [1, 0]</div><div class="new"><b>row 1</b>d [−0.5, 0.428]<br>k [0, 1]<br>g −0.223</div><div class="old"><b>row 2</b>—</div><div class="old"><b>row 3</b>—</div></div></div><div><b>output</b><br>replay [−0.5, 0.572]<br>plain [−0.5, 0.572]</div></div>
+  </div>
+  <div data-step="Token 3 (α 0.9, q = [0.8, 0.6]): write_pos 2. Two rows to replay; the sum is worked out below.">
+    <div class="gr-st"><div><b>ring</b><div class="gr-ring" style="--n:4"><div class="live"><b>row 0</b>d [0.41, 0.25]</div><div class="live"><b>row 1</b>d [−0.5, 0.428]</div><div class="new"><b>row 2</b>d [0.605, −0.020]<br>k [0.6, 0.8]</div><div class="old"><b>row 3</b>—</div></div></div><div><b>output</b><br>replay [0.651, 0.434]<br>plain [0.651, 0.434]</div></div>
+    <p style="font-size:13px">0.72 · S<sub>0</sub>q = [0.115, 0.086]; + 0.8 · d<sub>1</sub>(k<sub>1</sub>·q = 0.8) = [0.262, 0.160]; + d<sub>2</sub>(k<sub>2</sub>·q = 0.6) = [−0.300, 0.257]. Sum [0.078, 0.503], × α 0.9 = [0.070, 0.453], + d<sub>3</sub>(k<sub>3</sub>·q = 0.96) = [0.581, −0.019] → [0.651, 0.434].</p>
+  </div>
+  <div data-step="Token 4 (α 0.5): write_pos 3 = L − 1, so is_flush. The kernel rebuilds S from S0 and rows 0–2, folds token 4 in, and stores the new checkpoint.">
+    <div class="gr-st"><div><b>new checkpoint S<sub>0</sub></b> = S after token 4<table class="mx"><tr><td class="hl">0.272</td><td class="hl">0.109</td></tr><tr><td class="hl">0.517</td><td class="hl">−0.075</td></tr></table></div><div><b>ring</b> (rows now unused)<div class="gr-ring" style="--n:4"><div class="fold"><b>row 0</b>folded</div><div class="fold"><b>row 1</b>folded</div><div class="fold"><b>row 2</b>folded</div><div class="old"><b>row 3</b>not written</div></div></div><div><b>output</b><br>replay [0.272, 0.517]<br>plain [0.272, 0.517]</div></div>
+  </div>
+  <div data-step="Token 5: ring_pos was reset to 0, so the ring counts as empty; row 0 is overwritten. Output matches the plain recurrence again.">
+    <div class="gr-st"><div><b>checkpoint S<sub>0</sub></b><table class="mx"><tr><td>0.272</td><td>0.109</td></tr><tr><td>0.517</td><td>−0.075</td></tr></table></div><div><b>ring</b><div class="gr-ring" style="--n:4"><div class="new"><b>row 0</b>d [0.878, −0.233]<br>k [1, 0]</div><div class="old"><b>row 1</b>stale</div><div class="old"><b>row 2</b>stale</div><div class="old"><b>row 3</b>—</div></div></div><div><b>output</b><br>replay [0.752, 0.085]<br>plain [0.752, 0.085]</div></div>
+  </div>
+</doc-anim>
+<p>Stale rows are never cleared: the kernel masks every row at or past <code>write_pos</code> (<code>cache_valid</code>), so a recycled block needs no zeroing either.</p>
+<div class="example" data-label="Worked example · bytes per Qwen3.8-27B GDN layer per decode step, one request (script planner.py, see References)">
+<table>
+  <tr><th>step</th><th>reads</th><th>writes</th><th>total</th></tr>
+  <tr><td>plain kernel, every step</td><td>S: 3,145,728</td><td>S: 3,145,728</td><td>6,291,456</td></tr>
+  <tr><td>ReplaySSM, ring holds p rows (p = 0…14)</td><td>S<sub>0</sub> + p rows of 32,960</td><td>one row: 32,960</td><td>3,178,688 (p = 0) to 3,640,128 (p = 14)</td></tr>
+  <tr><td>ReplaySSM flush (p = 15)</td><td>S<sub>0</sub> + 15 rows</td><td>S: 3,145,728</td><td>6,785,856</td></tr>
+  <tr><td>ReplaySSM, average over 16 steps</td><td></td><td></td><td>3,620,436: 1.74× less</td></tr>
+</table>
+<p>A row is d (48 × 128 × 4 B) + k (16 × 128 × 4 B) + g (48 × 4 B) = 32,960 B, 95× smaller than S. The count leaves out q, k, v (equal in both) and the flush's second pass over S<sub>0</sub>, which mostly hits in L2. It is this page's estimate, not a measurement; the measured kernel speedups are below.</p>
+</div>
+<p><b>Measured</b> in PR <a href="https://github.com/vllm-project/vllm/pull/62004">#62004</a> (L = 16, greedy, <span class="tip">CUDA graphs<template><h5>CUDA graph</h5><p>A recording of a fixed sequence of GPU kernel launches with fixed shapes and memory addresses. Replaying it costs one launch instead of hundreds, which matters for small decode steps.</p><p class="tip-more"><a href="03-model-execution.html#capture-once-replay-every-step">More ›</a></p></template></span> on), whole-model decode step time, standard ÷ ReplaySSM:</p>
+<table>
+  <tr><th>batch</th><th>Qwen3.5-4B, H100, fp32 state</th><th>Qwen3.5-4B, H100, fp16 state</th><th>Qwen3.5-122B-A10B-NVFP4, B300, fp32 state</th></tr>
+  <tr><td>1</td><td>0.99×</td><td>0.99×</td><td>0.96×</td></tr>
+  <tr><td>32</td><td>1.08×</td><td>1.03×</td><td>1.09×</td></tr>
+  <tr><td>128</td><td>1.21×</td><td>1.06×</td><td>1.16×</td></tr>
+  <tr><td>512</td><td>1.30×</td><td>1.08×</td><td>1.22×</td></tr>
+</table>
+<p>The GDN kernel alone is up to 1.67× faster on H100 (fp32, batch 512). The <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/features/automatic_prefix_caching.md#gated-deltanet-replayssm">prefix caching feature doc</a> (<a href="https://docs.vllm.ai/en/latest/features/automatic_prefix_caching.html">docs.vllm.ai</a>) reports 1.1–1.3× faster decode for Qwen3.5-122B-A10B-NVFP4 on one GB300 at 64–512 concurrent requests, and 3–7 % slower with a single request.</p>
+<div class="why"><ul>
+  <li><b>Why L = 16.</b> #62004 swept L = 8, 16, 32: the speedup is bell-shaped, trading flush frequency against the rows each step replays. 16 was best in every entry (for example 1.46× vs 1.36× and 1.40× for Qwen3.5-122B on B300 at batch 256), so it is the default. The GDN maximum is 32 (<code>GDN_MAX_BUFFER_LEN</code>).</li>
+  <li><b>Why rings in the state dtype.</b> With fp16 rings an fp32 state lost precision silently: relative state error 3.3e-4 after 2,000 steps against 1.2e-6 without ReplaySSM. PR <a href="https://github.com/vllm-project/vllm/pull/71166">#71166</a> (2026-12-06) made the rings fp32 (8.0e-7) and, to keep the speed, replaced the per-step state rebuild with the low-rank read above. On GB300 that was 2.0–2.5× faster than before at 1 row. The cost is the KV capacity in §5.</li>
+  <li><b>Why the flush flag is an input.</b> Under continuous batching the rows of one batch sit at different ring positions, so the flush cannot be a compile-time constant. The planner writes it per row on the GPU, and one captured CUDA graph covers flush and non-flush rows (#62004).</li>
+</ul></div>
+<doc-note tone="info"><strong>Who can use it.</strong> <code>--use-replayssm</code> needs <code>--mamba-backend triton</code>. It rejects stochastic rounding, a scaled beta, more than 7 draft tokens and a buffer longer than 32 (<code>_replayssm_unsupported_reason()</code>, <code>vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py:1211</code>), and <code>VLLM_BATCH_INVARIANT=1</code> (line 1190).</doc-note>
+<doc-note tone="info"><strong>What is new.</strong> Standard-decode GDN ReplaySSM (PR #62004, 2026-11-24) predates the old pin of this site. New since then are the fp32 rings (#71166), the in-page trackers (PR <a href="https://github.com/vllm-project/vllm/pull/65510">#65510</a>, 2026-12-02) and speculative decoding (§12). The 8-bit SSM cache of PR <a href="https://github.com/vllm-project/vllm/pull/52962">#52962</a> is for Mamba2 layers only; a GDN layer rejects it.</doc-note>
+
+<h2 id="replay-kernel">The ReplaySSM decode kernel, line by line</h2>
+<p class="lead">One Triton program handles one tile of value rows for one request and one value head. It reads the checkpoint once, replays the ring with dot products, writes the output, and then either appends a ring row or rebuilds and stores the state.</p>
+<p>The wrapper <code>fused_recurrent_gated_delta_rule_replayssm()</code> launches a grid of (⌈128 / <code>BV</code>⌉, decode rows, 48 value heads) programs. Its launch tile comes from a per-GPU table (<code>replayssm_config.py</code>, tuned on B200/GB300 and H100/H200 by PR <a href="https://github.com/vllm-project/vllm/pull/71166">#71166</a>). The ring is padded to <code>BC</code> = max(16, next power of 2 of the ring length) rows. Inputs per program are the same as the plain kernel's, plus the three rings and the per-row <code>write_pos</code> and <code>is_flush</code> from the planner (§9).</p>
+<p>The walk follows the running request at its 8th decode step: <code>seq_len</code> = 3,008, so <code>write_pos</code> = 7 and ring rows 0–6 hold steps 3,001–3,007 (ReplaySSM block 960, §9).</p>
+<doc-anim id="replay-walk" bubble caption="fused_recurrent_gated_delta_rule_replayssm_kernel, normal (non-flush) path, for one value tile and head of the running request at seq_len 3,008. Click the code or the bubble to step.">
+<doc-code src="vllm/third_party/flash_linear_attention/ops/fused_recurrent_replayssm.py" lines="67-199"></doc-code>
+  <div data-line="68-74" data-step="Find the request's state slot; a padded row (slot 0, the null block) writes zeros and stops.">
+    <div class="walk-vars"><span class="tok">state_idx = slot of table index 3</span></div>
+  </div>
+  <div data-line="79-81" data-step="Read this row's ring cursor and flush flag; rows below write_pos are valid.">
+    <div class="walk-vars"><span class="tok acc">write_pos 7</span><span class="tok acc">is_flush 0</span><span class="tok">cache_valid rows 0–6</span></div>
+  </div>
+  <div data-line="84-92" data-step="The current token's gates, as in the plain kernel.">
+    <p>g = −exp(A_log) · softplus(a + dt_bias), α = e<sup>g</sup>, β = sigmoid(b): one scalar each for this head.</p>
+  </div>
+  <div data-line="95-100" data-step="Decay factors for the replay: row j fades by the gates of the rows after it.">
+    <p>From 7 cached gates g<sub>0</sub>…g<sub>6</sub>: <code>b_replay_decay[j]</code> = exp(g<sub>j+1</sub> + … + g<sub>6</sub>), and <code>b_total_decay</code> = exp(g<sub>0</sub> + … + g<sub>6</sub>) for the checkpoint. <code>tl.cumsum</code> is a prefix sum over the 16 padded rows.</p>
+  </div>
+  <div data-line="103-104" data-step="Point at this slot's d ring (per value head) and k ring (per key head).">
+    <p>d: <code>[48, 16, 128]</code> per slot, so this head's 16 rows. k: <code>[16, 16, 128]</code>, row block of key head <code>i_hv // 3</code>.</p>
+  </div>
+  <div data-line="107-110" data-step="Load this tile of the current value vector v.">
+    <div class="walk-vars"><span class="tok">b_v [BV] fp32</span></div>
+  </div>
+  <div data-line="113-122" data-step="Full-length reciprocal norms of q and k, so tiles can be scaled one at a time.">
+    <p>1 / √(Σq² + 1e-6) over all 128 entries; the tiles below multiply by it.</p>
+  </div>
+  <div data-line="136" data-step="Only one program per key head appends k: the first value tile of the first of its 3 value heads.">
+    <p>Otherwise 3 heads × ⌈128 / BV⌉ tiles would write the same k row.</p>
+  </div>
+  <div data-line="137-152" data-step="Loop over K in tiles: load q and k tiles, scale q, and accumulate k · q for the current token.">
+    <div class="walk-vars"><span class="tok acc">cur_kq += Σ k·q (tile)</span></div>
+  </div>
+  <div data-line="154-171" data-step="The low-rank read: S0 q and S0 k from the checkpoint tile, and K_ring q and K_ring k from the 7 cached keys.">
+    <p><code>b_state_q</code> = S<sub>0</sub> q, <code>b_state_k</code> = S<sub>0</sub> k (BV values each); <code>b_cache_q</code>[j] = k<sub>j</sub> · q and <code>b_cache_k</code>[j] = k<sub>j</sub> · k (16 values, rows 7–15 masked to 0). S<sub>0</sub> is read once, tile by tile; it is never written here.</p>
+  </div>
+  <div data-line="173-179" data-step="Append the current k tile to ring row 7 (non-flush steps only).">
+    <div class="walk-vars"><span class="tok acc">k_cache[slot, key head, 7, :]</span></div>
+  </div>
+  <div data-line="182-185" data-step="After the loop, load the ring's d rows and scale row j by its replay decay.">
+    <p><code>b_d_scaled</code>: <code>[BV, 16]</code>, columns 7–15 zero.</p>
+  </div>
+  <div data-line="186-191" data-step="Combine: S q = total_decay · (S0 q) + Σj d_scaled[:, j] · (kj · q), and the same for S k.">
+    <p>This is the unrolled recurrence of §7 without building the <code>[BV, 128]</code> state tile.</p>
+  </div>
+  <div data-line="195-199" data-step="Apply this token's α, form d_cur = β (v − α S k), and write the output o = α S q + d_cur (k · q).">
+    <div class="walk-vars"><span class="tok acc">b_d_cur [BV]</span><span class="tok acc">o [BV] → out</span></div>
+  </div>
+</doc-anim>
+<doc-code src="vllm/third_party/flash_linear_attention/ops/fused_recurrent_replayssm.py" lines="201-262" collapsed caption="The two endings: a flush rebuilds and stores the state; a normal step appends d and g.">
+  <doc-pin line="204" tone="info" title="Matrix multiply">The flush needs the whole tile, so it rebuilds it with <code>tl.dot</code>.</doc-pin>
+  <doc-pin line="229" tone="ok" title="Rebuild">S = total_decay · S0 + d_scaled · K_ring, in tf32x3 on NVIDIA.</doc-pin>
+  <doc-pin line="232" tone="ok" title="Fold the token">S_t = α S + d_cur kᵀ.</doc-pin>
+  <doc-pin line="240" tone="warn" title="In place">Overwrites the checkpoint in the same slot: <code>h0</code> and <code>ht</code> are the same tensor.</doc-pin>
+  <doc-pin line="253" tone="ok" title="Append">Row write_pos of d; g once per head (i_v == 0).</doc-pin>
+</doc-code>
+<p><b><code>tf32x3</code></b> (<code>DOT_INPUT_PRECISION</code>, line 375) splits each fp32 operand into a high and a low TF32 part and adds three tensor-core products, which keeps the flush close to fp32 accuracy. AMD Triton lacks it and uses its default (not covered here).</p>
+<doc-note tone="warn"><strong>Easy to get wrong: the ring stores d computed from the decayed state.</strong> The kernel's d is β (v − α S k), with α already applied (line 197); the replay then decays row j only by the gates after it. Storing β (v − S k) instead, or decaying row j by its own gate too, is off by one factor α per row, and the error grows until the next flush.</doc-note>
+
+<h2 id="planner">The planner: when to flush</h2>
+<p class="lead">A tiny kernel in the first GDN layer of each cache group decides, per request, which ring row this step writes and whether it flushes. With prefix caching it also flushes on the step that completes a block, so the cached state is exact.</p>
+<p><b>Where it runs.</b> <code>assign_replayssm_decode_planners()</code> marks the first executed ReplaySSM layer of each cache group (<code>vllm/v1/worker/replayssm_utils.py:18</code>). For Qwen3.8-27B those are model layers 0, 1 and 2, one per GDN group. In that layer, <code>_replayssm_decode()</code> calls <code>plan_replayssm_decode()</code> before the kernel. The other 15 layers of the group read the same <code>write_pos</code> and <code>is_flush</code> buffers, because all layers of a group advance in lockstep.</p>
+<p><b>The counter.</b> <code>ring_pos[slot]</code> counts the rows buffered since the slot's last flush. It is the first of the two in-page trackers (the last tensor of the page, PR <a href="https://github.com/vllm-project/vllm/pull/65510">#65510</a>), so a block copy moves it with the state. Prefill leaves the ring empty and resets it with <code>index_fill_</code> (<code>vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py:2965</code>).</p>
+<doc-code src="vllm/model_executor/layers/mamba/ops/ssu_dispatch.py" lines="53-77" caption="_plan_replayssm_decode_kernel: one GPU thread per decode row, no host read.">
+  <doc-pin line="60" tone="info" title="Padded rows">Null-block rows are planned as no-ops.</doc-pin>
+  <doc-pin line="64" tone="info" title="Cursor">Clamped to the last ring row.</doc-pin>
+  <doc-pin line="65" tone="ok" title="Regular flush">At the last row: once every L steps.</doc-pin>
+  <doc-pin line="71" tone="warn" title="Re-anchor">The first token of a block starts an empty ring.</doc-pin>
+  <doc-pin line="72" tone="warn" title="Boundary flush">The step that completes a block stores the exact state.</doc-pin>
+  <doc-pin line="77" tone="ok" title="Advance">0 after a flush, else +1.</doc-pin>
+</doc-code>
+<p><code>align_block_size</code> is the Mamba block size, or gcd(block size, <code>--prefix-match-unit</code>) when that is set (<code>get_replayssm_align_block_size()</code>, line 130). A hit can then resume inside a block, so the ring restarts at every unit. A unit that is a multiple of 16 adds no extra flushes.</p>
+<div class="example" data-label="Worked example · the running request with ReplaySSM: block 960, L = 16, decode from seq_len 3,001 (script planner.py, see References)">
+<table>
+  <tr><th>decode step's <code>seq_len</code></th><th><code>write_pos</code></th><th><code>is_flush</code></th><th>why</th></tr>
+  <tr><td>3,001</td><td>0</td><td>0</td><td>prefill reset the counter; 3,000 % 960 ≠ 0, so no re-anchor</td></tr>
+  <tr><td>3,002 … 3,015</td><td>1 … 14</td><td>0</td><td>append</td></tr>
+  <tr><td>3,016</td><td>15</td><td>1</td><td>last row: regular flush</td></tr>
+  <tr><td>3,017 … 3,832</td><td colspan="2">the same 16-step cycle; flushes at 3,032, 3,048, …, 3,832</td><td>51 more regular flushes</td></tr>
+  <tr><td>3,833 … 3,839</td><td>0 … 6</td><td>0</td><td>append</td></tr>
+  <tr><td>3,840</td><td>7</td><td>1</td><td>3,840 = 4 × 960 completes table index 3: boundary flush</td></tr>
+  <tr><td>3,841</td><td>0</td><td>0</td><td>(3,841 − 1) % 960 = 0: first token of table index 4, re-anchor</td></tr>
+</table>
+<p>Steps 3,001 to 3,840 are 840 decode steps: 53 flushes (52 regular, 1 at the boundary) and 787 appends. The plain kernel would store the full state 840 times.</p>
+</div>
+<div class="why"><ul>
+  <li><b>Why plan on the GPU.</b> The write position depends on the slot's counter, which lives in the page. Computing it on the GPU needs no device-to-host copy and works inside a captured CUDA graph. Before PR <a href="https://github.com/vllm-project/vllm/pull/65510">#65510</a> the trackers were off-page tensors that the runner had to allocate, bind and copy; in the page, block copies and KV accounting cover them.</li>
+  <li><b>Why a boundary flush.</b> Prefix caching hashes the block that ends at 3,840 as "the state after 3,840 tokens". Without the flush, the slot would hold an older checkpoint plus ring rows, and a later hit would resume from a state that is not at 3,840. PR <a href="https://github.com/vllm-project/vllm/pull/62004">#62004</a> calls this re-anchoring "so the checkpoint carries the exact block-boundary state for reuse".</li>
+</ul></div>
+
+<h2 id="decode-step">One decode step through a GDN layer</h2>
+<p class="lead">The <span class="tip">metadata builder<template><h5>Metadata builder</h5><p>A per-backend class that turns the common attention metadata into what its kernel needs. FlashAttention's builder also plans FlashAttention-3's work split ahead of time.</p><p class="tip-more"><a href="03-model-execution.html#ew-meta">More ›</a></p></template></span> runs once per step; the layer calls the conv update, the planner and the replay kernel. Nothing here reads a GPU value on the CPU.</p>
+<doc-seq id="decode-seq" caption="One decode step of the running request through GDN layer 0 (the planner layer of group 0), with ReplaySSM. Sketch: the projections and norm are batched over all requests.">
+<script type="text/plain">
+participants: run "Builder" layer "Layer 0" kern "Kernels" page "Page"
+--- once per engine step, on the CPU ---
+run -> run : build(): 1 decode row, write_pos buffer
+run -> layer : forward(hidden [1, 5120])
+layer -> kern : in_proj_qkvz, in_proj_ba
+layer -> kern : causal_conv1d_update
+kern -> page : read + shift the conv window
+layer -> kern : plan_replayssm_decode
+kern -> page : ring_pos 7 → 8
+layer -> kern : replay kernel, write_pos 7
+kern -> page : read S0, rows 0–6; append row 7
+kern --> layer : o [1, 48, 128]
+layer -> kern : gated RMSNorm, out_proj
+note over layer: other GDN layers: the same; only layers 1 and 2 plan (groups 1, 2)
+</script>
+</doc-seq>
+<doc-calls title="The calls of the decode path" caption="Tap a row to see its code.">
+<script type="text/plain">
+  QwenGatedDeltaNetAttention.forward_cuda()            @ vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py:1743
+    in_proj_qkvz(), in_proj_ba()                       @ vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py:1762
+    torch.ops.vllm.qwen_gdn_attention_core()           @ vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py:1835 -- custom op: opaque to torch.compile
+      qwen_gdn_attention_core()                        @ vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py:3694
+        QwenGatedDeltaNetAttention._forward_core()     @ vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py:2379 -- decode-only batch: fast path
+          _forward_core_decode_non_spec()              @ vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py:3350
+            causal_conv1d_update()                     @ vllm/model_executor/layers/mamba/ops/causal_conv1d.py:1119
+            _replayssm_decode()                        @ vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py:3409
+              plan_replayssm_decode()                  @ vllm/model_executor/layers/mamba/ops/ssu_dispatch.py:80 -- planner layer only
+              fused_recurrent_gated_delta_rule_replayssm() @ vllm/third_party/flash_linear_attention/ops/fused_recurrent_replayssm.py:265
+    out_proj()                                         @ vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py:1860
+</script>
+</doc-calls>
+<p><b>No host reads.</b> The builder computes everything it needs from CPU copies (<code>query_start_loc_cpu</code>, <code>seq_lens_cpu_upper_bound</code>). The planner reads the ring counter on the GPU, and the flush decision stays on the GPU. That is required on the steady decode path, which runs as a captured CUDA graph (<a href="03-model-execution.html">deep dive 3</a>).</p>
+<p><b>Mixed batches.</b> When prefills share the step, <code>_forward_core()</code> runs the decode rows first through the same ReplaySSM call (lines 2805-2822). Then it runs the prefill rows through the chunk kernel (lines 2848-2955) and resets the prefill rows' ring counters (line 2965).</p>
+
+<h2 id="builder">The metadata builder</h2>
+<p class="lead"><code>GDNAttentionMetadataBuilder.build()</code> sorts a batch into decodes, prefills and speculative decodes, computes the chunk and checkpoint metadata on the CPU, and hands the ReplaySSM buffers to the layer.</p>
+<p>The builder runs once per <span class="tip">KV cache group<template><h5>KV cache group</h5><p>Layers with the same cache spec share one block table. A model that mixes full and sliding-window layers has one group per kind.</p></template></span> per step (three times for Qwen3.8-27B's GDN groups), on the CPU, before the forward pass. Its result, <code>GDNAttentionMetadata</code>, is read by all 16 layers of the group.</p>
+<div class="example" data-label="Running example · a mixed step">
+  <p>Request R1 is decoding at <code>seq_len</code> 3,008 (one token). Request R2 arrives with a fresh 3,000-token prompt, all scheduled in this step. ReplaySSM is on, block 960, prefix caching on. Batch order is decodes first: <code>query_start_loc_cpu</code> = [0, 1, 3001].</p>
+</div>
+<doc-code src="vllm/v1/attention/backends/gdn_attn.py" lines="487-524" caption="Step 1 · no speculative rows: split decodes from prefills, using only host copies.">
+  <doc-pin line="493" tone="info" title="No prior state">R2: query 3,000 and seq_len ≤ 3,000, so its state block holds nothing yet.</doc-pin>
+  <doc-pin line="502" tone="ok" title="The split">R1 → 1 decode; R2 → 1 prefill of 3,000 tokens.</doc-pin>
+  <doc-pin line="520" tone="info" title="One slot each">Column 0 of each row's Mamba block table: the running state slot.</doc-pin>
+</doc-code>
+<p><b>Step 2 · chunk metadata.</b> Because decodes are peeled off to the recurrent kernel, the chunk kernel gets the prefill-only offsets: <code>prefill_query_start_loc</code> = [0, 3000] (lines 677-687). <code>_build_chunk_metadata()</code> turns them into <code>chunk_indices</code> and <code>chunk_offsets</code> for R2's 47 chunks on the CPU, so the kernel never syncs to count them (line 708). FlashInfer skips this; it reads <code>cu_seqlens</code> itself.</p>
+<p><b>Step 3 · checkpoints.</b> <code>self.checkpoint_builder.build(m, request_rows)</code> (line 756) reads the scheduler's plan: R1 has none (offset 0), R2 has offset 2,880 = 3 × 960 = 45 × 64. With FlashInfer prefill the plan is turned into FlashInfer's own form (<code>plan_flashinfer_checkpoints()</code>, line 50, alignment 64).</p>
+<doc-code src="vllm/v1/attention/backends/gdn_attn.py" lines="809-823" caption="Step 4 · ReplaySSM fields: buffers for the planner, and the alignment for boundary flushes.">
+  <doc-pin line="813" tone="info" title="Only plain decodes">Speculative rows use the verify kernel's trackers instead (§12).</doc-pin>
+  <doc-pin line="816" tone="ok" title="Persistent buffers">Fixed addresses, so a captured CUDA graph can replay; the planner fills them.</doc-pin>
+  <doc-pin line="820" tone="info" title="seq_lens">R1: 3,008, so the planner can spot block starts and ends.</doc-pin>
+  <doc-pin line="821" tone="ok" title="Alignment">960 here; gcd with <code>--prefix-match-unit</code> if set.</doc-pin>
+</doc-code>
+<p><b>Step 5 · CUDA-graph staging.</b> For a pure decode or pure speculative batch small enough for a full CUDA graph, <code>_stage_decode()</code> / <code>_stage_spec_decode()</code> copy the per-request tensors into persistent buffers. They fill the padding rows with the null block (lines 830-886). This mixed step runs without a full graph, so it skips staging.</p>
+<p><b>With speculative rows.</b> When drafts exist, decodes and spec decodes cannot share the step: plain decodes are reclassified as one-token prefills (lines 555-559). If the speculative rows lead the batch, which is <span class="tip">Model Runner<template><h5>Model runner</h5><p>The object inside each worker that turns a <code>SchedulerOutput</code> into GPU tensors, runs the model and samples. The current one is <code>GPUModelRunner</code> from Model Runner V2.</p><p class="tip-more"><a href="../arch-overview-tutorial/arch-overview-tutorial.html#the-model-runner-prepare-run-sample">More ›</a></p></template></span> V2's order, PR <a href="https://github.com/vllm-project/vllm/pull/71075">#71075</a> (2026-12-21) slices instead of gathering with <code>repeat_interleave</code> and <code>argsort</code> (<code>is_spec_prefix_contiguous</code>, lines 586-614). That made <code>build()</code> 1.62–1.80× faster and let mixed batches use the fused MTP kernel (§13) and the in-place ReplaySSM verify (H20: GDN layers 1.19–1.23× and 1.085–1.096× faster).</p>
+
+<h2 id="spec">ReplaySSM with speculative decoding</h2>
+<p class="lead">Without ReplaySSM a verify step writes one full state per draft token. With it, the verify kernel appends the window's rows to a longer ring and folds the accepted rows into the checkpoint only when the ring would overflow.</p>
+<p><b>The baseline.</b> A verify step checks <i>T</i> draft tokens plus one, so it runs the recurrence over <i>T</i> + 1 tokens per request. Any prefix of them may be accepted, so the next step must be able to start after any of them. The baseline kernel therefore stores the state after every verify token into its own state block, and the next step reads the block of the last accepted token. </p>
+<p>That is why <code>get_mamba_num_speculative_blocks()</code> returns <i>T</i> (<code>vllm/model_executor/layers/mamba/abstract.py:160</code>), as <a href="07-speculative-decoding.html#hybrid">deep dive 7 §7</a> says ("1 + <i>K</i> state blocks"). With prefix caching, 2A adds the copied-from block and the checkpoint block (§5).</p>
+<p><b>ReplaySSM verify.</b> PR <a href="https://github.com/vllm-project/vllm/pull/69180">#69180</a> (2026-12-11) ports TensorRT-LLM's GDN cached replay (<a href="https://github.com/NVIDIA/TensorRT-LLM/pull/16464">NVIDIA/TensorRT-LLM#16464</a>). One kernel, <code>gdn_replayssm_verify()</code>, reads the checkpoint h0 and the ring, computes all <i>T</i> + 1 outputs, and writes only the window's new rows. So <code>get_mamba_num_speculative_blocks()</code> returns 0 with ReplaySSM. Three differences from standard decode:</p>
+<ul>
+  <li><b>A longer ring.</b> <i>R</i> = <i>L</i> + 1 + <i>T</i> rows: up to <i>L</i> committed rows plus a whole window (lines 319-321 of <code>mamba_utils.py</code>).</li>
+  <li><b>Two trackers per slot.</b> <code>ring_start</code> (oldest live row) and <code>num_committed</code> (accepted rows since the checkpoint). Row <i>j</i> lives at (<code>ring_start</code> + <i>j</i>) % <i>R</i>, so the ring wraps instead of restarting.</li>
+  <li><b>Cumulative gates.</b> The <code>g</code> ring holds G, the log-decay from the checkpoint to each row, so h<sub>n</sub> = e<sup>G[n−1]</sup> h0 + Σ<sub>j&lt;n</sub> e<sup>G[n−1] − G[j]</sup> d<sub>j</sub> k<sub>j</sub>ᵀ. Inside the window the delta-rule corrections depend on each other, so the kernel solves a (<i>T</i> + 1) × (<i>T</i> + 1) lower-triangular system for them, like §4's chunk.</li>
+</ul>
+<p><b>The rule.</b> A verify of q = <i>T</i> + 1 tokens <b>flushes</b> when <code>num_committed</code> + q &gt; <i>L</i>. It folds the committed rows into h0 in place and stores its own rows' G relative to the new checkpoint. After <span class="tip">rejection sampling<template><h5>Rejection sampling</h5><p>Accept each draft with probability min(1, p/q), where p is the target's distribution and q the speculator's. At the first rejection, draw a replacement from what p has left over. The output follows p exactly.</p><p class="tip-more"><a href="07-speculative-decoding.html#rejection-sampling">More ›</a></p></template></span>, the runner commits the trackers with the same test, without reading anything back to the CPU:</p>
+<doc-code src="vllm/v1/worker/replayssm_utils.py" lines="333-351" caption="_postprocess_replayssm_kernel: commit the trackers after rejection sampling (one Triton program per request).">
+  <doc-pin line="335" tone="warn" title="Same test as the kernel">Did this verify fold the old rows into h0?</doc-pin>
+  <doc-pin line="336" tone="info" title="New start">After a flush, the window's first row is the oldest live row.</doc-pin>
+  <doc-pin line="341" tone="ok" title="Commit">Only accepted rows count; rejected rows are overwritten next time.</doc-pin>
+</doc-code>
+<doc-anim id="spec-anim" caption="The tracker rule on a small ring: L = 4, T = 1 draft token (q = 2), so R = 6. Six verify steps; accepted counts 2, 1, 2, 2, 1, 2. Values from spec.py (References).">
+  <div data-step="Verify 1: start 0, committed 0. 0 + 2 ≤ 4, no flush. The window writes rows 0 and 1; both accepted, so committed becomes 2.">
+    <div class="gr-ring" style="--n:6"><div class="new"><b>row 0</b>window</div><div class="new"><b>row 1</b>window</div><div class="old"><b>row 2</b></div><div class="old"><b>row 3</b></div><div class="old"><b>row 4</b></div><div class="old"><b>row 5</b></div></div>
+    <p>after: <code>ring_start</code> 0, <code>num_committed</code> 2</p>
+  </div>
+  <div data-step="Verify 2: 2 + 2 ≤ 4, no flush. Rows 2 and 3; one accepted, so committed becomes 3.">
+    <div class="gr-ring" style="--n:6"><div class="live"><b>row 0</b>committed</div><div class="live"><b>row 1</b>committed</div><div class="new"><b>row 2</b>window ✓</div><div class="new"><b>row 3</b>window ✗</div><div class="old"><b>row 4</b></div><div class="old"><b>row 5</b></div></div>
+    <p>after: <code>ring_start</code> 0, <code>num_committed</code> 3</p>
+  </div>
+  <div data-step="Verify 3: 3 + 2 > 4, flush. Rows 0–2 fold into h0; the window writes rows 3 and 4 (row 3's rejected value is overwritten). Both accepted: start 3, committed 2.">
+    <div class="gr-ring" style="--n:6"><div class="fold"><b>row 0</b>→ h0</div><div class="fold"><b>row 1</b>→ h0</div><div class="fold"><b>row 2</b>→ h0</div><div class="new"><b>row 3</b>window</div><div class="new"><b>row 4</b>window</div><div class="old"><b>row 5</b></div></div>
+    <p>after: <code>ring_start</code> 3, <code>num_committed</code> 2</p>
+  </div>
+  <div data-step="Verify 4: 2 + 2 ≤ 4, no flush. The window wraps: rows 5 and 0. Both accepted: committed 4.">
+    <div class="gr-ring" style="--n:6"><div class="new"><b>row 0</b>window</div><div class="old"><b>row 1</b></div><div class="old"><b>row 2</b></div><div class="live"><b>row 3</b>committed</div><div class="live"><b>row 4</b>committed</div><div class="new"><b>row 5</b>window</div></div>
+    <p>after: <code>ring_start</code> 3, <code>num_committed</code> 4</p>
+  </div>
+  <div data-step="Verify 5: 4 + 2 > 4, flush. Rows 3, 4, 5, 0 fold into h0; the window writes rows 1 and 2. One accepted: start 1, committed 1.">
+    <div class="gr-ring" style="--n:6"><div class="fold"><b>row 0</b>→ h0</div><div class="new"><b>row 1</b>window ✓</div><div class="new"><b>row 2</b>window ✗</div><div class="fold"><b>row 3</b>→ h0</div><div class="fold"><b>row 4</b>→ h0</div><div class="fold"><b>row 5</b>→ h0</div></div>
+    <p>after: <code>ring_start</code> 1, <code>num_committed</code> 1</p>
+  </div>
+  <div data-step="Verify 6: 1 + 2 ≤ 4, no flush. Rows 2 and 3; both accepted: committed 3.">
+    <div class="gr-ring" style="--n:6"><div class="old"><b>row 0</b></div><div class="live"><b>row 1</b>committed</div><div class="new"><b>row 2</b>window</div><div class="new"><b>row 3</b>window</div><div class="old"><b>row 4</b></div><div class="old"><b>row 5</b></div></div>
+    <p>after: <code>ring_start</code> 1, <code>num_committed</code> 3</p>
+  </div>
+</doc-anim>
+<p>Why <i>R</i> = <i>L</i> + 1 + <i>T</i>: without a flush, committed + q ≤ <i>L</i>, so at most <i>L</i> rows are ever committed. A flushing verify still needs the old committed rows (up to <i>L</i>) while it writes its q = <i>T</i> + 1 rows after them. That is <i>L</i> + <i>T</i> + 1 rows at once.</p>
+<div class="example" data-label="Worked example · Qwen3.8-27B with MTP, T = 3: L = 16, R = 20, q = 4 (script spec.py, see References)">
+<table>
+  <tr><th>verify</th><th>start, committed before</th><th>flush?</th><th>window rows</th><th>accepted</th><th>start, committed after</th></tr>
+  <tr><td>1</td><td>0, 0</td><td>no</td><td>0–3</td><td>4</td><td>0, 4</td></tr>
+  <tr><td>2</td><td>0, 4</td><td>no</td><td>4–7</td><td>2</td><td>0, 6</td></tr>
+  <tr><td>3</td><td>0, 6</td><td>no</td><td>6–9</td><td>3</td><td>0, 9</td></tr>
+  <tr><td>4</td><td>0, 9</td><td>no</td><td>9–12</td><td>4</td><td>0, 13</td></tr>
+  <tr><td>5</td><td>0, 13</td><td>13 + 4 &gt; 16: yes</td><td>13–16</td><td>1</td><td>13, 1</td></tr>
+  <tr><td>6</td><td>13, 1</td><td>no</td><td>14–17</td><td>4</td><td>13, 5</td></tr>
+  <tr><td>7</td><td>13, 5</td><td>no</td><td>18, 19, 0, 1</td><td>3</td><td>13, 8</td></tr>
+</table>
+<p>Memory per request, prefix caching on (§5). The baseline holds up to 6 blocks per GDN group (2 + 3 draft + 1 checkpoint): 3 × 6 × 52 MiB = 936 MiB. ReplaySSM holds up to 3: 3 × 3 × 60 MiB = 540 MiB. The baseline's conv window has 6 columns in both.</p>
+</div>
+<p><b>Measured</b> in #69180, Qwen3.6-35B-A3B-FP8 on one H200 against <code>main</code>'s fused <span class="tip">CUDA kernel<template><h5>Kernel (GPU)</h5><p>A function that runs on the GPU across thousands of threads at once. One forward pass of Llama-3-8B launches several hundred of them.</p></template></span> (§13), 512 SPEED-Bench prompts of about 4,373 tokens:</p>
+<table>
+  <tr><th></th><th>MTP, T = 3</th><th>DFlash, T = 7</th></tr>
+  <tr><td>KV cache tokens at 8k context (fp32 / fp16 / bf16 state)</td><td>1.85× / 1.82× / 1.82×</td><td>2.70× / 2.03× / 2.03×</td></tr>
+  <tr><td>throughput, concurrency 1–128, fp32 state</td><td>+0.5 … +7.6 %</td><td>+1.3 … +13.6 %</td></tr>
+  <tr><td><span class="tip">acceptance length<template><h5>Acceptance rate / length</h5><p>Rate: the share of drafts accepted. Length: tokens produced per verify step, the bonus token included (1 to K + 1).</p><p class="tip-more"><a href="07-speculative-decoding.html#settings">More ›</a></p></template></span></td><td>unchanged</td><td>0.2–0.8 % lower</td></tr>
+</table>
+<p>The verify kernel alone took 0.46–0.68× the time of the fused CUDA kernel on H200 with an fp32 state (MTP3, 1–512 requests).</p>
+<p><b>Prefix caching.</b> With trackers, the latest accepted state exists only as h0 plus committed rows. At block boundaries <code>gdn_replayssm_materialize()</code> writes the plain state into the block that prefix caching publishes (<code>vllm/model_executor/layers/mamba/ops/gdn_replayssm.py:831</code>), so a later hit needs no ring.</p>
+<doc-note tone="warn"><strong>Easy to get wrong: in the verify ring, g is cumulative.</strong> Standard decode stores each step's own gate and sums them in the kernel; the verify ring stores G from the checkpoint. Code that reads one ring with the other convention gets wrong decays without an error.</doc-note>
+<doc-note tone="info"><strong>The two never mix.</strong> Without a <span class="tip">drafter<template><h5>Speculator (drafter, proposer)</h5><p>The cheap component that guesses the next K tokens: an EAGLE head, MTP (multi-token prediction) layers, an n-gram matcher or a small model. Model Runner V2's classes are named after it: <code>EagleSpeculator</code>, <code>MTPSpeculator</code>.</p><p class="tip-more"><a href="07-speculative-decoding.html#proposing">More ›</a></p></template></span>, GDN uses the first tracker as the plain counter <code>ring_pos</code> and per-step gates. With a drafter, <code>use_replayssm_trackers</code> is true (<code>vllm/config/vllm.py:721</code>) and every decoding row takes the verify path, even a row that drafted nothing (<code>vllm/v1/attention/backends/gdn_attn.py:475</code>).</doc-note>
+
+<h2 id="fused-mtp">The fused MTP kernel without ReplaySSM</h2>
+<p class="lead">The default speculative path is a CUDA kernel that verifies all draft tokens of one request and head in one block. It reads one state and writes one state per token, so it is limited by the writes.</p>
+<p>Without <code>--use-replayssm</code>, speculative decoding on Qwen GDN layers uses a CUDA kernel by default (<code>VLLM_GDN_DECODE_KERNEL=cuda</code>, <code>vllm/envs.py:145</code>). One 256-thread block handles one (request, value head). It reads the source state once and runs the recurrence over the request's <i>T</i> + 1 tokens. It writes the state after every token to that token's slot, and applies the gated RMSNorm in the same kernel.</p>
+<p>There are two versions: <code>fused_gdn_decode_16bit_kernel.cu</code> for a bf16 or fp16 state and <code>fused_gdn_decode_kernel.cu</code> for any state dtype.</p>
+<doc-code src="csrc/gdn/fused_gdn_decode_16bit_kernel.cu" lines="203-207" caption="The source slot: the state after the last accepted token of the previous step.">
+  <doc-pin line="204" tone="info" title="Accepted − 1">Slot of the last accepted token; the drafts after it are dropped by not reading them.</doc-pin>
+</doc-code>
+<doc-code src="csrc/gdn/fused_gdn_decode_16bit_kernel.cu" lines="371-388" caption="Inside the token loop: every token writes its full state to its own slot.">
+  <doc-pin line="371" tone="info" title="Slot t">One state block per verify token: the 1 + T blocks of §12.</doc-pin>
+  <doc-pin line="387" tone="warn" title="The traffic">Rows of 8 values; 128 × 128 per head per token.</doc-pin>
+</doc-code>
+<doc-code src="csrc/gdn/fused_gdn_decode_16bit_kernel.cu" lines="121-126" caption="store_state8(): evict-first streaming stores since PR #76217.">
+  <doc-pin line="125" tone="ok" title="__stcs">Marks the write as unlikely to be read soon, so it does not push useful data out of L2.</doc-pin>
+</doc-code>
+<div class="example" data-label="Worked example · traffic of one verify step, MTP with T = 3, bf16 state">
+  <p>Per (request, value head) the kernel reads 1 state and writes 4: 128 × 128 × 2 B = 32 KiB each, so 160 KiB, 80 % of it writes. PR <a href="https://github.com/vllm-project/vllm/pull/76217">#76217</a> (2026-12-21) gives the batch view: at batch 128 with 32 value heads that is 512 MiB of writes per layer, far more than L2. Normal stores keep the written lines in L2 and evict the prefetched source states, the shared inputs and the next layer's weights.</p>
+</div>
+<p><b>Measured</b> in #76217 on one H200 (CUDA 13.0), kernel with 16 key heads, 32 value heads and K = V = 128. With a bf16 state, MTP3 and a cold L2 it was 3.0–7.4 % faster across batch 8–128 (235.1 → 222.6 µs at batch 128): 97.9 % of the measured <span class="tip">HBM<template><h5>HBM</h5><p>The GPU's main memory: 80 GB on an H100, read at about 3.35 TB/s. Weights, activations and the key/value (KV) cache live here. CUDA calls it global memory; the vLLM pages often just say GPU memory.</p><p class="tip-more"><a href="../attention-tutorial/03-flash-attention-in-vllm.html#the-gpu-words-you-need">More ›</a></p></template></span> roofline.</p>
+<p>End to end, Qwen3.5-35B-A3B at TP1 gained 2.77 % at batch 32 and 3.88 % at batch 64, with noise-level changes at 16 and 128. The fp32 kernel already uses <code>cp.async.cg</code> and was left unchanged.</p>
+<p><b>When it runs.</b> <code>_can_use_fused_gdn_mtp_decode()</code> (<code>vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py:3576</code>) has five conditions:</p>
+<ul><li>a plain beta, and only speculative rows in the decode part;</li><li>an fp32, bf16 or fp16 state;</li><li>1, 2, 3, 4 or 8 value heads per key head (Qwen3.8-27B has 3);</li><li>at most 16 tokens per request (<code>MAX_FUSED_GDN_MTP_TOKENS</code>).</li></ul>
+<p> Since PR <a href="https://github.com/vllm-project/vllm/pull/71075">#71075</a> it also runs when prefills follow the speculative rows. The layer slices the leading speculative rows, runs the fused kernel on them, and sends the rest through <code>_forward_core()</code> (lines 3641-3678). On H200 with MTP3 that gave +11.68 % / +4.05 % mixed-batch throughput on Qwen3.8-Flash-Next-FP8 (TP4) and +4.85 % / +5.70 % on Qwen3.5-35B-A3B (TP1), two pairs of runs each.</p>
+<div class="why"><ul>
+  <li><b>Fused CUDA kernel or ReplaySSM?</b> The fused kernel is the default and needs no extra page memory. ReplaySSM trades ring memory in every page for fewer writes and far fewer state blocks per request (936 vs 540 MiB per Qwen3.8-27B request with MTP3, §12). #69180 measured both on H200: the verify kernel took 0.46–0.68× the fused kernel's time with an fp32 state, and the KV cache held 1.82–2.70× more tokens.</li>
+</ul></div>
+
+<h2 id="why-table">Why it is built this way</h2>
+<p class="lead">Each design choice below comes from a pull request with its measurements. All numbers are on NVIDIA GPUs.</p>
+<table>
+  <tr><th>choice</th><th>why, from the pull request</th><th>hardware</th></tr>
+  <tr><td>ReplaySSM for standard decode (<a href="https://github.com/vllm-project/vllm/pull/62004">#62004</a>, 2026-11-24)</td><td>The per-step state store dominates HBM traffic at serving batch. Whole-model step 1.30× faster for Qwen3.5-4B (fp32 state, batch 512), 1.22× for Qwen3.5-122B-A10B-NVFP4; 0.96–0.99× at batch 1.</td><td>H100; B300</td></tr>
+  <tr><td>Ring length 16 by default (#62004)</td><td>Sweep of L = 8, 16, 32: bell-shaped, 16 best in every cell.</td><td>H100; B300</td></tr>
+  <tr><td>Flush flag per row, planned on the GPU (#62004, <a href="https://github.com/vllm-project/vllm/pull/65510">#65510</a>)</td><td>Rows of one batch sit at different ring positions; one CUDA graph covers both kinds of row; no device-to-host sync. In-page trackers remove the runner's off-page tracker allocation and copies; serving throughput unchanged (±0.25 %, Nemotron-3.5; GDN serving not measured).</td><td>B200</td></tr>
+  <tr><td>Boundary flush and re-anchor with prefix caching (#62004)</td><td>The cached block must hold the exact boundary state. GSM8K 20-shot: accuracy 0.925 with and without ReplaySSM; prefix-cache hit rate 0.86 vs 0.90.</td><td>H100</td></tr>
+  <tr><td>Rings in the SSM state dtype, low-rank read (<a href="https://github.com/vllm-project/vllm/pull/71166">#71166</a>, 2026-12-06)</td><td>fp16 rings capped an fp32 state: error 3.3e-4 vs 1.2e-6 after 2,000 steps; fp32 rings 8.0e-7. Reading S q and S k without building S kept the speed (2.0–2.5× faster at 1 row). Cost: KV capacity −13.2 % on Qwen3.5-122B.</td><td>GB300; H200</td></tr>
+  <tr><td>Replay-based verify for speculative decoding (<a href="https://github.com/vllm-project/vllm/pull/69180">#69180</a>, 2026-12-11)</td><td>No state block per draft token: 1.85× more KV cache tokens with MTP3 (fp32 state), throughput +0.5 … +7.6 %, acceptance unchanged.</td><td>H200</td></tr>
+  <tr><td>Slice spec-prefix batches (<a href="https://github.com/vllm-project/vllm/pull/71075">#71075</a>, 2026-12-21)</td><td>No gather/scatter by token index: <code>build()</code> 1.62–1.80× faster, GDN layers 1.19–1.23× (fused CUDA MTP) and 1.085–1.096× (ReplaySSM) faster on mixed batches.</td><td>H20; H200</td></tr>
+  <tr><td>Streaming stores in the fused MTP kernel (<a href="https://github.com/vllm-project/vllm/pull/76217">#76217</a>, 2026-12-21)</td><td>State writes are 80 % of its traffic and are not reread soon: 3.0–7.4 % faster kernel, 97.9 % of the HBM roofline.</td><td>H200</td></tr>
+  <tr><td>FlashInfer prefill on the cache in place (<a href="https://github.com/vllm-project/vllm/pull/72950">#72950</a>, 2026-12-09)</td><td>The copy-out/copy-back tensors were reserved at startup and taken from the KV cache: up to +6.23 GiB (+3.4 %) KV cache for Qwen3.8-Flash-Next-NVFP4.</td><td>GB300</td></tr>
+  <tr><td>Retention 0 or <code>None</code> only for Mamba models (<a href="https://github.com/vllm-project/vllm/pull/72081">#72081</a>, 2026-12-05)</td><td>Mamba prefill does not split chunks at an interval and exports at most one checkpoint per chunk, so positive intervals gave misleading semantics.</td><td>(no GPU measurement)</td></tr>
+  <tr><td>Keep the latest decode state on the common grid (<a href="https://github.com/vllm-project/vllm/pull/70838">#70838</a>, 2026-12-02); offload it (<a href="https://github.com/vllm-project/vllm/pull/69873">#69873</a>, 2026-12-15)</td><td>A follow-up turn can resume from the last decode boundary. #70838's test with TP4/DCP2 cached 2,304 tokens instead of 832 (<a href="02a-hybrid-kv-cache.html#mamba">2A §8</a>); #69873's test hit 96 tokens instead of 48 (GPU not named in the PR body).</td><td>B200; not named</td></tr>
+  <tr><td>Batch invariance for Qwen GDN layers (<a href="https://github.com/vllm-project/vllm/pull/69488">#69488</a>, 2026-12-13)</td><td>Same bits alone or batched: non-final prefill chunks end on a multiple of 64 and the last keeps at least two tokens. Speculative decoding and ReplaySSM are rejected in this mode.</td><td>H100 NVL</td></tr>
+</table>
+
+<h2 id="pitfalls">Easy to get wrong</h2>
+<p class="lead">The mistakes below give wrong numbers or wrong states without an error.</p>
+<doc-note tone="warn"><strong>A GDN block holds a state, not tokens.</strong> "832 tokens" is the block's place in the token grid; the page holds one state, the one after its last token. The bytes per request do not grow with length (§1), and a prefix hit lands on a block boundary, in 832-token steps (960 with ReplaySSM).</doc-note>
+<doc-note tone="warn"><strong>ReplaySSM is slower for a single request.</strong> #62004 measured 0.96–0.99× end to end at batch 1, and the kernel alone 0.39–0.88×. It pays off from tens of requests up. Do not turn it on for single-stream latency.</doc-note>
+<doc-note tone="warn"><strong>The 8-bit SSM cache is not for GDN.</strong> <code>--mamba-ssm-cache-dtype int8</code> or <code>fp8</code> (PR <a href="https://github.com/vllm-project/vllm/pull/52962">#52962</a>) is declared only by FlashInfer ReplaySSM for Mamba2; a GDN layer rejects it at startup (<code>vllm/model_executor/layers/mamba/mamba_utils.py:114</code>).</doc-note>
+<doc-note tone="warn"><strong>Draft tokens cost whole state blocks.</strong> Without ReplaySSM each draft token holds a 52 MiB block id per GDN group per request (§12). Raising <i>T</i> on a hybrid model cuts concurrency much more than on a pure-attention model; see <a href="07-speculative-decoding.html#hybrid">deep dive 7 §7</a>.</doc-note>
+<doc-note tone="info"><strong>Also on this page:</strong> the transposed state layout (§2) and FlashInfer as the default prefill kernel (§4). Also the larger ReplaySSM block (§5), d stored from the decayed state (§8), and cumulative G in the verify ring (§12).</doc-note>
+<details class="quiz"><summary>Why is Qwen3.8-27B's block 832 tokens with prefix caching on?</summary><p>The attention page must hold the GDN page: 3,207,168 B ÷ 4,096 B per token = 783 tokens. Rounded up to a multiple of 64, the checkpoint alignment, that is 64 × ⌈12.23⌉ = 832.</p></details>
+<details class="quiz"><summary>A slot starts with an empty ring and runs 40 plain decode steps with L = 16, no block boundary in between. How many flushes, and what is <code>ring_pos</code> after?</summary><p>Flushes at the 16th and 32nd step: 2. The last 8 steps appended rows 0–7, so <code>ring_pos</code> = 8. (The real Triton kernels on this page's GPU check gave the same: 2 flushes per row, <code>ring_pos</code> 8.)</p></details>
+<details class="quiz"><summary>L = 16, T = 3, <code>num_committed</code> = 13. Does the next verify flush, and where do its rows go if <code>ring_start</code> = 0?</summary><p>13 + 4 &gt; 16, so yes. It folds rows 0–12 into h0 and writes its 4 rows at 13–16; afterwards <code>ring_start</code> = 13 (verify 5 in §12's table).</p></details>
+
+<!-- ═ refs -->
+<h2 id="references">References</h2>
+<p class="lead">Everything about vLLM on this page comes from its code, docs and pull requests at <code>2cff1686</code>. Where a doc and the code disagree, the page follows the code and says so.</p>
+<ul>
+  <li>vLLM feature doc at the pin: <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/features/automatic_prefix_caching.md">automatic_prefix_caching.md</a> (<a href="https://docs.vllm.ai/en/latest/features/automatic_prefix_caching.html">docs.vllm.ai</a>): "Hybrid Mamba models", "Gated DeltaNet ReplaySSM" and "8-bit SSM state". Its GDN statements match the code at <code>2cff1686</code>. They give a ring of B + 1 + T rows, a buffer of at most 32 and at most 7 draft tokens. They also give rings in the SSM state dtype and flushes at the prefix match unit. Its "FlashInfer ReplaySSM" section is about Mamba2 layers, not GDN.</li>
+  <li>vLLM design doc at the pin: <a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/docs/design/hybrid_kv_cache_manager.md">hybrid_kv_cache_manager.md</a> (<a href="https://docs.vllm.ai/en/latest/design/hybrid_kv_cache_manager.html">docs.vllm.ai</a>), case 4 (page-size padding) and "Case 3: mamba models" (superseded-state deprioritisation); <a href="02a-hybrid-kv-cache.html#pitfalls">2A</a> lists where it is older than the code.</li>
+  <li>vLLM pull requests (merge date):<ul>
+    <li><a href="https://github.com/vllm-project/vllm/pull/62004">#62004</a> ReplaySSM for GDN standard decode (2026-11-24); split from draft <a href="https://github.com/vllm-project/vllm/pull/47576">#47576</a>; the Mamba2 part was <a href="https://github.com/vllm-project/vllm/pull/48018">#48018</a> (2026-07-24)</li>
+    <li><a href="https://github.com/vllm-project/vllm/pull/65510">#65510</a> ring trackers in the Mamba page (2026-12-02)</li>
+    <li><a href="https://github.com/vllm-project/vllm/pull/71166">#71166</a> rings in the SSM state dtype, low-rank read (2026-12-06)</li>
+    <li><a href="https://github.com/vllm-project/vllm/pull/69180">#69180</a> GDN ReplaySSM for speculative decoding (2026-12-11)</li>
+    <li><a href="https://github.com/vllm-project/vllm/pull/71075">#71075</a> spec-prefix slicing for mixed batches (2026-12-21)</li>
+    <li><a href="https://github.com/vllm-project/vllm/pull/76217">#76217</a> streaming stores in the fused MTP kernel (2026-12-21)</li>
+    <li><a href="https://github.com/vllm-project/vllm/pull/72950">#72950</a> FlashInfer GDN prefill in place (2026-12-09)</li>
+    <li><a href="https://github.com/vllm-project/vllm/pull/69488">#69488</a> batch invariance for Qwen GDN layers (2026-12-13)</li>
+    <li><a href="https://github.com/vllm-project/vllm/pull/72081">#72081</a> retention interval 0 or None for Mamba models (2026-12-05)</li>
+    <li><a href="https://github.com/vllm-project/vllm/pull/70838">#70838</a> decode state on the common block grid (2026-12-02); <a href="https://github.com/vllm-project/vllm/pull/69873">#69873</a> offloading it (2026-12-15)</li>
+    <li><a href="https://github.com/vllm-project/vllm/pull/70994">#70994</a> Mamba block slots and detached checkpoints (2026-12-04)</li>
+    <li><a href="https://github.com/vllm-project/vllm/pull/52962">#52962</a> 8-bit Mamba2 SSM cache (2026-12-10; not for GDN)</li>
+  </ul></li>
+  <li>Other projects: <a href="https://github.com/NVIDIA/TensorRT-LLM/pull/16464">NVIDIA/TensorRT-LLM#16464</a>, the GDN cached replay that #69180 ports. The chunked kernels under <code>vllm/third_party/flash_linear_attention/</code> come from the flash-linear-attention project (Songlin Yang, Yu Zhang; MIT licence, per the file headers).</li>
+  <li>ReplaySSM design: Dao AI Lab and NVIDIA, <a href="https://dao-lab.ai/blog/2026/replayssm/">ReplaySSM blog post</a>, cited by #48018 and #62004. This page uses no figure from it; the ring pictures and numbers are its own.</li>
+  <li>Model config: Qwen3.8-27B as on <a href="../qwen3-from-zero/07-qwen3.8-27b-vs-8b.html#config">Qwen3 page 7</a>.</li>
+  <li>Scripts behind the numbers (build notes): sizes.py (page and block sizes), planner.py (flush walk and byte count), toy.py (2 × 2 replay against the plain recurrence) and spec.py (tracker rule).</li>
+  <li>gpu_check.py runs the real Triton ReplaySSM and plain decode kernels on random tensors: 2 key heads, 6 value heads, K = V = 128, 2 rows, 40 steps. The largest output difference was 3.1e-5 (bf16), the state difference 3.0e-7 at the flushes. RTX 5070 Ti Laptop GPU, no vLLM engine.</li>
+  <li>On this site:<ul><li><a href="03c-qwen-architectures.html#gdn">3C · the GDN layer in the model</a></li><li><a href="02a-hybrid-kv-cache.html#mamba">2A §8 · state blocks</a></li><li><a href="07-speculative-decoding.html#hybrid">7 §7 · hybrid models in speculative decoding</a></li><li><a href="../qwen3-from-zero/04-qwen3-next-and-flash-next.html#gdn">Qwen3 page 4 · GDN from zero with a toy</a></li></ul></li>
+</ul>
+<!-- ═════════════════════ glossary ═════════════════════ -->
+<h2>Glossary</h2>
+<dl class="glossary">
+  <dt>Gated DeltaNet (GDN)</dt><dd>A linear-attention layer that keeps one recurrent state per request and updates it with a gated delta rule. 48 of Qwen3.8-27B's 64 layers.</dd>
+  <dt>recurrent state (S)</dt><dd>One 128 × 128 fp32 matrix per value head, <code>[48, 128, 128]</code> per layer: rows are value dimensions, columns key dimensions.</dd>
+  <dt>conv state</dt><dd>The last 3 (or 3 + T) inputs of the 4-tap depthwise convolution, 10,240 channels in bf16.</dd>
+  <dt>delta rule</dt><dd>d = β (v − S k); S ← S + d kᵀ: move what the state answers for k a share β toward v.</dd>
+  <dt>g, α, β</dt><dd>g = −exp(A_log) · softplus(a + dt_bias) is the log-decay, α = e<sup>g</sup> the decay, β = sigmoid(b) the write strength; one each per value head and token.</dd>
+  <dt>chunk</dt><dd>64 prefill tokens processed together with matrix multiplies (<code>FLA_CHUNK_SIZE</code>).</dd>
+  <dt>WY form</dt><dd>The 64 rank-1 updates of a chunk written as one update with two matrices, w and u.</dd>
+  <dt>checkpoint</dt><dd>A copy of the conv window and state at a block boundary, kept for prefix caching; with ReplaySSM also the state the ring replays from.</dd>
+  <dt>detached block</dt><dd>A checkpoint block outside the request's block table, so table slots keep their token meaning.</dd>
+  <dt>retention interval</dt><dd><code>prefix_cache_retention_interval</code>: 0 keeps only semantic checkpoints, <code>None</code> keeps every boundary; Mamba models allow nothing else.</dd>
+  <dt>ReplaySSM</dt><dd>Decode that keeps the state at a checkpoint and appends per-step inputs to a ring, writing the full state only on flushes.</dd>
+  <dt>ring</dt><dd>The <code>d</code>, <code>k</code>, <code>g</code> tensors in the page, R rows each: 16 for standard decode, L + 1 + T with speculative decoding.</dd>
+  <dt>flush</dt><dd>A step that rebuilds the state, folds in the current token, stores it as the checkpoint and empties the ring.</dd>
+  <dt>write_pos, is_flush</dt><dd>Per decode row: which ring row this step writes, and whether it flushes. Written by the planner.</dd>
+  <dt>trackers</dt><dd>Two int32 values at the end of the page: <code>ring_start</code> (or the plain counter <code>ring_pos</code>) and <code>num_committed</code>.</dd>
+  <dt>planner</dt><dd><code>plan_replayssm_decode()</code>, run in the first layer of each cache group.</dd>
+  <dt>align_block_size</dt><dd>The token grid on which the planner re-anchors and forces flushes: the block size, or its gcd with the prefix match unit.</dd>
+  <dt>low-rank read</dt><dd>Computing S q and S k from the checkpoint and the ring rows without building S (PR #71166).</dd>
+  <dt>cumulative G</dt><dd>In the verify ring: the log-decay from the checkpoint to each row, instead of each row's own gate.</dd>
+  <dt>fused MTP kernel</dt><dd>The CUDA kernel that verifies all draft tokens of one request and head in one block and writes one state per token.</dd>
+  <dt>tf32x3</dt><dd>A tensor-core dot that adds three TF32 products to approach fp32 accuracy.</dd>
+</dl>
+
+<!-- ═════════════════════ read the code ═════════════════════ -->
+<h2>Read the code</h2>
+<ol class="read-path">
+  <li><code>vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py:922</code> — <code>QwenGatedDeltaNetAttention</code>: state shape and dtype, the ReplaySSM checks at line 1211, <code>forward_cuda()</code> at 1743.</li>
+  <li><code>vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py:2379</code> — <code>_forward_core()</code>: the decode fast path, speculative branches, prefill branches; then <code>_forward_core_decode_non_spec()</code> at 3350 and <code>_replayssm_decode()</code> at 3409.</li>
+  <li><code>vllm/third_party/flash_linear_attention/ops/fused_recurrent.py:257</code> — the plain decode kernel (§2).</li>
+  <li><code>vllm/third_party/flash_linear_attention/ops/chunk.py:23</code> — the chunked prefill driver; then <code>chunk_delta_h.py:73</code> for the sequential pass and the checkpoint store.</li>
+  <li><code>vllm/model_executor/layers/mamba/checkpoint.py:47</code> — checkpoint builder and exporter.</li>
+  <li><code>vllm/model_executor/layers/mamba/mamba_utils.py:295</code> — the page layout; <code>vllm/platforms/interface.py:1013</code> for the block size.</li>
+  <li><code>vllm/model_executor/layers/mamba/ops/ssu_dispatch.py:38</code> — the planner; then <code>vllm/third_party/flash_linear_attention/ops/fused_recurrent_replayssm.py:19</code>, the ReplaySSM decode kernel.</li>
+  <li><code>vllm/model_executor/layers/mamba/ops/gdn_replayssm.py:8</code> — the verify math in the module docstring; then <code>vllm/v1/worker/replayssm_utils.py:181</code> for the tracker commit.</li>
+  <li><code>vllm/v1/attention/backends/gdn_attn.py:440</code> — <code>GDNAttentionMetadataBuilder.build()</code>.</li>
+  <li><code>csrc/gdn/fused_gdn_decode_16bit_kernel.cu:180</code> — the fused MTP kernel.</li>
+  <li><code>vllm/v1/core/single_type_kv_cache_manager.py:2703</code> — <code>prepare_prefill_checkpoint()</code> and the retention code around it.</li>
+</ol>
+<p class="page-nav">← Previous: <a href="03c-qwen-architectures.html">3C · The Qwen family in vLLM</a> · Next: <a href="03-model-execution.html">3 · One forward pass</a> →</p>
+
+</main>
+</body>
+</html>

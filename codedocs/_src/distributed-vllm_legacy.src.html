@@ -1,0 +1,351 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="code-base" content="https://github.com/vllm-project/vllm/blob/6d779a4ff1f8d1e5dd4c7990bb8c314f40b9cba5/">
+<title>Legacy: Distributed vLLM Before December 2026</title>
+<link rel="stylesheet" href="/home/wangh/.claude/skills/html-design/runtime/htmlplan.css">
+<link rel="stylesheet" href="/home/wangh/.claude/skills/html-design/runtime/htmldesign.css">
+<script src="/home/wangh/.claude/skills/html-design/runtime/htmlplan.js" defer></script>
+<script src="/home/wangh/.claude/skills/html-design/runtime/htmldesign.js" defer></script>
+<style>
+/* page-local styles, prefix l6- */
+.l6-legacy { border: 2px solid var(--amber, #b7791f); border-radius: 8px; padding: 10px 14px; margin: 10px 0 4px; background: var(--amber-soft, #fdf6e3); }
+.l6-legacy p { margin: 4px 0; }
+.l6-legacy ul { margin: 4px 0 4px 18px; padding: 0; }
+.ov-tab td, .ov-tab th { font-size: 14px; padding: 4px 10px; }
+.l6-fig { margin: 18px 0 22px; overflow-x: auto; }
+.l6-svg { width: 100%; min-width: 640px; height: auto; display: block; }
+.l6-svg text { font: 430 14px var(--sans); fill: var(--ink-2); }
+.l6-svg .t-lane { font-weight: 600; fill: var(--ink-3); }
+.l6-svg .t-box { font: 12px var(--mono); fill: var(--ink); }
+.l6-svg .t-note { font-size: 13px; fill: var(--ink-3); }
+.l6-svg .t-bad { fill: var(--red); font-size: 13px; font-weight: 600; }
+.l6-svg .gemm { fill: var(--green-soft); stroke: var(--green); }
+.l6-svg .gemm2 { fill: var(--green-soft); stroke: var(--green); stroke-dasharray: 5 3; }
+.l6-svg .nccl { fill: var(--red-soft, #fde8e8); stroke: var(--red); }
+.l6-svg .sm { fill: none; stroke: var(--ink-3); stroke-dasharray: 4 4; }
+</style>
+<body class="design">
+
+<header>
+  <p class="kicker">vLLM inference · deep dive 6 · Legacy page</p>
+  <h1>Legacy: Distributed vLLM Before December 2026</h1>
+  <p class="dek">Four parts of deep dive 6 changed in December 2026. They are how a pipeline stage sends its hidden states, how the executor matches worker replies to calls, how data-parallel ranks pick a CUDA graph, and where the KV-connector hooks sit. This page keeps the older versions, which are shorter and easier to follow, with the bugs and costs that led to the rewrites.</p>
+  <div class="l6-legacy" role="note">
+    <p><b>Legacy:</b> this page describes vLLM as of commit <a href="https://github.com/vllm-project/vllm/commit/6d779a4ff1f8d1e5dd4c7990bb8c314f40b9cba5" target="_blank" rel="noopener"><code>6d779a4ff1</code></a> (2026-11-29). These pull requests changed it:</p>
+    <ul>
+      <li><a href="https://github.com/vllm-project/vllm/pull/70919" target="_blank" rel="noopener">PR #70919</a>, 2026-12-03 (commit <a href="https://github.com/vllm-project/vllm/commit/3aeab94e316bb6135aac99bb36d356f53aaa6b8c" target="_blank" rel="noopener"><code>3aeab94e31</code></a>): the sampled-token broadcast moves to copy engines when they are available (§1).</li>
+      <li><a href="https://github.com/vllm-project/vllm/pull/71947" target="_blank" rel="noopener">PR #71947</a>, 2026-12-05 (commit <a href="https://github.com/vllm-project/vllm/commit/ca91696c6bf8e61c2b58723a3bc383eb60d9ec7f" target="_blank" rel="noopener"><code>ca91696c6b</code></a>): NCCL becomes one <code>PPTransport</code> among others, so the worker has one send and receive path (§1).</li>
+      <li><a href="https://github.com/vllm-project/vllm/pull/70454" target="_blank" rel="noopener">PR #70454</a>, 2026-12-05 (commit <a href="https://github.com/vllm-project/vllm/commit/a7b9358da09ea2006237f08fe40ff229dc4d95ec" target="_blank" rel="noopener"><code>a7b9358da0</code></a>): every RPC and every reply carries a <code>call_id</code>, and stale replies are dropped (§2).</li>
+      <li><a href="https://github.com/vllm-project/vllm/pull/69701" target="_blank" rel="noopener">PR #69701</a>, 2026-11-30 (commit <a href="https://github.com/vllm-project/vllm/commit/9fe4317d5d3392f0d3a0bb214e571a28aa5a1bcd" target="_blank" rel="noopener"><code>9fe4317d5d</code></a>): an idle worker polls the KV connector for finished transfers between RPCs (§2, §4).</li>
+      <li><a href="https://github.com/vllm-project/vllm/pull/72294" target="_blank" rel="noopener">PR #72294</a>, 2026-12-08 (commit <a href="https://github.com/vllm-project/vllm/commit/66b9129877aee2ce909616eb21080c9046ded6d0" target="_blank" rel="noopener"><code>66b9129877</code></a>): DP ranks choose their CUDA graph from shared inputs only, and fall back to eager together (§3).</li>
+    </ul>
+    <p><b>Current behaviour:</b> see <a href="06-distributed-vllm.html">deep dive 6</a>, sections <a href="06-distributed-vllm.html#pp">pipeline parallelism</a>, <a href="06-distributed-vllm.html#a-rpc">the RPC walk</a> and <a href="06-distributed-vllm.html#padding-every-rank-runs-the-same-batch-size">DP padding</a>. Disaggregated prefill is covered line by line in <a href="06a-pd-disaggregation.html">deep dive 6A</a>.</p>
+  </div>
+  <p class="meta">vLLM code as of <code>6d779a4ff1</code> · <code>vllm/v1/worker/gpu_worker.py</code>, <code>vllm/v1/executor/multiproc_executor.py</code>, <code>vllm/v1/worker/gpu/dp_utils.py</code> · main page: <a href="06-distributed-vllm.html">deep dive 6</a> · NVIDIA GPUs</p>
+</header>
+
+<main>
+
+<div class="overview">
+  <h4>In one screen</h4>
+  <p><b>What this page covers:</b> four mechanisms of distributed vLLM as they stood at <code>6d779a4ff1</code>. Each one worked and each one was later replaced. The older versions have fewer moving parts, so they are a good first read before the current code on the main page.</p>
+  <p><b>Why read it today:</b> each rewrite fixed a concrete problem. There was an <span class="tip">NCCL<template><h5>NCCL</h5><p>NVIDIA's collective communication library: all-reduce, all-gather and the rest, over NVLink, PCIe or the network. vLLM wraps it as <code>PyNcclCommunicator</code>.</p><p class="tip-more"><a href="06-distributed-vllm.html#communicators-picking-the-fastest-all-reduce">More ›</a></p></template></span> kernel that kept <span class="tip">SMs<template><h5>SM (streaming multiprocessor)</h5><p>One of the GPU's compute units: an H100 has 132. Each SM runs several thread blocks at once and has its own shared memory (on-chip static RAM, SRAM).</p><p class="tip-more"><a href="../attention-tutorial/03-flash-attention-in-vllm.html#the-gpu-words-you-need">More ›</a></p></template></span> busy while it waited, and there were replies matched to the wrong call. And <span class="tip">DP<template><h5>DP (data parallelism)</h5><p>Several full copies of the model (replicas), each serving different requests.</p><p class="tip-more"><a href="05-distributed.html#data-parallelism-more-copies">More ›</a></p></template></span> ranks that picked different <span class="tip">CUDA graphs<template><h5>CUDA graph</h5><p>A recording of a fixed sequence of GPU kernel launches with fixed shapes and memory addresses. Replaying it costs one launch instead of hundreds, which matters for small decode steps.</p><p class="tip-more"><a href="03-model-execution.html#capture-once-replay-every-step">More ›</a></p></template></span> and then stalled in an <span class="tip">all-to-all<template><h5>All-to-all</h5><p>Every rank sends a different piece to every other rank. Expert parallelism (EP) uses it to send tokens to their experts and back.</p></template></span>. Once you have seen the problem in the simple version, the extra parts of the new code are easy to explain.</p>
+  <ol>
+    <li><b>Pipeline parallelism with two send paths</b> (§1): NCCL inline in the worker, or a <code>PPTransport</code> object. The sampled tokens go back over an NCCL broadcast.</li>
+    <li><b><code>collective_rpc()</code> without call ids</b> (§2): one enqueue, one dequeue per reply queue, and replies matched by position only.</li>
+    <li><b>DP padding, old order</b> (§3): the eager vote first, then a graph lookup with each rank's own request count.</li>
+    <li><b>Disaggregated prefill at <code>6d779a4ff1</code></b> (§4): the connector hooks and the <span class="tip">NIXL<template><h5>NIXL</h5><p>NVIDIA's inference transfer library. It moves key/value (KV) blocks GPU to GPU over NVLink or RDMA (remote direct memory access); vLLM's <code>NixlConnector</code> uses it.</p><p class="tip-more"><a href="06-distributed-vllm.html#disaggregated-prefill-kv-connectors-and-nixl">More ›</a></p></template></span> READ at their old lines.</li>
+    <li><b>What changed, and where to read on</b> (§5): a table of then vs now.</li>
+  </ol>
+</div>
+
+<!-- ═════════════════════ 1 ═════════════════════ -->
+<h2 id="l6-pp">Pipeline parallelism with two send paths</h2>
+<p class="lead">At <code>6d779a4ff1</code> a non-last <span class="tip">pipeline stage<template><h5>Pipeline stage</h5><p>One group of GPUs that holds a contiguous range of layers. With PP = 2 and 80 layers, stage 0 runs layers 0–39 and stage 1 runs layers 40–79 and samples.</p><p class="tip-more"><a href="05-distributed.html">More ›</a></p></template></span> ended its step by sending its <span class="tip">hidden states<template><h5>Hidden state</h5><p>The vector that carries one token through the layers: 4,096 numbers for Llama-3-8B. Each layer reads it and adds its result back.</p><p class="tip-more"><a href="03-model-execution.html#hidden-states-and-the-kv-cache-across-the-layers">More ›</a></p></template></span> to the next stage. Two code paths did this: a copy-engine <code>PPTransport</code> object when one could be built, and NCCL code written inline in the worker otherwise. The last stage sent the sampled tokens back to the other stages with an NCCL broadcast.</p>
+
+<div class="example" data-label="Running example · Llama-3.1-70B, TP = 4, PP = 2 on one 8 × H100 node">
+  <ul>
+    <li>80 layers split 40 / 40 (<code>get_pp_indices</code>, <code>vllm/distributed/utils.py:211</code>). GPUs 0–3 are stage 0, GPUs 4–7 are stage 1.</li>
+    <li>One <span class="tip">decode<template><h5>Decode</h5><p>Generating one new token per request per step, attending to all the request's cached keys and values (K/V).</p><p class="tip-more"><a href="01-continuous-batching.html#prefill-decode">More ›</a></p></template></span> step with 64 requests sends two tensors from stage 0 to stage 1: <code>hidden_states</code> [64, 8192] <span class="tip">bf16<template><h5>bf16</h5><p>16-bit floating point with float32's exponent range: 2 bytes per number. Most models are served in it.</p></template></span> and <code>residual</code> [64, 8192] bf16. That is 64 × 8192 × 2 B = 1 MiB each, 2 MiB in total.</li>
+    <li>With the NCCL path each of the four <span class="tip">TP<template><h5>TP (tensor parallelism)</h5><p>Every layer's weights are split across GPUs; each GPU computes a slice, and an all-reduce adds the partial results. It needs fast links such as NVLink.</p><p class="tip-more"><a href="05-distributed.html#tensor-parallelism-slicing-every-layer">More ›</a></p></template></span> ranks of stage 0 sends only a quarter of each tensor: 256 KiB + 256 KiB. Its peer in stage 1 receives that quarter, and the four peers <span class="tip">all-gather<template><h5>All-gather</h5><p>Every rank contributes a slice, and every rank receives all slices joined together.</p></template></span> the quarters over their TP group.</li>
+    <li>Stage 1 samples 64 tokens, int64 [64, 1], 512 bytes, and broadcasts them to stage 0, which needs them to build its next step's input.</li>
+  </ul>
+</div>
+
+<h3 id="l6-pp-worker">The worker's <code>execute_model()</code>, both paths</h3>
+<doc-anim id="l6-w-pp" bubble caption="Click the code or the bubble to step (Shift+click goes back): Worker.execute_model() on stage 0 and stage 1 of the running example at 6d779a4ff1.">
+<doc-code src="vllm/v1/worker/gpu_worker.py" lines="1517-1580"></doc-code>
+  <div data-line="1522-1525" data-step="Step N starts by waiting for step N−1's NCCL sends. The forward pass will reuse the same buffers, so it must not overwrite them while NCCL still reads them.">
+    <div class="walk-vars"><span class="tok">_pp_send_work [handle, handle]</span><span class="tok acc">→ []</span></div>
+  </div>
+  <div data-line="1529-1530" data-step="Stage 1, transport path: a copy-engine transport was built at load time, so the worker asks it for the tensors.">
+    <div class="walk-vars"><span class="tok">_pp_transport CopyEngineTransport</span></div>
+  </div>
+  <div data-line="1531-1536" data-step="Stage 1, NCCL path: post a non-blocking receive. all_gather_group=TP means each rank gets a quarter of each tensor and gathers the rest from its TP peers.">
+    <div class="walk-vars"><span class="tok">per rank: [16, 8192] × 2</span></div>
+  </div>
+  <div data-line="1539-1541" data-step="After the gather and reshape, check every tensor against the receive specs (dtype and row shape) the worker built from the model's buffers.">
+    <div class="walk-vars"><span class="tok">RowSpec bf16 [8192]</span></div>
+  </div>
+  <div data-line="1542-1546" data-step="Wrap the pending receive in AsyncIntermediateTensors: the model waits only when it first reads the tensors.">
+    <div class="walk-vars"><span class="tok acc">intermediate_tensors (lazy)</span></div>
+  </div>
+  <div data-line="1549-1551" data-step="Run this stage's 40 layers. The last stage returns a ModelRunnerOutput; a non-last stage returns IntermediateTensors.">
+    <div class="walk-vars"><span class="tok">stage 0: IntermediateTensors</span></div>
+  </div>
+  <div data-line="1566-1567" data-step="Stage 0, transport path: hand the tensors to the transport, which copies them on a copy engine.">
+  </div>
+  <div data-line="1572-1576" data-step="Stage 0, NCCL path: non-blocking send of a quarter of each tensor. The device handles are kept and waited at the top of the next step (line 1522).">
+    <div class="walk-vars"><span class="tok acc">_pp_send_work = handles[1:]</span></div>
+  </div>
+</doc-anim>
+<ul>
+  <li><b>When the transport existed:</b> only if <code>VLLM_PP_TRANSPORT</code> was not <code>nccl</code> (<code>vllm/v1/worker/gpu_worker.py:673-677</code>). The default was <code>auto</code> (<code>vllm/envs.py:1267-1269</code>). <code>create_pp_transport</code> returned <code>None</code> when copy engines could not be used, and the worker then took the inline NCCL path.</li>
+  <li><b>Where the lazy wrapper lived:</b> <code>AsyncIntermediateTensors</code> was defined in the worker file (<code>vllm/v1/worker/gpu_worker.py:206</code>).</li>
+</ul>
+
+<h3 id="l6-pp-broadcast">Sampled tokens back: an NCCL broadcast on a side stream</h3>
+<p>Every stage keeps its own copy of the request state, so stage 0 must learn which token stage 1 sampled before it can build step N + <span class="tip">PP<template><h5>PP (pipeline parallelism)</h5><p>Consecutive layers go to different GPUs (stages), and hidden states pass from stage to stage. Little communication, so it works across nodes.</p><p class="tip-more"><a href="05-distributed.html#pipeline-parallelism-layers-in-stages">More ›</a></p></template></span>. <code>PPHandler</code> (<code>vllm/v1/worker/gpu/pp_utils.py:57</code>) did this with <code>torch.distributed.broadcast</code> from the last rank, on a second <span class="tip">CUDA stream<template><h5>CUDA stream</h5><p>An ordered queue of GPU work. Work on different streams may overlap; the offloading connectors copy on their own streams so the copies overlap the forward pass.</p></template></span> and on a sibling NCCL communicator, so it did not queue behind the hidden-state sends.</p>
+<doc-code src="vllm/v1/worker/gpu/pp_utils.py" lines="259-314" collapsed caption="A non-last rank posts its receive of step T's sampled tokens right after step T's forward pass.">
+  <doc-pin line="274" tone="info" title="side stream">The receive runs on broadcast_stream, after the main stream's work so far.</doc-pin>
+  <doc-pin line="281" tone="warn" title="resident kernel">An NCCL broadcast is a GPU kernel. On a receiver it starts at once and then spins until the last rank sends, holding its SMs the whole time.</doc-pin>
+  <doc-pin line="303" tone="info" title="consumed later">The pending receive goes into a FIFO; step T + pp_size reads it.</doc-pin>
+</doc-code>
+
+<figure class="l6-fig">
+<svg class="l6-svg" viewBox="0 0 760 230" role="img" aria-label="Timeline of a non-last stage: the NCCL receive kernel holds SMs while a prefill GEMM needs every SM, so the GEMM runs in two waves.">
+  <text class="t-lane" x="10" y="40">stage 0 SMs</text>
+  <rect class="sm" x="120" y="20" width="620" height="120" rx="4"/>
+  <g data-tip="NCCL receive kernel for step T's sampled tokens&#10;posted right after step T's forward pass&#10;spins until the last stage samples step T&#10;#70919: resident 60–100% of profiled time on PP0–PP2" tabindex="0">
+    <rect class="nccl" x="120" y="110" width="620" height="26" rx="3"/>
+    <text class="t-box" x="130" y="128">NCCL broadcast receive (waits for the last stage)</text>
+  </g>
+  <g data-tip="prefill GEMM with one block per SM, sized to fill every SM&#10;the SMs that hold the NCCL kernel cannot take a block&#10;so the leftover blocks run as a second wave" tabindex="0">
+    <rect class="gemm" x="130" y="26" width="300" height="76" rx="3"/>
+    <text class="t-box" x="140" y="58">GEMM wave 1</text>
+    <rect class="gemm2" x="430" y="26" width="150" height="76" rx="3"/>
+    <text class="t-box" x="440" y="58">wave 2</text>
+  </g>
+  <text class="t-bad" x="590" y="58">← extra wave</text>
+  <text class="t-note" x="120" y="170">On B300 the NCCL kernel holds 119 KB of shared memory, so a large GEMM block cannot share its SM.</text>
+  <text class="t-note" x="120" y="192">#70919 measured on B300, PP4: GEMMs of non-last stages took 1.53–1.84× the last stage's time.</text>
+  <text class="t-note" x="120" y="214">With copy-engine broadcasts the receiver waits on a memory flag instead: 0.97–0.99×.</text>
+</svg>
+<figcaption>Sketch, not to scale: why the inline NCCL broadcast cost throughput on non-last stages. Numbers from <a href="https://github.com/vllm-project/vllm/pull/70919">#70919</a>.</figcaption>
+</figure>
+
+<doc-note tone="warn"><b>Easy to get wrong: "it runs on a side stream, so it is free".</b> A side stream lets the receive overlap the forward pass in time, but the NCCL kernel still occupies SMs while it waits. On PP0–PP2 of a PP4 B300 run the receive kernel was resident for 60–100% of the profiled time (<a href="https://github.com/vllm-project/vllm/pull/70919">#70919</a>). </doc-note>
+<p>Prefill <span class="tip">GEMMs<template><h5>GEMM</h5><p>General matrix multiply, C = A × B. Every linear layer is one: Llama-3-8B's <code>qkv_proj</code> is [tokens, 4096] × [4096, 6144].</p></template></span> that need every SM then ran in two waves. Prefill-heavy throughput rose by 2.5% (DeepSeek-R1-0528 <span class="tip">NVFP4<template><h5>NVFP4</h5><p>NVIDIA's 4-bit float: E2M1 values (2 exponent bits, 1 mantissa bit: 0, 0.5, 1, 1.5, 2, 3, 4, 6) in blocks of 16, each block with an E4M3 scale (8-bit float: 4 exponent, 3 mantissa bits), plus one FP32 (32-bit float) scale per tensor. About 4.5 bits per value; FP4 (4-bit floating point) tensor cores on Blackwell.</p><p class="tip-more"><a href="15-quantization.html#fmt-fp4">More ›</a></p></template></span>) and 3.0% (DeepSeek-V3.2 <span class="tip">FP8<template><h5>FP8</h5><p>8-bit floating point, 1 byte per number. Weights, activations or the key/value (KV) cache can be stored in it, with a scale factor that keeps values in range.</p><p class="tip-more"><a href="15-quantization.html#fmt-fp8">More ›</a></p></template></span>) once the broadcast moved to copy engines. Decode at concurrency 1 and 4 did not change.</p>
+
+<div class="why"><ul>
+  <li><b>Why two send paths at the time:</b> the copy-engine transport (<a href="https://github.com/vllm-project/vllm/pull/66677">#66677</a>, 2026-11-17) was added beside the NCCL code without moving the NCCL code. That kept the change small, but every new tensor layout needed a change in both paths.</li>
+  <li><b>What it cost:</b> the NCCL path split every tensor across TP ranks and all-gathered it, and the copy-engine path built its own layout. Sequence-parallel <span class="tip">MoE<template><h5>MoE (mixture of experts)</h5><p>The MLP (multilayer perceptron) is replaced by many small MLPs (experts), and a router picks a few per token. Qwen3-30B-A3B has 128 experts per layer and uses 8 per token.</p><p class="tip-more"><a href="04-moe-vs-dense.html#dense-and-moe-in-one-layer">More ›</a></p></template></span> models (DeepSeek-V2/V3, Qwen3-Next, Qwen3.5) therefore all-gathered their sharded hidden states at every stage exit and split them again at the next entry (<a href="https://github.com/vllm-project/vllm/pull/71947">#71947</a>). Kimi K3 needed a model flag, an NCCL override in the worker and a padding check (<a href="https://github.com/vllm-project/vllm/pull/54347">#54347</a>).</li>
+</ul></div>
+
+<details class="quiz"><summary>Stage 0's step N + 1 starts. The NCCL sends of step N are still in flight. Which line stops the forward pass from overwriting the tensors being sent?</summary><p>Lines 1522-1525: the worker waits on every handle in <code>_pp_send_work</code> before it runs the model. The copy-engine path does the same inside the transport.</p></details>
+
+<!-- ═════════════════════ 2 ═════════════════════ -->
+<h2 id="l6-rpc"><code>collective_rpc()</code> without call ids</h2>
+<p class="lead">The executor sent one call to every worker through a shared-memory broadcast queue and then read one reply from each response queue it waited on. Nothing in a reply said which call it answered: the executor took the next message in the queue.</p>
+<p>Example: <code>execute_model()</code> with TP = 2 and PP = 2, so the reply comes from rank 2, and no KV connector.</p>
+<doc-anim id="w-rpc" bubble caption="Click the code or the bubble to step (Shift+click goes back): MultiprocExecutor.collective_rpc() sends one call to all four workers and waits for one reply.">
+<doc-code src="vllm/v1/executor/multiproc_executor.py" lines="485-532"></doc-code>
+  <div data-line="485" data-step="Only the executor on the leader node of a DP rank may send: it owns the broadcast queue.">
+    <div class="walk-vars"><span class="tok">method "execute_model"</span><span class="tok">unique_reply_rank 2</span></div>
+  </div>
+  <div data-line="488" data-step="If a worker has died, refuse at once instead of waiting forever."></div>
+  <div data-line="494-497" data-step="With a KV or EC connector, every worker must reply so their transfer results can be merged; output_rank becomes None.">
+    <div class="walk-vars"><span class="tok">aggregators []</span></div>
+  </div>
+  <div data-line="509-510" data-step="Here there is no connector, so only rank 2 (TP rank 0 of the last pipeline stage) will reply.">
+    <div class="walk-vars"><span class="tok acc">output_rank 2</span></div>
+  </div>
+  <div data-line="513-516" data-step="A method name travels as a string; a Python function would be pickled with cloudpickle.">
+    <div class="walk-vars"><span class="tok">send_method "execute_model"</span></div>
+  </div>
+  <div data-line="517" data-step="One enqueue reaches all four workers: (method, args, kwargs, output_rank) goes into the shared-memory ring. There is no call id in the tuple.">
+    <div class="walk-vars"><span class="tok acc">enqueued ("execute_model", (plan,), {}, 2)</span></div>
+  </div>
+  <div data-line="519-521" data-step="The executor will read only rank 2's response queue.">
+    <div class="walk-vars"><span class="tok acc">response_mqs [rank 2]</span></div>
+  </div>
+  <div data-line="527-532" data-step="get_response() dequeues the next (status, result) from each queue it waits on, whatever call it belongs to. A timeout raises TimeoutError.">
+    <div class="walk-vars"><span class="tok">status SUCCESS</span><span class="tok">result ModelRunnerOutput</span></div>
+  </div>
+</doc-anim>
+<doc-anim id="w-worker" bubble caption="Click the code or the bubble to step (Shift+click goes back): the other end. Every worker's loop runs the call, and only rank 2 replies.">
+<doc-code src="vllm/v1/executor/multiproc_executor.py" lines="1191-1230"></doc-code>
+  <div data-line="1196" data-step="Each worker blocks on the same broadcast queue until a call arrives. While it blocks it does nothing else.">
+    <div class="walk-vars"><span class="tok">rank 0…3</span></div>
+  </div>
+  <div data-line="1197" data-step="The call runs in its own frame, so the request object can be freed right after."></div>
+  <div data-line="1205" data-step="Unpack the four fields the executor enqueued.">
+    <div class="walk-vars"><span class="tok">method "execute_model"</span><span class="tok">output_rank 2</span></div>
+  </div>
+  <div data-line="1208" data-step="Look the method up on the Worker object: Worker.execute_model()."></div>
+  <div data-line="1214" data-step="Run it. All four workers run their slice of the forward pass, meeting in collectives.">
+    <div class="walk-vars"><span class="tok acc">output ModelRunnerOutput or None</span></div>
+  </div>
+  <div data-line="1220-1221" data-step="Only the output rank enqueues its result; ranks 0, 1 and 3 return silently.">
+    <div class="walk-vars"><span class="tok acc">rank 2 replies</span></div>
+  </div>
+  <div data-line="1229-1230" data-step="An exception follows the same rule: the output rank sends it back as a FAILURE response."></div>
+</doc-anim>
+
+<h3 id="l6-rpc-stale">How a reply could answer the wrong call <span class="eli5-tag">ELI5</span></h3>
+<details class="eli5"><summary>Like a coat check without tickets</summary><p>A coat check that hands back coats in the order they came in works while nobody leaves the line. If one guest gives up and walks away, every later guest gets the coat meant for the person before them. A numbered ticket fixes it: the attendant checks the number and puts aside any coat whose ticket is older than yours. The call id of <a href="https://github.com/vllm-project/vllm/pull/70454">#70454</a> is that ticket.</p><p>Where the picture stops being true: nothing clears the old coats. The next call has to read past them and skip them.</p></details>
+<p>Matching by position works only if every call reads exactly one message from every queue it waits on. Two cases broke that rule. With <code>enable_fault_tolerance=False</code>, <code>get_response()</code> raised as soon as one worker reported a failure (<code>vllm/v1/executor/multiproc_executor.py:545-553</code>) and did not read the other queues, so the other workers' replies stayed queued. After a <code>TimeoutError</code>, a slow worker could still enqueue its reply later. In both cases the next call dequeued the leftover message.</p>
+<doc-seq caption="The stale-reply bug of #70454, reproduced on 2 × H200 with facebook/opt-125m at TP = 2. Both workers reply to every call (output_rank None).">
+<script type="text/plain">
+participants: ex "Executor" w0 "Worker 0" w1 "Worker 1"
+ex -> w0 : call 2 (broadcast)
+ex -> w1 : call 2 (broadcast)
+w0 --> ex : FAILURE
+note over ex: raise at once; queue 1 not read
+w1 --> ex : "STALE_FROM_FAILED_CALL_2"
+--- the caller retries ---
+ex -> w0 : call 3
+ex -> w1 : call 3
+w0 --> ex : "call_3_fresh"
+w1 --> ex : "call_3_fresh" (queued behind)
+note over ex: call 3 reads queue 1: gets call 2's reply
+</script>
+</doc-seq>
+<div class="example" data-label="Example · what the caller saw (from the PR's repro)">
+  <table class="ov-tab">
+    <tr><th>call</th><th>result list returned</th><th>correct?</th></tr>
+    <tr><td>call 3</td><td><code>[('call_3_fresh', 0), ('STALE_FROM_FAILED_CALL_2', 1)]</code></td><td>no: worker 1's entry is from call 2</td></tr>
+    <tr><td>call 4</td><td><code>[('call_4_fresh', 0), ('call_3_fresh', 1)]</code></td><td>no: still one behind</td></tr>
+  </table>
+  <p>The offset never heals by itself: every later call on that queue gets the previous call's reply. In practice this hit RL <code>update_weights</code> retries and rejected <span class="tip">LoRA<template><h5>LoRA</h5><p>Low-rank adapters: small extra weight matrices that fine-tune a model. vLLM serves many adapters on one base model, so the adapter is part of a block's hash.</p><p class="tip-more"><a href="14-lora.html#low-rank">More ›</a></p></template></span> loads, which are calls that can fail on one rank and then be retried.</p>
+</div>
+<doc-note tone="warn"><b>Easy to get wrong: "a timeout cleans up".</b> A <code>TimeoutError</code> stops the waiting, not the worker. The reply still arrives later and sits in the queue. The fix in <a href="https://github.com/vllm-project/vllm/pull/70454">#70454</a> does not drain anything: each request carries a growing <code>call_id</code>, each reply echoes it, and the next call skips replies whose id is lower than its own.</doc-note>
+
+<h3 id="l6-rpc-idle">An idle worker did nothing</h3>
+<p>Line 1196 blocked until the next call arrived. With a KV connector, finished transfers were collected only inside <code>execute_model()</code>, so a transfer that finished just after a step waited for the next step to be reported. With <span class="tip">async scheduling<template><h5>Async scheduling</h5><p>The CPU plans step N+1 while the GPU still runs step N, so the GPU never waits for the scheduler. On by default.</p><p class="tip-more"><a href="01-continuous-batching.html#two-steps-in-flight-async-scheduling">More ›</a></p></template></span> at depth 2 that delay showed up in decode-side queue time. <a href="https://github.com/vllm-project/vllm/pull/69701">#69701</a> lets the loop poll the connector's <code>get_transfer_results()</code> while it waits.</p>
+<p>The PR measured on one GB200 node: 2 × TP1 prefill + 1 × TP2 decode, NIXL pull, Qwen3-32B, 4 req/s. Decode queue time fell from 36.4 ms to 21.1 ms, and mean TTFT from 146.2 ms to 131.2 ms.</p>
+
+<!-- ═════════════════════ 3 ═════════════════════ -->
+<h2 id="l6-pad">DP padding, old order</h2>
+<p class="lead">Before every MoE forward pass, the DP ranks share a small table of their batch sizes and then each one picks a CUDA graph. The rule is that every rank must pick the same graph size, because the expert all-to-all needs the same number of rows on every rank. At <code>6d779a4ff1</code> the final lookup used the rank's own request count, which other ranks did not share, so two ranks could pick different graphs.</p>
+<p>Example: DP = 2, an MoE model with CUDA graphs. Rank 0 has 37 tokens; rank 1 runs a <span class="tip">dummy batch<template><h5>Dummy batch</h5><p>A tiny fake forward pass that an idle data-parallel (DP) rank runs, so the collectives of the busy ranks still have a partner.</p><p class="tip-more"><a href="06-distributed-vllm.html#padding-every-rank-runs-the-same-batch-size">More ›</a></p></template></span> of 1 token.</p>
+<doc-anim id="w-pad-a" bubble caption="Click the code or the bubble to step (Shift+click goes back): part 1. Every rank fills its own column of one table and all-reduces it.">
+<doc-code src="vllm/v1/worker/gpu/dp_utils.py" lines="66-81"></doc-code>
+  <div data-line="69" data-step="A 7 × DP table of int32 on the CPU, zeros everywhere.">
+    <div class="walk-vars"><span class="tok acc">tensor 7 × 2 zeros</span></div>
+  </div>
+  <div data-line="70" data-step="Row 0, this rank's column: its token count.">
+    <div class="walk-vars"><span class="tok acc">rank 0: 37</span></div>
+  </div>
+  <div data-line="71" data-step="Row 1: the CUDA-graph mode this rank would like to use."></div>
+  <div data-line="75" data-step="Row 5: its number of requests. Other rows carry the uniform-decode length, max query length and micro-batching votes."></div>
+  <div data-line="80" data-step="One CPU all-reduce (a sum) over the workers' DP group fills every column on every rank.">
+    <div class="walk-vars"><span class="tok acc">row 0 [37, 1] on both ranks</span></div>
+  </div>
+</doc-anim>
+<doc-anim id="w-pad-b" bubble caption="Click the code or the bubble to step (Shift+click goes back): part 2. The old decision order: eager vote first, then a graph lookup with the local request count.">
+<doc-code src="vllm/v1/worker/gpu/dp_utils.py" lines="178-221"></doc-code>
+  <div data-line="181" data-step="The weakest graph mode wins: if any rank wants eager, everyone runs eager.">
+    <div class="walk-vars"><span class="tok">cg modes [FULL, FULL]</span><span class="tok acc">synced FULL</span></div>
+  </div>
+  <div data-line="184" data-step="Eager branch (not taken here): each rank keeps its own token count, and the table still tells the MoE layers every rank's count."></div>
+  <div data-line="206" data-step="Graph branch: the padded size is the largest token count.">
+    <div class="walk-vars"><span class="tok acc">synced_num_tokens 37</span></div>
+  </div>
+  <div data-line="211-217" data-step="Each rank looks up a graph for 37 tokens, but with its own num_reqs (line 212), not the shared maximum. Here both find the captured size 40.">
+    <div class="walk-vars"><span class="tok">rank 0 num_reqs 5</span><span class="tok">rank 1 num_reqs 1</span><span class="tok acc">graph size 40</span></div>
+  </div>
+  <div data-line="220" data-step="Every rank's entry becomes the padded size, even if the lookup found no graph. MoE all-gathers and reduce-scatters are sized from it.">
+    <div class="walk-vars"><span class="tok acc">num_tokens_across_dp [40, 40]</span></div>
+  </div>
+</doc-anim>
+<p>Earlier in the function: if every rank has 0 tokens the step is skipped (line 121), and if every rank votes for micro-batching the batch is split for <span class="tip">DBO<template><h5>DBO (dual batch overlap)</h5><p>Split one batch into two micro-batches and run them on two threads, so the all-to-all of one overlaps the compute of the other.</p><p class="tip-more"><a href="06-distributed-vllm.html#dbo-overlapping-the-all-to-all">More ›</a></p></template></span> (line 127). The <span class="tip">micro-batch<template><h5>Micro-batch</h5><p>A slice of a batch processed as a unit, so the communication of one slice overlaps the computation of another.</p></template></span> lookup also used the local <code>num_reqs</code> (line 151).</p>
+
+<h3 id="l6-pad-bug">Why the local request count was a bug</h3>
+<p>A FULL CUDA graph is captured for a fixed number of token rows and at most a fixed number of requests (<code>desc.num_reqs</code>). <code>dispatch()</code> returns the first captured graph whose limits cover the batch, else a <span class="tip">PIECEWISE<template><h5>PIECEWISE</h5><p>CUDA graphs for the pieces between attention calls. Attention runs outside the graphs, so it can take any batch shape.</p><p class="tip-more"><a href="03-model-execution.html#three-ways-to-run-the-forward-pass">More ›</a></p></template></span> graph, else eager. It is a pure function of its inputs. Every rank reaches the same answer only if every input is the same on every rank. The token count was shared (the maximum), but <code>num_reqs</code> was local.</p>
+<div class="example" data-label="Example · two ranks, one token count, two answers (illustrative graph limits)">
+  <p>Suppose a FULL graph was captured for 8 token rows and at most 4 requests, and a PIECEWISE graph for 8 rows with no request limit.</p>
+  <table class="ov-tab">
+    <tr><th></th><th>local tokens</th><th>local requests</th><th>lookup (8 tokens, local requests)</th><th>result</th></tr>
+    <tr><td>rank 0</td><td>8</td><td>4</td><td>FULL fits (4 ≤ 4)</td><td>FULL, 8 rows</td></tr>
+    <tr><td>rank 1</td><td>6</td><td>6</td><td>FULL does not fit (6 &gt; 4)</td><td>PIECEWISE, 8 rows</td></tr>
+  </table>
+  <p>The two ranks now run different graphs. <a href="https://github.com/vllm-project/vllm/pull/72294">#72294</a> describes how this stalled <span class="tip">expert-parallel<template><h5>EP (expert parallelism)</h5><p>A mixture-of-experts (MoE) layer's experts are spread over GPUs, and tokens travel to their experts' GPUs by all-to-all.</p><p class="tip-more"><a href="05-distributed.html#expert-parallelism-for-moe-models">More ›</a></p></template></span> execution on 8 × B200 at DP2 × TP2 × PCP2, where <span class="tip">PCP<template><h5>PCP (prefill context parallelism)</h5><p>A long prompt's tokens are split across GPUs during prefill.</p><p class="tip-more"><a href="06-distributed-vllm.html#context-parallelism-dcp-and-pcp">More ›</a></p></template></span> sharding made the request counts differ. The new code passes <code>synced_num_reqs</code> (the maximum, 6 here) to both lookups, so both ranks get PIECEWISE.</p>
+</div>
+<p>A second problem was in line 220. When the lookup found no graph at all, the function still padded every entry to the shared size and reported <code>eager=False</code>. The PR's CPU test caught it: local token counts <code>[3, 2]</code> came back as <code>[3, 3]</code> on an eager step.</p>
+<doc-note tone="warn"><b>Easy to get wrong: "max tokens is enough".</b> Agreeing on the token count is not enough. Every input that the graph lookup reads must be agreed, or the ranks must be able to fall back together. </doc-note>
+<p>The current order (<a href="06-distributed-vllm.html#padding-every-rank-runs-the-same-batch-size">06</a>) does exactly that:</p>
+<ol><li>the micro-batch branch, with <code>synced_num_reqs</code>;</li><li>else, if no rank voted eager, one lookup with <code>synced_num_reqs</code> and the maximum tokens, and padding if it finds a graph;</li><li>otherwise every rank runs eager with its own sizes.</li></ol>
+<p>There are two DP groups, which is easy to miss: the EngineCores' group for waves (<code>sync_dp_state</code>, <code>vllm/config/parallel.py:1088</code>) and the workers' DP group for padding.</p>
+
+<!-- ═════════════════════ 4 ═════════════════════ -->
+<h2 id="l6-disagg">Disaggregated prefill at <code>6d779a4ff1</code></h2>
+<p class="lead">A <span class="tip">KV connector<template><h5>KV connector</h5><p>A plug-in that moves key/value (KV) cache between instances or to other storage: NIXL for prefill-to-decode transfer, LMCache for offloading.</p><p class="tip-more"><a href="06-distributed-vllm.html#disaggregated-prefill-kv-connectors-and-nixl">More ›</a></p></template></span> is a plug-in with two halves: a scheduler side that decides which blocks to load or keep, and a worker side that moves them. With NIXL, the decode instance reads the prompt's KV blocks straight out of the prefill instance's GPU memory over <span class="tip">RDMA<template><h5>RDMA</h5><p>Remote direct memory access: one machine reads or writes another machine's memory, even GPU memory, without either CPU copying the data. NCCL and NIXL use it across nodes.</p></template></span>.</p>
+<doc-seq caption="One request through prefill and decode instances with NixlConnector (pull mode); NIXL moves the blocks over RDMA or NVLink.">
+<script type="text/plain">
+participants: px "Proxy" p "Prefill" d "Decode" n "NIXL"
+px -> p : request, do_remote_decode
+p -> p : prefill; keep blocks, delay free
+p --> px : remote block ids, host, port
+px -> d : request + those params
+d -> d : allocate blocks; wait for remote KV
+d -> n : READ P's blocks into D's blocks
+n --> p : notification: read done
+p -> p : free the blocks
+d --> px : decoded tokens
+</script>
+</doc-seq>
+<table>
+  <tr><th>Side</th><th>Key methods (<code>kv_connector/v1/base.py</code> at <code>6d779a4ff1</code>)</th><th>Called from</th></tr>
+  <tr><td>scheduler</td><td><code>get_num_new_matched_tokens</code> (569), <code>update_state_after_alloc</code> (622), <code>build_connector_meta</code> (648), <code>request_finished</code> (698)</td><td><code>vllm/v1/core/sched/scheduler.py</code>; a request waits in <span class="tip"><code>WAITING_FOR_REMOTE_KVS</code><template><h5>WAITING_FOR_REMOTE_KVS</h5><p>The status of a request whose key/value (KV) cache a connector is loading. It holds its GPU blocks but is not scheduled until finished_recving names it.</p><p class="tip-more"><a href="11a-kv-offloading-simple.html#sequence">More ›</a></p></template></span></td></tr>
+  <tr><td>worker</td><td><code>start_load_kv</code> (386), <code>wait_for_layer_load</code> (403), <code>save_kv_layer</code> (417), <code>wait_for_save</code> (439), <code>get_finished</code> (451), <code>get_transfer_results</code> (469)</td><td><code>vllm/v1/worker/gpu/kv_connector.py</code>, around each forward pass</td></tr>
+</table>
+<doc-code src="vllm/distributed/kv_transfer/kv_connector/v1/nixl/pull_worker.py" lines="679-689" caption="The decode worker's RDMA READ of the prefill instance's blocks.">
+  <doc-pin line="680" tone="info" title="READ">Pull mode: the decode GPU reads the KV blocks straight out of the prefill GPU's memory with an RDMA READ. A push variant has the prefill side WRITE them instead.</doc-pin>
+</doc-code>
+<p>Registered connectors included NixlConnector (an alias of NixlPullConnector), NixlPushConnector, MooncakeConnector, MooncakeStoreConnector, LMCacheConnectorV1, OffloadingConnector, SimpleCPUOffloadConnector, MultiConnector and others (<code>vllm/distributed/kv_transfer/kv_connector/factory.py</code>). With a connector, every worker replied to the executor, so finished transfers from all ranks could be merged (§2, line 494-497).</p>
+<p><b>What came after.</b> At <code>2cff1686</code> the same hooks sit about 70–130 lines lower in <code>base.py</code>. A new <code>supports_transfer_polling</code> flag lets idle workers report finished transfers (§2, <a href="https://github.com/vllm-project/vllm/pull/69701">#69701</a>), and blocks can now be checksummed (<a href="https://github.com/vllm-project/vllm/pull/72296">#72296</a>, 2026-12-10). Leases with heartbeats (<a href="https://github.com/vllm-project/vllm/pull/41383">#41383</a>) and the push mode (<a href="https://github.com/vllm-project/vllm/pull/35264">#35264</a>) already existed at <code>6d779a4ff1</code>. <a href="06a-pd-disaggregation.html">Deep dive 6A</a> walks all of it line by line.</p>
+
+<!-- ═════════════════════ 5 ═════════════════════ -->
+<h2 id="l6-changed">What changed, and where to read on</h2>
+<p class="lead">Each row is one mechanism on this page, how it worked at <code>6d779a4ff1</code>, and how it works at <code>2cff1686</code>.</p>
+<table class="ov-tab">
+  <tr><th>Mechanism</th><th>Then (<code>6d779a4ff1</code>, 2026-11-29)</th><th>Now (<code>2cff1686</code>)</th><th>Changed by</th><th>Read on</th></tr>
+  <tr><td>PP send/receive</td><td>Two paths in the worker: <code>PPTransport</code> if built, else inline <code>isend_tensor_dict</code> / <code>irecv_tensor_dict</code></td><td>One path: <code>wait_sends</code>, <code>recv</code>, <code>send</code> on a transport that is always built. NCCL is <code>NcclTransport</code>; specs come from one <code>IntermediateTensorSpec</code> per tensor</td><td><a href="https://github.com/vllm-project/vllm/pull/71947">#71947</a> (2026-12-05)</td><td><a href="06-distributed-vllm.html#pp">deep dive 6, PP</a></td></tr>
+  <tr><td>Sequence-parallel tensors</td><td>All-gathered at each stage exit, split again at entry</td><td>Sent shard to shard between matching TP ranks</td><td><a href="https://github.com/vllm-project/vllm/pull/71947">#71947</a></td><td><a href="06-distributed-vllm.html#pp">deep dive 6, PP</a></td></tr>
+  <tr><td>Sampled-token broadcast</td><td>NCCL broadcast on a sibling communicator, receive posted right after the forward pass</td><td><code>PPBroadcast</code>: copy engines when the transport has them, else NCCL over the <code>pp_broadcast</code> group; NCCL receives posted when consumed</td><td><a href="https://github.com/vllm-project/vllm/pull/70919">#70919</a> (12-03), <a href="https://github.com/vllm-project/vllm/pull/72636">#72636</a> (12-15), <a href="https://github.com/vllm-project/vllm/pull/71295">#71295</a> (12-09)</td><td><a href="06-distributed-vllm.html#pp">deep dive 6, PP</a></td></tr>
+  <tr><td>RPC replies</td><td>Matched by position in the queue</td><td>Tagged with <code>call_id</code>; stale replies skipped; <code>response_ready()</code> checks without blocking</td><td><a href="https://github.com/vllm-project/vllm/pull/70454">#70454</a> (12-05)</td><td><a href="06-distributed-vllm.html#a-rpc">deep dive 6, A3</a></td></tr>
+  <tr><td>Idle worker</td><td>Blocks on the queue</td><td>Polls finished KV transfers every 0.4 ms while waiting</td><td><a href="https://github.com/vllm-project/vllm/pull/69701">#69701</a> (11-30)</td><td><a href="06-distributed-vllm.html#a-rpc">deep dive 6, A3</a></td></tr>
+  <tr><td>DP graph choice</td><td>Eager vote first; then lookup with local <code>num_reqs</code>; padded even without a graph</td><td>Lookup with <code>synced_num_reqs</code>; if no shared graph, everyone runs eager with local sizes</td><td><a href="https://github.com/vllm-project/vllm/pull/72294">#72294</a> (12-08)</td><td><a href="06-distributed-vllm.html#padding-every-rank-runs-the-same-batch-size">deep dive 6, padding</a></td></tr>
+  <tr><td>Disaggregated prefill</td><td>Hooks at <code>base.py</code> 386–698; READ at <code>pull_worker.py:679-689</code></td><td>The same hooks, 70–130 lines lower; the READ is in <code>_read_blocks()</code>; transfer polling, block checksums</td><td><a href="https://github.com/vllm-project/vllm/pull/69701">#69701</a> (11-30), <a href="https://github.com/vllm-project/vllm/pull/72296">#72296</a> (12-10)</td><td><a href="06a-pd-disaggregation.html">deep dive 6A</a></td></tr>
+</table>
+<p>Read the main page next: <a href="06-distributed-vllm.html">deep dive 6, Distributed Inference in vLLM</a>. Its PP section starts from the two-path picture above and shows how the copy-engine transport moves data without SMs.</p>
+
+<!-- ═════════════════════ glossary ═════════════════════ -->
+<h2 id="glossary">Glossary</h2>
+<dl class="glossary">
+  <dt>Copy engine</dt><dd>A DMA unit on the GPU that copies memory without using SMs. A copy-engine transport moves hidden states between stages with these, and waits on memory flags instead of a spinning kernel.</dd>
+  <dt><code>AsyncIntermediateTensors</code></dt><dd>A wrapper around tensors whose receive is still in flight. The model waits on the receive only when it first reads them.</dd>
+  <dt><code>PPHandler</code></dt><dd>The model runner's helper for pipeline parallelism: it allocates the receive buffers and sends the sampled tokens from the last stage back to the others.</dd>
+  <dt>Sibling communicator</dt><dd>A second NCCL communicator over the same ranks as the PP group, so the sampled-token broadcast does not queue behind the hidden-state sends.</dd>
+  <dt><code>collective_rpc</code></dt><dd>The executor's call into every worker: one enqueue into a shared-memory broadcast queue, then one reply per response queue it waits on.</dd>
+  <dt>Stale reply</dt><dd>A reply that belongs to an earlier call but is still queued, so a later call reads it as its own.</dd>
+  <dt>DP padding</dt><dd>Making every data-parallel rank run the same number of token rows, so the expert all-to-all and the CUDA graph shapes match.</dd>
+  <dt>FULL / PIECEWISE graph</dt><dd>A FULL CUDA graph captures the whole forward pass, attention included, for fixed sizes; a PIECEWISE graph captures the parts between attention layers and runs attention eagerly.</dd>
+</dl>
+
+<h2 id="read-code">Read the code (at <code>6d779a4ff1</code>)</h2>
+<ol class="read-path">
+  <li><code>vllm/v1/worker/gpu_worker.py:1517</code> — <code>execute_model()</code>: the two PP paths side by side.</li>
+  <li><code>vllm/v1/worker/gpu/pp_utils.py:259</code> — <code>PPHandler.receive()</code>: the NCCL broadcast on the side stream.</li>
+  <li><code>vllm/v1/executor/multiproc_executor.py:485</code> — <code>collective_rpc()</code>: the 4-tuple and the dequeue in <code>get_response()</code>.</li>
+  <li><code>vllm/v1/executor/multiproc_executor.py:1191</code> — <code>worker_busy_loop()</code>: the blocking dequeue.</li>
+  <li><code>vllm/v1/worker/gpu/dp_utils.py:181</code> — the old decision order and the local <code>num_reqs</code> at line 212.</li>
+</ol>
+
+<p class="page-nav">← Back to: <a href="06-distributed-vllm.html">6 · Distributed inference in vLLM</a> · Next: <a href="06a-pd-disaggregation.html">6A · Prefill here, decode there</a> →</p>
+
+</main>
+</body>
+</html>
