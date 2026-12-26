@@ -3867,7 +3867,7 @@ main table:has(th:nth-child(4)):not(.grid, .num) > tbody { width: 700px; }
   <p class="kicker">SGLang · page 00 · the hub</p>
   <h1>How SGLang Does Inference</h1>
   <p class="dek">One request from the HTTP call to the last word: which process holds it, which queue it waits in, and what each message carries. Then a map of the rest of the series.</p>
-  <p class="meta">SGLang <code>bd2e0edd77</code> (2026-12-25) · vLLM <code>2cff16864d</code> (2026-12-22) · <a href="README.html">all pages</a> · next: <a href="01-scheduler-and-batching.html">01, the scheduler and batching</a></p>
+  <p class="meta">SGLang <a href="https://github.com/sgl-project/sglang/tree/bd2e0edd7747395cd614e9f96d967e03fd2a42e9"><code>bd2e0edd77</code></a> (2026-12-25) · vLLM <code>2cff16864d</code> (2026-12-22) · <a href="README.html">all pages</a> · next: <a href="01-scheduler-and-batching.html">01, the scheduler and batching</a></p>
 </header>
 <main>
 
@@ -3986,7 +3986,18 @@ det -> tm : new text
 </ul>
 <p><b>The saving is not free.</b> With several GPUs, SGLang's ranks exchange the size of the request list and the <span class="tip">HiCache<template><h5>HiCache</h5><p>SGLang's prefix cache on GPU, host memory and storage.</p><p class="tip-more"><a href="11-hicache.html#tree">More ›</a></p></template></span> counts on every pass. An NVIDIA pull request, <a href="https://github.com/sgl-project/sglang/pull/45474">#45474</a> (October 2026), can move this to shared memory; that is off by default. Its author estimates the gain at about 121 of 1,267 tokens per second per user, for Qwen3.5-397B on 8 GPUs of a GB300 system with one request.</p>
 <p><b>How large is the benefit?</b> We cannot say. We found no test that compares only this choice, in either engine.</p>
-<doc-note tone="info"><b>If you change scheduling rules</b> and use several GPUs, vLLM's single planner is easier to reason about: code in SGLang's scheduler must give the same answer on every rank.</doc-note>
+<doc-note tone="info"><b>If you change scheduling rules</b> and use several GPUs, vLLM's single planner is easier to reason about: code in SGLang's scheduler must give the same answer on every rank. An example follows.</doc-note>
+<h4 id="arch-rule-example">Example: a rule that looks at the clock</h4>
+<p>One model on two GPUs. D and B wait, and there is room for one of them. D stands first because it has a higher priority. B has been there longer, almost 2 seconds. You add a rule: <b>whoever has waited 2 seconds goes first</b>. In SGLang both ranks run your rule, a few milliseconds apart:</p>
+<table>
+  <tr><th></th><th>B has waited</th><th>Your rule picks</th><th>Input of the forward pass</th></tr>
+  <tr><td>SGLang, rank 0</td><td>1.999 s</td><td>D, the first in the queue</td><td>D's 2 tokens</td></tr>
+  <tr><td>SGLang, rank 1</td><td>2.001 s</td><td><b>B</b></td><td>B's 3 tokens</td></tr>
+  <tr><td>vLLM, <code>EngineCore</code></td><td>1.999 s</td><td>D</td><td>D's 2 tokens, on both GPUs</td></tr>
+</table>
+<p>In every layer the two GPUs add up their partial results. In SGLang one now brings 2 rows and the other 3, for different requests. The server hangs or gives wrong tokens (<a href="06-distributed.html#agree">page 06</a>). In vLLM the clock is read once, so both workers get the same plan. B goes first one step later, and nothing breaks.</p>
+<p><b>The repair in SGLang</b> is to count something that is equal on all ranks: "B has been passed over in 100 scheduling rounds". SGLang's own code does this. One of its queue rules looks again after a number of rounds, and the comment says why: "a wall-clock retry deadline could disagree and split admission" (<code>srt/managers/schedule_policies/bounded_lpm.py:73</code>). The other way is to decide on one rank and send the answer to the rest, as SGLang does for time-outs (<code>srt/managers/scheduler.py:2772</code>).</p>
+<p>The requests are those of the running example below. The rule and the times are made up, and we did not run this. With one GPU the problem does not exist.</p>
 
 <h2 id="example-steps">The running example <span class="eli5-tag">ELI5</span></h2>
 <p class="lead">Four small requests, twelve steps. All pages of this series use them, and the steps have the same numbers as in the vLLM pages.</p>
@@ -4001,7 +4012,7 @@ det -> tm : new text
     <tr><td>D</td><td>"Please answer in one short word. The largest planet"</td><td>10, the first 8 as in A</td><td>3</td><td>step 8</td><td>" in the solar"</td></tr>
   </table>
 </div>
-<p>One <b>step</b> is one forward pass. A step takes at most 8 prompt tokens here (<code>--chunked-prefill-size 8</code>). A <b>prefill</b> computes prompt tokens; a <b>decode</b> computes one new token for each running request.</p>
+<p>One <b>step</b> is one forward pass. The scheduler chooses the batch anew before every step. A step takes at most 8 prompt tokens here (<code>--chunked-prefill-size 8</code>). A <b>prefill</b> computes prompt tokens; a <b>decode</b> computes one new token for each running request.</p>
 <table class="st">
   <tr><th>step</th><th>kind</th><th>SGLang runs</th><th>waits</th><th>new output tokens</th><th>vLLM, same step</th></tr>
   <tr id="example-step-1"><td>1</td><td>prefill</td><td>A 8</td><td>B</td><td></td><td><a href="../vllm-inference/00-vllm-inference.html#example-step-1">A 8</a></td></tr>
@@ -4018,7 +4029,24 @@ det -> tm : new text
   <tr id="example-step-12"><td>12</td><td>decode</td><td>B 1</td><td></td><td>B "'m" (end)</td><td></td></tr>
 </table>
 <p>Steps 3, 4 and 8 show the main difference from vLLM: a prompt goes first, and the running requests wait. <a href="01-scheduler-and-batching.html#example">Page 01</a> plays these steps one by one.</p>
-<doc-note tone="info"><b>Where the numbers come from.</b> We traced SGLang <code>bd2e0edd77</code> with Qwen3-0.6B on an NVIDIA RTX 5070 Ti Laptop GPU (12 GB) on 2026-12-25, with default settings apart from the chunk size and small memory limits. The trace used the offline <code>Engine</code>, which starts the same scheduler and detokenizer processes as the server. What these pages say about an H100 or several GPUs is read from the code, not run.</doc-note>
+<h3 id="example-continuous">So does SGLang do continuous batching?</h3>
+<p><b>Yes.</b> Continuous batching means that requests join and leave the batch between steps, without waiting for the others to finish. The table shows both:</p>
+<ul>
+  <li><b>C joins.</b> A and B are in the middle of their answers. C's prompt runs in steps 3 and 4, and in step 5 all three decode together.</li>
+  <li><b>C leaves.</b> It ends in step 6. A and B go on in step 7.</li>
+  <li><b>D joins</b> in step 8, while A and B are still not finished.</li>
+</ul>
+<p>With <b>static batching</b>, C and D would wait until both A and B are done. The joining is one call in the code: the last prefill is merged into the running batch (<code>srt/managers/scheduler.py:5355</code>, explained on <a href="01-scheduler-and-batching.html#merge">page 01</a>).</p>
+<p>What SGLang does not do by default is <b>mix prompt tokens and decodes in one step</b>:</p>
+<table>
+  <tr><th></th><th>Requests join and leave between steps</th><th>Prompt tokens and decodes in one step</th><th>Step 3 of the example</th></tr>
+  <tr><td>Static batching</td><td>no</td><td>no</td><td>C waits for A and B to end</td></tr>
+  <tr><td>SGLang, default</td><td><b>yes</b></td><td>no</td><td>C 8; A and B wait</td></tr>
+  <tr><td>SGLang with <a href="01-scheduler-and-batching.html#mixed"><code>--enable-mixed-chunk</code></a></td><td><b>yes</b></td><td><b>yes</b></td><td>A 1, B 1, C 6</td></tr>
+  <tr><td>vLLM</td><td><b>yes</b></td><td><b>yes</b></td><td>A 1, B 1, C 6</td></tr>
+</table>
+<p>So A and B pause for a few steps when a new prompt arrives, but they stay in the running batch and keep their KV cache.</p>
+<doc-note tone="info"><b>Where the numbers come from.</b> We traced SGLang <a href="https://github.com/sgl-project/sglang/tree/bd2e0edd7747395cd614e9f96d967e03fd2a42e9"><code>bd2e0edd77</code></a> with Qwen3-0.6B on an NVIDIA RTX 5070 Ti Laptop GPU (12 GB) on 2026-12-25, with default settings apart from the chunk size and small memory limits. The trace used the offline <code>Engine</code>, which starts the same scheduler and detokenizer processes as the server. What these pages say about an H100 or several GPUs is read from the code, not run.</doc-note>
 
 <h2 id="processes">The processes</h2>
 <p class="lead">With one GPU the server is three processes. They talk through ZMQ sockets, a small message library, so each can work while the others are busy.</p>
@@ -4194,7 +4222,7 @@ step The main process wakes the coroutine that waits for A, and the client gets 
   <tr><td><span class="tip">Unified memory pool<template><h5>Unified memory (SGLang)</h5><p>One GPU pool for all kinds of KV and state of a hybrid model.</p><p class="tip-more"><a href="11-hicache.html#unified">More ›</a></p></template></span></td><td>Turns the separate pools of hybrid models into one; off by default. vLLM has no such option because its kinds of cache <a href="../vllm-inference/02a-hybrid-kv-cache.html#why-groups">always share one pool</a>.</td><td><code>srt/arg_groups/fields/memory.py:89</code></td></tr>
   <tr><td>Paged <span class="tip">experts<template><h5>Experts</h5><p>Many small feed-forward networks in one layer; each token uses only a few of them.</p><p class="tip-more"><a href="05-moe.html#layer">More ›</a></p></template></span>, KTransformers</td><td>For experts that do not all fit on the GPU: fetch them on demand, or compute them on the CPU. vLLM can only leave weights in CPU memory for the GPU to read (<code>vllm/config/offload.py:34</code>).</td><td><code>srt/arg_groups/fields/exec_.py:1221</code>, <code>srt/arg_groups/fields/exec_.py:1261</code></td></tr>
   <tr><td>Decoupled speculation</td><td>The <span class="tip">draft model<template><h5>Draft model</h5><p>A small model that guesses the next tokens; the large model checks the guesses in one pass.</p><p class="tip-more"><a href="07-speculative-decoding.html#loop">More ›</a></p></template></span> and the main model in separate servers.</td><td><code>srt/arg_groups/fields/disagg.py:51</code></td></tr>
-  <tr><td><span class="tip">CUDA graph<template><h5>CUDA graph</h5><p>A recording of a step's kernel launches, which the GPU can replay without waiting for Python.</p><p class="tip-more"><a href="03-model-execution.html#decode-graph">More ›</a></p></template></span> persistence</td><td>Saves captured graphs for a faster next start.</td><td><code>srt/arg_groups/fields/exec_.py:824</code></td></tr>
+  <tr><td><span class="tip">CUDA graph<template><h5>CUDA graph</h5><p>A recording of a step's kernel launches, which the GPU can replay without waiting for Python.</p><p class="tip-more"><a href="../cuda-tutorial/03-moving-data-and-graphs.html#md-graph">More ›</a></p></template></span> persistence</td><td>Saves captured graphs for a faster next start.</td><td><code>srt/arg_groups/fields/exec_.py:824</code></td></tr>
   <tr><td>Two LoRA options</td><td>Load an <span class="tip">adapter<template><h5>LoRA adapter</h5><p>Two small matrices A and B per layer that change a base model.</p><p class="tip-more"><a href="14-lora-and-quantization.html#lora-idea">More ›</a></p></template></span> <a href="14-lora-and-quantization.html#overlap-load">while the GPU computes</a>, and <a href="14-lora-and-quantization.html#limits">free a place</a> for one that waits too long.</td><td><code>srt/arg_groups/lora_hook.py:69</code>, <code>srt/lora/lora_drainer.py:158</code></td></tr>
 </table>
 <p><span class="bdg vl">vLLM only</span></p>

@@ -3927,7 +3927,7 @@ table.cu-follow code { white-space: normal; }
   <p class="kicker">CuTe tutorial · 1 · layouts and their algebra</p>
   <h1>Layouts: How CuTe Describes Where Things Are</h1>
   <p class="dek">Most of the code in a fast GPU kernel answers one question: which element, by which thread, at which address? CuTe answers it with one small object, the layout. This page teaches layouts from zero, with every result printed by CuTe itself.</p>
-  <p class="meta">Runnable without a GPU: <a href="code/layouts.py">code/layouts.py</a> · nvidia-cutlass-dsl 4.8.0, the version vLLM pins (<a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/requirements/cuda.txt#L27"><code>cuda.txt:27</code></a>) · run on 2026-12-24 · you should have read <a href="../cuda-tutorial/01-cuda-basics.html">CUDA basics</a></p>
+  <p class="meta">Runnable without a GPU: <a href="code/layouts.py">code/layouts.py</a> · nvidia-cutlass-dsl 4.8.0, the version vLLM pins (<a href="https://github.com/vllm-project/vllm/blob/2cff16864dabd1e839f7a363e492ac28a5feebb7/requirements/cuda.txt#L27"><code>cuda.txt:27</code></a>) · run on 2026-12-24 · you should have read <a href="../cuda-tutorial/01-core-concepts.html">CUDA core concepts</a></p>
   <nav class="cu-series" aria-label="CuTe tutorial">CuTe tutorial: <b>1 Layouts</b> · <a href="02-tensors-and-atoms.html">2 Tensors and atoms</a> · <a href="03-gemm.html">3 A complete GEMM</a> · <a href="04-cpp-and-debugging.html">4 C++ and debugging</a><br>Before: <a href="../cuda-tutorial/00-index.html">CUDA tutorial</a> · After: <a href="../attention-tutorial/08a-fa4-cute-dsl.html">8A CuTe in FlashAttention-4</a></nav>
 </header>
 <main>
@@ -4050,10 +4050,10 @@ raked_product(threads, values): 8 neighbours each    (4,(8,2)):(2,(8,1))</div>
 max_common_vector(row-major row, itself)                   32
 max_common_vector(32:1, 32:64)                             1</div>
 <p>The <b>right inverse</b> goes backwards: from an offset to the position that has it. <code>max_common_vector(a, b)</code> uses it to find out how many elements are neighbours in both the source and the destination. A row copied to a row: 32. A row copied to a column: 1, so it must go element by element. This is how <code>cute.autovec_copy</code> on the next pages picks its load size.</p>
-<p>Compare this with hand-written CUDA, where a wrong cast to <code>uint4*</code> gives a crash or wrong numbers (<a href="../cuda-tutorial/01-cuda-basics.html#cb-align">CUDA basics, alignment</a>).</p>
+<p>Compare this with hand-written CUDA, where a wrong cast to <code>uint4*</code> gives a crash or wrong numbers (<a href="../cuda-tutorial/02-fast-and-correct.html#cb-align">CUDA tutorial 02, alignment</a>).</p>
 
 <h2 id="ct1-swizzle">Swizzle: a layout with a twist</h2>
-<p class="lead">Shared memory has 32 banks of 4 bytes, and each bank serves one address at a time (<a href="../cuda-tutorial/01-cuda-basics.html#cb-smem">CUDA basics §6</a>). In a tile whose rows are 128 bytes long, all rows start in bank 0. If 8 threads read the first 16 bytes of 8 rows, all of them want banks 0 to 3.</p>
+<p class="lead">Shared memory has 32 banks of 4 bytes, and each bank serves one address at a time (<a href="../cuda-tutorial/01-core-concepts.html#cb-smem">CUDA tutorial 01, shared memory</a>). In a tile whose rows are 128 bytes long, all rows start in bank 0. If 8 threads read the first 16 bytes of 8 rows, all of them want banks 0 to 3.</p>
 <p>A <b><span class="tip">swizzle<template><h5>Swizzle</h5><p>Mix row bits into the shared-memory column address, so that threads that read one column hit different memory banks.</p><p class="tip-more"><a href="#ct1-swizzle">More ›</a></p></template></span></b> shifts every row to a different bank by an <b><span class="tip">XOR<template><h5>XOR</h5><p>Bitwise exclusive or: a result bit is 1 when the two input bits differ.</p></template></span></b> (bitwise "either, not both"): it mixes the row number into the address bits that choose the bank. <code>Swizzle&lt;3,3,3&gt;</code> for 2-byte elements means: take <b>3</b> bits, located <b>3</b> above base bit <b>3</b>, and XOR them into the 3 bits at the base. In words: element-offset bits 3 to 5 ^= bits 6 to 8.</p>
 <div class="example" data-label="Row 5 by hand">
 <p>Row 5 starts at element 5 × 64 = 320 = binary <b>101</b> 000 000. Bits 6 to 8 are 101 = 5. XOR into bits 3 to 5: 000 ^ 101 = 101. The new offset is 320 + 5 × 8 = 360. In bytes: 720, and 720 / 4 = 180, 180 mod 32 = <b>bank 20</b>. Without the swizzle it was bank 0.</p>
@@ -4063,7 +4063,7 @@ tiled to 32 x 64                                           S&lt;3,3,3&gt; o 0 o 
 plain            first bank per row: [0, 0, 0, 0, 0, 0, 0, 0]   most hits on one bank: 8
 Swizzle&lt;3,3,3&gt;   first bank per row: [0, 4, 8, 12, 16, 20, 24, 28]   most hits on one bank: 1</div>
 <p>Eight threads now use 8 × 4 = 32 different banks: one round instead of eight. The first lines show how CuTe writes such a layout: a swizzle, an offset, and an ordinary layout inside.</p>
-<p>Does it pay? Yes, in our own test. On <a href="03-gemm.html#ct3-bench">page 3</a> the swizzle makes a large matrix multiply 18% faster. It must also be the pattern the hardware expects when a <code>wgmma</code> or <code>tcgen05</code> reads the tile directly: the descriptor has a field for it (<a href="../cuda-tutorial/10-tensor-cores.html#tc-desc">CUDA 10, the descriptor</a>).</p>
+<p>Does it pay? Yes, in our own test. On <a href="03-gemm.html#ct3-bench">page 3</a> the swizzle makes a large matrix multiply 18% faster. It must also be the pattern the hardware expects when a <code>wgmma</code> or <code>tcgen05</code> reads the tile directly: the descriptor has a field for it (<a href="../cuda-tutorial/03b-tensor-cores-and-warp-jobs.html#tc-desc">CUDA tutorial 03b, the descriptor</a>).</p>
 <doc-note tone="warn"><b>Elements or bytes?</b> The bit positions depend on the unit. <code>Swizzle&lt;3,3,3&gt;</code> on fp16 elements is <code>Swizzle&lt;3,4,3&gt;</code> on bytes: the same shuffle, one bit higher because an element has 2 bytes. Mixing them up gives a kernel that runs and is wrong.</doc-note>
 <details class="quiz"><summary>What does the swizzle do to elements 0 to 63, the first row?</summary><p>Nothing. Their bits 6 to 8 are 0, and XOR with 0 changes nothing. The first row always stays in place, which makes a wrong swizzle easy to miss in a test that looks only at the beginning.</p></details>
 
@@ -4077,7 +4077,7 @@ Swizzle&lt;3,3,3&gt;   first bank per row: [0, 4, 8, 12, 16, 20, 24, 28]   most 
 <h2 id="ct1-try">Exercises</h2>
 <p class="lead">First by hand, then add a <code>show(...)</code> line to <code>layouts.py</code> and check.</p>
 <details class="quiz"><summary><code>zipped_divide</code> A into tiles of 16 × 32. What is the grid part?</summary><p>4 tiles down, 2 across: <code>(4,2)</code>. One tile down is 16 × 64 = 1,024 elements, one across 32. So <code>(4,2):(1024,32)</code>.</p></details>
-<details class="quiz"><summary>Write a layout for the KV cache of the CUDA tutorial: 16 tokens × 8 heads × 128 numbers, tokens slowest.</summary><p>Shape (16, 8, 128). One number further: 1. Next head: 128. Next token: 8 × 128 = 1,024. <code>(16,8,128):(1024,128,1)</code>. Its cosize is 16,384, the block stride of <a href="../cuda-tutorial/04-paged-attention-kernel.html">CUDA page 04</a>.</p></details>
+<details class="quiz"><summary>Write a layout for the KV cache of the CUDA tutorial: 16 tokens × 8 heads × 128 numbers, tokens slowest.</summary><p>Shape (16, 8, 128). One number further: 1. Next head: 128. Next token: 8 × 128 = 1,024. <code>(16,8,128):(1024,128,1)</code>. Its cosize is 16,384, the block stride of <a href="../cuda-tutorial/07-paged-attention-kernel.html">CUDA tutorial 07</a>.</p></details>
 
 <h2 id="ct1-glossary">Glossary</h2>
 <p class="lead">The words the next pages build on.</p>
@@ -4108,7 +4108,7 @@ Swizzle&lt;3,3,3&gt;   first bank per row: [0, 4, 8, 12, 16, 20, 24, 28]   most 
 <li><a href="https://docs.nvidia.com/cutlass/latest/">NVIDIA CUTLASS documentation</a>: CuTe layouts, layout algebra, CuTe DSL.</li>
 <li><a href="https://github.com/NVIDIA/cutlass/blob/2c85f497547eb441f0fe80bfb0fb2e6f9add1719/media/docs/cpp/cute/01_layout.md"><code>01_layout.md</code></a> and <a href="https://github.com/NVIDIA/cutlass/blob/2c85f497547eb441f0fe80bfb0fb2e6f9add1719/media/docs/cpp/cute/02_layout_algebra.md"><code>02_layout_algebra.md</code></a> — the same topics by the authors, more formal.</li>
 </ul>
-<nav class="chapters"><a href="../cuda-tutorial/11-warps-with-jobs.html">← CUDA 11 Warps with jobs</a><a href="02-tensors-and-atoms.html">2 Tensors and atoms →</a></nav>
+<nav class="chapters"><a href="../cuda-tutorial/03b-tensor-cores-and-warp-jobs.html">← CUDA 03b Tensor cores and warp jobs</a><a href="02-tensors-and-atoms.html">2 Tensors and atoms →</a></nav>
 </main>
 </body>
 </html>

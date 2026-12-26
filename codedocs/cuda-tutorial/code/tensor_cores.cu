@@ -1,4 +1,4 @@
-// tensor_cores.cu - runnable demos for page 10 of the vLLM CUDA tutorial.
+// tensor_cores.cu - runnable demos for page 03b of the vLLM CUDA tutorial.
 //
 // Build:  nvcc -O2 -lineinfo -std=c++17 -gencode arch=compute_120a,code=sm_120a -o tensor_cores tensor_cores.cu
 //         (`mxfp8` needs the "a" on BOTH names: block-scaled MMAs exist only on architecture-specific targets)

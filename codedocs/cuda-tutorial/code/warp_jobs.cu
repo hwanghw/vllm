@@ -1,4 +1,4 @@
-// warp_jobs.cu - runnable demos for page 11 of the vLLM CUDA tutorial.
+// warp_jobs.cu - runnable demos for page 03b of the vLLM CUDA tutorial.
 //
 // Build:  nvcc -O2 -lineinfo -std=c++17 -gencode arch=compute_120a,code=sm_120a -o warp_jobs warp_jobs.cu
 // Run:    ./warp_jobs roles | tma | cluster | tiles | order

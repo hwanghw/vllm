@@ -1,4 +1,4 @@
-// fit_and_align.cu - two more demos for page 01 of the vLLM CUDA tutorial.
+// fit_and_align.cu - two more demos for page 02 of the vLLM CUDA tutorial.
 //
 // Build:  nvcc -O2 -lineinfo -std=c++17 -arch=sm_120 -o fit_and_align fit_and_align.cu
 // Run:    ./fit_and_align fit | align | crash

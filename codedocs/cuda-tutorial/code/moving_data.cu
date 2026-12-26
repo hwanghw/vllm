@@ -1,4 +1,4 @@
-// moving_data.cu - runnable demos for page 09 of the vLLM CUDA tutorial.
+// moving_data.cu - runnable demos for page 03 of the vLLM CUDA tutorial.
 //
 // Build:  nvcc -O2 -lineinfo -std=c++17 -arch=sm_120 -o moving_data moving_data.cu
 // Run:    ./moving_data copy | race | overlap | graph | pdl | tiles

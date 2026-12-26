@@ -1,4 +1,4 @@
-// pitfalls.cu - three launch and integer mistakes for page 01 of the vLLM CUDA tutorial
+// pitfalls.cu - three launch and integer mistakes for page 02 of the vLLM CUDA tutorial
 // ("Easy to get wrong"). Each compiles without a warning; the output shows what goes wrong.
 //
 // Build:  nvcc -O2 -lineinfo -arch=sm_120 -o pitfalls pitfalls.cu

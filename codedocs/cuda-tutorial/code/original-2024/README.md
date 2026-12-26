@@ -4,7 +4,7 @@
 [`7f5edb5900c4010c1daa5bfeb3829974d3f6dff1`](https://github.com/vllm-project/vllm/tree/7f5edb5900c4010c1daa5bfeb3829974d3f6dff1/csrc/attention)
 (2024-11-12), the last commit before `attention_kernels.cu` was split into
 `attention_kernels.cuh`, `paged_attention_v1.cu` and `paged_attention_v2.cu`
-(#10091, commit 812c981fa0). The split files were deleted in 22a58640b4 (2026-05-29).
+(#10091, commit 812c981fa0). The split files moved to csrc/libtorch_stable/attention in 22a58640b4 (2026-05-29) and were deleted in d715b3aa1e (2026-07-02, #47361).
 
 | File | From |
 |---|---|
